@@ -4,11 +4,13 @@
 
 mod affinity;
 mod gpu;
+mod mutex;
 mod smbios;
 mod sysinfo;
 mod topology;
 
-pub use affinity::{current_processor, pin_current_thread};
+pub use affinity::{AffinityGuard, current_processor, pin_current_thread, pin_current_thread_scoped, raise_current_thread_priority};
+pub use mutex::{NamedMutex, NamedMutexGuard};
 pub use smbios::parse_smbios;
 pub use sysinfo::{CpuInfo, FirmwareInfo, GpuInfo, OsInfo, SystemInfo, cached, decode_family_model};
 pub use topology::{CacheDomain, CacheKind, Core, GroupInfo, RawRecord, Topology, build_topology};

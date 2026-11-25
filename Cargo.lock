@@ -1087,7 +1087,10 @@ dependencies = [
 name = "telemetry"
 version = "0.1.0"
 dependencies = [
+ "pawnio",
+ "platform",
  "serde",
+ "thiserror",
 ]
 
 [[package]]

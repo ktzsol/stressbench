@@ -258,6 +258,58 @@ fn i_telemetry_events() {
     }
 }
 
+/// Panics on its 2nd sample(); a second provider keeps reporting.
+struct PanicOnSecond(u32);
+
+impl TelemetryProvider for PanicOnSecond {
+    fn name(&self) -> &str {
+        "panicky"
+    }
+    fn channels(&self) -> Vec<telemetry::ChannelDesc> {
+        vec![]
+    }
+    fn sample(&mut self) -> Vec<telemetry::Reading> {
+        self.0 += 1;
+        if self.0 == 2 {
+            panic!("boom sample");
+        }
+        vec![]
+    }
+}
+
+struct Steady;
+
+impl TelemetryProvider for Steady {
+    fn name(&self) -> &str {
+        "steady"
+    }
+    fn channels(&self) -> Vec<telemetry::ChannelDesc> {
+        vec![telemetry::ChannelDesc {
+            id: "steady.v".into(),
+            name: "v".into(),
+            unit: "x".into(),
+            kind: telemetry::ChannelKind::Other,
+        }]
+    }
+    fn sample(&mut self) -> Vec<telemetry::Reading> {
+        vec![telemetry::Reading { channel: "steady.v".into(), value: 1.0 }]
+    }
+}
+
+#[test]
+fn i2_sampler_survives_provider_panic() {
+    let mut s = spec(Mode::Stress, 1);
+    s.duration = Duration::from_millis(400);
+    let (evs, sum, _) = run(B::Ok, s, vec![Box::new(PanicOnSecond(0)), Box::new(Steady)]);
+    assert_eq!(sum.status, RunStatus::Completed);
+    let tele: Vec<&Vec<telemetry::Reading>> = evs
+        .iter()
+        .filter_map(|e| if let RunEvent::Telemetry { readings, .. } = e { Some(readings) } else { None })
+        .collect();
+    assert!(tele.len() > 3, "only {} telemetry events", tele.len());
+    assert!(tele[2..].iter().any(|r| r.iter().any(|x| x.channel == "steady.v")));
+}
+
 #[test]
 fn j_panic_on_prepare() {
     let (evs, sum, _) = run(B::PanicOnPrepare, spec(Mode::Stress, 2), vec![]);

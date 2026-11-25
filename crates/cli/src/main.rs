@@ -6,13 +6,14 @@ mod params;
 use clap::{Args, Parser, Subcommand, ValueEnum};
 use engine::{Engine, Pinning, Registry, RunEvent, RunSpec, RunStatus, RunSummary, SystemInfo};
 use serde_json::{Value, json};
-use std::collections::VecDeque;
+use std::collections::{BTreeMap, HashMap, VecDeque};
 use std::path::PathBuf;
 use std::process::ExitCode;
 use std::sync::atomic::{AtomicU32, Ordering};
 use std::time::{Duration, Instant};
 use store::{Recorder, Store};
 use telemetry::TelemetryProvider;
+use telemetry::amd_zen::{AmdZenProvider, resolve_module_dir};
 use telemetry::synthetic::SyntheticProvider;
 use workload_api::Mode;
 
@@ -27,6 +28,7 @@ struct Cli {
 }
 
 #[derive(Subcommand)]
+#[allow(clippy::large_enum_variant)]
 enum Cmd {
     /// List workloads.
     List,
@@ -50,6 +52,26 @@ enum Cmd {
         /// Run id.
         run_id: i64,
     },
+    /// Sample the hardware sensors a few times and print them.
+    Sensors {
+        /// Directory holding the PawnIO module blobs.
+        #[arg(long)]
+        pawnio_modules: Option<PathBuf>,
+        /// Time between samples.
+        #[arg(long, default_value = "1s", value_parser = humantime::parse_duration)]
+        interval: Duration,
+        /// Number of printed samples (after one baseline sample).
+        #[arg(long, default_value_t = 3)]
+        count: u32,
+    },
+}
+
+#[derive(Clone, Copy, ValueEnum)]
+enum TelemetryArg {
+    Auto,
+    Pawnio,
+    Synthetic,
+    None,
 }
 
 #[derive(Clone, Copy, ValueEnum)]
@@ -117,7 +139,13 @@ struct RunArgs {
     /// Do not store the run.
     #[arg(long)]
     no_store: bool,
-    /// Disable telemetry.
+    /// Telemetry source: auto (PawnIO, else none), pawnio, synthetic (fake data), none.
+    #[arg(long, value_enum, default_value = "auto")]
+    telemetry: TelemetryArg,
+    /// Directory holding the PawnIO module blobs.
+    #[arg(long)]
+    pawnio_modules: Option<PathBuf>,
+    /// Disable telemetry (same as --telemetry none).
     #[arg(long)]
     no_telemetry: bool,
 }
@@ -147,6 +175,7 @@ fn main() -> ExitCode {
         Cmd::History { limit } => cmd_history(&db, limit),
         Cmd::Sysinfo => cmd_sysinfo(),
         Cmd::Show { run_id } => cmd_show(&db, run_id),
+        Cmd::Sensors { pawnio_modules, interval, count } => cmd_sensors(pawnio_modules.as_deref(), interval, count),
     };
     match res {
         Ok(code) => ExitCode::from(code),
@@ -238,6 +267,20 @@ fn cmd_show(db: &std::path::Path, id: i64) -> Result<u8, String> {
     Ok(0)
 }
 
+fn cmd_sensors(modules: Option<&std::path::Path>, interval: Duration, count: u32) -> Result<u8, String> {
+    let mut p = AmdZenProvider::open(&resolve_module_dir(modules)).map_err(|e| e.to_string())?;
+    let units: HashMap<String, String> = p.channels().into_iter().map(|c| (c.id, c.unit)).collect();
+    p.sample();
+    for k in 1..=count {
+        std::thread::sleep(interval);
+        println!("--- sample {k} ---");
+        for r in p.sample() {
+            println!("{:<28} {:>10.1} {}", r.channel, r.value, units.get(&r.channel).map_or("", String::as_str));
+        }
+    }
+    Ok(0)
+}
+
 fn exit_code(s: RunStatus) -> u8 {
     match s {
         RunStatus::Completed => 0,
@@ -283,9 +326,27 @@ fn cmd_run(a: RunArgs, db: &std::path::Path) -> Result<u8, String> {
         a.threads
     };
     let mut providers: Vec<Box<dyn TelemetryProvider>> = Vec::new();
-    if !a.no_telemetry {
-        eprintln!("telemetry: synthetic (real sensors arrive in M1)");
-        providers.push(Box::new(SyntheticProvider::new(a.seed, threads)));
+    let sel = if a.no_telemetry { TelemetryArg::None } else { a.telemetry };
+    match sel {
+        TelemetryArg::None => {}
+        TelemetryArg::Synthetic => {
+            eprintln!("telemetry: synthetic (fake data)");
+            providers.push(Box::new(SyntheticProvider::new(a.seed, threads)));
+        }
+        TelemetryArg::Pawnio | TelemetryArg::Auto => match AmdZenProvider::open(&resolve_module_dir(a.pawnio_modules.as_deref())) {
+            Ok(p) => {
+                let i = p.info();
+                eprintln!(
+                    "telemetry: amd via PawnIO ({} cores, P0 {} MHz, tctl {})",
+                    i.cores,
+                    i.p0_mhz.map_or("n/a".to_string(), |v| format!("{v:.0}")),
+                    if i.tctl { "on" } else { "off" }
+                );
+                providers.push(Box::new(p));
+            }
+            Err(e) if matches!(sel, TelemetryArg::Pawnio) => return Err(e.to_string()),
+            Err(e) => eprintln!("telemetry: PawnIO unavailable ({e}); running without telemetry (--telemetry synthetic for fake data)"),
+        },
     }
 
     let handle = engine.start(spec, providers).map_err(|e| e.to_string())?;
@@ -360,12 +421,39 @@ struct Live {
     window: VecDeque<(Instant, u64)>,
     started: Option<Instant>,
     last_print: Option<Instant>,
+    units: HashMap<String, String>,
+    stats: BTreeMap<String, Stat>,
+}
+
+#[derive(Clone, Copy)]
+struct Stat {
+    count: u64,
+    min: f64,
+    max: f64,
+    sum: f64,
+}
+
+impl Stat {
+    fn mean(&self) -> f64 {
+        self.sum / self.count as f64
+    }
+}
+
+/// For ids like `amd.core3_eff_clock` return `eff_clock`.
+fn core_suffix(id: &str) -> Option<&str> {
+    let rest = id.split_once('.')?.1.strip_prefix("core")?;
+    let digits = rest.bytes().take_while(u8::is_ascii_digit).count();
+    if digits == 0 {
+        return None;
+    }
+    rest[digits..].strip_prefix('_')
 }
 
 impl Live {
     fn on_event(&mut self, ev: &RunEvent) {
         match ev {
-            RunEvent::Started { descriptor, spec, cycle, .. } => {
+            RunEvent::Started { descriptor, spec, cycle, channels, .. } => {
+                self.units = channels.iter().map(|c| (c.id.clone(), c.unit.clone())).collect();
                 self.unit = descriptor.ops_unit.clone();
                 self.repeats_total = spec.repeats;
                 self.started = Some(Instant::now());
@@ -382,6 +470,15 @@ impl Live {
                         humantime::format_duration(spec.duration),
                         humantime::format_duration(spec.cycle_dwell)
                     );
+                }
+            }
+            RunEvent::Telemetry { readings, .. } => {
+                for r in readings {
+                    let e = self.stats.entry(r.channel.clone()).or_insert(Stat { count: 0, min: r.value, max: r.value, sum: 0.0 });
+                    e.count += 1;
+                    e.min = e.min.min(r.value);
+                    e.max = e.max.max(r.value);
+                    e.sum += r.value;
                 }
             }
             RunEvent::RepeatStarted { repeat, .. } => self.repeat = *repeat,
@@ -425,6 +522,31 @@ impl Live {
         );
     }
 
+    fn print_telemetry(&self) {
+        if self.stats.is_empty() {
+            return;
+        }
+        let unit = |id: &str| self.units.get(id).map_or("", String::as_str);
+        println!("telemetry summary:");
+        // suffix -> (min of mins, sum of means, max of maxes, cores, unit)
+        let mut agg: BTreeMap<&str, (f64, f64, f64, u32, &str)> = BTreeMap::new();
+        for (id, s) in &self.stats {
+            match core_suffix(id) {
+                None => println!("  {id}: min {:.1} / mean {:.1} / max {:.1} {}", s.min, s.mean(), s.max, unit(id)),
+                Some(suffix) => {
+                    let a = agg.entry(suffix).or_insert((f64::INFINITY, 0.0, f64::NEG_INFINITY, 0, unit(id)));
+                    a.0 = a.0.min(s.min);
+                    a.1 += s.mean();
+                    a.2 = a.2.max(s.max);
+                    a.3 += 1;
+                }
+            }
+        }
+        for (suffix, (min, mean_sum, max, n, u)) in agg {
+            println!("  cores {suffix}: min {min:.1} / mean {:.1} / max {max:.1} {u}", mean_sum / f64::from(n));
+        }
+    }
+
     fn print_summary(&self, s: &RunSummary, stored: Option<i64>) {
         println!("status: {:?}", s.status);
         println!("wall: {:.2}s  iterations: {}  errors: {}", s.wall_ns as f64 / 1e9, s.iterations, s.errors);
@@ -442,6 +564,7 @@ impl Live {
         if let Some(f) = &s.failure {
             println!("failure: {f}");
         }
+        self.print_telemetry();
         match stored {
             Some(id) => println!("stored run id: {id}"),
             None => println!("run not stored"),

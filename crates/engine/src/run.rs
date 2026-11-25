@@ -497,17 +497,30 @@ fn worker_main(a: WorkerArgs) -> Totals {
 }
 
 fn sampler_main(st: Arc<RunState>, mut providers: Vec<Box<dyn TelemetryProvider>>, interval: Duration, stop: Arc<AtomicBool>) {
+    // Best effort: lets pinned MSR reads preempt the stress workers promptly.
+    let _ = platform::raise_current_thread_priority();
+    let mut alive = vec![true; providers.len()];
     let mut next = Instant::now();
     loop {
         if stop.load(Ordering::Relaxed) {
             return;
         }
         let mut readings = Vec::new();
-        for p in providers.iter_mut() {
-            readings.extend(p.sample());
+        for (p, ok) in providers.iter_mut().zip(alive.iter_mut()) {
+            if !*ok {
+                continue;
+            }
+            match catch_unwind(AssertUnwindSafe(|| p.sample())) {
+                Ok(r) => readings.extend(r),
+                Err(_) => *ok = false,
+            }
         }
         st.send(RunEvent::Telemetry { t_ns: st.now_ns(), readings });
         next += interval;
+        // A slow sample causes one immediate resample, not a burst of catch-up samples.
+        if next < Instant::now() {
+            next = Instant::now();
+        }
         loop {
             let now = Instant::now();
             if now >= next {
