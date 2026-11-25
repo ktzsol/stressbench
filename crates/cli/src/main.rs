@@ -1,0 +1,398 @@
+//! `stressbench` command line interface.
+#![forbid(unsafe_code)]
+
+mod params;
+
+use clap::{Args, Parser, Subcommand, ValueEnum};
+use engine::{Engine, Registry, RunEvent, RunSpec, RunStatus, RunSummary};
+use serde_json::{Value, json};
+use std::collections::VecDeque;
+use std::path::PathBuf;
+use std::process::ExitCode;
+use std::sync::atomic::{AtomicU32, Ordering};
+use std::time::{Duration, Instant};
+use store::{Recorder, Store};
+use telemetry::TelemetryProvider;
+use telemetry::synthetic::SyntheticProvider;
+use workload_api::Mode;
+
+#[derive(Parser)]
+#[command(name = "stressbench", version, about = "Stress and benchmark harness")]
+struct Cli {
+    /// Path of the SQLite database.
+    #[arg(long, global = true)]
+    db: Option<PathBuf>,
+    #[command(subcommand)]
+    cmd: Cmd,
+}
+
+#[derive(Subcommand)]
+enum Cmd {
+    /// List workloads.
+    List,
+    /// Describe a workload as JSON.
+    Describe {
+        /// Workload id.
+        id: String,
+    },
+    /// Run a workload.
+    Run(RunArgs),
+    /// Show recent runs.
+    History {
+        /// Maximum rows.
+        #[arg(long, default_value_t = 20)]
+        limit: u32,
+    },
+    /// Show one stored run as JSON.
+    Show {
+        /// Run id.
+        run_id: i64,
+    },
+}
+
+#[derive(Clone, Copy, ValueEnum)]
+enum ModeArg {
+    Stress,
+    Bench,
+}
+
+#[derive(Args)]
+struct RunArgs {
+    /// Workload id.
+    id: String,
+    #[arg(long, value_enum, default_value = "stress")]
+    mode: ModeArg,
+    /// Duration per repeat, e.g. 60s.
+    #[arg(long, default_value = "60s", value_parser = humantime::parse_duration)]
+    duration: Duration,
+    /// Iteration cap per worker per repeat.
+    #[arg(long)]
+    iterations: Option<u64>,
+    /// Repeats (default 3 in bench mode, 1 in stress mode).
+    #[arg(long)]
+    repeats: Option<u32>,
+    /// Worker threads (0 = all).
+    #[arg(long, default_value_t = 0)]
+    threads: u32,
+    /// Parameter override key=value (repeatable).
+    #[arg(short = 'p', long = "param", value_parser = params::parse_kv)]
+    params: Vec<(String, Value)>,
+    /// JSON file with a params object.
+    #[arg(long)]
+    params_file: Option<PathBuf>,
+    /// Configuration label.
+    #[arg(long)]
+    label: Option<String>,
+    /// Seed.
+    #[arg(long, default_value_t = 0x5EED)]
+    seed: u64,
+    /// Verify after every Nth iteration.
+    #[arg(long, default_value_t = 1)]
+    verify_every: u32,
+    /// Stop on first error (default: true in stress mode, false in bench mode).
+    #[arg(long)]
+    stop_on_error: Option<bool>,
+    /// Telemetry sampling interval.
+    #[arg(long, default_value = "500ms", value_parser = humantime::parse_duration)]
+    telemetry_interval: Duration,
+    /// Do not store the run.
+    #[arg(long)]
+    no_store: bool,
+    /// Disable telemetry.
+    #[arg(long)]
+    no_telemetry: bool,
+}
+
+fn default_db() -> PathBuf {
+    match std::env::var_os("LOCALAPPDATA") {
+        Some(d) => PathBuf::from(d).join("Stressbench").join("stressbench.db"),
+        None => PathBuf::from("./stressbench.db"),
+    }
+}
+
+fn registry() -> Result<Registry, String> {
+    let mut r = Registry::new();
+    for f in workloads_cpu::factories() {
+        r.register(f).map_err(|e| e.to_string())?;
+    }
+    Ok(r)
+}
+
+fn main() -> ExitCode {
+    let cli = Cli::parse();
+    let db = cli.db.unwrap_or_else(default_db);
+    let res = match cli.cmd {
+        Cmd::List => cmd_list(),
+        Cmd::Describe { id } => cmd_describe(&id),
+        Cmd::Run(a) => cmd_run(a, &db),
+        Cmd::History { limit } => cmd_history(&db, limit),
+        Cmd::Show { run_id } => cmd_show(&db, run_id),
+    };
+    match res {
+        Ok(code) => ExitCode::from(code),
+        Err(e) => {
+            eprintln!("error: {e}");
+            ExitCode::from(1)
+        }
+    }
+}
+
+fn pretty(v: &Value) -> String {
+    serde_json::to_string_pretty(v).unwrap_or_else(|_| v.to_string())
+}
+
+fn cmd_list() -> Result<u8, String> {
+    for d in registry()?.list() {
+        println!("{}  {}  {}  {}", d.id, d.version, class_str(&d), d.name);
+    }
+    Ok(0)
+}
+
+fn class_str(d: &workload_api::Descriptor) -> String {
+    serde_json::to_value(d.class).ok().and_then(|v| v.as_str().map(str::to_string)).unwrap_or_default()
+}
+
+fn cmd_describe(id: &str) -> Result<u8, String> {
+    let reg = registry()?;
+    let f = reg.get(id).ok_or_else(|| format!("unknown workload {id}"))?;
+    let v = serde_json::to_value(f.descriptor()).map_err(|e| e.to_string())?;
+    println!("{}", pretty(&v));
+    Ok(0)
+}
+
+fn cmd_history(db: &std::path::Path, limit: u32) -> Result<u8, String> {
+    let store = Store::open(db).map_err(|e| e.to_string())?;
+    let runs = store.list_runs(limit).map_err(|e| e.to_string())?;
+    if runs.is_empty() {
+        println!("no runs");
+    }
+    for r in runs {
+        println!(
+            "{:>4}  {}  {}  {}  {}  ops/s {}  errors {}  {}",
+            r.id,
+            r.started_at,
+            r.workload_id,
+            r.mode,
+            r.status.as_deref().unwrap_or("unfinished"),
+            r.ops_per_sec_mean.map_or("-".to_string(), |v| format!("{v:.3e}")),
+            r.errors.map_or("-".to_string(), |v| v.to_string()),
+            r.label.as_deref().unwrap_or(""),
+        );
+    }
+    Ok(0)
+}
+
+fn parse_or_string(s: &str) -> Value {
+    serde_json::from_str(s).unwrap_or_else(|_| Value::String(s.to_string()))
+}
+
+fn cmd_show(db: &std::path::Path, id: i64) -> Result<u8, String> {
+    let store = Store::open(db).map_err(|e| e.to_string())?;
+    let d = store.get_run(id).map_err(|e| e.to_string())?;
+    let v = json!({
+        "id": d.row.id,
+        "uuid": d.row.uuid,
+        "workload_id": d.row.workload_id,
+        "mode": d.row.mode,
+        "label": d.row.label,
+        "started_at": d.row.started_at,
+        "status": d.row.status,
+        "ops_per_sec_mean": d.row.ops_per_sec_mean,
+        "errors": d.row.errors,
+        "spec": parse_or_string(&d.spec_json),
+        "resolved_params": parse_or_string(&d.resolved_params_json),
+        "summary": d.summary_json.as_deref().map(parse_or_string),
+        "iteration_count": d.iteration_count,
+        "telemetry_count": d.telemetry_count,
+        "event_count": d.event_count,
+    });
+    println!("{}", pretty(&v));
+    Ok(0)
+}
+
+fn exit_code(s: RunStatus) -> u8 {
+    match s {
+        RunStatus::Completed => 0,
+        RunStatus::CompletedWithErrors => 2,
+        RunStatus::Failed => 3,
+        RunStatus::Cancelled => 130,
+    }
+}
+
+fn cmd_run(a: RunArgs, db: &std::path::Path) -> Result<u8, String> {
+    let engine = Engine::new(registry()?);
+    let mode = match a.mode {
+        ModeArg::Stress => Mode::Stress,
+        ModeArg::Bench => Mode::Bench,
+    };
+    let mut spec = RunSpec::new(a.id.clone(), mode);
+    spec.params = params::build_params(a.params_file.as_deref(), &a.params)?;
+    spec.threads = a.threads;
+    spec.duration = a.duration;
+    spec.max_iterations = a.iterations;
+    if let Some(r) = a.repeats {
+        spec.repeats = r;
+    }
+    spec.verify_every = a.verify_every;
+    if let Some(s) = a.stop_on_error {
+        spec.stop_on_error = s;
+    }
+    spec.label = a.label.clone();
+    spec.seed = a.seed;
+    spec.telemetry_interval = a.telemetry_interval;
+
+    let threads = if a.threads == 0 {
+        std::thread::available_parallelism().map_or(1, |n| u32::try_from(n.get()).unwrap_or(1))
+    } else {
+        a.threads
+    };
+    let mut providers: Vec<Box<dyn TelemetryProvider>> = Vec::new();
+    if !a.no_telemetry {
+        eprintln!("telemetry: synthetic (real sensors arrive in M1)");
+        providers.push(Box::new(SyntheticProvider::new(a.seed, threads)));
+    }
+
+    let handle = engine.start(spec, providers).map_err(|e| e.to_string())?;
+
+    let token = handle.cancel_token();
+    let presses = AtomicU32::new(0);
+    if let Err(e) = ctrlc::set_handler(move || {
+        if presses.fetch_add(1, Ordering::SeqCst) == 0 {
+            eprintln!("\ncancelling... (press Ctrl+C again to exit immediately)");
+            token.cancel();
+        } else {
+            std::process::exit(130);
+        }
+    }) {
+        eprintln!("warning: cannot install Ctrl+C handler: {e}");
+    }
+
+    let mut store = None;
+    if !a.no_store {
+        match Store::open(db) {
+            Ok(s) => store = Some(s),
+            Err(e) => eprintln!("warning: store disabled: {e}"),
+        }
+    }
+    let mut rec: Option<Recorder<'_>> = store.as_mut().map(Store::recorder);
+    let mut stored_id = None;
+
+    let mut ui = Live::default();
+    let mut summary: Option<RunSummary> = None;
+    loop {
+        match handle.events().recv_timeout(Duration::from_millis(250)) {
+            Ok(ev) => {
+                if let Some(r) = rec.as_mut() {
+                    match r.record(&ev) {
+                        Ok(Some(id)) => stored_id = Some(id),
+                        Ok(None) => {}
+                        Err(e) => {
+                            eprintln!("warning: store error, storing disabled: {e}");
+                            rec = None;
+                        }
+                    }
+                }
+                ui.on_event(&ev);
+                if let RunEvent::Finished(s) = ev {
+                    summary = Some(s);
+                    break;
+                }
+            }
+            Err(e) if e.is_disconnected() => break,
+            Err(_) => {}
+        }
+        ui.tick();
+    }
+    if let Some(r) = rec
+        && let Err(e) = r.finish()
+    {
+        eprintln!("warning: store error: {e}");
+    }
+    let final_summary = handle.join();
+    let summary = summary.unwrap_or(final_summary);
+    ui.print_summary(&summary, stored_id);
+    Ok(exit_code(summary.status))
+}
+
+#[derive(Default)]
+struct Live {
+    unit: String,
+    repeats_total: u32,
+    repeat: u32,
+    iterations: u64,
+    errors: u64,
+    window: VecDeque<(Instant, u64)>,
+    started: Option<Instant>,
+    last_print: Option<Instant>,
+}
+
+impl Live {
+    fn on_event(&mut self, ev: &RunEvent) {
+        match ev {
+            RunEvent::Started { descriptor, spec, .. } => {
+                self.unit = descriptor.ops_unit.clone();
+                self.repeats_total = spec.repeats;
+                self.started = Some(Instant::now());
+            }
+            RunEvent::RepeatStarted { repeat, .. } => self.repeat = *repeat,
+            RunEvent::Iteration(it) => {
+                self.iterations += 1;
+                self.window.push_back((Instant::now(), it.ops));
+            }
+            RunEvent::VerifyFailed { repeat, worker, index, errors, detail, .. } => {
+                self.errors += errors;
+                eprintln!("VERIFY FAILED rep {repeat} worker {worker} iter {index}: {errors} error(s): {detail}");
+            }
+            RunEvent::WorkloadError { repeat, worker, error, .. } => {
+                eprintln!("WORKLOAD ERROR rep {repeat} worker {worker}: {error}");
+            }
+            _ => {}
+        }
+    }
+
+    fn tick(&mut self) {
+        let now = Instant::now();
+        if self.last_print.is_some_and(|t| now.duration_since(t) < Duration::from_secs(1)) {
+            return;
+        }
+        let Some(start) = self.started else { return };
+        while self.window.front().is_some_and(|(t, _)| now.duration_since(*t) > Duration::from_secs(1)) {
+            self.window.pop_front();
+        }
+        let sum: u64 = self.window.iter().map(|(_, o)| *o).sum();
+        self.last_print = Some(now);
+        eprintln!(
+            "[t={:.1}s rep {}/{}] {:.2e} {}/s  iters {}  errors {}",
+            now.duration_since(start).as_secs_f64(),
+            self.repeat + 1,
+            self.repeats_total,
+            sum as f64,
+            self.unit,
+            self.iterations,
+            self.errors
+        );
+    }
+
+    fn print_summary(&self, s: &RunSummary, stored: Option<i64>) {
+        println!("status: {:?}", s.status);
+        println!("wall: {:.2}s  iterations: {}  errors: {}", s.wall_ns as f64 / 1e9, s.iterations, s.errors);
+        for r in &s.repeats {
+            println!("  repeat {}: {:.3e} {}/s  ({} iterations, {} errors)", r.repeat + 1, r.ops_per_sec, self.unit, r.iterations, r.errors);
+        }
+        if s.repeats.len() > 1 {
+            let xs: Vec<f64> = s.repeats.iter().map(|r| r.ops_per_sec).collect();
+            let n = xs.len() as f64;
+            let mean = xs.iter().sum::<f64>() / n;
+            let var = xs.iter().map(|x| (x - mean).powi(2)).sum::<f64>() / (n - 1.0);
+            let cv = if mean > 0.0 { var.sqrt() / mean * 100.0 } else { 0.0 };
+            println!("  mean: {:.3e} {}/s  CV: {:.2}%", mean, self.unit, cv);
+        }
+        if let Some(f) = &s.failure {
+            println!("failure: {f}");
+        }
+        match stored {
+            Some(id) => println!("stored run id: {id}"),
+            None => println!("run not stored"),
+        }
+    }
+}

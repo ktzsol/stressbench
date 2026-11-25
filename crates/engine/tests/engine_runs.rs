@@ -1,0 +1,289 @@
+use engine::{Engine, EngineError, Registry, RunEvent, RunHandle, RunSpec, RunStatus, RunSummary};
+use serde_json::json;
+use std::sync::Arc;
+use std::time::{Duration, Instant};
+use telemetry::TelemetryProvider;
+use telemetry::synthetic::SyntheticProvider;
+use workload_api::*;
+
+#[derive(Clone, Copy)]
+enum B {
+    Ok,
+    FailEveryN(u64),
+    ErrOnPrepare,
+    PanicOnPrepare,
+    PanicOnIteration(u32),
+    ErrOnPrepareForWorker(u32),
+    Sticky(u64),
+    CancelSensitive,
+}
+
+struct Mock(B);
+
+impl WorkloadFactory for Mock {
+    fn descriptor(&self) -> Descriptor {
+        Descriptor {
+            id: "test.mock".into(),
+            version: "1.0.0".into(),
+            class: WorkloadClass::Cpu,
+            name: "mock".into(),
+            description: "mock".into(),
+            params_schema: json!({"type":"object","additionalProperties":false,"properties":{"n":{"type":"integer","minimum":1}}}),
+            default_params: json!({"n": 1}),
+            ops_unit: "ops".into(),
+            requirements: Requirements::default(),
+            contract_version: CONTRACT_VERSION,
+        }
+    }
+    fn create(&self) -> Box<dyn Workload> {
+        Box::new(MockWl { b: self.0, count: 0, pending: 0, left_incomplete: false })
+    }
+}
+
+struct MockWl {
+    b: B,
+    count: u64,
+    pending: u64,
+    left_incomplete: bool,
+}
+
+impl Workload for MockWl {
+    fn prepare(&mut self, ctx: &WorkerCtx, _p: &serde_json::Value) -> Result<(), WlError> {
+        match self.b {
+            B::ErrOnPrepare => Err(WlError::new(ErrorKind::Resource, "no prepare")),
+            B::PanicOnPrepare => panic!("boom prepare"),
+            B::ErrOnPrepareForWorker(k) if k == ctx.worker_index => Err(WlError::new(ErrorKind::Resource, "worker prepare")),
+            _ => Ok(()),
+        }
+    }
+    fn run_iteration(&mut self, ctx: &WorkerCtx) -> Result<IterationResult, WlError> {
+        if let B::PanicOnIteration(w) = self.b
+            && w == ctx.worker_index
+        {
+            panic!("boom iteration");
+        }
+        std::thread::sleep(Duration::from_millis(1));
+        if let B::Sticky(at) = self.b
+            && self.count == at
+        {
+            self.pending += 1;
+        }
+        if let B::CancelSensitive = self.b {
+            // The engine never interrupts an iteration, so this is never set.
+            self.left_incomplete = false;
+        }
+        self.count += 1;
+        Ok(IterationResult { ops: 10, bytes: 80, extra: vec![] })
+    }
+    fn verify(&mut self, _ctx: &WorkerCtx, _l: VerifyLevel) -> VerifyOutcome {
+        match self.b {
+            B::FailEveryN(n) if self.count > 0 && (self.count - 1).is_multiple_of(n) => {
+                VerifyOutcome::Fail { errors: 1, detail: "every n".into() }
+            }
+            B::Sticky(_) | B::CancelSensitive => {
+                let e = self.pending + u64::from(self.left_incomplete);
+                self.pending = 0;
+                if e > 0 {
+                    VerifyOutcome::Fail { errors: e, detail: "sticky".into() }
+                } else {
+                    VerifyOutcome::Pass
+                }
+            }
+            _ => VerifyOutcome::Pass,
+        }
+    }
+}
+
+fn engine(b: B) -> Engine {
+    let mut r = Registry::new();
+    r.register(Arc::new(Mock(b))).expect("register");
+    Engine::new(r)
+}
+
+fn spec(mode: Mode, threads: u32) -> RunSpec {
+    let mut s = RunSpec::new("test.mock", mode);
+    s.threads = threads;
+    s.duration = Duration::from_secs(30);
+    s.telemetry_interval = Duration::from_millis(50);
+    s
+}
+
+/// Collect events until Finished (panics on timeout), checking Started/Finished placement.
+fn collect(h: RunHandle, mut on_event: impl FnMut(&RunEvent, &RunHandle)) -> (Vec<RunEvent>, RunSummary, Duration) {
+    let t0 = Instant::now();
+    let mut evs = Vec::new();
+    loop {
+        let ev = h.events().recv_timeout(Duration::from_secs(5)).expect("timeout / deadlock waiting for events");
+        on_event(&ev, &h);
+        let fin = matches!(ev, RunEvent::Finished(_));
+        evs.push(ev);
+        if fin {
+            break;
+        }
+    }
+    let elapsed = t0.elapsed();
+    assert!(h.events().try_recv().is_err(), "event after Finished");
+    assert!(matches!(evs.first(), Some(RunEvent::Started { .. })));
+    assert_eq!(evs.iter().filter(|e| matches!(e, RunEvent::Finished(_))).count(), 1);
+    let s = h.join();
+    assert!(elapsed < Duration::from_secs(5));
+    (evs, s, elapsed)
+}
+
+fn run(b: B, s: RunSpec, tele: Vec<Box<dyn TelemetryProvider>>) -> (Vec<RunEvent>, RunSummary, Duration) {
+    let h = engine(b).start(s, tele).expect("start");
+    collect(h, |_, _| {})
+}
+
+fn count(evs: &[RunEvent], f: impl Fn(&RunEvent) -> bool) -> usize {
+    evs.iter().filter(|e| f(e)).count()
+}
+
+#[test]
+fn a_stress_completes() {
+    let mut s = spec(Mode::Stress, 2);
+    s.max_iterations = Some(5);
+    s.duration = Duration::from_secs(10);
+    let (evs, sum, _) = run(B::Ok, s, vec![]);
+    assert_eq!(sum.status, RunStatus::Completed);
+    assert_eq!(sum.iterations, 10);
+    assert_eq!(count(&evs, |e| matches!(e, RunEvent::Iteration(_))), 10);
+}
+
+#[test]
+fn b_m_bench_repeats() {
+    let mut s = spec(Mode::Bench, 2);
+    s.max_iterations = Some(3);
+    s.repeats = 3;
+    let (_, sum, _) = run(B::Ok, s, vec![]);
+    assert_eq!(sum.repeats.len(), 3);
+    for r in &sum.repeats {
+        assert!(r.ops_per_sec > 0.0);
+        assert!(r.busy_ns > 0);
+        assert!(r.wall_ns > 0);
+        assert_eq!(r.iterations, 6);
+    }
+}
+
+#[test]
+fn c_fail_stop_on_error() {
+    let mut s = spec(Mode::Stress, 2);
+    s.max_iterations = Some(100);
+    let (_, sum, _) = run(B::FailEveryN(3), s, vec![]);
+    assert_eq!(sum.status, RunStatus::CompletedWithErrors);
+    assert!(sum.iterations < 200);
+    assert!(sum.errors >= 1);
+}
+
+#[test]
+fn d_fail_no_stop() {
+    let mut s = spec(Mode::Stress, 1);
+    s.stop_on_error = false;
+    s.max_iterations = Some(6);
+    let (_, sum, _) = run(B::FailEveryN(3), s, vec![]);
+    assert_eq!(sum.status, RunStatus::CompletedWithErrors);
+    assert_eq!(sum.iterations, 6);
+    assert_eq!(sum.errors, 2); // indices 0 and 3
+}
+
+#[test]
+fn e_err_on_prepare() {
+    let (evs, sum, _) = run(B::ErrOnPrepare, spec(Mode::Stress, 2), vec![]);
+    assert_eq!(sum.status, RunStatus::Failed);
+    assert!(sum.failure.is_some());
+    assert!(count(&evs, |e| matches!(e, RunEvent::WorkloadError { .. })) >= 1);
+}
+
+#[test]
+fn f_panic_on_iteration() {
+    let (evs, sum, _) = run(B::PanicOnIteration(1), spec(Mode::Stress, 2), vec![]);
+    assert_eq!(sum.status, RunStatus::Failed);
+    assert!(count(&evs, |e| matches!(e, RunEvent::WorkloadError { .. })) >= 1);
+}
+
+#[test]
+fn f2_tail_verify() {
+    let mut s = spec(Mode::Stress, 1);
+    s.verify_every = 4;
+    s.max_iterations = Some(6);
+    s.stop_on_error = false;
+    let (evs, sum, _) = run(B::Sticky(5), s, vec![]);
+    assert_eq!(sum.errors, 1);
+    assert_eq!(sum.status, RunStatus::CompletedWithErrors);
+    assert_eq!(count(&evs, |e| matches!(e, RunEvent::VerifyFailed { .. })), 1);
+}
+
+#[test]
+fn g_user_cancel() {
+    let h = engine(B::Ok).start(spec(Mode::Stress, 2), vec![]).expect("start");
+    let mut cancelled_at = None;
+    let (_, sum, _) = collect(h, |ev, h| {
+        if matches!(ev, RunEvent::Iteration(_)) && cancelled_at.is_none() {
+            cancelled_at = Some(Instant::now());
+            h.cancel();
+        }
+    });
+    assert_eq!(sum.status, RunStatus::Cancelled);
+    assert!(cancelled_at.expect("cancelled").elapsed() < Duration::from_secs(2));
+}
+
+#[test]
+fn h_invalid_inputs() {
+    let e = engine(B::Ok);
+    let mut s = spec(Mode::Stress, 1);
+    s.params = json!({"n": "x"});
+    assert!(matches!(e.start(s, vec![]), Err(EngineError::InvalidParams(_))));
+    let mut s = spec(Mode::Stress, 1);
+    s.params = json!([1]);
+    assert!(matches!(e.start(s, vec![]), Err(EngineError::InvalidParams(_))));
+    let mut s = spec(Mode::Stress, 1);
+    s.verify_every = 0;
+    assert!(matches!(e.start(s, vec![]), Err(EngineError::InvalidSpec(_))));
+    let s = RunSpec::new("nope", Mode::Stress);
+    assert!(matches!(e.start(s, vec![]), Err(EngineError::UnknownWorkload(_))));
+    let mut s = spec(Mode::Stress, 1);
+    s.telemetry_interval = Duration::from_millis(10);
+    assert!(matches!(e.start(s, vec![]), Err(EngineError::InvalidSpec(_))));
+}
+
+#[test]
+fn i_telemetry_events() {
+    let mut s = spec(Mode::Stress, 1);
+    s.duration = Duration::from_millis(300);
+    let (evs, sum, _) = run(B::Ok, s, vec![Box::new(SyntheticProvider::new(1, 2))]);
+    assert_eq!(sum.status, RunStatus::Completed);
+    assert!(count(&evs, |e| matches!(e, RunEvent::Telemetry { .. })) >= 2);
+    if let RunEvent::Started { channels, .. } = &evs[0] {
+        assert_eq!(channels.len(), 6);
+    }
+}
+
+#[test]
+fn j_panic_on_prepare() {
+    let (evs, sum, _) = run(B::PanicOnPrepare, spec(Mode::Stress, 2), vec![]);
+    assert_eq!(sum.status, RunStatus::Failed);
+    let msg = evs.iter().find_map(|e| match e {
+        RunEvent::WorkloadError { error, .. } => Some(error.message.clone()),
+        _ => None,
+    });
+    assert!(msg.expect("error event").contains("panicked during prepare"));
+}
+
+#[test]
+fn k_one_worker_prepare_fails() {
+    let (_, sum, el) = run(B::ErrOnPrepareForWorker(1), spec(Mode::Stress, 2), vec![]);
+    assert_eq!(sum.status, RunStatus::Failed);
+    assert!(el < Duration::from_secs(5));
+}
+
+#[test]
+fn l_cancel_right_after_started() {
+    let h = engine(B::CancelSensitive).start(spec(Mode::Stress, 2), vec![]).expect("start");
+    let (evs, sum, _) = collect(h, |ev, h| {
+        if matches!(ev, RunEvent::Started { .. }) {
+            h.cancel();
+        }
+    });
+    assert_eq!(count(&evs, |e| matches!(e, RunEvent::VerifyFailed { .. })), 0);
+    assert_eq!(sum.status, RunStatus::Cancelled);
+}

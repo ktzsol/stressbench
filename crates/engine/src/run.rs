@@ -1,0 +1,532 @@
+//! Engine, run handle and the coordinator/worker/sampler threads.
+use crate::{
+    EngineError, IterationRecord, Registry, RepeatSummary, RunEvent, RunSpec, RunStatus, RunSummary,
+};
+use crossbeam_channel::{Receiver, Sender, unbounded};
+use serde_json::Value;
+use std::any::Any;
+use std::panic::{AssertUnwindSafe, catch_unwind};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex};
+use std::thread::{self, JoinHandle};
+use std::time::{Duration, Instant};
+use telemetry::TelemetryProvider;
+use workload_api::{
+    CancelToken, ErrorKind, Mode, VerifyLevel, VerifyOutcome, WlError, Workload, WorkloadFactory, WorkerCtx,
+};
+
+/// Runs workloads from a registry.
+pub struct Engine {
+    registry: Arc<Registry>,
+}
+
+/// Handle to a running run.
+pub struct RunHandle {
+    run_id: uuid::Uuid,
+    rx: Receiver<RunEvent>,
+    user_cancel: CancelToken,
+    join: JoinHandle<RunSummary>,
+}
+
+impl RunHandle {
+    /// Id of this run.
+    pub fn run_id(&self) -> uuid::Uuid {
+        self.run_id
+    }
+    /// Unbounded event receiver.
+    pub fn events(&self) -> &Receiver<RunEvent> {
+        &self.rx
+    }
+    /// Request user cancellation.
+    pub fn cancel(&self) {
+        self.user_cancel.cancel();
+    }
+    /// A token that cancels the run (counts as a user cancel).
+    pub fn cancel_token(&self) -> CancelToken {
+        self.user_cancel.clone()
+    }
+    /// Block until the coordinator finishes; returns the same summary as the `Finished` event.
+    pub fn join(self) -> RunSummary {
+        match self.join.join() {
+            Ok(s) => s,
+            Err(p) => RunSummary {
+                status: RunStatus::Failed,
+                wall_ns: 0,
+                iterations: 0,
+                errors: 0,
+                repeats: Vec::new(),
+                failure: Some(WlError::new(ErrorKind::Internal, format!("coordinator panicked: {}", panic_msg(&*p)))),
+            },
+        }
+    }
+}
+
+fn panic_msg(p: &(dyn Any + Send)) -> String {
+    if let Some(s) = p.downcast_ref::<&str>() {
+        (*s).to_string()
+    } else if let Some(s) = p.downcast_ref::<String>() {
+        s.clone()
+    } else {
+        "unknown panic".to_string()
+    }
+}
+
+fn merge_params(defaults: &Value, over: &Value) -> Value {
+    let mut out = defaults.as_object().cloned().unwrap_or_default();
+    if let Some(o) = over.as_object() {
+        for (k, v) in o {
+            out.insert(k.clone(), v.clone());
+        }
+    }
+    Value::Object(out)
+}
+
+impl Engine {
+    /// Create an engine over a registry.
+    pub fn new(registry: Registry) -> Self {
+        Self { registry: Arc::new(registry) }
+    }
+
+    /// The registry.
+    pub fn registry(&self) -> &Registry {
+        &self.registry
+    }
+
+    /// Validates spec + params synchronously, then starts the run on background threads.
+    pub fn start(
+        &self,
+        mut spec: RunSpec,
+        telemetry: Vec<Box<dyn TelemetryProvider>>,
+    ) -> Result<RunHandle, EngineError> {
+        let factory = self
+            .registry
+            .get(&spec.workload_id)
+            .ok_or_else(|| EngineError::UnknownWorkload(spec.workload_id.clone()))?;
+        let descriptor = factory.descriptor();
+
+        if !spec.params.is_object() {
+            return Err(EngineError::InvalidParams("params must be a JSON object".into()));
+        }
+        let resolved = merge_params(&descriptor.default_params, &spec.params);
+        let validator = jsonschema::validator_for(&descriptor.params_schema)
+            .map_err(|e| EngineError::InvalidParams(format!("params schema does not compile: {e}")))?;
+        let errs: Vec<String> = validator.iter_errors(&resolved).map(|e| e.to_string()).collect();
+        if !errs.is_empty() {
+            return Err(EngineError::InvalidParams(errs.join("; ")));
+        }
+
+        if spec.verify_every == 0 {
+            return Err(EngineError::InvalidSpec("verify_every must be >= 1".into()));
+        }
+        if spec.repeats == 0 {
+            return Err(EngineError::InvalidSpec("repeats must be >= 1".into()));
+        }
+        if spec.duration.is_zero() && spec.max_iterations.is_none() {
+            return Err(EngineError::InvalidSpec("duration is 0 and max_iterations is not set".into()));
+        }
+        if spec.telemetry_interval < Duration::from_millis(50) {
+            return Err(EngineError::InvalidSpec("telemetry_interval must be >= 50 ms".into()));
+        }
+        if spec.mode == Mode::Stress {
+            spec.repeats = 1;
+        }
+        let threads = if spec.threads == 0 {
+            thread::available_parallelism().map_or(1, |n| u32::try_from(n.get()).unwrap_or(1))
+        } else {
+            spec.threads
+        };
+        spec.threads = threads;
+
+        let run_id = uuid::Uuid::new_v4();
+        let user_cancel = CancelToken::new();
+        let (tx, rx) = unbounded();
+        let run_start = Instant::now();
+        let channels: Vec<_> = telemetry.iter().flat_map(|p| p.channels()).collect();
+
+        let st = Arc::new(RunState {
+            run_start,
+            tx,
+            user: user_cancel.clone(),
+            stop: CancelToken::new(),
+            failure: Mutex::new(None),
+            failed: AtomicBool::new(false),
+            repeats: Mutex::new(Vec::new()),
+        });
+        st.send(RunEvent::Started {
+            run_id,
+            started_at: chrono::Utc::now(),
+            spec: spec.clone(),
+            descriptor,
+            resolved_params: resolved.clone(),
+            threads,
+            channels,
+        });
+
+        let spec = Arc::new(spec);
+        let params = Arc::new(resolved);
+        let join = thread::Builder::new()
+            .name("sb-coordinator".into())
+            .spawn(move || coordinator(st, spec, factory, params, threads, telemetry))?;
+        Ok(RunHandle { run_id, rx, user_cancel, join })
+    }
+}
+
+/// State shared by the coordinator, workers and sampler of one run.
+struct RunState {
+    run_start: Instant,
+    tx: Sender<RunEvent>,
+    /// Cancelled by the user (via the handle or its token).
+    user: CancelToken,
+    /// Internal stop (stop_on_error, prepare/spawn failure); not a user cancel.
+    stop: CancelToken,
+    failure: Mutex<Option<WlError>>,
+    failed: AtomicBool,
+    repeats: Mutex<Vec<RepeatSummary>>,
+}
+
+impl RunState {
+    fn now_ns(&self) -> u64 {
+        u64::try_from(self.run_start.elapsed().as_nanos()).unwrap_or(u64::MAX)
+    }
+    fn send(&self, ev: RunEvent) {
+        let _ = self.tx.send(ev); // receiver may be gone
+    }
+    fn should_stop(&self) -> bool {
+        self.user.is_cancelled() || self.stop.is_cancelled()
+    }
+    fn failed(&self) -> bool {
+        self.failed.load(Ordering::Relaxed)
+    }
+    fn record_failure(&self, e: &WlError) {
+        self.failed.store(true, Ordering::Relaxed);
+        let mut g = self.failure.lock().expect("poisoned");
+        if g.is_none() {
+            *g = Some(e.clone());
+        }
+    }
+    /// Report a workload error, record it, and stop the run when `stop` is set.
+    fn workload_error(&self, repeat: u32, worker: u32, error: WlError, stop: bool) {
+        self.record_failure(&error);
+        self.send(RunEvent::WorkloadError { repeat, worker, t_ns: self.now_ns(), error });
+        if stop {
+            self.stop.cancel();
+        }
+    }
+}
+
+#[derive(Default, Clone, Copy)]
+struct Totals {
+    iterations: u64,
+    ops: u64,
+    bytes: u64,
+    errors: u64,
+    busy_ns: u64,
+}
+
+struct WorkerArgs {
+    st: Arc<RunState>,
+    spec: Arc<RunSpec>,
+    factory: Arc<dyn WorkloadFactory>,
+    params: Arc<Value>,
+    repeat: u32,
+    worker: u32,
+    threads: u32,
+    ready_tx: Sender<()>,
+    go_rx: Receiver<()>,
+}
+
+fn guarded_teardown(a: &WorkerArgs, w: &mut dyn Workload) {
+    if let Err(p) = catch_unwind(AssertUnwindSafe(|| w.teardown())) {
+        let e = WlError::new(ErrorKind::Internal, format!("worker panicked in teardown: {}", panic_msg(&*p)));
+        a.st.workload_error(a.repeat, a.worker, e, false);
+    }
+}
+
+/// Run verify; returns false when verify panicked (the worker must stop).
+fn do_verify(a: &WorkerArgs, ctx: &WorkerCtx, w: &mut dyn Workload, last_index: u64, t: &mut Totals) -> bool {
+    match catch_unwind(AssertUnwindSafe(|| w.verify(ctx, VerifyLevel::Full))) {
+        Ok(VerifyOutcome::Pass) => true,
+        Ok(VerifyOutcome::Fail { errors, detail }) => {
+            t.errors += errors;
+            a.st.send(RunEvent::VerifyFailed {
+                repeat: a.repeat,
+                worker: a.worker,
+                index: last_index,
+                t_ns: a.st.now_ns(),
+                errors,
+                detail,
+            });
+            if a.spec.stop_on_error {
+                a.st.stop.cancel();
+            }
+            true
+        }
+        Err(p) => {
+            let e = WlError::new(ErrorKind::Internal, format!("worker panicked: {}", panic_msg(&*p)));
+            a.st.workload_error(a.repeat, a.worker, e, a.spec.stop_on_error);
+            false
+        }
+    }
+}
+
+fn worker_main(a: WorkerArgs) -> Totals {
+    let ctx = WorkerCtx {
+        worker_index: a.worker,
+        worker_count: a.threads,
+        seed: a.spec.seed,
+        cancel: a.st.user.clone(),
+    };
+    let prep = catch_unwind(AssertUnwindSafe(|| {
+        let mut w = a.factory.create();
+        let r = w.prepare(&ctx, &a.params);
+        (w, r)
+    }));
+    let mut workload: Option<Box<dyn Workload>> = None;
+    match prep {
+        Ok((w, Ok(()))) => workload = Some(w),
+        Ok((mut w, Err(e))) => {
+            a.st.workload_error(a.repeat, a.worker, e, true);
+            guarded_teardown(&a, &mut *w);
+        }
+        Err(p) => {
+            let e = WlError::new(
+                ErrorKind::Internal,
+                format!("worker panicked during prepare: {}", panic_msg(&*p)),
+            );
+            a.st.workload_error(a.repeat, a.worker, e, true);
+        }
+    }
+    // Always reach the start gate, whatever happened above.
+    let _ = a.ready_tx.send(());
+    let _ = a.go_rx.recv();
+
+    let Some(mut w) = workload else {
+        return Totals::default();
+    };
+    let mut t = Totals::default();
+    let deadline = if a.spec.duration.is_zero() { None } else { Instant::now().checked_add(a.spec.duration) };
+    let mut index: u64 = 0;
+    let mut since_verify: u64 = 0;
+    let mut broke = false;
+    loop {
+        if a.st.should_stop() {
+            break;
+        }
+        if deadline.is_some_and(|d| Instant::now() >= d) {
+            break;
+        }
+        if a.spec.max_iterations.is_some_and(|m| index >= m) {
+            break;
+        }
+        let t0 = Instant::now();
+        let r = catch_unwind(AssertUnwindSafe(|| w.run_iteration(&ctx)));
+        let dt = u64::try_from(t0.elapsed().as_nanos()).unwrap_or(u64::MAX);
+        match r {
+            Err(p) => {
+                let e = WlError::new(ErrorKind::Internal, format!("worker panicked: {}", panic_msg(&*p)));
+                a.st.workload_error(a.repeat, a.worker, e, a.spec.stop_on_error);
+                broke = true;
+                break;
+            }
+            Ok(Err(e)) => {
+                a.st.workload_error(a.repeat, a.worker, e, a.spec.stop_on_error);
+                broke = true;
+                break;
+            }
+            Ok(Ok(res)) => {
+                t.iterations += 1;
+                t.ops = t.ops.saturating_add(res.ops);
+                t.bytes = t.bytes.saturating_add(res.bytes);
+                t.busy_ns = t.busy_ns.saturating_add(dt);
+                a.st.send(RunEvent::Iteration(IterationRecord {
+                    repeat: a.repeat,
+                    worker: a.worker,
+                    index,
+                    t_start_ns: u64::try_from(t0.duration_since(a.st.run_start).as_nanos()).unwrap_or(u64::MAX),
+                    duration_ns: dt,
+                    ops: res.ops,
+                    bytes: res.bytes,
+                    extra: res.extra,
+                }));
+                index += 1;
+                since_verify += 1;
+                if index.is_multiple_of(u64::from(a.spec.verify_every)) {
+                    since_verify = 0;
+                    if !do_verify(&a, &ctx, &mut *w, index - 1, &mut t) {
+                        broke = true;
+                        break;
+                    }
+                }
+            }
+        }
+    }
+    if since_verify > 0 && !broke {
+        do_verify(&a, &ctx, &mut *w, index.saturating_sub(1), &mut t);
+    }
+    guarded_teardown(&a, &mut *w);
+    t
+}
+
+fn sampler_main(st: Arc<RunState>, mut providers: Vec<Box<dyn TelemetryProvider>>, interval: Duration, stop: Arc<AtomicBool>) {
+    let mut next = Instant::now();
+    loop {
+        if stop.load(Ordering::Relaxed) {
+            return;
+        }
+        let mut readings = Vec::new();
+        for p in providers.iter_mut() {
+            readings.extend(p.sample());
+        }
+        st.send(RunEvent::Telemetry { t_ns: st.now_ns(), readings });
+        next += interval;
+        loop {
+            let now = Instant::now();
+            if now >= next {
+                break;
+            }
+            if stop.load(Ordering::Relaxed) {
+                return;
+            }
+            thread::sleep((next - now).min(Duration::from_millis(50)));
+        }
+    }
+}
+
+fn run_repeats(st: &Arc<RunState>, spec: &Arc<RunSpec>, factory: &Arc<dyn WorkloadFactory>, params: &Arc<Value>, threads: u32) {
+    for repeat in 0..spec.repeats {
+        if st.should_stop() {
+            break;
+        }
+        st.send(RunEvent::RepeatStarted { repeat, t_ns: st.now_ns() });
+
+        let (ready_tx, ready_rx) = unbounded::<()>();
+        let (go_tx, go_rx) = unbounded::<()>();
+        let mut handles: Vec<(u32, JoinHandle<Totals>)> = Vec::new();
+        for i in 0..threads {
+            let args = WorkerArgs {
+                st: st.clone(),
+                spec: spec.clone(),
+                factory: factory.clone(),
+                params: params.clone(),
+                repeat,
+                worker: i,
+                threads,
+                ready_tx: ready_tx.clone(),
+                go_rx: go_rx.clone(),
+            };
+            match thread::Builder::new().name(format!("sb-worker-{i}")).spawn(move || worker_main(args)) {
+                Ok(h) => handles.push((i, h)),
+                Err(e) => {
+                    let err = WlError::new(ErrorKind::Resource, format!("failed to spawn worker: {e}"));
+                    st.workload_error(repeat, i, err, true);
+                    break;
+                }
+            }
+        }
+        drop(ready_tx);
+        drop(go_rx);
+        for _ in 0..handles.len() {
+            if ready_rx.recv().is_err() {
+                break;
+            }
+        }
+        drop(go_tx); // releases every worker waiting on the gate
+        let rep_start = Instant::now();
+
+        let mut totals = Vec::with_capacity(handles.len());
+        for (i, h) in handles {
+            match h.join() {
+                Ok(t) => totals.push(t),
+                Err(p) => {
+                    let e = WlError::new(ErrorKind::Internal, format!("worker panicked: {}", panic_msg(&*p)));
+                    st.workload_error(repeat, i, e, spec.stop_on_error);
+                }
+            }
+        }
+        let wall_ns = u64::try_from(rep_start.elapsed().as_nanos()).unwrap_or(u64::MAX);
+
+        let mut rs = RepeatSummary {
+            repeat,
+            wall_ns,
+            busy_ns: 0,
+            ops: 0,
+            bytes: 0,
+            ops_per_sec: 0.0,
+            iterations: 0,
+            errors: 0,
+        };
+        for t in &totals {
+            rs.busy_ns = rs.busy_ns.saturating_add(t.busy_ns);
+            rs.ops = rs.ops.saturating_add(t.ops);
+            rs.bytes = rs.bytes.saturating_add(t.bytes);
+            rs.iterations += t.iterations;
+            rs.errors += t.errors;
+            if t.busy_ns > 0 {
+                rs.ops_per_sec += t.ops as f64 / (t.busy_ns as f64 / 1e9);
+            }
+        }
+        st.repeats.lock().expect("poisoned").push(rs.clone());
+        st.send(RunEvent::RepeatFinished(rs));
+        if st.failed() {
+            break;
+        }
+    }
+}
+
+fn coordinator(
+    st: Arc<RunState>,
+    spec: Arc<RunSpec>,
+    factory: Arc<dyn WorkloadFactory>,
+    params: Arc<Value>,
+    threads: u32,
+    providers: Vec<Box<dyn TelemetryProvider>>,
+) -> RunSummary {
+    let sampler_stop = Arc::new(AtomicBool::new(false));
+    let mut sampler = None;
+    if !providers.is_empty() {
+        let (s2, stop2, interval) = (st.clone(), sampler_stop.clone(), spec.telemetry_interval);
+        match thread::Builder::new()
+            .name("sb-telemetry".into())
+            .spawn(move || sampler_main(s2, providers, interval, stop2))
+        {
+            Ok(h) => sampler = Some(h),
+            Err(e) => {
+                let err = WlError::new(ErrorKind::Resource, format!("failed to spawn telemetry thread: {e}"));
+                st.workload_error(0, 0, err, true);
+            }
+        }
+    }
+
+    let body = catch_unwind(AssertUnwindSafe(|| run_repeats(&st, &spec, &factory, &params, threads)));
+
+    sampler_stop.store(true, Ordering::Relaxed);
+    if let Some(h) = sampler {
+        let _ = h.join();
+    }
+    if let Err(p) = body {
+        st.record_failure(&WlError::new(ErrorKind::Internal, format!("coordinator panicked: {}", panic_msg(&*p))));
+    }
+
+    let repeats = st.repeats.lock().expect("poisoned").clone();
+    let iterations: u64 = repeats.iter().map(|r| r.iterations).sum();
+    let errors: u64 = repeats.iter().map(|r| r.errors).sum();
+    let status = if st.failed() {
+        RunStatus::Failed
+    } else if st.user.is_cancelled() {
+        RunStatus::Cancelled
+    } else if errors > 0 {
+        RunStatus::CompletedWithErrors
+    } else {
+        RunStatus::Completed
+    };
+    let summary = RunSummary {
+        status,
+        wall_ns: st.now_ns(),
+        iterations,
+        errors,
+        repeats,
+        failure: st.failure.lock().expect("poisoned").clone(),
+    };
+    st.send(RunEvent::Finished(summary.clone()));
+    summary
+}

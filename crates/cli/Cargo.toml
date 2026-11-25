@@ -1,0 +1,22 @@
+[package]
+name = "cli"
+version.workspace = true
+license.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+
+[dependencies]
+engine.workspace = true
+store.workspace = true
+telemetry.workspace = true
+workloads-cpu.workspace = true
+workload-api.workspace = true
+clap.workspace = true
+humantime.workspace = true
+serde_json.workspace = true
+ctrlc.workspace = true
+chrono.workspace = true
+
+[[bin]]
+name = "stressbench"
+path = "src/main.rs"
