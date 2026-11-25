@@ -3,7 +3,7 @@ use crate::StoreError;
 use rusqlite::Connection;
 
 /// Highest schema version this build understands.
-pub const SCHEMA_VERSION: i64 = 2;
+pub const SCHEMA_VERSION: i64 = 3;
 
 const V1: &str = "
 CREATE TABLE runs(
@@ -70,5 +70,52 @@ pub fn migrate(conn: &mut Connection) -> Result<(), StoreError> {
         tx.pragma_update(None, "user_version", 2)?;
         tx.commit()?;
     }
+    if v < 3 {
+        let tx = conn.transaction()?;
+        tx.execute_batch(
+            "ALTER TABLE iterations ADD COLUMN lp_group INTEGER; ALTER TABLE iterations ADD COLUMN lp_number INTEGER;",
+        )?;
+        tx.pragma_update(None, "user_version", 3)?;
+        tx.commit()?;
+    }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn iter_columns(conn: &Connection) -> Vec<String> {
+        let mut st = conn.prepare("PRAGMA table_info(iterations)").unwrap();
+        st.query_map([], |r| r.get::<_, String>(1))
+            .unwrap()
+            .map(Result::unwrap)
+            .collect()
+    }
+
+    #[test]
+    fn migrates_v1_to_v3() {
+        let mut conn = Connection::open_in_memory().unwrap();
+        conn.execute_batch(V1).unwrap();
+        conn.pragma_update(None, "user_version", 1).unwrap();
+        migrate(&mut conn).unwrap();
+        let v: i64 = conn
+            .query_row("PRAGMA user_version", [], |r| r.get(0))
+            .unwrap();
+        assert_eq!(v, 3);
+        let cols = iter_columns(&conn);
+        assert!(cols.contains(&"lp_group".to_string()));
+        assert!(cols.contains(&"lp_number".to_string()));
+    }
+
+    #[test]
+    fn fresh_db_migrates_to_v3() {
+        let mut conn = Connection::open_in_memory().unwrap();
+        migrate(&mut conn).unwrap();
+        let v: i64 = conn
+            .query_row("PRAGMA user_version", [], |r| r.get(0))
+            .unwrap();
+        assert_eq!(v, 3);
+        assert!(iter_columns(&conn).contains(&"lp_number".to_string()));
+    }
 }

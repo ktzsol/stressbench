@@ -217,6 +217,8 @@ struct IterRow {
     ops: u64,
     bytes: u64,
     extra_json: Option<String>,
+    lp_group: Option<u16>,
+    lp_number: Option<u8>,
 }
 
 /// Consumes RunEvents in order. Buffers iteration/telemetry/event rows and flushes in one transaction
@@ -235,7 +237,7 @@ pub struct Recorder<'a> {
 impl Recorder<'_> {
     /// Record one event; returns `Some(id)` after `Started`.
     pub fn record(&mut self, ev: &RunEvent) -> Result<Option<RunId>, StoreError> {
-        if let RunEvent::Started { run_id, started_at, spec, descriptor, resolved_params, threads, channels, system, affinity } = ev {
+        if let RunEvent::Started { run_id, started_at, spec, descriptor, resolved_params, threads, channels, system, affinity, .. } = ev {
             if self.run_id.is_some() {
                 return Err(StoreError::Protocol("duplicate Started event".into()));
             }
@@ -278,6 +280,8 @@ impl Recorder<'_> {
                     ops: it.ops,
                     bytes: it.bytes,
                     extra_json: if it.extra.is_empty() { None } else { Some(serde_json::to_string(&it.extra)?) },
+                    lp_group: it.lp.map(|l| l.group),
+                    lp_number: it.lp.map(|l| l.number),
                 });
                 self.rows += 1;
                 self.last_t_ns = self.last_t_ns.max(it.t_start_ns.saturating_add(it.duration_ns));
@@ -291,6 +295,7 @@ impl Recorder<'_> {
             }
             RunEvent::VerifyFailed { t_ns, .. } => self.push_event(*t_ns, "verify_failed", ev)?,
             RunEvent::WorkloadError { t_ns, .. } => self.push_event(*t_ns, "workload_error", ev)?,
+            RunEvent::HardwareError { t_ns, .. } => self.push_event(*t_ns, "hardware_error", ev)?,
             RunEvent::RepeatStarted { t_ns, .. } => self.push_event(*t_ns, "repeat_started", ev)?,
             RunEvent::RepeatFinished(_) => {
                 self.push_event(self.last_t_ns, "repeat_finished", ev)?;
@@ -327,10 +332,10 @@ impl Recorder<'_> {
         let tx = self.conn.transaction()?;
         {
             let mut ins = tx.prepare_cached(
-                "INSERT INTO iterations(run_id, repeat, worker, idx, t_start_ns, duration_ns, ops, bytes, extra_json) VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9)",
+                "INSERT INTO iterations(run_id, repeat, worker, idx, t_start_ns, duration_ns, ops, bytes, extra_json, lp_group, lp_number) VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11)",
             )?;
             for r in &self.iters {
-                ins.execute(params![run_id, r.repeat, r.worker, clamp(r.idx), clamp(r.t_start_ns), clamp(r.duration_ns), clamp(r.ops), clamp(r.bytes), r.extra_json])?;
+                ins.execute(params![run_id, r.repeat, r.worker, clamp(r.idx), clamp(r.t_start_ns), clamp(r.duration_ns), clamp(r.ops), clamp(r.bytes), r.extra_json, r.lp_group, r.lp_number])?;
             }
             let mut ins = tx.prepare_cached("INSERT INTO telemetry(run_id, t_ns, channel, value) VALUES (?1,?2,?3,?4)")?;
             for (t, c, v) in &self.tele {
@@ -352,5 +357,77 @@ impl Recorder<'_> {
     /// Flush any buffered rows.
     pub fn finish(mut self) -> Result<(), StoreError> {
         self.flush()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use engine::{IterationRecord, LogicalProcessor, RunSpec};
+    use workload_api::{Descriptor, Mode, Requirements, WorkloadClass};
+
+    fn iter(index: u64, lp: Option<LogicalProcessor>) -> RunEvent {
+        RunEvent::Iteration(IterationRecord {
+            repeat: 0,
+            worker: 0,
+            index,
+            t_start_ns: index,
+            duration_ns: 1,
+            ops: 1,
+            bytes: 0,
+            extra: Vec::new(),
+            lp,
+        })
+    }
+
+    #[test]
+    fn iteration_lp_is_stored() {
+        let mut store = Store::open_in_memory().unwrap();
+        let mut rec = store.recorder();
+        let descriptor = Descriptor {
+            id: "t.x".into(),
+            version: "1".into(),
+            class: WorkloadClass::Cpu,
+            name: "x".into(),
+            description: "x".into(),
+            params_schema: serde_json::json!({"type": "object"}),
+            default_params: serde_json::json!({}),
+            ops_unit: "op".into(),
+            requirements: Requirements::default(),
+            contract_version: 1,
+        };
+        rec.record(&RunEvent::Started {
+            run_id: uuid::Uuid::new_v4(),
+            started_at: chrono::Utc::now(),
+            spec: RunSpec::new("t.x", Mode::Stress),
+            descriptor,
+            resolved_params: serde_json::json!({}),
+            threads: 1,
+            channels: Vec::new(),
+            system: engine::SystemInfo::default(),
+            affinity: Vec::new(),
+            cycle: Vec::new(),
+        })
+        .unwrap();
+        rec.record(&iter(
+            0,
+            Some(LogicalProcessor {
+                group: 0,
+                number: 3,
+            }),
+        ))
+        .unwrap();
+        rec.record(&iter(1, None)).unwrap();
+        rec.finish().unwrap();
+        let mut st = store
+            .conn
+            .prepare("SELECT lp_group, lp_number FROM iterations ORDER BY idx")
+            .unwrap();
+        let rows: Vec<(Option<i64>, Option<i64>)> = st
+            .query_map([], |r| Ok((r.get(0)?, r.get(1)?)))
+            .unwrap()
+            .map(Result::unwrap)
+            .collect();
+        assert_eq!(rows, vec![(Some(0), Some(3)), (None, None)]);
     }
 }

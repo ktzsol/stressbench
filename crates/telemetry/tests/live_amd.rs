@@ -1,0 +1,163 @@
+use std::path::PathBuf;
+use std::time::{Duration, Instant};
+use telemetry::amd_zen::*;
+use telemetry::TelemetryProvider;
+
+fn module_dir() -> PathBuf {
+    match std::env::var_os(MODULE_DIR_ENV) {
+        Some(v) if !v.is_empty() => PathBuf::from(v),
+        _ => panic!("{MODULE_DIR_ENV} must point to the directory containing {MODULE_FILE}"),
+    }
+}
+
+fn first_lp() -> platform::LogicalProcessor {
+    platform::Topology::detect().expect("topology").cores[0].lps[0]
+}
+
+#[test]
+#[ignore = "needs PawnIO installed, admin and AMD Zen"]
+fn pinned_counters_monotonic() {
+    let dir = module_dir();
+    let mut b = PawnioBackend::open(&dir).expect("open backend");
+    let lp = first_lp();
+    let mut a = [0u64; 2];
+    b.read_msrs_on(lp, &[MSR_MPERF_RO, MSR_APERF_RO], &mut a).expect("read 1");
+    std::thread::sleep(Duration::from_millis(10));
+    let mut c = [0u64; 2];
+    b.read_msrs_on(lp, &[MSR_MPERF_RO, MSR_APERF_RO], &mut c).expect("read 2");
+    assert!(c[0] > a[0], "MPERF {} !> {}", c[0], a[0]);
+    assert!(c[1] > a[1], "APERF {} !> {}", c[1], a[1]);
+
+    let blob = std::fs::read(dir.join(MODULE_FILE)).expect("read blob");
+    let mut ex = pawnio::Library::load().expect("load").open().expect("open");
+    ex.load_module(&blob).expect("load_module");
+    assert!(matches!(ex.load_module(&blob), Err(pawnio::Error::AlreadyLoaded)));
+}
+
+#[test]
+#[ignore = "needs PawnIO installed, admin and AMD Zen"]
+fn p0_matches_mperf_rate() {
+    let mut b = PawnioBackend::open(&module_dir()).expect("open backend");
+    let lp = first_lp();
+    let mut v = [0u64; 1];
+    b.read_msrs_on(lp, &[MSR_PSTATE_0], &mut v).expect("pstate");
+    let p0 = decode_pstate_mhz(platform::cached().cpu.family, v[0]).expect("P0 decodes");
+
+    let _pin = platform::pin_current_thread_scoped(lp).expect("pin");
+    let mut m0 = [0u64; 1];
+    b.read_msrs_on(lp, &[MSR_MPERF_RO], &mut m0).expect("mperf 0");
+    let t0 = Instant::now();
+    let mut acc = 0u64;
+    while t0.elapsed() < Duration::from_millis(200) {
+        acc = std::hint::black_box(acc.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407));
+    }
+    let mut m1 = [0u64; 1];
+    b.read_msrs_on(lp, &[MSR_MPERF_RO], &mut m1).expect("mperf 1");
+    let dt_us = t0.elapsed().as_secs_f64() * 1e6;
+    let rate = (m1[0] - m0[0]) as f64 / dt_us;
+    eprintln!("P0 {p0} MHz, measured MPERF rate {rate:.1} MHz");
+    assert!((rate - p0).abs() <= p0 * 0.10, "MPERF rate {rate} not within 10% of P0 {p0}");
+}
+
+#[test]
+#[ignore = "needs PawnIO installed, admin and AMD Zen 9950X3D"]
+fn provider_samples_sane() {
+    let mut p = AmdZenProvider::open(&module_dir()).expect("open provider");
+    eprintln!("{:?}", p.info());
+    assert!(p.info().tctl, "tctl must be available");
+    assert!(p.info().p0_mhz.is_some(), "P0 must decode");
+    p.sample();
+    let mut sample_ms = Vec::new();
+    let mut last = Vec::new();
+    for _ in 0..5 {
+        std::thread::sleep(Duration::from_millis(200));
+        last = p.sample();
+        sample_ms.push(last.iter().find(|r| r.channel == "amd.sample_ms").map_or(f64::NAN, |r| r.value));
+    }
+    for r in &last {
+        eprintln!("{:<28} {:>10.1}", r.channel, r.value);
+    }
+    let mut eff = 0;
+    for r in &last {
+        if r.channel.ends_with("_eff_clock") {
+            eff += 1;
+            assert!(r.value > 0.0 && r.value <= 7000.0, "{} = {}", r.channel, r.value);
+        } else if r.channel.ends_with("_power") {
+            assert!((0.0..=80.0).contains(&r.value), "{} = {}", r.channel, r.value);
+        }
+    }
+    assert!(eff > 0, "no eff_clock readings");
+    let get = |id: &str| last.iter().find(|r| r.channel == id).unwrap_or_else(|| panic!("missing {id}")).value;
+    assert!((3.0..=400.0).contains(&get("amd.package_power")));
+    assert!((15.0..=110.0).contains(&get("amd.tctl")));
+    let mean = sample_ms.iter().sum::<f64>() / sample_ms.len() as f64;
+    eprintln!("mean sample_ms {mean:.3}");
+    assert!(mean < 10.0, "mean sample_ms {mean}");
+}
+
+use telemetry::hwerr::HwErrorSource;
+use telemetry::hwerr::mca::McaPoller;
+
+#[test]
+#[ignore = "needs PawnIO installed, admin and AMD Zen"]
+fn mca_open_and_baseline() {
+    let mut m = McaPoller::open(&module_dir()).expect("open mca");
+    assert!(m.banks() > 0);
+    eprintln!("mca banks: {}", m.banks());
+    let first = m.poll();
+    eprintln!("baseline hits: {}", first.len());
+    for e in &first {
+        eprintln!("  raw={:#018x} bank={:?} lp={:?} preexisting={} {}", e.mci_status.unwrap_or(0), e.bank, e.lp, e.preexisting, e.detail);
+        assert!(e.preexisting);
+    }
+}
+
+#[test]
+#[ignore = "needs PawnIO installed, admin and AMD Zen"]
+fn mca_and_zen_provider_coexist() {
+    let dir = module_dir();
+    let mut zen = AmdZenProvider::open(&dir).expect("open zen");
+    let mut mca = McaPoller::open(&dir).expect("open mca while zen is open");
+    zen.sample();
+    std::thread::sleep(Duration::from_millis(50));
+    let r = zen.sample();
+    assert!(r.iter().any(|x| x.channel == "amd.sample_ms"));
+    let f = mca.finish();
+    eprintln!("coexist ok; finish() returned {} events", f.len());
+}
+
+#[test]
+#[ignore = "needs PawnIO installed, admin and AMD Zen"]
+fn mca_finish_under_load() {
+    let mut mca = McaPoller::open(&module_dir()).expect("open mca");
+    let stop = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let n = std::thread::available_parallelism().map_or(1, |n| n.get());
+    let spinners: Vec<_> = (0..n)
+        .map(|_| {
+            let s = stop.clone();
+            std::thread::spawn(move || {
+                let mut acc = 1u64;
+                while !s.load(std::sync::atomic::Ordering::Relaxed) {
+                    for _ in 0..10_000 {
+                        acc = std::hint::black_box(acc.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407));
+                    }
+                }
+                acc
+            })
+        })
+        .collect();
+    std::thread::sleep(Duration::from_millis(500));
+    let mut ms = Vec::new();
+    for _ in 0..10 {
+        let t = Instant::now();
+        let _ = mca.finish();
+        ms.push(t.elapsed().as_secs_f64() * 1e3);
+    }
+    stop.store(true, std::sync::atomic::Ordering::Relaxed);
+    for s in spinners {
+        let _ = s.join();
+    }
+    let min = ms.iter().copied().fold(f64::INFINITY, f64::min);
+    let max = ms.iter().copied().fold(0.0, f64::max);
+    eprintln!("MCA finish() under load: min {min:.2} ms, max {max:.2} ms, all {ms:?}");
+}
