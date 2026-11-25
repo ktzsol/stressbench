@@ -507,11 +507,10 @@ impl GuiApp {
         if matches!(self.telemetry, TelemetryChoice::Auto | TelemetryChoice::Pawnio)
             || matches!(self.hw_errors, HwErrorsChoice::Auto | HwErrorsChoice::Mca)
         {
-            ui.horizontal(|ui| {
-                ui.label("PawnIO modules");
-                ui.add(egui::TextEdit::singleline(&mut self.module_dir).desired_width(200.0))
-                    .on_hover_text("folder containing AMDFamily17.bin");
-            });
+            ui.label("PawnIO modules");
+            let hover = format!("folder containing AMDFamily17.bin\n{}", self.module_dir);
+            ui.add(egui::TextEdit::singleline(&mut self.module_dir).desired_width(f32::INFINITY))
+                .on_hover_text(hover);
         }
         ui.checkbox(&mut self.store_enabled, "Save run to history")
             .on_hover_text(self.db_path.display().to_string());
