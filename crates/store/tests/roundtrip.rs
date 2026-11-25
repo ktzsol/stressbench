@@ -2,7 +2,8 @@ use engine::{Engine, Registry, RunEvent, RunSpec};
 use serde_json::json;
 use std::sync::Arc;
 use std::time::Duration;
-use store::{RunFilter, Store};
+use store::compare::{CompareNote, CompareRequest};
+use store::{RunFilter, Store, StoreError};
 use telemetry::synthetic::SyntheticProvider;
 use workload_api::*;
 
@@ -228,11 +229,15 @@ fn hardware_error_event_is_stored() {
 
 /// Runs the mock workload through the engine and records it; returns the stored run id.
 fn record_mock(store: &mut Store, label: Option<&str>, mode: Mode) -> i64 {
+    record_mock_threads(store, label, mode, 2)
+}
+
+fn record_mock_threads(store: &mut Store, label: Option<&str>, mode: Mode, threads: u32) -> i64 {
     let mut reg = Registry::new();
     reg.register(Arc::new(Mock)).expect("register");
     let engine = Engine::new(reg);
     let mut spec = RunSpec::new("test.mock", mode);
-    spec.threads = 2;
+    spec.threads = threads;
     spec.repeats = 2;
     spec.duration = Duration::from_millis(150);
     spec.telemetry_interval = Duration::from_millis(50);
@@ -360,4 +365,76 @@ fn streaming_reads() {
     assert_eq!(events.len() as i64, d.event_count);
     assert!(!events.is_empty());
     assert!(matches!(store.events(999), Err(store::StoreError::NotFound(999))));
+}
+
+/// Records a Started event only, leaving the run unfinished; returns its id.
+fn record_unfinished(store: &mut Store) -> i64 {
+    let mut rec = store.recorder();
+    let id = rec
+        .record(&RunEvent::Started {
+            run_id: uuid::Uuid::new_v4(),
+            started_at: chrono::Utc::now(),
+            spec: RunSpec::new("test.mock", Mode::Bench),
+            descriptor: Mock.descriptor(),
+            resolved_params: json!({}),
+            threads: 1,
+            channels: Vec::new(),
+            system: engine::SystemInfo::default(),
+            affinity: Vec::new(),
+            cycle: Vec::new(),
+        })
+        .expect("started");
+    rec.finish().expect("finish");
+    id.expect("id")
+}
+
+#[test]
+fn store_compare_groups_and_config_checks() {
+    let mut store = Store::open_in_memory().expect("open");
+    let a = record_mock(&mut store, Some("a"), Mode::Bench);
+    let b = record_mock(&mut store, Some("b"), Mode::Bench);
+    let c = record_mock_threads(&mut store, Some("c"), Mode::Bench, 1);
+    let u = record_unfinished(&mut store);
+    let ids = |v: &[i64]| CompareRequest { run_ids: v.to_vec(), ..CompareRequest::default() };
+
+    let r = store.compare(&ids(&[a, b, u])).expect("compare");
+    assert_eq!(r.groups.len(), 2);
+    assert_eq!(r.baseline, 0);
+    assert_eq!(r.groups[0].group.label.as_deref(), Some("a"));
+    assert_eq!(r.groups[0].group.run_ids, vec![a]);
+    assert!(r.mixed.is_none());
+    assert_eq!(r.notes, vec![CompareNote::Unfinished(u)]);
+    assert_eq!(r.workload_id, "test.mock");
+    let req = CompareRequest { baseline: Some("b".into()), ..ids(&[a, b]) };
+    assert_eq!(store.compare(&req).expect("baseline b").baseline, 1);
+    // duplicate ids: first wins
+    assert_eq!(store.compare(&ids(&[b, a, b])).expect("dedup").groups.len(), 2);
+
+    // threads differ -> MixedConfigs, drop notes preserved
+    let err = store.compare(&ids(&[a, b, c, u])).expect_err("mixed");
+    assert!(matches!(&err.error, StoreError::MixedConfigs(d) if d.contains(&format!("runs {c}: differs in threads"))));
+    assert_eq!(err.notes, vec![CompareNote::Unfinished(u)]);
+    let req = CompareRequest { allow_mixed: true, ..ids(&[a, b, c, u]) };
+    let r = store.compare(&req).expect("allow mixed");
+    assert!(r.mixed.is_some());
+    assert_eq!(r.groups.len(), 3);
+
+    // nothing usable left -> notes preserved
+    let err = store.compare(&ids(&[u])).expect_err("empty");
+    assert!(matches!(&err.error, StoreError::Compare(m) if m == "no matching finished runs"));
+    assert_eq!(err.notes, vec![CompareNote::Unfinished(u)]);
+
+    // ids + filters, unknown id, unknown baseline
+    let req = CompareRequest { workload_id: Some("test.mock".into()), ..ids(&[a, b]) };
+    let err = store.compare(&req).expect_err("ids + filters");
+    assert!(matches!(&err.error, StoreError::Compare(_)) && err.notes.is_empty());
+    assert!(matches!(store.compare(&ids(&[a, 999])).expect_err("unknown").error, StoreError::NotFound(999)));
+    let req = CompareRequest { baseline: Some("zzz".into()), ..ids(&[a, b]) };
+    assert!(matches!(store.compare(&req).expect_err("baseline").error, StoreError::Compare(_)));
+
+    // filters
+    let req = CompareRequest { labels: vec!["b".into(), "a".into(), "q".into()], ..CompareRequest::default() };
+    let r = store.compare(&req).expect("filters");
+    assert_eq!(r.groups[0].group.label.as_deref(), Some("b"));
+    assert_eq!(r.notes, vec![CompareNote::NoRunsForLabel("q".into())]);
 }

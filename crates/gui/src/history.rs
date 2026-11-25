@@ -1,0 +1,458 @@
+//! History view: filtered run table with mean ±CI, multi-select for Compare, and a run detail panel.
+use analysis::sample_stats;
+use eframe::egui;
+use engine::RepeatSummary;
+use std::collections::BTreeSet;
+use std::path::Path;
+use store::{RunFilter, RunRow, Store};
+use workload_api::Mode;
+
+const COL_CHECK: f32 = 22.0;
+const COL_ID: f32 = 40.0;
+const COL_STARTED: f32 = 140.0;
+const COL_WORKLOAD: f32 = 130.0;
+const COL_MODE: f32 = 50.0;
+const COL_STATUS: f32 = 130.0;
+const COL_OPS: f32 = 130.0;
+const COL_ERRORS: f32 = 46.0;
+const TABLE_HEIGHT: f32 = 260.0;
+
+/// What the History view asks the app to do.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum HistoryAction {
+    /// Nothing.
+    None,
+    /// Open Compare with these run ids (sorted ascending).
+    Compare(Vec<i64>),
+}
+
+/// "6.682e8 ±9.1%" with at least two repeats, "6.682e8" with one, "-" without samples.
+pub fn ops_ci_text(row: &RunRow) -> String {
+    let Some(st) = sample_stats(&row.repeat_ops_per_sec) else {
+        return "-".to_string();
+    };
+    if st.n >= 2 && st.mean > 0.0 {
+        format!("{:.3e} ±{:.1}%", st.mean, st.ci95_half / st.mean * 100.0)
+    } else {
+        format!("{:.3e}", st.mean)
+    }
+}
+
+/// Display strings of one table row, computed once per refresh.
+struct RowText {
+    id: i64,
+    id_text: String,
+    started: String,
+    workload: String,
+    mode: String,
+    status: String,
+    ops: String,
+    errors: String,
+    label: String,
+}
+
+impl RowText {
+    fn new(r: &RunRow) -> Self {
+        Self {
+            id: r.id,
+            id_text: r.id.to_string(),
+            started: r.started_at.chars().take(19).collect(),
+            workload: r.workload_id.clone(),
+            mode: r.mode.clone(),
+            status: r.status.clone().unwrap_or_else(|| "unfinished".to_string()),
+            ops: ops_ci_text(r),
+            errors: r.errors.map_or("-".to_string(), |e| e.to_string()),
+            label: r.label.clone().unwrap_or_default(),
+        }
+    }
+}
+
+/// Loaded detail of one run.
+struct Detail {
+    header: String,
+    stats: String,
+    repeats: Vec<RepeatSummary>,
+    hw: Option<String>,
+    params: String,
+    spec: String,
+    system: String,
+}
+
+fn pretty(s: &str) -> String {
+    serde_json::from_str::<serde_json::Value>(s)
+        .and_then(|v| serde_json::to_string_pretty(&v))
+        .unwrap_or_else(|_| s.to_string())
+}
+
+fn load_detail(db: &Path, id: i64) -> Result<Detail, store::StoreError> {
+    let store = Store::open(db)?;
+    let d = store.get_run(id)?;
+    let summary = store.summary(id)?;
+    let r = &d.row;
+    let header = format!(
+        "Run {} · {} · {} · {} · {}",
+        r.id,
+        r.workload_id,
+        r.mode,
+        r.status.as_deref().unwrap_or("unfinished"),
+        r.label.as_deref().unwrap_or("(unlabelled)")
+    );
+    let stats = match sample_stats(&r.repeat_ops_per_sec) {
+        Some(st) if st.n >= 2 && st.mean > 0.0 => format!(
+            "mean {:.4e} ops/s   ±{:.2}% (95% CI)   CV {:.2}%   n={}",
+            st.mean,
+            st.ci95_half / st.mean * 100.0,
+            st.cv_pct,
+            st.n
+        ),
+        Some(st) => format!("mean {:.4e} ops/s   n={}", st.mean, st.n),
+        None => "no repeats recorded".to_string(),
+    };
+    let (repeats, hw) = match summary {
+        Some(s) => {
+            let sources = if s.hw_sources.is_empty() { "none".to_string() } else { s.hw_sources.join(", ") };
+            (s.repeats, Some(format!("Hardware errors: {} (sources: {sources})", s.hw_errors)))
+        }
+        None => (Vec::new(), None),
+    };
+    Ok(Detail {
+        header,
+        stats,
+        repeats,
+        hw,
+        params: pretty(&d.resolved_params_json),
+        spec: pretty(&d.spec_json),
+        system: d.system_json.as_deref().map(pretty).unwrap_or_else(|| "(not recorded)".to_string()),
+    })
+}
+
+fn cell(ui: &mut egui::Ui, w: f32, text: &str) {
+    ui.allocate_ui_with_layout(
+        egui::vec2(w, ui.spacing().interact_size.y),
+        egui::Layout::left_to_right(egui::Align::Center),
+        |ui| {
+            ui.set_min_width(w);
+            ui.add(egui::Label::new(text).truncate());
+        },
+    );
+}
+
+/// Header cell for columns whose data cells are selectable labels (which
+/// carry button padding), so header text lines up with the data text.
+fn padded_cell(ui: &mut egui::Ui, w: f32, text: &str) {
+    ui.allocate_ui_with_layout(
+        egui::vec2(w, ui.spacing().interact_size.y),
+        egui::Layout::left_to_right(egui::Align::Center),
+        |ui| {
+            ui.set_min_width(w);
+            ui.add_space(ui.spacing().button_padding.x);
+            ui.add(egui::Label::new(text).truncate());
+        },
+    );
+}
+
+fn clickable_cell(ui: &mut egui::Ui, w: f32, text: &str, selected: bool) -> bool {
+    ui.allocate_ui_with_layout(
+        egui::vec2(w, ui.spacing().interact_size.y),
+        egui::Layout::left_to_right(egui::Align::Center),
+        |ui| {
+            ui.set_min_width(w);
+            ui.selectable_label(selected, text).clicked()
+        },
+    )
+    .inner
+}
+
+/// The History view state.
+pub struct HistoryView {
+    label: String,
+    workload: Option<String>,
+    mode: Option<Mode>,
+    limit: u32,
+    rows: Vec<RunRow>,
+    texts: Vec<RowText>,
+    checked: BTreeSet<i64>,
+    detail: Option<(i64, Detail)>,
+    error: Option<String>,
+    stale: bool,
+}
+
+impl Default for HistoryView {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl HistoryView {
+    /// Empty view that refreshes on the next `ui` call.
+    pub fn new() -> Self {
+        Self {
+            label: String::new(),
+            workload: None,
+            mode: None,
+            limit: 200,
+            rows: Vec::new(),
+            texts: Vec::new(),
+            checked: BTreeSet::new(),
+            detail: None,
+            error: None,
+            stale: true,
+        }
+    }
+
+    /// Requests a refresh on the next `ui` call.
+    pub fn mark_stale(&mut self) {
+        self.stale = true;
+    }
+
+    /// Sets the label filter (exact match; empty = any).
+    pub fn set_label_filter(&mut self, label: &str) {
+        self.label = label.to_string();
+    }
+
+    /// Reloads the rows matching the filters; on failure keeps the old rows and records the error.
+    pub fn refresh(&mut self, db: &Path) {
+        self.stale = false;
+        let label = self.label.trim();
+        let filter = RunFilter {
+            label: (!label.is_empty()).then(|| label.to_string()),
+            workload_id: self.workload.clone(),
+            mode: self.mode.map(|m| if m == Mode::Bench { "bench" } else { "stress" }.to_string()),
+            finished_only: false,
+            limit: self.limit,
+        };
+        match Store::open(db).and_then(|s| s.list_runs_filtered(&filter)) {
+            Ok(rows) => {
+                self.texts = rows.iter().map(RowText::new).collect();
+                self.rows = rows;
+                let visible: BTreeSet<i64> = self.rows.iter().map(|r| r.id).collect();
+                self.checked.retain(|id| visible.contains(id));
+                self.error = None;
+            }
+            Err(e) => self.error = Some(e.to_string()),
+        }
+    }
+
+    /// The rows of the last successful refresh, most recent first.
+    pub fn rows(&self) -> &[RunRow] {
+        &self.rows
+    }
+
+    /// Ids ticked for Compare.
+    pub fn checked(&self) -> &BTreeSet<i64> {
+        &self.checked
+    }
+
+    /// Ticks or unticks a run.
+    pub fn set_checked(&mut self, id: i64, on: bool) {
+        if on {
+            self.checked.insert(id);
+        } else {
+            self.checked.remove(&id);
+        }
+    }
+
+    /// The last refresh or detail error.
+    pub fn error(&self) -> Option<&str> {
+        self.error.as_deref()
+    }
+
+    fn filter_row(&mut self, ui: &mut egui::Ui, workloads: &[String]) -> bool {
+        let mut refresh = false;
+        ui.horizontal_wrapped(|ui| {
+            ui.label("Label");
+            let r = ui.add(egui::TextEdit::singleline(&mut self.label).desired_width(140.0));
+            if r.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter)) {
+                refresh = true;
+            }
+            egui::ComboBox::from_id_salt("history-workload")
+                .selected_text(self.workload.as_deref().unwrap_or("Any workload"))
+                .show_ui(ui, |ui| {
+                    ui.selectable_value(&mut self.workload, None, "Any workload");
+                    for w in workloads {
+                        ui.selectable_value(&mut self.workload, Some(w.clone()), w);
+                    }
+                });
+            egui::ComboBox::from_id_salt("history-mode")
+                .selected_text(match self.mode {
+                    None => "Any mode",
+                    Some(Mode::Stress) => "Stress",
+                    Some(Mode::Bench) => "Bench",
+                })
+                .show_ui(ui, |ui| {
+                    ui.selectable_value(&mut self.mode, None, "Any mode");
+                    ui.selectable_value(&mut self.mode, Some(Mode::Stress), "Stress");
+                    ui.selectable_value(&mut self.mode, Some(Mode::Bench), "Bench");
+                });
+            ui.label("Limit");
+            ui.add(egui::DragValue::new(&mut self.limit).range(10..=5000));
+            if ui.button("Refresh").clicked() {
+                refresh = true;
+            }
+        });
+        refresh
+    }
+
+    fn table(&mut self, ui: &mut egui::Ui) -> Option<i64> {
+        let mut clicked = None;
+        let h = ui.spacing().interact_size.y;
+        ui.horizontal(|ui| {
+            ui.set_height(h);
+            cell(ui, COL_CHECK, "");
+            for (w, t) in [
+                (COL_ID, "id"),
+                (COL_STARTED, "started"),
+                (COL_WORKLOAD, "workload"),
+                (COL_MODE, "mode"),
+                (COL_STATUS, "status"),
+                (COL_OPS, "ops/s ±CI95"),
+                (COL_ERRORS, "errors"),
+            ] {
+                if t == "id" {
+                    padded_cell(ui, w, t);
+                } else {
+                    cell(ui, w, t);
+                }
+            }
+            padded_cell(ui, ui.available_width().max(60.0), "label");
+        });
+        let detail_id = self.detail.as_ref().map(|d| d.0);
+        let texts = &self.texts;
+        let checked = &mut self.checked;
+        egui::ScrollArea::vertical()
+            .id_salt("history-table")
+            .max_height(TABLE_HEIGHT)
+            .auto_shrink([false, true])
+            .show_rows(ui, h, texts.len(), |ui, range| {
+                for t in &texts[range] {
+                    ui.horizontal(|ui| {
+                        ui.set_height(h);
+                        let mut on = checked.contains(&t.id);
+                        ui.allocate_ui_with_layout(
+                            egui::vec2(COL_CHECK, h),
+                            egui::Layout::left_to_right(egui::Align::Center),
+                            |ui| {
+                                ui.set_min_width(COL_CHECK);
+                                ui.checkbox(&mut on, "")
+                            },
+                        );
+                        if on {
+                            checked.insert(t.id);
+                        } else {
+                            checked.remove(&t.id);
+                        }
+                        let sel = detail_id == Some(t.id);
+                        if clickable_cell(ui, COL_ID, &t.id_text, sel) {
+                            clicked = Some(t.id);
+                        }
+                        cell(ui, COL_STARTED, &t.started);
+                        cell(ui, COL_WORKLOAD, &t.workload);
+                        cell(ui, COL_MODE, &t.mode);
+                        cell(ui, COL_STATUS, &t.status);
+                        cell(ui, COL_OPS, &t.ops);
+                        cell(ui, COL_ERRORS, &t.errors);
+                        if clickable_cell(ui, ui.available_width().max(60.0), &t.label, sel) {
+                            clicked = Some(t.id);
+                        }
+                    });
+                }
+            });
+        clicked
+    }
+
+    fn detail_ui(&self, ui: &mut egui::Ui) {
+        let Some((_, d)) = &self.detail else { return };
+        ui.separator();
+        ui.strong(&d.header);
+        ui.label(&d.stats);
+        if !d.repeats.is_empty() {
+            egui::Grid::new("history-repeats").striped(true).show(ui, |ui| {
+                for h in ["repeat", "ops/s", "iterations", "errors", "wall s"] {
+                    ui.strong(h);
+                }
+                ui.end_row();
+                for r in &d.repeats {
+                    ui.label(r.repeat.to_string());
+                    ui.label(format!("{:.4e}", r.ops_per_sec));
+                    ui.label(r.iterations.to_string());
+                    ui.label(r.errors.to_string());
+                    ui.label(format!("{:.2}", r.wall_ns as f64 / 1e9));
+                    ui.end_row();
+                }
+            });
+        }
+        if let Some(hw) = &d.hw {
+            ui.label(hw);
+        }
+        for (title, text) in [("Params", &d.params), ("Spec", &d.spec), ("System", &d.system)] {
+            egui::CollapsingHeader::new(title).id_salt(("history-detail", title)).show(ui, |ui| {
+                ui.monospace(text);
+            });
+        }
+    }
+
+    /// Draws the view; refreshes first if stale. Store reads happen only on refresh and on detail clicks.
+    pub fn ui(&mut self, ui: &mut egui::Ui, db: &Path, workloads: &[String]) -> HistoryAction {
+        let mut action = HistoryAction::None;
+        if self.filter_row(ui, workloads) || self.stale {
+            self.refresh(db);
+        }
+        ui.horizontal_wrapped(|ui| {
+            ui.label(format!("{} runs · db: {}", self.rows.len(), db.display()));
+            if let Some(e) = &self.error {
+                ui.colored_label(egui::Color32::RED, e);
+            }
+        });
+        if let Some(id) = self.table(ui) {
+            match load_detail(db, id) {
+                Ok(d) => {
+                    self.detail = Some((id, d));
+                    self.error = None;
+                }
+                Err(e) => self.error = Some(format!("run {id}: {e}")),
+            }
+        }
+        ui.horizontal(|ui| {
+            if ui.button("Select all").clicked() {
+                self.checked = self.rows.iter().map(|r| r.id).collect();
+            }
+            if ui.button("Clear").clicked() {
+                self.checked.clear();
+            }
+            let n = self.checked.len();
+            if ui.add_enabled(n >= 1, egui::Button::new(format!("Compare selected ({n})"))).clicked() {
+                action = HistoryAction::Compare(self.checked.iter().copied().collect());
+            }
+        });
+        egui::ScrollArea::vertical().id_salt("history-detail-scroll").show(ui, |ui| self.detail_ui(ui));
+        action
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn row(samples: &[f64]) -> RunRow {
+        RunRow {
+            id: 1,
+            uuid: "u".into(),
+            workload_id: "w".into(),
+            mode: "bench".into(),
+            label: None,
+            started_at: "2026-01-01T00:00:00+00:00".into(),
+            status: Some("completed".into()),
+            ops_per_sec_mean: None,
+            repeat_ops_per_sec: samples.to_vec(),
+            errors: None,
+        }
+    }
+
+    #[test]
+    fn ops_ci_text_cases() {
+        assert_eq!(ops_ci_text(&row(&[])), "-");
+        assert_eq!(ops_ci_text(&row(&[6.682e8])), "6.682e8");
+        let t = ops_ci_text(&row(&[100.0, 110.0, 90.0]));
+        assert!(t.starts_with("1.000e2 ±") && t.ends_with('%'), "{t}");
+    }
+}

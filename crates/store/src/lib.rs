@@ -1,6 +1,7 @@
 //! SQLite run store: consumes `RunEvent`s and answers history queries.
 #![forbid(unsafe_code)]
 
+pub mod compare;
 mod schema;
 
 use engine::RunEvent;
@@ -30,6 +31,12 @@ pub enum StoreError {
     /// Events arrived in an invalid order.
     #[error("protocol: {0}")]
     Protocol(String),
+    /// Compare request is invalid (no runs left, several workloads, unknown baseline, ids + filters).
+    #[error("{0}")]
+    Compare(String),
+    /// Selected runs have differing configurations; the String says which runs differ in what.
+    #[error("{0}")]
+    MixedConfigs(String),
 }
 
 /// Cast u64 to i64 for SQLite; values above `i64::MAX` are clamped to `i64::MAX`.
@@ -215,6 +222,16 @@ impl Store {
             out.push(r?);
         }
         Ok(out)
+    }
+
+    /// `(spec_json, resolved_params_json)` of one run; `NotFound` if missing.
+    pub(crate) fn run_config(&self, id: RunId) -> Result<(String, String), StoreError> {
+        self.conn
+            .query_row("SELECT spec_json, resolved_params_json FROM runs WHERE id = ?1", params![id], |r| {
+                Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?))
+            })
+            .optional()?
+            .ok_or(StoreError::NotFound(id))
     }
 
     /// Full detail of one run.

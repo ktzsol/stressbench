@@ -1,0 +1,316 @@
+//! Compare view: labelled run groups with mean, CI, Welch significance and a chart.
+use eframe::egui;
+use egui_plot::{GridMark, HLine, Line, Plot, PlotPoints, Points};
+use std::path::Path;
+use store::compare::{
+    BASELINE_NOT_FOUND, CompareNote, CompareReport, CompareRequest, GroupReport, MULTIPLE_WORKLOADS,
+};
+use store::{Store, StoreError};
+
+const CHART_HEIGHT: f32 = 260.0;
+const CAP_HALF_WIDTH: f64 = 0.1;
+const JITTER_SPAN: f64 = 0.16;
+const PALETTE: [egui::Color32; 6] = [
+    egui::Color32::from_rgb(90, 160, 240),
+    egui::Color32::from_rgb(240, 150, 70),
+    egui::Color32::from_rgb(110, 200, 120),
+    egui::Color32::from_rgb(220, 100, 130),
+    egui::Color32::from_rgb(170, 130, 220),
+    egui::Color32::from_rgb(200, 190, 90),
+];
+const CAVEAT: &str = "* = Welch t-test p<0.05; samples are per-repeat ops/s pooled across runs (repeats within one run are correlated, so CIs are optimistic when a label has several runs)";
+
+fn label_str(l: &Option<String>) -> &str {
+    l.as_deref().unwrap_or("(unlabelled)")
+}
+
+fn user_error(e: &StoreError) -> String {
+    match e {
+        StoreError::MixedConfigs(d) => format!("{d}\ntick 'Allow mixed configs' to compare anyway"),
+        StoreError::Compare(m) if m.starts_with(MULTIPLE_WORKLOADS) => {
+            "Selected runs span several workloads — filter History by workload".to_string()
+        }
+        other => other.to_string(),
+    }
+}
+
+/// Horizontal offset of sample `k` within its group column: deterministic, within ±`JITTER_SPAN / 2`.
+fn jitter(k: usize) -> f64 {
+    ((k * 7) % 11) as f64 / 10.0 * JITTER_SPAN - JITTER_SPAN / 2.0
+}
+
+/// The Compare view state.
+pub struct CompareView {
+    run_ids: Vec<i64>,
+    baseline: Option<String>,
+    include_failed: bool,
+    allow_mixed: bool,
+    result: Option<Result<CompareReport, String>>,
+    notes: Vec<CompareNote>,
+    stale: bool,
+}
+
+impl Default for CompareView {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl CompareView {
+    /// Empty view (nothing selected).
+    pub fn new() -> Self {
+        Self {
+            run_ids: Vec::new(),
+            baseline: None,
+            include_failed: false,
+            allow_mixed: false,
+            result: None,
+            notes: Vec::new(),
+            stale: true,
+        }
+    }
+
+    /// Selects the runs to compare; resets the baseline and recomputes on the next `ui` call.
+    pub fn set_runs(&mut self, ids: Vec<i64>) {
+        self.run_ids = ids;
+        self.baseline = None;
+        self.stale = true;
+    }
+
+    /// Keep failed and cancelled runs.
+    pub fn set_include_failed(&mut self, v: bool) {
+        self.include_failed = v;
+        self.stale = true;
+    }
+
+    /// Compare runs even if their configurations differ.
+    pub fn set_allow_mixed(&mut self, v: bool) {
+        self.allow_mixed = v;
+        self.stale = true;
+    }
+
+    fn run_once(&self, store: &Store) -> (Result<CompareReport, String>, Vec<CompareNote>, bool) {
+        let req = CompareRequest {
+            run_ids: self.run_ids.clone(),
+            baseline: self.baseline.clone(),
+            include_failed: self.include_failed,
+            allow_mixed: self.allow_mixed,
+            ..CompareRequest::default()
+        };
+        match store.compare(&req) {
+            Ok(r) => {
+                let notes = r.notes.clone();
+                (Ok(r), notes, false)
+            }
+            Err(e) => {
+                let baseline_missing = matches!(&e.error, StoreError::Compare(m) if m.starts_with(BASELINE_NOT_FOUND));
+                (Err(user_error(&e.error)), e.notes, baseline_missing)
+            }
+        }
+    }
+
+    /// Recomputes the comparison from the store. With no runs selected the store is not touched.
+    pub fn recompute(&mut self, db: &Path) {
+        self.stale = false;
+        self.notes.clear();
+        if self.run_ids.is_empty() {
+            self.result = None;
+            return;
+        }
+        let store = match Store::open(db) {
+            Ok(s) => s,
+            Err(e) => {
+                self.result = Some(Err(e.to_string()));
+                return;
+            }
+        };
+        let (mut res, mut notes, missing) = self.run_once(&store);
+        if missing && self.baseline.is_some() {
+            self.baseline = None;
+            (res, notes, _) = self.run_once(&store);
+        }
+        self.result = Some(res);
+        self.notes = notes;
+    }
+
+    /// The last comparison; `None` while no runs are selected.
+    pub fn result(&self) -> Option<&Result<CompareReport, String>> {
+        self.result.as_ref()
+    }
+
+    /// Notes of the last recompute, success or error.
+    pub fn notes(&self) -> &[CompareNote] {
+        &self.notes
+    }
+
+    fn header(&mut self, ui: &mut egui::Ui) {
+        let ids = self.run_ids.iter().map(i64::to_string).collect::<Vec<_>>().join(", ");
+        ui.label(format!("Runs: {ids}"));
+        let labels: Vec<String> = match &self.result {
+            Some(Ok(r)) => r.groups.iter().filter_map(|g| g.group.label.clone()).collect(),
+            _ => Vec::new(),
+        };
+        ui.horizontal_wrapped(|ui| {
+            ui.label("Baseline");
+            let before = self.baseline.clone();
+            egui::ComboBox::from_id_salt("compare-baseline")
+                .selected_text(self.baseline.as_deref().unwrap_or("(first)"))
+                .show_ui(ui, |ui| {
+                    ui.selectable_value(&mut self.baseline, None, "(first)");
+                    for l in &labels {
+                        ui.selectable_value(&mut self.baseline, Some(l.clone()), l);
+                    }
+                });
+            if self.baseline != before {
+                self.stale = true;
+            }
+            if ui.checkbox(&mut self.include_failed, "Include failed/cancelled").changed() {
+                self.stale = true;
+            }
+            if ui.checkbox(&mut self.allow_mixed, "Allow mixed configs").changed() {
+                self.stale = true;
+            }
+        });
+    }
+
+    fn notes_ui(&self, ui: &mut egui::Ui) {
+        for n in &self.notes {
+            let mut t = format!("note: {n}");
+            if matches!(n, CompareNote::DroppedStatus { .. }) {
+                t.push_str(" — tick 'Include failed/cancelled' to keep it");
+            }
+            ui.weak(t);
+        }
+    }
+
+    /// Draws the view; recomputes first when stale.
+    pub fn ui(&mut self, ui: &mut egui::Ui, db: &Path) {
+        if self.stale {
+            self.recompute(db);
+        }
+        if self.run_ids.is_empty() {
+            ui.label("Tick runs in History, then Compare selected");
+            return;
+        }
+        self.header(ui);
+        if self.stale {
+            self.recompute(db);
+        }
+        egui::ScrollArea::vertical().id_salt("compare-scroll").show(ui, |ui| {
+            self.notes_ui(ui);
+            match &self.result {
+                None => {}
+                Some(Err(e)) => {
+                    ui.colored_label(egui::Color32::RED, e);
+                }
+                Some(Ok(r)) => report_ui(ui, r),
+            }
+        });
+    }
+}
+
+fn group_row(ui: &mut egui::Ui, g: &GroupReport, is_baseline: bool) {
+    let dash = || "-".to_string();
+    let (n, mean, ci, cv, min, max) = match &g.group.stats {
+        Some(st) => (
+            st.n,
+            format!("{:.4e}", st.mean),
+            if st.n >= 2 && st.mean != 0.0 { format!("±{:.1}%", st.ci95_half / st.mean.abs() * 100.0) } else { dash() },
+            if st.n >= 2 { format!("{:.2}%", st.cv_pct) } else { dash() },
+            format!("{:.4e}", st.min),
+            format!("{:.4e}", st.max),
+        ),
+        None => (0, dash(), dash(), dash(), dash(), dash()),
+    };
+    let vs = if is_baseline {
+        "baseline".to_string()
+    } else {
+        match &g.vs_baseline {
+            Some(w) => format!("{:+.2}%{}", w.diff_pct, if w.significant_95 { " *" } else { "" }),
+            None => "n<2".to_string(),
+        }
+    };
+    ui.label(label_str(&g.group.label));
+    ui.label(g.group.run_ids.len().to_string());
+    ui.label(n.to_string());
+    ui.label(g.errors.to_string());
+    ui.label(mean);
+    ui.label(ci);
+    ui.label(cv);
+    ui.label(min);
+    ui.label(max);
+    ui.label(vs);
+    ui.end_row();
+}
+
+fn report_ui(ui: &mut egui::Ui, r: &CompareReport) {
+    if let Some(d) = &r.mixed {
+        ui.colored_label(egui::Color32::YELLOW, format!("warning: {d}"));
+    }
+    ui.label(format!("workload: {}  baseline: {}", r.workload_id, label_str(&r.groups[r.baseline].group.label)));
+    if r.groups.len() == 1 {
+        ui.weak("All selected runs share one label — set a Label in the Run setup to compare configurations.");
+    }
+    if r.groups.iter().all(|g| g.group.stats.is_none_or(|s| s.n < 2)) {
+        ui.weak("Use Bench mode with ≥2 repeats, or several runs per label, to get confidence intervals.");
+    }
+    egui::Grid::new("compare-table").striped(true).show(ui, |ui| {
+        for h in ["label", "runs", "n", "errors", "mean", "±CI95", "CV", "min", "max", "vs baseline"] {
+            ui.strong(h);
+        }
+        ui.end_row();
+        for (i, g) in r.groups.iter().enumerate() {
+            group_row(ui, g, i == r.baseline);
+        }
+    });
+    chart(ui, r);
+    ui.weak(CAVEAT);
+}
+
+fn chart(ui: &mut egui::Ui, r: &CompareReport) {
+    let names: Vec<String> = r.groups.iter().map(|g| label_str(&g.group.label).to_string()).collect();
+    let n = names.len();
+    Plot::new("compare-chart")
+        .height(CHART_HEIGHT)
+        .allow_drag(false)
+        .allow_zoom(false)
+        .allow_scroll(false)
+        .allow_boxed_zoom(false)
+        .allow_double_click_reset(false)
+        .include_x(-0.5)
+        .include_x(n as f64 - 0.5)
+        .y_axis_formatter(|mark: GridMark, _| format!("{:.2e}", mark.value))
+        .x_axis_formatter(move |mark: GridMark, _| {
+            let v = mark.value;
+            if (v - v.round()).abs() < 1e-6 && v >= 0.0 && (v.round() as usize) < names.len() {
+                names[v.round() as usize].clone()
+            } else {
+                String::new()
+            }
+        })
+        .show(ui, |plot_ui| {
+            if let Some(st) = r.groups[r.baseline].group.stats {
+                plot_ui.hline(HLine::new("baseline mean", st.mean).color(egui::Color32::GRAY));
+            }
+            for (i, g) in r.groups.iter().enumerate() {
+                let color = PALETTE[i % PALETTE.len()];
+                let name = label_str(&g.group.label).to_string();
+                let x = i as f64;
+                let pts: Vec<[f64; 2]> = g.group.samples.iter().enumerate().map(|(k, y)| [x + jitter(k), *y]).collect();
+                plot_ui.points(Points::new(format!("{name} samples"), PlotPoints::new(pts)).color(color).radius(2.5));
+                let Some(st) = g.group.stats else { continue };
+                if st.n >= 2 {
+                    let (lo, hi) = (st.ci95_low, st.ci95_high);
+                    let segs = [
+                        vec![[x, lo], [x, hi]],
+                        vec![[x - CAP_HALF_WIDTH, lo], [x + CAP_HALF_WIDTH, lo]],
+                        vec![[x - CAP_HALF_WIDTH, hi], [x + CAP_HALF_WIDTH, hi]],
+                    ];
+                    for s in segs {
+                        plot_ui.line(Line::new(format!("{name} 95% CI"), PlotPoints::new(s)).color(color).width(2.0));
+                    }
+                }
+                plot_ui.points(Points::new(format!("{name} mean"), PlotPoints::new(vec![[x, st.mean]])).color(color).radius(5.0));
+            }
+        });
+}

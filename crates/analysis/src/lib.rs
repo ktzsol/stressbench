@@ -109,7 +109,7 @@ pub fn welch(a: &SampleStats, b: &SampleStats) -> Option<Welch> {
     let sb = b.stddev.powi(2) / nb;
     let t = diff / (sa + sb).sqrt();
     let df = (sa + sb).powi(2) / (sa * sa / (na - 1.0) + sb * sb / (nb - 1.0));
-    Some(Welch { diff, diff_pct, t, df, significant_95: t.abs() > t_critical_95(df) })
+    Some(Welch { diff, diff_pct, t, df, significant_95: t.abs() > t_critical_95(df.max(1.0)) })
 }
 
 /// One labelled configuration: runs sharing a label (None = unlabelled).

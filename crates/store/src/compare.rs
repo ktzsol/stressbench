@@ -1,0 +1,427 @@
+//! Comparison of stored runs: grouping by label, mean/CI per configuration and Welch tests against a baseline.
+//! Shared by the CLI `compare` command and the GUI Compare view.
+
+use crate::{RunFilter, RunId, RunRow, Store, StoreError};
+use analysis::{ConfigGroup, Welch, group_by_label, welch};
+use engine::RunSpec;
+use serde_json::{Value, json};
+
+/// Start of the `StoreError::Compare` text raised when the selected runs span several workloads.
+pub const MULTIPLE_WORKLOADS: &str = "runs span multiple workloads";
+/// Start of the `StoreError::Compare` text raised when the requested baseline label is not among the groups.
+pub const BASELINE_NOT_FOUND: &str = "baseline label '";
+
+/// What to compare.
+#[derive(Debug, Clone, Default)]
+pub struct CompareRequest {
+    /// Non-empty: explicit selection (deduped, first wins); the filters below must then be empty.
+    pub run_ids: Vec<RunId>,
+    /// Only runs of this workload.
+    pub workload_id: Option<String>,
+    /// Only runs with one of these labels; also the group order.
+    pub labels: Vec<String>,
+    /// "stress" or "bench".
+    pub mode: Option<String>,
+    /// Label of the baseline group; `None` = the first group.
+    pub baseline: Option<String>,
+    /// Keep failed and cancelled runs.
+    pub include_failed: bool,
+    /// Compare runs even if their configurations differ.
+    pub allow_mixed: bool,
+}
+
+/// Something worth telling the user about the selection.
+#[derive(Debug, Clone, PartialEq)]
+pub enum CompareNote {
+    /// The run has no final status.
+    Unfinished(RunId),
+    /// The run failed or was cancelled and `include_failed` is off.
+    DroppedStatus {
+        /// Dropped run.
+        run_id: RunId,
+        /// Its status.
+        status: String,
+    },
+    /// A requested label matched no run.
+    NoRunsForLabel(String),
+}
+
+impl std::fmt::Display for CompareNote {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Unfinished(id) => write!(f, "run {id} dropped: unfinished"),
+            Self::DroppedStatus { run_id, status } => write!(f, "run {run_id} dropped: status {status}"),
+            Self::NoRunsForLabel(l) => write!(f, "no runs for label {l}"),
+        }
+    }
+}
+
+/// One compared configuration.
+#[derive(Debug, Clone)]
+pub struct GroupReport {
+    /// Label, run ids, pooled samples and statistics.
+    pub group: ConfigGroup,
+    /// Mean ops/s of each run of the group that has repeats.
+    pub run_means: Vec<(RunId, f64)>,
+    /// Total verify errors of the group's runs.
+    pub errors: i64,
+    /// Welch test against the baseline group (None for the baseline itself or when a side has n < 2).
+    pub vs_baseline: Option<Welch>,
+}
+
+/// Result of grouping and testing the selected runs.
+#[derive(Debug, Clone)]
+pub struct CompareReport {
+    /// The one workload of all runs.
+    pub workload_id: String,
+    /// Index of the baseline group in `groups`.
+    pub baseline: usize,
+    /// Groups in display order.
+    pub groups: Vec<GroupReport>,
+    /// Dropped runs and unmatched labels.
+    pub notes: Vec<CompareNote>,
+    /// Some(description) only when `allow_mixed` was set and the configurations differ.
+    pub mixed: Option<String>,
+}
+
+/// Error of [`Store::compare`]; `notes` are the drop notes gathered before the failure (may be empty).
+#[derive(Debug)]
+pub struct CompareError {
+    /// What went wrong.
+    pub error: StoreError,
+    /// Drop notes gathered before the failure.
+    pub notes: Vec<CompareNote>,
+}
+
+impl std::fmt::Display for CompareError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "{}", self.error)
+    }
+}
+
+impl std::error::Error for CompareError {}
+
+impl From<StoreError> for CompareError {
+    fn from(error: StoreError) -> Self {
+        Self { error, notes: Vec::new() }
+    }
+}
+
+fn cmp_err<T>(s: impl Into<String>) -> Result<T, StoreError> {
+    Err(StoreError::Compare(s.into()))
+}
+
+/// Configuration fields that must match for runs to be comparable.
+#[derive(Debug, Clone, PartialEq)]
+struct ConfigKey {
+    mode: String,
+    threads: Value,
+    params: Value,
+    pinning: Value,
+    cores: Value,
+}
+
+impl ConfigKey {
+    fn diff(&self, o: &Self) -> Vec<&'static str> {
+        let mut d = Vec::new();
+        if self.mode != o.mode {
+            d.push("mode");
+        }
+        if self.threads != o.threads {
+            d.push("threads");
+        }
+        if self.pinning != o.pinning {
+            d.push("pinning");
+        }
+        if self.cores != o.cores {
+            d.push("cores");
+        }
+        if self.params != o.params {
+            d.push("params");
+        }
+        d
+    }
+}
+
+fn config_key(spec_json: &str, resolved_params_json: &str, mode: &str, run_id: RunId) -> ConfigKey {
+    match serde_json::from_str::<RunSpec>(spec_json) {
+        Ok(spec) => ConfigKey {
+            mode: mode.to_string(),
+            threads: json!(spec.threads),
+            params: serde_json::from_str(resolved_params_json).unwrap_or_else(|_| Value::String(resolved_params_json.to_string())),
+            pinning: serde_json::to_value(spec.pinning).unwrap_or(Value::Null),
+            cores: json!(spec.cores),
+        },
+        Err(_) => ConfigKey {
+            mode: mode.to_string(),
+            threads: Value::Null,
+            params: Value::String(format!("unparseable spec run {run_id}")),
+            pinning: Value::Null,
+            cores: Value::Null,
+        },
+    }
+}
+
+/// Describes the differences if the runs do not share one configuration key.
+fn mixed_description(keys: &[(RunId, ConfigKey)]) -> Option<String> {
+    let mut distinct: Vec<(&ConfigKey, Vec<RunId>)> = Vec::new();
+    for (id, k) in keys {
+        match distinct.iter_mut().find(|(dk, _)| *dk == k) {
+            Some((_, ids)) => ids.push(*id),
+            None => distinct.push((k, vec![*id])),
+        }
+    }
+    if distinct.len() < 2 {
+        return None;
+    }
+    let ids = |v: &[RunId]| v.iter().map(RunId::to_string).collect::<Vec<_>>().join(",");
+    let mut s = String::from("runs have differing configurations:");
+    s.push_str(&format!("\n  runs {}: first configuration", ids(&distinct[0].1)));
+    for (k, v) in &distinct[1..] {
+        s.push_str(&format!("\n  runs {}: differs in {}", ids(v), k.diff(distinct[0].0).join(", ")));
+    }
+    Some(s)
+}
+
+/// Picks the candidate runs, sorted by id.
+fn select(store: &Store, req: &CompareRequest) -> Result<Vec<RunRow>, StoreError> {
+    let mut rows = if req.run_ids.is_empty() {
+        let f = RunFilter {
+            workload_id: req.workload_id.clone(),
+            mode: req.mode.clone(),
+            finished_only: true,
+            ..RunFilter::default()
+        };
+        let mut rows = store.list_runs_filtered(&f)?;
+        if !req.labels.is_empty() {
+            rows.retain(|r| r.label.as_ref().is_some_and(|l| req.labels.contains(l)));
+        }
+        rows
+    } else {
+        if req.workload_id.is_some() || !req.labels.is_empty() || req.mode.is_some() {
+            return cmp_err("pass either run ids or filters");
+        }
+        let mut ids: Vec<RunId> = Vec::new();
+        for id in &req.run_ids {
+            if !ids.contains(id) {
+                ids.push(*id);
+            }
+        }
+        store.get_runs(&ids)?
+    };
+    rows.sort_by_key(|r| r.id);
+    Ok(rows)
+}
+
+/// Drops unfinished runs and (unless `include_failed`) failed/cancelled ones, with one note per dropped run.
+fn drop_unusable(rows: Vec<RunRow>, include_failed: bool) -> (Vec<RunRow>, Vec<CompareNote>) {
+    let mut kept = Vec::new();
+    let mut notes = Vec::new();
+    for r in rows {
+        match r.status.as_deref() {
+            None => notes.push(CompareNote::Unfinished(r.id)),
+            Some(s @ ("failed" | "cancelled")) if !include_failed => {
+                notes.push(CompareNote::DroppedStatus { run_id: r.id, status: s.to_string() });
+            }
+            Some(_) => kept.push(r),
+        }
+    }
+    (kept, notes)
+}
+
+fn single_workload(rows: &[RunRow]) -> Result<(), StoreError> {
+    let mut ids: Vec<&str> = Vec::new();
+    for r in rows {
+        if !ids.contains(&r.workload_id.as_str()) {
+            ids.push(&r.workload_id);
+        }
+    }
+    if ids.len() > 1 {
+        return cmp_err(format!("{MULTIPLE_WORKLOADS} ({}); pass --workload", ids.join(", ")));
+    }
+    Ok(())
+}
+
+type Built = (String, usize, Vec<GroupReport>, Vec<CompareNote>);
+
+/// Groups `rows` (non-empty, one workload) by label, orders groups by `labels`, picks the baseline and tests the rest.
+fn build_report(rows: &[RunRow], labels: &[String], baseline: Option<&str>) -> Result<Built, StoreError> {
+    let input: Vec<(RunId, Option<String>, Vec<f64>)> =
+        rows.iter().map(|r| (r.id, r.label.clone(), r.repeat_ops_per_sec.clone())).collect();
+    let mut groups = group_by_label(&input);
+    let mut notes = Vec::new();
+    if !labels.is_empty() {
+        for l in labels {
+            if !groups.iter().any(|g| g.label.as_deref() == Some(l.as_str())) {
+                notes.push(CompareNote::NoRunsForLabel(l.clone()));
+            }
+        }
+        groups.sort_by_key(|g| g.label.as_ref().and_then(|l| labels.iter().position(|x| x == l)).unwrap_or(usize::MAX));
+    }
+    let base = match baseline {
+        Some(b) => match groups.iter().position(|g| g.label.as_deref() == Some(b)) {
+            Some(i) => i,
+            None => return cmp_err(format!("{BASELINE_NOT_FOUND}{b}' not found among the compared runs")),
+        },
+        None => 0,
+    };
+    let base_stats = groups[base].stats;
+    let groups = groups
+        .into_iter()
+        .enumerate()
+        .map(|(i, g)| {
+            let members: Vec<&RunRow> = rows.iter().filter(|r| g.run_ids.contains(&r.id)).collect();
+            let run_means = members
+                .iter()
+                .filter(|r| !r.repeat_ops_per_sec.is_empty())
+                .map(|r| (r.id, r.repeat_ops_per_sec.iter().sum::<f64>() / r.repeat_ops_per_sec.len() as f64))
+                .collect();
+            let errors = members.iter().filter_map(|r| r.errors).sum();
+            let vs_baseline = match (i == base, &base_stats, &g.stats) {
+                (false, Some(a), Some(b)) => welch(a, b),
+                _ => None,
+            };
+            GroupReport { group: g, run_means, errors, vs_baseline }
+        })
+        .collect();
+    Ok((rows[0].workload_id.clone(), base, groups, notes))
+}
+
+impl Store {
+    /// Selects, validates, groups and tests runs as described by `req`.
+    pub fn compare(&self, req: &CompareRequest) -> Result<CompareReport, CompareError> {
+        let rows = select(self, req)?;
+        let (rows, mut notes) = drop_unusable(rows, req.include_failed);
+        let fail = |error: StoreError, notes: &[CompareNote]| CompareError { error, notes: notes.to_vec() };
+        if rows.is_empty() {
+            return Err(fail(StoreError::Compare("no matching finished runs".into()), &notes));
+        }
+        single_workload(&rows).map_err(|e| fail(e, &notes))?;
+        let mut keys = Vec::with_capacity(rows.len());
+        for r in &rows {
+            let (spec, params) = self.run_config(r.id).map_err(|e| fail(e, &notes))?;
+            keys.push((r.id, config_key(&spec, &params, &r.mode, r.id)));
+        }
+        let mixed = mixed_description(&keys);
+        if let Some(desc) = &mixed
+            && !req.allow_mixed
+        {
+            return Err(fail(StoreError::MixedConfigs(desc.clone()), &notes));
+        }
+        let (workload_id, baseline, groups, label_notes) =
+            build_report(&rows, &req.labels, req.baseline.as_deref()).map_err(|e| fail(e, &notes))?;
+        notes.extend(label_notes);
+        Ok(CompareReport { workload_id, baseline, groups, notes, mixed })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use workload_api::Mode;
+
+    fn row(id: RunId, label: Option<&str>, samples: &[f64]) -> RunRow {
+        RunRow {
+            id,
+            uuid: format!("u{id}"),
+            workload_id: "w".into(),
+            mode: "bench".into(),
+            label: label.map(str::to_string),
+            started_at: "2026-01-01T00:00:00+00:00".into(),
+            status: Some("completed".into()),
+            ops_per_sec_mean: None,
+            repeat_ops_per_sec: samples.to_vec(),
+            errors: Some(1),
+        }
+    }
+
+    #[test]
+    fn groups_baseline_and_flag_order() {
+        let rows = vec![
+            row(1, Some("x"), &[100.0, 101.0, 99.0]),
+            row(2, Some("y"), &[110.0, 111.0, 109.0]),
+            row(3, Some("x"), &[100.5, 99.5]),
+        ];
+        let (wl, base, groups, notes) = build_report(&rows, &[], None).unwrap();
+        assert_eq!(wl, "w");
+        assert_eq!(base, 0);
+        assert!(notes.is_empty());
+        assert_eq!(groups.len(), 2);
+        assert_eq!(groups[0].group.run_ids, vec![1, 3]);
+        assert_eq!(groups[0].errors, 2);
+        assert_eq!(groups[0].run_means.len(), 2);
+        assert!(groups[0].vs_baseline.is_none());
+        let w = groups[1].vs_baseline.unwrap();
+        assert!(w.significant_95 && w.diff_pct > 9.0);
+
+        let labels = vec!["y".to_string(), "x".to_string(), "z".to_string()];
+        let (_, base, groups, notes) = build_report(&rows, &labels, Some("x")).unwrap();
+        assert_eq!(groups[0].group.label.as_deref(), Some("y"));
+        assert_eq!(base, 1);
+        assert_eq!(notes, vec![CompareNote::NoRunsForLabel("z".into())]);
+        assert!(groups[0].vs_baseline.is_some());
+        assert!(matches!(build_report(&rows, &[], Some("nope")), Err(StoreError::Compare(m)) if m.starts_with(BASELINE_NOT_FOUND)));
+    }
+
+    #[test]
+    fn single_sample_groups_have_no_test() {
+        let rows = vec![row(1, Some("x"), &[100.0]), row(2, Some("y"), &[200.0])];
+        let (_, _, groups, _) = build_report(&rows, &[], None).unwrap();
+        assert!(groups[1].vs_baseline.is_none());
+    }
+
+    #[test]
+    fn dropping_and_workload_check() {
+        let mut failed = row(2, None, &[1.0]);
+        failed.status = Some("failed".into());
+        let mut open = row(3, None, &[]);
+        open.status = None;
+        let mut ce = row(4, None, &[1.0]);
+        ce.status = Some("completed_with_errors".into());
+        let (kept, notes) = drop_unusable(vec![row(1, None, &[1.0]), failed.clone(), open, ce], false);
+        assert_eq!(kept.iter().map(|r| r.id).collect::<Vec<_>>(), vec![1, 4]);
+        assert_eq!(
+            notes,
+            vec![CompareNote::DroppedStatus { run_id: 2, status: "failed".into() }, CompareNote::Unfinished(3)]
+        );
+        assert_eq!(notes[0].to_string(), "run 2 dropped: status failed");
+        assert_eq!(notes[1].to_string(), "run 3 dropped: unfinished");
+        assert_eq!(CompareNote::NoRunsForLabel("q".into()).to_string(), "no runs for label q");
+        let (kept, _) = drop_unusable(vec![failed], true);
+        assert_eq!(kept.len(), 1);
+        let mut other = row(5, None, &[1.0]);
+        other.workload_id = "v".into();
+        assert!(single_workload(&[row(1, None, &[1.0]), other]).is_err());
+    }
+
+    #[test]
+    fn mixed_configs_are_detected() {
+        let k = |threads: u32, p: Value| ConfigKey {
+            mode: "bench".into(),
+            threads: json!(threads),
+            params: p,
+            pinning: json!("none"),
+            cores: json!([]),
+        };
+        assert!(mixed_description(&[(1, k(2, json!({"a": 1}))), (2, k(2, json!({"a": 1})))]).is_none());
+        let d = mixed_description(&[(1, k(2, json!({"a": 1}))), (2, k(4, json!({"a": 1}))), (3, k(2, json!({"a": 2})))]).unwrap();
+        assert!(d.contains("runs 2: differs in threads"));
+        assert!(d.contains("runs 3: differs in params"));
+    }
+
+    #[test]
+    fn config_key_tolerates_old_specs_and_bad_json() {
+        let full = serde_json::to_value(RunSpec::new("w", Mode::Bench)).unwrap();
+        let mut old = full.clone();
+        for k in ["pinning", "cores", "cycle_dwell"] {
+            assert!(old.as_object_mut().unwrap().remove(k).is_some(), "{k} missing from serialized spec");
+        }
+        let a = config_key(&full.to_string(), "{}", "bench", 1);
+        let b = config_key(&old.to_string(), "{}", "bench", 2);
+        assert_eq!(a, b);
+        let bad1 = config_key("not json", "{}", "bench", 3);
+        let bad2 = config_key("not json", "{}", "bench", 4);
+        assert_ne!(bad1, bad2);
+        assert_ne!(bad1, a);
+    }
+}

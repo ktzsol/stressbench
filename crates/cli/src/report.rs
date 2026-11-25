@@ -1,15 +1,15 @@
 //! `compare` and `export` commands, plus the JSON shapes shared with `show` and `history`.
 
 use crate::ModeArg;
-use analysis::{ConfigGroup, SampleStats, Welch, group_by_label, sample_stats, welch};
+use analysis::{SampleStats, sample_stats};
 use clap::{Args, ValueEnum};
-use engine::RunSpec;
 use serde_json::{Value, json};
 use std::borrow::Cow;
 use std::fmt::Display;
 use std::io::{self, BufWriter, Write};
 use std::path::PathBuf;
-use store::{RunDetail, RunFilter, RunRow, Store, StoreError};
+use store::compare::{CompareNote, CompareReport, CompareRequest};
+use store::{RunDetail, RunRow, Store, StoreError};
 
 /// Error type of the report commands.
 #[derive(Debug)]
@@ -132,201 +132,11 @@ pub struct CompareArgs {
     pub json: bool,
 }
 
-/// One compared configuration.
-struct GroupReport {
-    group: ConfigGroup,
-    run_means: Vec<(i64, f64)>,
-    errors: i64,
-    vs_baseline: Option<Welch>,
-}
-
-/// Result of grouping and testing the selected runs.
-struct Report {
-    workload_id: String,
-    baseline: usize,
-    groups: Vec<GroupReport>,
-    notes: Vec<String>,
-}
-
-/// Configuration fields that must match for runs to be comparable.
-#[derive(Debug, Clone, PartialEq)]
-struct ConfigKey {
-    mode: String,
-    threads: Value,
-    params: Value,
-    pinning: Value,
-    cores: Value,
-}
-
-impl ConfigKey {
-    fn diff(&self, o: &Self) -> Vec<&'static str> {
-        let mut d = Vec::new();
-        if self.mode != o.mode {
-            d.push("mode");
-        }
-        if self.threads != o.threads {
-            d.push("threads");
-        }
-        if self.pinning != o.pinning {
-            d.push("pinning");
-        }
-        if self.cores != o.cores {
-            d.push("cores");
-        }
-        if self.params != o.params {
-            d.push("params");
-        }
-        d
-    }
-}
-
-fn config_key(d: &RunDetail) -> ConfigKey {
-    match serde_json::from_str::<RunSpec>(&d.spec_json) {
-        Ok(spec) => ConfigKey {
-            mode: d.row.mode.clone(),
-            threads: json!(spec.threads),
-            params: serde_json::from_str(&d.resolved_params_json).unwrap_or_else(|_| Value::String(d.resolved_params_json.clone())),
-            pinning: serde_json::to_value(spec.pinning).unwrap_or(Value::Null),
-            cores: json!(spec.cores),
-        },
-        Err(_) => ConfigKey {
-            mode: d.row.mode.clone(),
-            threads: Value::Null,
-            params: Value::String(format!("unparseable spec run {}", d.row.id)),
-            pinning: Value::Null,
-            cores: Value::Null,
-        },
-    }
-}
-
-/// Describes the differences if the runs do not share one configuration key.
-fn mixed_description(keys: &[(i64, ConfigKey)]) -> Option<String> {
-    let mut distinct: Vec<(&ConfigKey, Vec<i64>)> = Vec::new();
-    for (id, k) in keys {
-        match distinct.iter_mut().find(|(dk, _)| *dk == k) {
-            Some((_, ids)) => ids.push(*id),
-            None => distinct.push((k, vec![*id])),
-        }
-    }
-    if distinct.len() < 2 {
-        return None;
-    }
-    let ids = |v: &[i64]| v.iter().map(i64::to_string).collect::<Vec<_>>().join(",");
-    let mut s = String::from("runs have differing configurations:");
-    s.push_str(&format!("\n  runs {}: first configuration", ids(&distinct[0].1)));
-    for (k, v) in &distinct[1..] {
-        s.push_str(&format!("\n  runs {}: differs in {}", ids(v), k.diff(distinct[0].0).join(", ")));
-    }
-    Some(s)
-}
-
-/// Picks the candidate runs, sorted by id.
-fn select(store: &Store, a: &CompareArgs) -> Result<Vec<RunRow>, ReportError> {
-    let mut rows = if a.run_ids.is_empty() {
-        let f = RunFilter {
-            workload_id: a.workload.clone(),
-            mode: a.mode.map(|m| m.as_str().to_string()),
-            finished_only: true,
-            ..RunFilter::default()
-        };
-        let mut rows = store.list_runs_filtered(&f)?;
-        if !a.labels.is_empty() {
-            rows.retain(|r| r.label.as_ref().is_some_and(|l| a.labels.contains(l)));
-        }
-        rows
-    } else {
-        if a.workload.is_some() || !a.labels.is_empty() || a.mode.is_some() {
-            return msg("pass either run ids or filters");
-        }
-        let mut ids: Vec<i64> = Vec::new();
-        for id in &a.run_ids {
-            if !ids.contains(id) {
-                ids.push(*id);
-            }
-        }
-        store.get_runs(&ids)?
-    };
-    rows.sort_by_key(|r| r.id);
-    Ok(rows)
-}
-
-/// Drops unfinished runs and (unless `include_failed`) failed/cancelled ones, with one note per dropped run.
-fn drop_unusable(rows: Vec<RunRow>, include_failed: bool) -> (Vec<RunRow>, Vec<String>) {
-    let mut kept = Vec::new();
-    let mut notes = Vec::new();
-    for r in rows {
-        match r.status.as_deref() {
-            None => notes.push(format!("note: run {} dropped: unfinished", r.id)),
-            Some(s @ ("failed" | "cancelled")) if !include_failed => {
-                notes.push(format!("note: run {} dropped: status {s} (use --include-failed)", r.id));
-            }
-            Some(_) => kept.push(r),
-        }
-    }
-    (kept, notes)
-}
-
-fn single_workload(rows: &[RunRow]) -> Result<(), ReportError> {
-    let mut ids: Vec<&str> = Vec::new();
-    for r in rows {
-        if !ids.contains(&r.workload_id.as_str()) {
-            ids.push(&r.workload_id);
-        }
-    }
-    if ids.len() > 1 {
-        return msg(format!("runs span multiple workloads ({}); pass --workload", ids.join(", ")));
-    }
-    Ok(())
-}
-
-/// Groups `rows` (non-empty, one workload) by label, orders groups by `labels`, picks the baseline and tests the rest.
-fn build_report(rows: &[RunRow], labels: &[String], baseline: Option<&str>) -> Result<Report, ReportError> {
-    let input: Vec<(i64, Option<String>, Vec<f64>)> =
-        rows.iter().map(|r| (r.id, r.label.clone(), r.repeat_ops_per_sec.clone())).collect();
-    let mut groups = group_by_label(&input);
-    let mut notes = Vec::new();
-    if !labels.is_empty() {
-        for l in labels {
-            if !groups.iter().any(|g| g.label.as_deref() == Some(l.as_str())) {
-                notes.push(format!("note: no runs for label {l}"));
-            }
-        }
-        groups.sort_by_key(|g| g.label.as_ref().and_then(|l| labels.iter().position(|x| x == l)).unwrap_or(usize::MAX));
-    }
-    let base = match baseline {
-        Some(b) => match groups.iter().position(|g| g.label.as_deref() == Some(b)) {
-            Some(i) => i,
-            None => return msg(format!("baseline label '{b}' not found among the compared runs")),
-        },
-        None => 0,
-    };
-    let base_stats = groups[base].stats;
-    let groups = groups
-        .into_iter()
-        .enumerate()
-        .map(|(i, g)| {
-            let members: Vec<&RunRow> = rows.iter().filter(|r| g.run_ids.contains(&r.id)).collect();
-            let run_means = members
-                .iter()
-                .filter(|r| !r.repeat_ops_per_sec.is_empty())
-                .map(|r| (r.id, r.repeat_ops_per_sec.iter().sum::<f64>() / r.repeat_ops_per_sec.len() as f64))
-                .collect();
-            let errors = members.iter().filter_map(|r| r.errors).sum();
-            let vs_baseline = match (i == base, &base_stats, &g.stats) {
-                (false, Some(a), Some(b)) => welch(a, b),
-                _ => None,
-            };
-            GroupReport { group: g, run_means, errors, vs_baseline }
-        })
-        .collect();
-    Ok(Report { workload_id: rows[0].workload_id.clone(), baseline: base, groups, notes })
-}
-
 fn label_str(l: &Option<String>) -> &str {
     l.as_deref().unwrap_or("(unlabelled)")
 }
 
-fn render_text(r: &Report) -> String {
+fn render_text(r: &CompareReport) -> String {
     let mut s = format!("workload: {}  baseline: {}\n", r.workload_id, label_str(&r.groups[r.baseline].group.label));
     s.push_str(&format!(
         "{:<20} {:>4} {:>4} {:>6} {:>11} {:>8} {:>8} {:>11} {:>11}  {}\n",
@@ -373,7 +183,7 @@ fn render_text(r: &Report) -> String {
     s
 }
 
-fn render_json(r: &Report, mixed: bool) -> Value {
+fn render_json(r: &CompareReport) -> Value {
     let groups: Vec<Value> = r
         .groups
         .iter()
@@ -392,39 +202,48 @@ fn render_json(r: &Report, mixed: bool) -> Value {
     json!({
         "workload_id": r.workload_id,
         "baseline": r.groups[r.baseline].group.label,
-        "mixed_configs": mixed,
+        "mixed_configs": r.mixed.is_some(),
         "groups": groups,
     })
 }
 
+/// Prints one note the way M2a did.
+fn print_note(n: &CompareNote) {
+    match n {
+        CompareNote::DroppedStatus { .. } => eprintln!("note: {n} (use --include-failed)"),
+        _ => eprintln!("note: {n}"),
+    }
+}
+
 /// Runs `compare` and prints the result to stdout.
 pub fn run_compare(store: &Store, a: &CompareArgs) -> Result<(), ReportError> {
-    let rows = select(store, a)?;
-    let (rows, notes) = drop_unusable(rows, a.include_failed);
-    for n in &notes {
-        eprintln!("{n}");
-    }
-    if rows.is_empty() {
-        return msg("no matching finished runs");
-    }
-    single_workload(&rows)?;
-    let mut keys = Vec::with_capacity(rows.len());
-    for r in &rows {
-        keys.push((r.id, config_key(&store.get_run(r.id)?)));
-    }
-    let mixed = mixed_description(&keys);
-    if let Some(desc) = &mixed {
-        if !a.allow_mixed {
-            return msg(format!("{desc}\npass --allow-mixed to compare anyway"));
+    let req = CompareRequest {
+        run_ids: a.run_ids.clone(),
+        workload_id: a.workload.clone(),
+        labels: a.labels.clone(),
+        mode: a.mode.map(|m| m.as_str().to_string()),
+        baseline: a.baseline.clone(),
+        include_failed: a.include_failed,
+        allow_mixed: a.allow_mixed,
+    };
+    let report = match store.compare(&req) {
+        Ok(r) => r,
+        Err(e) => {
+            e.notes.iter().for_each(print_note);
+            return match e.error {
+                StoreError::MixedConfigs(d) => msg(format!("{d}\npass --allow-mixed to compare anyway")),
+                other => Err(other.into()),
+            };
         }
+    };
+    let is_label_note = |n: &&CompareNote| matches!(n, CompareNote::NoRunsForLabel(_));
+    report.notes.iter().filter(|n| !is_label_note(n)).for_each(print_note);
+    if let Some(desc) = &report.mixed {
         eprintln!("warning: {desc}");
     }
-    let report = build_report(&rows, &a.labels, a.baseline.as_deref())?;
-    for n in &report.notes {
-        eprintln!("{n}");
-    }
+    report.notes.iter().filter(is_label_note).for_each(print_note);
     if a.json {
-        println!("{}", serde_json::to_string_pretty(&render_json(&report, mixed.is_some()))?);
+        println!("{}", serde_json::to_string_pretty(&render_json(&report))?);
     } else {
         print!("{}", render_text(&report));
     }
@@ -560,10 +379,10 @@ fn export_to(store: &Store, rows: &[RunRow], format: ExportFormat, what: ExportW
                         opt_num(r.errors),
                         num(r.repeat_ops_per_sec.len()),
                         opt_num(r.ops_per_sec_mean),
-                        opt_num(st.map(|s| s.stddev)),
-                        opt_num(st.map(|s| s.ci95_low)),
-                        opt_num(st.map(|s| s.ci95_high)),
-                        opt_num(st.map(|s| s.cv_pct)),
+                        opt_num(st.filter(|s| s.n >= 2).map(|s| s.stddev)),
+                        opt_num(st.filter(|s| s.n >= 2).map(|s| s.ci95_low)),
+                        opt_num(st.filter(|s| s.n >= 2).map(|s| s.ci95_high)),
+                        opt_num(st.filter(|s| s.n >= 2).map(|s| s.cv_pct)),
                     ],
                 )?;
             }
@@ -661,7 +480,13 @@ fn export_to(store: &Store, rows: &[RunRow], format: ExportFormat, what: ExportW
 
 /// Runs `export`: validates the ids first, then writes to `--out` or stdout.
 pub fn run_export(store: &Store, a: &ExportArgs) -> Result<(), ReportError> {
-    let rows = store.get_runs(&a.run_ids)?;
+    let mut ids: Vec<i64> = Vec::new();
+    for id in &a.run_ids {
+        if !ids.contains(id) {
+            ids.push(*id);
+        }
+    }
+    let rows = store.get_runs(&ids)?;
     match &a.out {
         Some(p) => {
             let mut w = BufWriter::new(std::fs::File::create(p)?);
@@ -681,22 +506,32 @@ pub fn run_export(store: &Store, a: &ExportArgs) -> Result<(), ReportError> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use engine::{IterationRecord, RepeatSummary, RunEvent, RunStatus, RunSummary};
+    use analysis::{group_by_label, welch};
+    use engine::{IterationRecord, RepeatSummary, RunEvent, RunSpec, RunStatus, RunSummary};
+    use store::compare::GroupReport;
     use workload_api::{Descriptor, Metric, Mode, Requirements, WorkloadClass};
 
-    fn row(id: i64, label: Option<&str>, samples: &[f64]) -> RunRow {
-        RunRow {
-            id,
-            uuid: format!("u{id}"),
-            workload_id: "w".into(),
-            mode: "bench".into(),
-            label: label.map(str::to_string),
-            started_at: "2026-01-01T00:00:00+00:00".into(),
-            status: Some("completed".into()),
-            ops_per_sec_mean: None,
-            repeat_ops_per_sec: samples.to_vec(),
-            errors: Some(1),
-        }
+    fn report(rows: &[(i64, &str, &[f64])]) -> CompareReport {
+        let input: Vec<(i64, Option<String>, Vec<f64>)> =
+            rows.iter().map(|(id, l, s)| (*id, Some(l.to_string()), s.to_vec())).collect();
+        let groups: Vec<GroupReport> = group_by_label(&input)
+            .into_iter()
+            .enumerate()
+            .map(|(i, g)| GroupReport {
+                run_means: Vec::new(),
+                errors: 1,
+                vs_baseline: match (i, &g.stats) {
+                    (0, _) | (_, None) => None,
+                    _ => welch(&rows_stats(&input[0].2), &g.stats.unwrap()),
+                },
+                group: g,
+            })
+            .collect();
+        CompareReport { workload_id: "w".into(), baseline: 0, groups, notes: Vec::new(), mixed: None }
+    }
+
+    fn rows_stats(s: &[f64]) -> SampleStats {
+        sample_stats(s).unwrap()
     }
 
     #[test]
@@ -710,78 +545,22 @@ mod tests {
     }
 
     #[test]
-    fn groups_baseline_and_flag_order() {
-        let rows = vec![
-            row(1, Some("x"), &[100.0, 101.0, 99.0]),
-            row(2, Some("y"), &[110.0, 111.0, 109.0]),
-            row(3, Some("x"), &[100.5, 99.5]),
-        ];
-        let r = build_report(&rows, &[], None).unwrap();
-        assert_eq!(r.baseline, 0);
-        assert_eq!(r.groups.len(), 2);
-        assert_eq!(r.groups[0].group.run_ids, vec![1, 3]);
-        assert_eq!(r.groups[0].errors, 2);
-        assert_eq!(r.groups[0].run_means.len(), 2);
-        assert!(r.groups[0].vs_baseline.is_none());
-        let w = r.groups[1].vs_baseline.unwrap();
-        assert!(w.significant_95 && w.diff_pct > 9.0);
+    fn render_text_and_json() {
+        let r = report(&[(1, "x", &[100.0, 101.0, 99.0]), (2, "y", &[110.0, 111.0, 109.0])]);
         let text = render_text(&r);
-        assert!(text.contains("baseline: x") && text.contains('*'));
-        let j = render_json(&r, false);
+        assert!(text.contains("baseline: x") && text.contains('*') && text.contains("baseline\n"));
+        let j = render_json(&r);
         assert_eq!(j["groups"].as_array().unwrap().len(), 2);
         assert_eq!(j["mixed_configs"], json!(false));
         assert!(j["groups"][0]["vs_baseline"].is_null());
+        let mut r = r;
+        r.mixed = Some("d".into());
+        assert_eq!(render_json(&r)["mixed_configs"], json!(true));
 
-        let labels = vec!["y".to_string(), "x".to_string(), "z".to_string()];
-        let r = build_report(&rows, &labels, Some("x")).unwrap();
-        assert_eq!(r.groups[0].group.label.as_deref(), Some("y"));
-        assert_eq!(r.baseline, 1);
-        assert_eq!(r.notes, vec!["note: no runs for label z".to_string()]);
-        assert!(r.groups[0].vs_baseline.is_some());
-        assert!(build_report(&rows, &[], Some("nope")).is_err());
-    }
-
-    #[test]
-    fn single_sample_groups_have_no_test() {
-        let rows = vec![row(1, Some("x"), &[100.0]), row(2, Some("y"), &[200.0])];
-        let r = build_report(&rows, &[], None).unwrap();
-        assert!(r.groups[1].vs_baseline.is_none());
+        let r = report(&[(1, "x", &[100.0]), (2, "y", &[200.0])]);
         let text = render_text(&r);
         assert!(text.contains("n<2"));
         assert!(!text.contains("±0.0%"));
-    }
-
-    #[test]
-    fn dropping_and_workload_check() {
-        let mut failed = row(2, None, &[1.0]);
-        failed.status = Some("failed".into());
-        let mut open = row(3, None, &[]);
-        open.status = None;
-        let mut ce = row(4, None, &[1.0]);
-        ce.status = Some("completed_with_errors".into());
-        let (kept, notes) = drop_unusable(vec![row(1, None, &[1.0]), failed.clone(), open, ce], false);
-        assert_eq!(kept.iter().map(|r| r.id).collect::<Vec<_>>(), vec![1, 4]);
-        assert_eq!(notes.len(), 2);
-        let (kept, _) = drop_unusable(vec![failed], true);
-        assert_eq!(kept.len(), 1);
-        let mut other = row(5, None, &[1.0]);
-        other.workload_id = "v".into();
-        assert!(single_workload(&[row(1, None, &[1.0]), other]).is_err());
-    }
-
-    #[test]
-    fn mixed_configs_are_detected() {
-        let k = |threads: u32, p: Value| ConfigKey {
-            mode: "bench".into(),
-            threads: json!(threads),
-            params: p,
-            pinning: json!("none"),
-            cores: json!([]),
-        };
-        assert!(mixed_description(&[(1, k(2, json!({"a": 1}))), (2, k(2, json!({"a": 1})))]).is_none());
-        let d = mixed_description(&[(1, k(2, json!({"a": 1}))), (2, k(4, json!({"a": 1}))), (3, k(2, json!({"a": 2})))]).unwrap();
-        assert!(d.contains("runs 2: differs in threads"));
-        assert!(d.contains("runs 3: differs in params"));
     }
 
     fn descriptor() -> Descriptor {
@@ -912,6 +691,43 @@ mod tests {
         let s = export_string(&store, &[1], ExportFormat::Csv, ExportWhat::Iterations);
         assert!(s.contains("\"[{\"\"name\"\""));
         assert_eq!(export_string(&store, &[2], ExportFormat::Csv, ExportWhat::Telemetry), "run_id,t_ns,channel,value\n");
+    }
+
+    #[test]
+    fn single_repeat_summary_csv_has_empty_spread_columns() {
+        let mut store = Store::open_in_memory().unwrap();
+        {
+            let mut rec = store.recorder();
+            rec.record(&started("one")).unwrap();
+            rec.record(&RunEvent::Finished(RunSummary {
+                status: RunStatus::Completed,
+                wall_ns: 20,
+                iterations: 2,
+                errors: 0,
+                repeats: vec![repeat(0, 100.0)],
+                failure: None,
+                hw_errors: 0,
+                hw_sources: Vec::new(),
+            }))
+            .unwrap();
+            rec.finish().unwrap();
+        }
+        let s = export_string(&store, &[1], ExportFormat::Csv, ExportWhat::Summary);
+        let row = s.lines().nth(1).unwrap();
+        assert!(row.ends_with(",100,,,,"), "{row}");
+        let s = export_string(&populated(), &[1], ExportFormat::Csv, ExportWhat::Summary);
+        assert!(!s.lines().nth(1).unwrap().ends_with(",,,,"));
+    }
+
+    #[test]
+    fn export_dedupes_run_ids() {
+        let store = populated();
+        let out = std::env::temp_dir().join(format!("sb-export-{}.csv", uuid::Uuid::new_v4()));
+        let a = ExportArgs { run_ids: vec![1, 1], format: ExportFormat::Csv, what: ExportWhat::Summary, out: Some(out.clone()) };
+        run_export(&store, &a).unwrap();
+        let text = std::fs::read_to_string(&out).unwrap();
+        let _ = std::fs::remove_file(&out);
+        assert_eq!(text.lines().count(), 2);
     }
 
     #[test]
