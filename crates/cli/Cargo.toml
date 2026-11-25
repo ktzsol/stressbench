@@ -16,6 +16,11 @@ humantime.workspace = true
 serde_json.workspace = true
 ctrlc.workspace = true
 chrono.workspace = true
+analysis.workspace = true
+serde.workspace = true
+
+[dev-dependencies]
+uuid.workspace = true
 
 [build-dependencies]
 embed-manifest.workspace = true

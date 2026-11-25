@@ -2,10 +2,11 @@
 #![forbid(unsafe_code)]
 
 mod params;
+mod report;
 
 use clap::{Args, Parser, Subcommand, ValueEnum};
 use engine::{Engine, Pinning, Registry, RunEvent, RunSpec, RunStatus, RunSummary, SystemInfo};
-use serde_json::{Value, json};
+use serde_json::Value;
 use std::collections::{BTreeMap, HashMap, VecDeque};
 use std::path::PathBuf;
 use std::process::ExitCode;
@@ -47,7 +48,25 @@ enum Cmd {
         /// Maximum rows.
         #[arg(long, default_value_t = 20)]
         limit: u32,
+        /// Only runs with this label.
+        #[arg(long)]
+        label: Option<String>,
+        /// Only runs of this workload.
+        #[arg(long)]
+        workload: Option<String>,
+        /// Only runs of this mode.
+        #[arg(long, value_enum)]
+        mode: Option<ModeArg>,
+        /// Print JSON instead of text.
+        #[arg(long)]
+        json: bool,
     },
+    /// Compare labelled configurations (mean, 95% CI, change vs baseline, significance).
+    Compare(report::CompareArgs),
+    /// Find the peak before a throughput regression across labelled configurations, normalised by reference clock.
+    Regress(report::RegressArgs),
+    /// Export stored runs as JSON or CSV.
+    Export(report::ExportArgs),
     /// Print system information as JSON.
     Sysinfo,
     /// Show one stored run as JSON.
@@ -95,6 +114,15 @@ enum TelemetryArg {
 enum ModeArg {
     Stress,
     Bench,
+}
+
+impl ModeArg {
+    fn as_str(self) -> &'static str {
+        match self {
+            Self::Stress => "stress",
+            Self::Bench => "bench",
+        }
+    }
 }
 
 #[derive(Clone, Copy, ValueEnum)]
@@ -192,7 +220,10 @@ fn main() -> ExitCode {
         Cmd::List => cmd_list(),
         Cmd::Describe { id } => cmd_describe(&id),
         Cmd::Run(a) => cmd_run(a, &db),
-        Cmd::History { limit } => cmd_history(&db, limit),
+        Cmd::History { limit, label, workload, mode, json } => cmd_history(&db, limit, label, workload, mode, json),
+        Cmd::Compare(a) => cmd_compare(&db, &a),
+        Cmd::Regress(a) => cmd_regress(&db, &a),
+        Cmd::Export(a) => cmd_export(&db, &a),
         Cmd::Sysinfo => cmd_sysinfo(),
         Cmd::Show { run_id } => cmd_show(&db, run_id),
         Cmd::Sensors { pawnio_modules, interval, count } => cmd_sensors(pawnio_modules.as_deref(), interval, count),
@@ -230,21 +261,38 @@ fn cmd_describe(id: &str) -> Result<u8, String> {
     Ok(0)
 }
 
-fn cmd_history(db: &std::path::Path, limit: u32) -> Result<u8, String> {
+fn cmd_history(
+    db: &std::path::Path,
+    limit: u32,
+    label: Option<String>,
+    workload: Option<String>,
+    mode: Option<ModeArg>,
+    as_json: bool,
+) -> Result<u8, String> {
     let store = Store::open(db).map_err(|e| e.to_string())?;
-    let runs = store.list_runs(limit).map_err(|e| e.to_string())?;
+    let filter = store::RunFilter { label, workload_id: workload, mode: mode.map(|m| m.as_str().to_string()), finished_only: false, limit };
+    let runs = store.list_runs_filtered(&filter).map_err(|e| e.to_string())?;
+    if as_json {
+        println!("{}", pretty(&report::history_json(&runs)));
+        return Ok(0);
+    }
     if runs.is_empty() {
         println!("no runs");
     }
     for r in runs {
+        let ci = match (r.ops_per_sec_mean, analysis::sample_stats(&r.repeat_ops_per_sec)) {
+            (Some(m), Some(st)) if r.repeat_ops_per_sec.len() >= 2 && m > 0.0 => format!(" ±{:.1}%", st.ci95_half / m * 100.0),
+            _ => String::new(),
+        };
         println!(
-            "{:>4}  {}  {}  {}  {}  ops/s {}  errors {}  {}",
+            "{:>4}  {}  {}  {}  {}  ops/s {}{}  errors {}  {}",
             r.id,
             r.started_at,
             r.workload_id,
             r.mode,
             r.status.as_deref().unwrap_or("unfinished"),
             r.ops_per_sec_mean.map_or("-".to_string(), |v| format!("{v:.3e}")),
+            ci,
             r.errors.map_or("-".to_string(), |v| v.to_string()),
             r.label.as_deref().unwrap_or(""),
         );
@@ -252,8 +300,22 @@ fn cmd_history(db: &std::path::Path, limit: u32) -> Result<u8, String> {
     Ok(0)
 }
 
-fn parse_or_string(s: &str) -> Value {
-    serde_json::from_str(s).unwrap_or_else(|_| Value::String(s.to_string()))
+fn cmd_compare(db: &std::path::Path, a: &report::CompareArgs) -> Result<u8, String> {
+    let store = Store::open(db).map_err(|e| e.to_string())?;
+    report::run_compare(&store, a).map_err(|e| e.to_string())?;
+    Ok(0)
+}
+
+fn cmd_regress(db: &std::path::Path, a: &report::RegressArgs) -> Result<u8, String> {
+    let store = Store::open(db).map_err(|e| e.to_string())?;
+    report::run_regress(&store, a).map_err(|e| e.to_string())?;
+    Ok(0)
+}
+
+fn cmd_export(db: &std::path::Path, a: &report::ExportArgs) -> Result<u8, String> {
+    let store = Store::open(db).map_err(|e| e.to_string())?;
+    report::run_export(&store, a).map_err(|e| e.to_string())?;
+    Ok(0)
 }
 
 fn cmd_sysinfo() -> Result<u8, String> {
@@ -265,26 +327,7 @@ fn cmd_sysinfo() -> Result<u8, String> {
 fn cmd_show(db: &std::path::Path, id: i64) -> Result<u8, String> {
     let store = Store::open(db).map_err(|e| e.to_string())?;
     let d = store.get_run(id).map_err(|e| e.to_string())?;
-    let v = json!({
-        "id": d.row.id,
-        "uuid": d.row.uuid,
-        "workload_id": d.row.workload_id,
-        "mode": d.row.mode,
-        "label": d.row.label,
-        "started_at": d.row.started_at,
-        "status": d.row.status,
-        "ops_per_sec_mean": d.row.ops_per_sec_mean,
-        "errors": d.row.errors,
-        "spec": parse_or_string(&d.spec_json),
-        "resolved_params": parse_or_string(&d.resolved_params_json),
-        "summary": d.summary_json.as_deref().map(parse_or_string),
-        "system": d.system_json.as_deref().map(parse_or_string),
-        "affinity": d.affinity_json.as_deref().map(parse_or_string),
-        "iteration_count": d.iteration_count,
-        "telemetry_count": d.telemetry_count,
-        "event_count": d.event_count,
-    });
-    println!("{}", pretty(&v));
+    println!("{}", pretty(&report::run_json(&d)));
     Ok(0)
 }
 
@@ -649,11 +692,10 @@ impl Live {
         }
         if s.repeats.len() > 1 {
             let xs: Vec<f64> = s.repeats.iter().map(|r| r.ops_per_sec).collect();
-            let n = xs.len() as f64;
-            let mean = xs.iter().sum::<f64>() / n;
-            let var = xs.iter().map(|x| (x - mean).powi(2)).sum::<f64>() / (n - 1.0);
-            let cv = if mean > 0.0 { var.sqrt() / mean * 100.0 } else { 0.0 };
-            println!("  mean: {:.3e} {}/s  CV: {:.2}%", mean, self.unit, cv);
+            if let Some(st) = analysis::sample_stats(&xs) {
+                let ci = if st.mean != 0.0 { st.ci95_half / st.mean.abs() * 100.0 } else { 0.0 };
+                println!("  mean: {:.3e} {}/s  ±{:.2}% (95% CI)  CV: {:.2}%", st.mean, self.unit, ci, st.cv_pct);
+            }
         }
         if !s.hw_sources.is_empty() {
             println!("hardware errors: {}  (sources: {})", s.hw_errors, s.hw_sources.join(", "));

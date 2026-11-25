@@ -47,6 +47,13 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "683d7910e743518b0e34f1186f92494becacb047c7b6bf616c96772180fef923"
 
 [[package]]
+name = "analysis"
+version = "0.1.0"
+dependencies = [
+ "serde",
+]
+
+[[package]]
 name = "android-activity"
 version = "0.6.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -348,15 +355,18 @@ checksum = "e0921b3876b3a1df8a1c9f912e7f94342458022c2e84288015893d83c4d62a79"
 name = "cli"
 version = "0.1.0"
 dependencies = [
+ "analysis",
  "chrono",
  "clap",
  "ctrlc",
  "embed-manifest",
  "engine",
  "humantime",
+ "serde",
  "serde_json",
  "store",
  "telemetry",
+ "uuid",
  "workload-api",
  "workloads-cpu",
 ]
@@ -1001,6 +1011,7 @@ dependencies = [
 name = "gui"
 version = "0.1.0"
 dependencies = [
+ "analysis",
  "chrono",
  "crossbeam-channel",
  "eframe",
@@ -2395,6 +2406,7 @@ checksum = "a2eb9349b6444b326872e140eb1cf5e7c522154d69e7a0ffb0fb81c06b37543f"
 name = "store"
 version = "0.1.0"
 dependencies = [
+ "analysis",
  "chrono",
  "engine",
  "rusqlite",

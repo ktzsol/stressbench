@@ -1,6 +1,9 @@
 //! SQLite run store: consumes `RunEvent`s and answers history queries.
 #![forbid(unsafe_code)]
 
+pub mod compare;
+mod regression;
+pub use regression::*;
 mod schema;
 
 use engine::RunEvent;
@@ -30,6 +33,12 @@ pub enum StoreError {
     /// Events arrived in an invalid order.
     #[error("protocol: {0}")]
     Protocol(String),
+    /// Compare request is invalid (no runs left, several workloads, unknown baseline, ids + filters).
+    #[error("{0}")]
+    Compare(String),
+    /// Selected runs have differing configurations; the String says which runs differ in what.
+    #[error("{0}")]
+    MixedConfigs(String),
 }
 
 /// Cast u64 to i64 for SQLite; values above `i64::MAX` are clamped to `i64::MAX`.
@@ -90,10 +99,31 @@ impl Store {
 
     /// Most recent runs first.
     pub fn list_runs(&self, limit: u32) -> Result<Vec<RunRow>, StoreError> {
-        let mut st = self.conn.prepare(
-            "SELECT id, uuid, workload_id, mode, label, started_at, status, summary_json FROM runs ORDER BY id DESC LIMIT ?1",
-        )?;
-        let rows = st.query_map(params![limit], row_to_run)?;
+        self.list_runs_filtered(&RunFilter { limit, ..RunFilter::default() })
+    }
+
+    /// Runs matching `f`, most recent first.
+    pub fn list_runs_filtered(&self, f: &RunFilter) -> Result<Vec<RunRow>, StoreError> {
+        let mut sql = String::from(
+            "SELECT id, uuid, workload_id, mode, label, started_at, status, summary_json FROM runs WHERE 1=1",
+        );
+        let mut args: Vec<rusqlite::types::Value> = Vec::new();
+        for (col, v) in [("label", &f.label), ("workload_id", &f.workload_id), ("mode", &f.mode)] {
+            if let Some(v) = v {
+                args.push(v.clone().into());
+                sql.push_str(&format!(" AND {col} = ?{}", args.len()));
+            }
+        }
+        if f.finished_only {
+            sql.push_str(" AND status IS NOT NULL");
+        }
+        sql.push_str(" ORDER BY id DESC");
+        if f.limit > 0 {
+            args.push(i64::from(f.limit).into());
+            sql.push_str(&format!(" LIMIT ?{}", args.len()));
+        }
+        let mut st = self.conn.prepare(&sql)?;
+        let rows = st.query_map(rusqlite::params_from_iter(args), row_to_run)?;
         let mut out = Vec::new();
         for r in rows {
             out.push(r?);
@@ -101,12 +131,117 @@ impl Store {
         Ok(out)
     }
 
+    /// The given runs in input order; `NotFound` for the first missing id.
+    pub fn get_runs(&self, ids: &[RunId]) -> Result<Vec<RunRow>, StoreError> {
+        let mut st = self.conn.prepare(
+            "SELECT id, uuid, workload_id, mode, label, started_at, status, summary_json FROM runs WHERE id = ?1",
+        )?;
+        let mut out = Vec::with_capacity(ids.len());
+        for &id in ids {
+            out.push(st.query_row(params![id], row_to_run).optional()?.ok_or(StoreError::NotFound(id))?);
+        }
+        Ok(out)
+    }
+
+    /// Parsed summary of a run: `NotFound` if there is no such run, `None` while it is unfinished.
+    pub fn summary(&self, id: RunId) -> Result<Option<engine::RunSummary>, StoreError> {
+        let found: Option<Option<String>> =
+            self.conn.query_row("SELECT summary_json FROM runs WHERE id = ?1", params![id], |r| r.get(0)).optional()?;
+        match found {
+            None => Err(StoreError::NotFound(id)),
+            Some(None) => Ok(None),
+            Some(Some(j)) => Ok(Some(serde_json::from_str(&j)?)),
+        }
+    }
+
+    fn ensure_run(&self, id: RunId) -> Result<(), StoreError> {
+        let n: i64 = self.conn.query_row("SELECT COUNT(*) FROM runs WHERE id = ?1", params![id], |r| r.get(0))?;
+        if n == 0 { Err(StoreError::NotFound(id)) } else { Ok(()) }
+    }
+
+    /// Streams the iterations of a run ordered by (repeat, worker, idx); stops at the first error from `f`.
+    pub fn for_each_iteration<E: From<StoreError>>(
+        &self,
+        id: RunId,
+        mut f: impl FnMut(IterationRow) -> Result<(), E>,
+    ) -> Result<(), E> {
+        self.ensure_run(id)?;
+        let mut st = self
+            .conn
+            .prepare(
+                "SELECT repeat, worker, idx, t_start_ns, duration_ns, ops, bytes, extra_json, lp_group, lp_number FROM iterations WHERE run_id = ?1 ORDER BY repeat, worker, idx",
+            )
+            .map_err(StoreError::from)?;
+        let rows = st
+            .query_map(params![id], |r| {
+                Ok(IterationRow {
+                    repeat: r.get(0)?,
+                    worker: r.get(1)?,
+                    idx: r.get(2)?,
+                    t_start_ns: r.get(3)?,
+                    duration_ns: r.get(4)?,
+                    ops: r.get(5)?,
+                    bytes: r.get(6)?,
+                    extra_json: r.get(7)?,
+                    lp_group: r.get(8)?,
+                    lp_number: r.get(9)?,
+                })
+            })
+            .map_err(StoreError::from)?;
+        for row in rows {
+            f(row.map_err(StoreError::from)?)?;
+        }
+        Ok(())
+    }
+
+    /// Streams the telemetry of a run ordered by (t_ns, channel); stops at the first error from `f`.
+    pub fn for_each_telemetry<E: From<StoreError>>(
+        &self,
+        id: RunId,
+        mut f: impl FnMut(TelemetryRow) -> Result<(), E>,
+    ) -> Result<(), E> {
+        self.ensure_run(id)?;
+        let mut st = self
+            .conn
+            .prepare("SELECT t_ns, channel, value FROM telemetry WHERE run_id = ?1 ORDER BY t_ns, channel")
+            .map_err(StoreError::from)?;
+        let rows = st
+            .query_map(params![id], |r| Ok(TelemetryRow { t_ns: r.get(0)?, channel: r.get(1)?, value: r.get(2)? }))
+            .map_err(StoreError::from)?;
+        for row in rows {
+            f(row.map_err(StoreError::from)?)?;
+        }
+        Ok(())
+    }
+
+    /// All events of a run in insertion order.
+    pub fn events(&self, id: RunId) -> Result<Vec<EventRow>, StoreError> {
+        self.ensure_run(id)?;
+        let mut st = self.conn.prepare("SELECT t_ns, kind, detail_json FROM events WHERE run_id = ?1 ORDER BY rowid")?;
+        let rows = st.query_map(params![id], |r| Ok(EventRow { t_ns: r.get(0)?, kind: r.get(1)?, detail_json: r.get(2)? }))?;
+        let mut out = Vec::new();
+        for r in rows {
+            out.push(r?);
+        }
+        Ok(out)
+    }
+
+    /// `(spec_json, resolved_params_json)` of one run; `NotFound` if missing.
+    pub(crate) fn run_config(&self, id: RunId) -> Result<(String, String), StoreError> {
+        self.conn
+            .query_row("SELECT spec_json, resolved_params_json FROM runs WHERE id = ?1", params![id], |r| {
+                Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?))
+            })
+            .optional()?
+            .ok_or(StoreError::NotFound(id))
+    }
+
     /// Full detail of one run.
     pub fn get_run(&self, id: RunId) -> Result<RunDetail, StoreError> {
         let found = self
             .conn
             .query_row(
-                "SELECT id, uuid, workload_id, mode, label, started_at, status, summary_json, spec_json, resolved_params_json, system_json, affinity_json FROM runs WHERE id = ?1",
+                "SELECT id, uuid, workload_id, mode, label, started_at, status, summary_json, spec_json, resolved_params_json, system_json, affinity_json, channels_json FROM runs WHERE id = ?1",
                 params![id],
                 |r| {
                     Ok((
@@ -116,11 +251,12 @@ impl Store {
                         r.get::<_, Option<String>>(7)?,
                         r.get::<_, Option<String>>(10)?,
                         r.get::<_, Option<String>>(11)?,
+                        r.get::<_, String>(12)?,
                     ))
                 },
             )
             .optional()?;
-        let Some((row, spec_json, resolved_params_json, summary_json, system_json, affinity_json)) = found else {
+        let Some((row, spec_json, resolved_params_json, summary_json, system_json, affinity_json, channels_json)) = found else {
             return Err(StoreError::NotFound(id));
         };
         let count = |sql: &str| -> Result<i64, StoreError> { Ok(self.conn.query_row(sql, params![id], |r| r.get(0))?) };
@@ -131,6 +267,7 @@ impl Store {
             summary_json,
             system_json,
             affinity_json,
+            channels_json,
             iteration_count: count("SELECT COUNT(*) FROM iterations WHERE run_id = ?1")?,
             telemetry_count: count("SELECT COUNT(*) FROM telemetry WHERE run_id = ?1")?,
             event_count: count("SELECT COUNT(*) FROM events WHERE run_id = ?1")?,
@@ -142,10 +279,17 @@ fn row_to_run(r: &rusqlite::Row<'_>) -> rusqlite::Result<RunRow> {
     let summary: Option<String> = r.get(7)?;
     let parsed = summary.as_deref().and_then(|s| serde_json::from_str::<serde_json::Value>(s).ok());
     let errors = parsed.as_ref().and_then(|v| v.get("errors")).and_then(serde_json::Value::as_i64);
-    let ops_per_sec_mean = parsed.as_ref().and_then(|v| v.get("repeats")).and_then(|v| v.as_array()).and_then(|a| {
-        let xs: Vec<f64> = a.iter().filter_map(|x| x.get("ops_per_sec").and_then(serde_json::Value::as_f64)).collect();
-        if xs.is_empty() { None } else { Some(xs.iter().sum::<f64>() / xs.len() as f64) }
-    });
+    let repeat_ops_per_sec: Vec<f64> = parsed
+        .as_ref()
+        .and_then(|v| v.get("repeats"))
+        .and_then(|v| v.as_array())
+        .map(|a| a.iter().filter_map(|x| x.get("ops_per_sec").and_then(serde_json::Value::as_f64)).collect())
+        .unwrap_or_default();
+    let ops_per_sec_mean = if repeat_ops_per_sec.is_empty() {
+        None
+    } else {
+        Some(repeat_ops_per_sec.iter().sum::<f64>() / repeat_ops_per_sec.len() as f64)
+    };
     Ok(RunRow {
         id: r.get(0)?,
         uuid: r.get(1)?,
@@ -155,8 +299,71 @@ fn row_to_run(r: &rusqlite::Row<'_>) -> rusqlite::Result<RunRow> {
         started_at: r.get(5)?,
         status: r.get(6)?,
         ops_per_sec_mean,
+        repeat_ops_per_sec,
         errors,
     })
+}
+
+/// Filter for [`Store::list_runs_filtered`].
+#[derive(Debug, Clone, Default)]
+pub struct RunFilter {
+    /// Exact label match.
+    pub label: Option<String>,
+    /// Exact workload id match.
+    pub workload_id: Option<String>,
+    /// "stress" or "bench".
+    pub mode: Option<String>,
+    /// Only runs that have a final status.
+    pub finished_only: bool,
+    /// Maximum rows; 0 = no limit.
+    pub limit: u32,
+}
+
+/// One stored iteration.
+#[derive(Debug, Clone, Serialize)]
+pub struct IterationRow {
+    /// Repeat index.
+    pub repeat: i64,
+    /// Worker index.
+    pub worker: i64,
+    /// Iteration index within worker and repeat.
+    pub idx: i64,
+    /// Nanoseconds since run start.
+    pub t_start_ns: i64,
+    /// Duration of the iteration.
+    pub duration_ns: i64,
+    /// Operations performed.
+    pub ops: i64,
+    /// Bytes processed.
+    pub bytes: i64,
+    /// Serialized extra metrics.
+    pub extra_json: Option<String>,
+    /// Processor group of the logical processor, if pinned.
+    pub lp_group: Option<i64>,
+    /// Number of the logical processor, if pinned.
+    pub lp_number: Option<i64>,
+}
+
+/// One stored telemetry reading.
+#[derive(Debug, Clone, Serialize)]
+pub struct TelemetryRow {
+    /// Nanoseconds since run start.
+    pub t_ns: i64,
+    /// Channel id.
+    pub channel: String,
+    /// Reading.
+    pub value: f64,
+}
+
+/// One stored run event.
+#[derive(Debug, Clone, Serialize)]
+pub struct EventRow {
+    /// Nanoseconds since run start.
+    pub t_ns: i64,
+    /// Event kind.
+    pub kind: String,
+    /// Serialized event.
+    pub detail_json: String,
 }
 
 /// Summary row of a stored run.
@@ -178,6 +385,8 @@ pub struct RunRow {
     pub status: Option<String>,
     /// Mean of repeats[].ops_per_sec, computed in Rust from summary_json.
     pub ops_per_sec_mean: Option<f64>,
+    /// repeats[].ops_per_sec from summary_json (empty if unfinished or unparseable).
+    pub repeat_ops_per_sec: Vec<f64>,
     /// Total verify errors.
     pub errors: Option<i64>,
 }
@@ -197,6 +406,8 @@ pub struct RunDetail {
     pub system_json: Option<String>,
     /// Serialized worker affinity, a JSON array (None for runs recorded before schema v2).
     pub affinity_json: Option<String>,
+    /// Serialized telemetry channel descriptors.
+    pub channels_json: String,
     /// Stored iteration rows.
     pub iteration_count: i64,
     /// Stored telemetry rows.

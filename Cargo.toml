@@ -38,6 +38,7 @@ workload-api = { path = "crates/workload-api" }
 telemetry = { path = "crates/telemetry" }
 engine = { path = "crates/engine" }
 store = { path = "crates/store" }
+analysis = { path = "crates/analysis" }
 workloads-cpu = { path = "crates/workloads-cpu" }
 platform = { path = "crates/platform" }
 pawnio = { path = "crates/pawnio" }

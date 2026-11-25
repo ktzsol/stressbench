@@ -1,8 +1,10 @@
 //! egui application: run-setup form, live dashboard and the headless-verifiable smoke mode.
+use crate::compare_view::CompareView;
 use crate::controller::{
     HwErrorsChoice, RunController, RunOptions, TelemetryChoice, default_db_path, lock_live,
 };
 use crate::form::{FieldKind, FieldValue, FormState};
+use crate::history::{HistoryAction, HistoryView};
 use crate::live::{LiveRun, LiveStatus, StoreStatus};
 use eframe::egui;
 use egui_plot::{Legend, Line, Plot, PlotBounds, PlotPoint, PlotPoints};
@@ -74,6 +76,14 @@ pub(crate) fn cycle_shortfall(duration_s: f64, dwell_s: f64, n_cores: usize) -> 
     }
 }
 
+/// Top-level view selected in the navigation bar.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum View {
+    Run,
+    History,
+    Compare,
+}
+
 /// The application.
 pub struct GuiApp {
     ctrl: RunController,
@@ -99,6 +109,11 @@ pub struct GuiApp {
     last_error: Option<String>,
     scratch: Vec<Vec<PlotPoint>>,
     smoke: Option<SmokeState>,
+    label: String,
+    view: View,
+    history: HistoryView,
+    compare: CompareView,
+    was_running: bool,
 }
 
 impl GuiApp {
@@ -154,6 +169,11 @@ impl GuiApp {
                 timed_out_at: None,
                 closed: false,
             }),
+            label: String::new(),
+            view: View::Run,
+            history: HistoryView::new(),
+            compare: CompareView::new(),
+            was_running: false,
         }
     }
 
@@ -182,6 +202,8 @@ impl GuiApp {
             spec.repeats = self.repeats;
         }
         spec.pinning = self.pinning;
+        let label = self.label.trim();
+        spec.label = (!label.is_empty()).then(|| label.to_string());
         if matches!(self.pinning, Pinning::Cores | Pinning::CoreCycle) {
             spec.cores = selected_core_ids(&self.core_ids, &self.core_sel);
             if spec.cores.is_empty() {
@@ -193,6 +215,25 @@ impl GuiApp {
             spec.cycle_dwell = Duration::from_secs_f64(self.cycle_dwell_secs.max(0.1));
         }
         Some(spec)
+    }
+
+    fn run_view(&mut self, ui: &mut egui::Ui) {
+        egui::Panel::left("setup")
+            .resizable(true)
+            .default_size(320.0)
+            .show(ui, |ui| {
+                self.setup_panel(ui);
+            });
+        egui::CentralPanel::default().show(ui, |ui| {
+            let Some(live) = self.ctrl.live() else {
+                ui.label("Configure a run and press Start.");
+                return;
+            };
+            let guard = lock_live(&live);
+            egui::ScrollArea::vertical().show(ui, |ui| {
+                dashboard(ui, &guard, &mut self.window, &mut self.scratch);
+            });
+        });
     }
 
     fn smoke_step(&mut self, ctx: &egui::Context) {
@@ -401,6 +442,12 @@ impl GuiApp {
             ui.label("Mode");
             ui.radio_value(&mut self.mode, Mode::Stress, "Stress");
             ui.radio_value(&mut self.mode, Mode::Bench, "Bench");
+        });
+        ui.horizontal(|ui| {
+            ui.label("Label");
+            ui.text_edit_singleline(&mut self.label).on_hover_text(
+                "Config label (e.g. 'PBO +200, CO -20'); History and Compare group runs by it",
+            );
         });
         ui.horizontal(|ui| {
             ui.label("Duration");
@@ -781,29 +828,47 @@ fn dashboard(
 impl eframe::App for GuiApp {
     fn logic(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
         self.ctrl.poll();
-        if self.ctrl.is_running() {
+        let running = self.ctrl.is_running();
+        if running {
             ctx.request_repaint_after(Duration::from_millis(100));
         }
+        if self.was_running && !running {
+            self.history.mark_stale();
+        }
+        self.was_running = running;
         self.smoke_step(ctx);
     }
 
     fn ui(&mut self, ui: &mut egui::Ui, _frame: &mut eframe::Frame) {
-        egui::Panel::left("setup")
-            .resizable(true)
-            .default_size(320.0)
-            .show(ui, |ui| {
-                self.setup_panel(ui);
-            });
-        egui::CentralPanel::default().show(ui, |ui| {
-            let Some(live) = self.ctrl.live() else {
-                ui.label("Configure a run and press Start.");
-                return;
-            };
-            let guard = lock_live(&live);
-            egui::ScrollArea::vertical().show(ui, |ui| {
-                dashboard(ui, &guard, &mut self.window, &mut self.scratch);
+        egui::Panel::top("nav").show(ui, |ui| {
+            ui.horizontal(|ui| {
+                let before = self.view;
+                ui.selectable_value(&mut self.view, View::Run, "Run");
+                ui.selectable_value(&mut self.view, View::History, "History");
+                ui.selectable_value(&mut self.view, View::Compare, "Compare");
+                if self.view != before && self.view == View::History {
+                    self.history.mark_stale();
+                }
+                if self.ctrl.is_running() {
+                    ui.weak("● run in progress");
+                }
             });
         });
+        match self.view {
+            View::Run => self.run_view(ui),
+            View::History => {
+                let workloads: Vec<String> = self.descriptors.iter().map(|d| d.id.clone()).collect();
+                egui::CentralPanel::default().show(ui, |ui| {
+                    if let HistoryAction::Compare(ids) = self.history.ui(ui, &self.db_path, &workloads) {
+                        self.compare.set_runs(ids);
+                        self.view = View::Compare;
+                    }
+                });
+            }
+            View::Compare => {
+                egui::CentralPanel::default().show(ui, |ui| self.compare.ui(ui, &self.db_path));
+            }
+        }
     }
 
     fn on_exit(&mut self, _gl: Option<&eframe::glow::Context>) {
