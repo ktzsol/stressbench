@@ -2,7 +2,7 @@ use engine::{Engine, Registry, RunEvent, RunSpec};
 use serde_json::json;
 use std::sync::Arc;
 use std::time::Duration;
-use store::Store;
+use store::{RunFilter, Store};
 use telemetry::synthetic::SyntheticProvider;
 use workload_api::*;
 
@@ -224,4 +224,140 @@ fn hardware_error_event_is_stored() {
     let d = store.get_run(id.expect("id")).expect("detail");
     assert_eq!(d.event_count, 3); // repeat_started + hardware_error + repeat_finished
     assert_eq!(store.list_runs(1).expect("list")[0].status.as_deref(), Some("completed_with_errors"));
+}
+
+/// Runs the mock workload through the engine and records it; returns the stored run id.
+fn record_mock(store: &mut Store, label: Option<&str>, mode: Mode) -> i64 {
+    let mut reg = Registry::new();
+    reg.register(Arc::new(Mock)).expect("register");
+    let engine = Engine::new(reg);
+    let mut spec = RunSpec::new("test.mock", mode);
+    spec.threads = 2;
+    spec.repeats = 2;
+    spec.duration = Duration::from_millis(150);
+    spec.telemetry_interval = Duration::from_millis(50);
+    spec.label = label.map(str::to_string);
+    let handle = engine.start(spec, vec![Box::new(SyntheticProvider::new(1, 2))]).expect("start");
+    let mut rec = store.recorder();
+    let mut id = None;
+    for ev in handle.events().iter() {
+        if let Some(i) = rec.record(&ev).expect("record") {
+            id = Some(i);
+        }
+        if matches!(ev, RunEvent::Finished(_)) {
+            break;
+        }
+    }
+    rec.finish().expect("finish");
+    handle.join();
+    id.expect("id")
+}
+
+#[test]
+fn filtered_list_get_runs_and_summary() {
+    let mut store = Store::open_in_memory().expect("open");
+    let a = record_mock(&mut store, Some("a"), Mode::Bench);
+    let b = record_mock(&mut store, Some("b"), Mode::Bench);
+    let c = record_mock(&mut store, Some("a"), Mode::Stress);
+
+    let all = store.list_runs_filtered(&RunFilter::default()).expect("all");
+    assert_eq!(all.iter().map(|r| r.id).collect::<Vec<_>>(), vec![c, b, a]);
+    let by_label = store.list_runs_filtered(&RunFilter { label: Some("a".into()), ..RunFilter::default() }).expect("label");
+    assert_eq!(by_label.iter().map(|r| r.id).collect::<Vec<_>>(), vec![c, a]);
+    let by_mode = store.list_runs_filtered(&RunFilter { mode: Some("stress".into()), ..RunFilter::default() }).expect("mode");
+    assert_eq!(by_mode.iter().map(|r| r.id).collect::<Vec<_>>(), vec![c]);
+    let both = store
+        .list_runs_filtered(&RunFilter { label: Some("a".into()), mode: Some("bench".into()), ..RunFilter::default() })
+        .expect("both");
+    assert_eq!(both.iter().map(|r| r.id).collect::<Vec<_>>(), vec![a]);
+    let wl = RunFilter { workload_id: Some("test.mock".into()), ..RunFilter::default() };
+    assert_eq!(store.list_runs_filtered(&wl).expect("wl").len(), 3);
+    let none = RunFilter { workload_id: Some("nope".into()), ..RunFilter::default() };
+    assert!(store.list_runs_filtered(&none).expect("none").is_empty());
+    let limited = store.list_runs_filtered(&RunFilter { limit: 2, ..RunFilter::default() }).expect("limit");
+    assert_eq!(limited.len(), 2);
+    assert_eq!(store.list_runs(1).expect("list").len(), 1);
+    assert_eq!(store.list_runs_filtered(&RunFilter { finished_only: true, ..RunFilter::default() }).expect("fin").len(), 3);
+
+    // a started-but-unfinished run is excluded by finished_only
+    {
+        let mut rec = store.recorder();
+        rec.record(&RunEvent::Started {
+            run_id: uuid::Uuid::new_v4(),
+            started_at: chrono::Utc::now(),
+            spec: RunSpec::new("test.mock", Mode::Bench),
+            descriptor: Mock.descriptor(),
+            resolved_params: json!({}),
+            threads: 1,
+            channels: Vec::new(),
+            system: engine::SystemInfo::default(),
+            affinity: Vec::new(),
+            cycle: Vec::new(),
+        })
+        .expect("started");
+        rec.finish().expect("finish");
+    }
+    assert_eq!(store.list_runs_filtered(&RunFilter::default()).expect("all").len(), 4);
+    assert_eq!(store.list_runs_filtered(&RunFilter { finished_only: true, ..RunFilter::default() }).expect("fin").len(), 3);
+    assert!(store.summary(4).expect("unfinished").is_none());
+
+    let rows = store.get_runs(&[b, a]).expect("get_runs");
+    assert_eq!(rows.iter().map(|r| r.id).collect::<Vec<_>>(), vec![b, a]);
+    assert_eq!(rows[0].repeat_ops_per_sec.len(), 2);
+    let mean = rows[0].repeat_ops_per_sec.iter().sum::<f64>() / 2.0;
+    assert_eq!(rows[0].ops_per_sec_mean, Some(mean));
+    assert!(matches!(store.get_runs(&[a, 999, 998]), Err(store::StoreError::NotFound(999))));
+
+    let s = store.summary(a).expect("summary").expect("finished");
+    assert_eq!(s.repeats.len(), 2);
+    assert!(matches!(store.summary(999), Err(store::StoreError::NotFound(999))));
+    assert!(!store.get_run(a).expect("detail").channels_json.is_empty());
+}
+
+#[test]
+fn streaming_reads() {
+    let mut store = Store::open_in_memory().expect("open");
+    let id = record_mock(&mut store, None, Mode::Bench);
+    let d = store.get_run(id).expect("detail");
+
+    let mut keys = Vec::new();
+    store
+        .for_each_iteration(id, |r| {
+            keys.push((r.repeat, r.worker, r.idx));
+            Ok::<(), store::StoreError>(())
+        })
+        .expect("iterations");
+    assert_eq!(keys.len() as i64, d.iteration_count);
+    assert!(keys.windows(2).all(|w| w[0] <= w[1]));
+
+    let mut ts = Vec::new();
+    store
+        .for_each_telemetry(id, |r| {
+            ts.push(r.t_ns);
+            Ok::<(), store::StoreError>(())
+        })
+        .expect("telemetry");
+    assert_eq!(ts.len() as i64, d.telemetry_count);
+    assert!(ts.windows(2).all(|w| w[0] <= w[1]));
+
+    let mut seen = 0;
+    let err = store.for_each_iteration(id, |_| {
+        seen += 1;
+        if seen == 3 { Err(store::StoreError::Protocol("stop".into())) } else { Ok(()) }
+    });
+    assert!(matches!(err, Err(store::StoreError::Protocol(_))));
+    assert_eq!(seen, 3);
+
+    assert!(matches!(
+        store.for_each_iteration(999, |_| Ok::<(), store::StoreError>(())),
+        Err(store::StoreError::NotFound(999))
+    ));
+    assert!(matches!(
+        store.for_each_telemetry(999, |_| Ok::<(), store::StoreError>(())),
+        Err(store::StoreError::NotFound(999))
+    ));
+    let events = store.events(id).expect("events");
+    assert_eq!(events.len() as i64, d.event_count);
+    assert!(!events.is_empty());
+    assert!(matches!(store.events(999), Err(store::StoreError::NotFound(999))));
 }
