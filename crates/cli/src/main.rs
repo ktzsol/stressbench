@@ -365,10 +365,24 @@ struct Live {
 impl Live {
     fn on_event(&mut self, ev: &RunEvent) {
         match ev {
-            RunEvent::Started { descriptor, spec, .. } => {
+            RunEvent::Started { descriptor, spec, cycle, .. } => {
                 self.unit = descriptor.ops_unit.clone();
                 self.repeats_total = spec.repeats;
                 self.started = Some(Instant::now());
+                let n = cycle.len();
+                if matches!(spec.pinning, Pinning::CoreCycle)
+                    && !spec.duration.is_zero()
+                    && n > 1
+                    && !spec.cycle_dwell.is_zero()
+                    && spec.duration < spec.cycle_dwell.saturating_mul(u32::try_from(n).unwrap_or(u32::MAX))
+                {
+                    let k = usize::try_from(spec.duration.as_nanos().div_ceil(spec.cycle_dwell.as_nanos())).map_or(n, |k| k.min(n));
+                    eprintln!(
+                        "warning: core-cycle visits only {k} of {n} cores (duration {} < dwell {} × {n}); raise --duration or lower --dwell",
+                        humantime::format_duration(spec.duration),
+                        humantime::format_duration(spec.cycle_dwell)
+                    );
+                }
             }
             RunEvent::RepeatStarted { repeat, .. } => self.repeat = *repeat,
             RunEvent::Iteration(it) => {

@@ -1359,6 +1359,7 @@ dependencies = [
 name = "workloads-cpu"
 version = "0.1.0"
 dependencies = [
+ "jsonschema",
  "serde_json",
  "workload-api",
 ]
