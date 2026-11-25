@@ -1,0 +1,315 @@
+//! Run-setup form model generated from a workload's params JSON Schema.
+use serde_json::{Map, Value};
+use workload_api::Descriptor;
+
+/// Widget kind of a form field.
+#[derive(Debug, Clone, PartialEq)]
+pub enum FieldKind {
+    /// Whole number with optional bounds.
+    Integer {
+        /// Inclusive minimum.
+        min: Option<i64>,
+        /// Inclusive maximum.
+        max: Option<i64>,
+    },
+    /// Floating point number with optional bounds.
+    Number {
+        /// Inclusive minimum.
+        min: Option<f64>,
+        /// Inclusive maximum.
+        max: Option<f64>,
+    },
+    /// Checkbox.
+    Boolean,
+    /// String from a fixed set.
+    Enum(Vec<String>),
+    /// Free string.
+    Text,
+    /// Anything else, edited as raw JSON text.
+    Json,
+}
+
+/// Current value of a form field (Enum, Text and Json all use `Text`).
+#[derive(Debug, Clone, PartialEq)]
+pub enum FieldValue {
+    /// Integer.
+    Int(i64),
+    /// Float.
+    Num(f64),
+    /// Boolean.
+    Bool(bool),
+    /// Text.
+    Text(String),
+}
+
+/// One form field.
+#[derive(Debug, Clone)]
+pub struct Field {
+    /// Property key.
+    pub key: String,
+    /// Display label.
+    pub label: String,
+    /// Help text.
+    pub help: Option<String>,
+    /// Widget kind.
+    pub kind: FieldKind,
+    /// Default JSON value.
+    pub default: Value,
+    /// Current value.
+    pub value: FieldValue,
+}
+
+/// Form state for one workload.
+pub struct FormState {
+    /// Workload id.
+    pub workload_id: String,
+    /// Fields in schema order.
+    pub fields: Vec<Field>,
+    validator: jsonschema::Validator,
+}
+
+fn kind_zero(kind: &FieldKind) -> Value {
+    match kind {
+        FieldKind::Integer { min, .. } => Value::from(min.unwrap_or(0)),
+        FieldKind::Number { min, .. } => {
+            serde_json::Number::from_f64(min.unwrap_or(0.0)).map_or(Value::Null, Value::Number)
+        }
+        FieldKind::Boolean => Value::Bool(false),
+        FieldKind::Enum(v) => Value::String(v.first().cloned().unwrap_or_default()),
+        FieldKind::Text => Value::String(String::new()),
+        FieldKind::Json => Value::Null,
+    }
+}
+
+fn value_from_default(kind: &FieldKind, default: &Value) -> FieldValue {
+    match kind {
+        FieldKind::Integer { min, .. } => FieldValue::Int(default.as_i64().or(*min).unwrap_or(0)),
+        FieldKind::Number { min, .. } => FieldValue::Num(default.as_f64().or(*min).unwrap_or(0.0)),
+        FieldKind::Boolean => FieldValue::Bool(default.as_bool().unwrap_or(false)),
+        FieldKind::Enum(_) | FieldKind::Text => {
+            FieldValue::Text(default.as_str().unwrap_or_default().to_string())
+        }
+        FieldKind::Json => FieldValue::Text(
+            serde_json::to_string_pretty(default).unwrap_or_else(|_| "null".into()),
+        ),
+    }
+}
+
+/// Builds the field list from a JSON Schema `properties` object, in map order.
+pub fn fields_from_schema(schema: &Value, defaults: &Value) -> Vec<Field> {
+    let Some(props) = schema.get("properties").and_then(Value::as_object) else {
+        return Vec::new();
+    };
+    props
+        .iter()
+        .map(|(key, p)| {
+            let kind = match p.get("type").and_then(Value::as_str) {
+                Some("integer") => FieldKind::Integer {
+                    min: p.get("minimum").and_then(Value::as_i64),
+                    max: p.get("maximum").and_then(Value::as_i64),
+                },
+                Some("number") => FieldKind::Number {
+                    min: p.get("minimum").and_then(Value::as_f64),
+                    max: p.get("maximum").and_then(Value::as_f64),
+                },
+                Some("boolean") => FieldKind::Boolean,
+                Some("string") => match p.get("enum").and_then(Value::as_array) {
+                    Some(a) if !a.is_empty() && a.iter().all(Value::is_string) => FieldKind::Enum(
+                        a.iter()
+                            .filter_map(|v| v.as_str().map(String::from))
+                            .collect(),
+                    ),
+                    _ => FieldKind::Text,
+                },
+                _ => FieldKind::Json,
+            };
+            let default = p
+                .get("default")
+                .or_else(|| defaults.get(key))
+                .cloned()
+                .unwrap_or_else(|| kind_zero(&kind));
+            let value = value_from_default(&kind, &default);
+            Field {
+                key: key.clone(),
+                label: p
+                    .get("title")
+                    .and_then(Value::as_str)
+                    .unwrap_or(key)
+                    .to_string(),
+                help: p
+                    .get("description")
+                    .and_then(Value::as_str)
+                    .map(String::from),
+                kind,
+                default,
+                value,
+            }
+        })
+        .collect()
+}
+
+impl FormState {
+    /// Builds the form for a workload descriptor.
+    pub fn from_descriptor(d: &Descriptor) -> Result<Self, String> {
+        let validator = jsonschema::validator_for(&d.params_schema)
+            .map_err(|e| format!("params_schema: {e}"))?;
+        Ok(Self {
+            workload_id: d.id.clone(),
+            fields: fields_from_schema(&d.params_schema, &d.default_params),
+            validator,
+        })
+    }
+
+    /// Restores every value to its default.
+    pub fn reset(&mut self) {
+        for f in &mut self.fields {
+            f.value = value_from_default(&f.kind, &f.default);
+        }
+    }
+
+    /// Builds the params object from all fields and validates it against the schema.
+    pub fn build_params(&self) -> Result<Value, Vec<String>> {
+        let mut errors = Vec::new();
+        let mut obj = Map::new();
+        for f in &self.fields {
+            let v = match (&f.kind, &f.value) {
+                (FieldKind::Integer { .. }, FieldValue::Int(i)) => Value::from(*i),
+                (FieldKind::Number { .. }, FieldValue::Num(n)) => {
+                    match serde_json::Number::from_f64(*n) {
+                        Some(n) => Value::Number(n),
+                        None => {
+                            errors.push(format!("{}: value must be finite", f.key));
+                            continue;
+                        }
+                    }
+                }
+                (FieldKind::Boolean, FieldValue::Bool(b)) => Value::Bool(*b),
+                (FieldKind::Enum(_) | FieldKind::Text, FieldValue::Text(s)) => {
+                    Value::String(s.clone())
+                }
+                (FieldKind::Json, FieldValue::Text(s)) => match serde_json::from_str(s) {
+                    Ok(v) => v,
+                    Err(e) => {
+                        errors.push(format!("{}: invalid JSON: {e}", f.key));
+                        continue;
+                    }
+                },
+                _ => {
+                    errors.push(format!("{}: value does not match field kind", f.key));
+                    continue;
+                }
+            };
+            obj.insert(f.key.clone(), v);
+        }
+        let obj = Value::Object(obj);
+        errors.extend(self.validator.iter_errors(&obj).map(|e| e.to_string()));
+        if errors.is_empty() {
+            Ok(obj)
+        } else {
+            Err(errors)
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde_json::json;
+
+    #[test]
+    fn defaults_roundtrip_for_all_cpu_workloads() {
+        for f in workloads_cpu::factories() {
+            let d = f.descriptor();
+            let form = FormState::from_descriptor(&d).unwrap();
+            let p = form
+                .build_params()
+                .unwrap_or_else(|e| panic!("{}: {e:?}", d.id));
+            for (k, v) in d.default_params.as_object().unwrap() {
+                assert_eq!(p.get(k), Some(v), "{}: key {k}", d.id);
+            }
+        }
+    }
+
+    fn fft_form() -> FormState {
+        let d = workloads_cpu::factories()
+            .into_iter()
+            .map(|f| f.descriptor())
+            .find(|d| d.id == "cpu.fft")
+            .unwrap();
+        FormState::from_descriptor(&d).unwrap()
+    }
+
+    fn field<'a>(form: &'a mut FormState, k: &str) -> &'a mut Field {
+        form.fields.iter_mut().find(|f| f.key == k).unwrap()
+    }
+
+    #[test]
+    fn fft_kinds_and_range_validation() {
+        let mut form = fft_form();
+        assert_eq!(
+            field(&mut form, "size_log2").kind,
+            FieldKind::Integer {
+                min: Some(4),
+                max: Some(22)
+            }
+        );
+        assert_eq!(
+            field(&mut form, "isa").kind,
+            FieldKind::Enum(
+                ["auto", "sse2", "avx2", "avx512"]
+                    .map(String::from)
+                    .to_vec()
+            )
+        );
+        field(&mut form, "size_log2").value = FieldValue::Int(30);
+        assert!(!form.build_params().unwrap_err().is_empty());
+    }
+
+    #[test]
+    fn handwritten_schema_and_json_errors() {
+        let schema = json!({"type":"object","properties":{
+            "a":{"type":"number"},"b":{"type":"boolean"},"c":{"type":"string"},"d":{"type":"array"}}});
+        let kinds: Vec<_> = fields_from_schema(&schema, &json!({}))
+            .into_iter()
+            .map(|f| f.kind)
+            .collect();
+        assert_eq!(
+            kinds,
+            vec![
+                FieldKind::Number {
+                    min: None,
+                    max: None
+                },
+                FieldKind::Boolean,
+                FieldKind::Text,
+                FieldKind::Json
+            ]
+        );
+        let d = Descriptor {
+            id: "x".into(),
+            version: "1".into(),
+            class: workload_api::WorkloadClass::Cpu,
+            name: "x".into(),
+            description: String::new(),
+            params_schema: schema,
+            default_params: json!({}),
+            ops_unit: "op".into(),
+            requirements: Default::default(),
+            contract_version: workload_api::CONTRACT_VERSION,
+        };
+        let mut form = FormState::from_descriptor(&d).unwrap();
+        field(&mut form, "d").value = FieldValue::Text("[1,2".into());
+        let errs = form.build_params().unwrap_err();
+        assert!(errs.iter().any(|e| e.contains("invalid JSON")), "{errs:?}");
+    }
+
+    #[test]
+    fn reset_restores_defaults() {
+        let mut form = fft_form();
+        let before = form.build_params().unwrap();
+        field(&mut form, "isa").value = FieldValue::Text("sse2".into());
+        assert_ne!(form.build_params().unwrap(), before);
+        form.reset();
+        assert_eq!(form.build_params().unwrap(), before);
+    }
+}

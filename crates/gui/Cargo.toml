@@ -1,0 +1,29 @@
+[package]
+name = "gui"
+version.workspace = true
+license.workspace = true
+edition.workspace = true
+rust-version = "1.95"
+build = "build.rs"
+[dependencies]
+eframe.workspace = true
+egui_plot.workspace = true
+crossbeam-channel.workspace = true
+platform.workspace = true
+engine.workspace = true
+workload-api.workspace = true
+workloads-cpu.workspace = true
+telemetry.workspace = true
+serde_json.workspace = true
+jsonschema.workspace = true
+[build-dependencies]
+embed-manifest.workspace = true
+[dev-dependencies]
+uuid.workspace = true
+chrono.workspace = true
+[[bin]]
+name = "chart-soak"
+path = "src/bin/chart_soak.rs"
+[[bin]]
+name = "stressbench-gui"
+path = "src/bin/stressbench_gui.rs"
