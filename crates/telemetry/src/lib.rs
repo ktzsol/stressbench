@@ -1,6 +1,8 @@
 //! Telemetry provider contract.
 #![forbid(unsafe_code)]
 
+pub mod amd_zen;
+pub mod hwerr;
 pub mod synthetic;
 
 use serde::{Deserialize, Serialize};

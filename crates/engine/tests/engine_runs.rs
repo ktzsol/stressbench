@@ -258,6 +258,58 @@ fn i_telemetry_events() {
     }
 }
 
+/// Panics on its 2nd sample(); a second provider keeps reporting.
+struct PanicOnSecond(u32);
+
+impl TelemetryProvider for PanicOnSecond {
+    fn name(&self) -> &str {
+        "panicky"
+    }
+    fn channels(&self) -> Vec<telemetry::ChannelDesc> {
+        vec![]
+    }
+    fn sample(&mut self) -> Vec<telemetry::Reading> {
+        self.0 += 1;
+        if self.0 == 2 {
+            panic!("boom sample");
+        }
+        vec![]
+    }
+}
+
+struct Steady;
+
+impl TelemetryProvider for Steady {
+    fn name(&self) -> &str {
+        "steady"
+    }
+    fn channels(&self) -> Vec<telemetry::ChannelDesc> {
+        vec![telemetry::ChannelDesc {
+            id: "steady.v".into(),
+            name: "v".into(),
+            unit: "x".into(),
+            kind: telemetry::ChannelKind::Other,
+        }]
+    }
+    fn sample(&mut self) -> Vec<telemetry::Reading> {
+        vec![telemetry::Reading { channel: "steady.v".into(), value: 1.0 }]
+    }
+}
+
+#[test]
+fn i2_sampler_survives_provider_panic() {
+    let mut s = spec(Mode::Stress, 1);
+    s.duration = Duration::from_millis(400);
+    let (evs, sum, _) = run(B::Ok, s, vec![Box::new(PanicOnSecond(0)), Box::new(Steady)]);
+    assert_eq!(sum.status, RunStatus::Completed);
+    let tele: Vec<&Vec<telemetry::Reading>> = evs
+        .iter()
+        .filter_map(|e| if let RunEvent::Telemetry { readings, .. } = e { Some(readings) } else { None })
+        .collect();
+    assert!(tele.len() > 3, "only {} telemetry events", tele.len());
+    assert!(tele[2..].iter().any(|r| r.iter().any(|x| x.channel == "steady.v")));
+}
+
 #[test]
 fn j_panic_on_prepare() {
     let (evs, sum, _) = run(B::PanicOnPrepare, spec(Mode::Stress, 2), vec![]);
@@ -420,4 +472,491 @@ fn p_internal_stop_reaches_ctx_cancel() {
         })
         .collect();
     assert_eq!(msgs, vec!["worker 0 fault".to_string()]);
+}
+
+// ---- M1a: explicit cores and core cycling ----
+
+fn core_count() -> usize {
+    platform::cached().topology.cores.len()
+}
+
+fn started(evs: &[RunEvent]) -> (u32, Vec<LogicalProcessor>, Vec<LogicalProcessor>) {
+    let RunEvent::Started {
+        threads,
+        affinity,
+        cycle,
+        ..
+    } = &evs[0]
+    else {
+        panic!("no Started")
+    };
+    (*threads, affinity.clone(), cycle.clone())
+}
+
+#[test]
+fn p_cores_single_core() {
+    if core_count() < 1 {
+        eprintln!("skip: needs 1 cores");
+        return;
+    }
+    let core = platform::cached()
+        .topology
+        .cores
+        .last()
+        .expect("core")
+        .clone();
+    let seen: Seen = Arc::new(Mutex::new(Vec::new()));
+    let mut s = spec(Mode::Stress, 0);
+    s.pinning = Pinning::Cores;
+    s.cores = vec![core.id];
+    s.max_iterations = Some(20);
+    let h = engine_of(Arc::new(PinProbe(seen.clone())))
+        .start(s, vec![])
+        .expect("start");
+    let (evs, sum, _) = collect(h, |_, _| {});
+    assert_eq!(sum.status, RunStatus::Completed);
+    let (threads, affinity, cycle) = started(&evs);
+    assert_eq!(threads, 1);
+    assert_eq!(affinity, vec![core.lps[0]]);
+    assert!(cycle.is_empty());
+    let seen = seen.lock().expect("lock");
+    assert!(!seen.is_empty());
+    for (_, lp) in seen.iter() {
+        assert_eq!(*lp, core.lps[0]);
+    }
+    let mut n = 0;
+    for e in &evs {
+        if let RunEvent::Iteration(it) = e {
+            assert_eq!(it.lp, Some(core.lps[0]));
+            n += 1;
+        }
+    }
+    assert!(n > 0);
+}
+
+#[test]
+fn p2_cores_threads_fill_smt() {
+    let Some(core) = platform::cached()
+        .topology
+        .cores
+        .iter()
+        .find(|c| c.lps.len() >= 2)
+        .cloned()
+    else {
+        eprintln!("skip: no SMT core");
+        return;
+    };
+    let mut s = spec(Mode::Stress, 2);
+    s.pinning = Pinning::Cores;
+    s.cores = vec![core.id];
+    s.max_iterations = Some(5);
+    let h = engine(B::Ok).start(s, vec![]).expect("start");
+    let (evs, sum, _) = collect(h, |_, _| {});
+    assert_eq!(sum.status, RunStatus::Completed);
+    let (_, affinity, _) = started(&evs);
+    assert_eq!(affinity, core.lps[..2].to_vec());
+}
+
+#[test]
+fn p3_cores_invalid() {
+    let Some(core0) = platform::cached().topology.cores.first().cloned() else {
+        eprintln!("skip: needs 1 cores");
+        return;
+    };
+    let invalid = |s: RunSpec| {
+        assert!(matches!(
+            engine(B::Ok).start(s, vec![]),
+            Err(EngineError::InvalidSpec(_))
+        ))
+    };
+    let mut s = spec(Mode::Stress, 0);
+    s.pinning = Pinning::Cores;
+    s.cores = vec![u32::MAX];
+    invalid(s);
+    let mut s = spec(Mode::Stress, 0);
+    s.pinning = Pinning::Cores;
+    s.cores = vec![0, 0];
+    invalid(s);
+    let mut s = spec(Mode::Stress, u32::try_from(core0.lps.len()).unwrap() + 1);
+    s.pinning = Pinning::Cores;
+    s.cores = vec![core0.id];
+    invalid(s);
+    let mut s = spec(Mode::Stress, 0);
+    s.cores = vec![0];
+    invalid(s);
+    let mut s = spec(Mode::Stress, 0);
+    s.pinning = Pinning::PhysicalFirst;
+    s.cores = vec![0];
+    invalid(s);
+}
+
+type Lps = Arc<Mutex<Vec<LogicalProcessor>>>;
+
+struct CycleProbe;
+
+impl WorkloadFactory for CycleProbe {
+    fn descriptor(&self) -> Descriptor {
+        Mock(B::Ok).descriptor()
+    }
+    fn create(&self) -> Box<dyn Workload> {
+        Box::new(CycleProbeWl(Lps::default()))
+    }
+}
+
+struct CycleProbeWl(Lps);
+
+impl Workload for CycleProbeWl {
+    fn prepare(&mut self, _c: &WorkerCtx, _p: &serde_json::Value) -> Result<(), WlError> {
+        Ok(())
+    }
+    fn run_iteration(&mut self, _c: &WorkerCtx) -> Result<IterationResult, WlError> {
+        std::thread::sleep(Duration::from_millis(2));
+        self.0
+            .lock()
+            .expect("lock")
+            .push(platform::current_processor());
+        Ok(IterationResult {
+            ops: 1,
+            bytes: 0,
+            extra: vec![],
+        })
+    }
+    fn verify(&mut self, _c: &WorkerCtx, _l: VerifyLevel) -> VerifyOutcome {
+        let now = platform::current_processor();
+        let mut g = self.0.lock().expect("lock");
+        let bad = g.iter().any(|lp| *lp != now);
+        g.clear();
+        if bad {
+            VerifyOutcome::Fail {
+                errors: 1,
+                detail: "iteration ran off the verify core".into(),
+            }
+        } else {
+            VerifyOutcome::Pass
+        }
+    }
+}
+
+#[test]
+fn q_core_cycle_visits_cores_in_order() {
+    if core_count() < 2 {
+        eprintln!("skip: needs 2 cores");
+        return;
+    }
+    let (c0, c1) = {
+        let cores = &platform::cached().topology.cores;
+        (cores[0].clone(), cores[1].clone())
+    };
+    let mut s = spec(Mode::Stress, 0);
+    s.pinning = Pinning::CoreCycle;
+    s.cores = vec![c0.id, c1.id];
+    s.cycle_dwell = Duration::from_millis(150);
+    s.duration = Duration::from_secs(1);
+    s.verify_every = 1000;
+    s.stop_on_error = true;
+    let h = engine_of(Arc::new(CycleProbe))
+        .start(s, vec![])
+        .expect("start");
+    let (evs, sum, _) = collect(h, |_, _| {});
+    assert_eq!(sum.status, RunStatus::Completed);
+    assert_eq!(
+        count(&evs, |e| matches!(e, RunEvent::VerifyFailed { .. })),
+        0
+    );
+    let (threads, affinity, cycle) = started(&evs);
+    assert_eq!(threads, 1);
+    assert_eq!(affinity, vec![c0.lps[0]]);
+    assert_eq!(cycle, vec![c0.lps[0], c1.lps[0]]);
+    let mut seq: Vec<LogicalProcessor> = Vec::new();
+    for e in &evs {
+        if let RunEvent::Iteration(it) = e {
+            let lp = it.lp.expect("lp");
+            if seq.last() != Some(&lp) {
+                seq.push(lp);
+            }
+        }
+    }
+    assert!(seq.len() >= 3, "sequence {seq:?}");
+    for (i, lp) in seq.iter().enumerate() {
+        assert_eq!(
+            *lp,
+            if i % 2 == 0 { c0.lps[0] } else { c1.lps[0] },
+            "sequence {seq:?}"
+        );
+    }
+}
+
+#[test]
+fn q2_core_cycle_invalid() {
+    let mut s = spec(Mode::Stress, 2);
+    s.pinning = Pinning::CoreCycle;
+    assert!(matches!(
+        engine(B::Ok).start(s, vec![]),
+        Err(EngineError::InvalidSpec(_))
+    ));
+    let mut s = spec(Mode::Stress, 0);
+    s.pinning = Pinning::CoreCycle;
+    s.cycle_dwell = Duration::from_millis(50);
+    assert!(matches!(
+        engine(B::Ok).start(s, vec![]),
+        Err(EngineError::InvalidSpec(_))
+    ));
+}
+
+#[test]
+fn r_serde_backcompat() {
+    // (a) RunSpec without cores / cycle_dwell.
+    let mut v = serde_json::to_value(RunSpec::new("x", Mode::Stress)).unwrap();
+    let o = v.as_object_mut().unwrap();
+    assert!(o.remove("cores").is_some());
+    assert!(o.remove("cycle_dwell").is_some());
+    let s: RunSpec = serde_json::from_value(v).unwrap();
+    assert!(s.cores.is_empty());
+    assert_eq!(s.cycle_dwell, Duration::from_secs(30));
+
+    // (b) events without lp.
+    let lp = Some(LogicalProcessor {
+        group: 0,
+        number: 1,
+    });
+    let evs = vec![
+        RunEvent::Iteration(engine::IterationRecord {
+            repeat: 0,
+            worker: 0,
+            index: 0,
+            t_start_ns: 0,
+            duration_ns: 1,
+            ops: 1,
+            bytes: 0,
+            extra: vec![],
+            lp,
+        }),
+        RunEvent::VerifyFailed {
+            repeat: 0,
+            worker: 0,
+            index: 0,
+            t_ns: 0,
+            errors: 1,
+            detail: "d".into(),
+            lp,
+        },
+        RunEvent::WorkloadError {
+            repeat: 0,
+            worker: 0,
+            t_ns: 0,
+            error: WlError::new(ErrorKind::Internal, "e"),
+            lp,
+        },
+    ];
+    for ev in evs {
+        let mut v = serde_json::to_value(&ev).unwrap();
+        assert!(v.as_object_mut().unwrap().remove("lp").is_some());
+        let back: RunEvent = serde_json::from_value(v).unwrap();
+        match back {
+            RunEvent::Iteration(it) => assert!(it.lp.is_none()),
+            RunEvent::VerifyFailed { lp, .. } | RunEvent::WorkloadError { lp, .. } => {
+                assert!(lp.is_none())
+            }
+            _ => panic!("unexpected"),
+        }
+    }
+
+    // (c) Started without cycle.
+    let (evs, _, _) = run(
+        B::Ok,
+        {
+            let mut s = spec(Mode::Stress, 1);
+            s.max_iterations = Some(1);
+            s
+        },
+        vec![],
+    );
+    let mut v = serde_json::to_value(&evs[0]).unwrap();
+    assert!(v.as_object_mut().unwrap().remove("cycle").is_some());
+    let back: RunEvent = serde_json::from_value(v).unwrap();
+    let RunEvent::Started { cycle, .. } = back else {
+        panic!("not Started")
+    };
+    assert!(cycle.is_empty());
+}
+
+// ---- hardware error sources ----
+
+use telemetry::hwerr::{HwComponent, HwError, HwErrorOrigin, HwErrorSource, HwSeverity};
+
+fn hw(sev: HwSeverity, comp: HwComponent, pre: bool) -> HwError {
+    HwError {
+        origin: HwErrorOrigin::Whea,
+        severity: sev,
+        component: comp,
+        event_id: Some(19),
+        record_id: None,
+        time_created: None,
+        apic_id: None,
+        lp: None,
+        bank: None,
+        mci_status: None,
+        mci_addr: None,
+        mci_misc: None,
+        error_type: None,
+        preexisting: pre,
+        detail: "scripted".into(),
+    }
+}
+
+/// First poll() returns `on_poll`; finish() returns `on_finish`.
+struct Scripted {
+    name: &'static str,
+    on_poll: Vec<HwError>,
+    on_finish: Vec<HwError>,
+}
+
+impl HwErrorSource for Scripted {
+    fn name(&self) -> &str {
+        self.name
+    }
+    fn poll(&mut self) -> Vec<HwError> {
+        std::mem::take(&mut self.on_poll)
+    }
+    fn finish(&mut self) -> Vec<HwError> {
+        std::mem::take(&mut self.on_finish)
+    }
+}
+
+struct PanicPoll;
+
+impl HwErrorSource for PanicPoll {
+    fn name(&self) -> &str {
+        "panicky"
+    }
+    fn poll(&mut self) -> Vec<HwError> {
+        panic!("boom poll");
+    }
+}
+
+fn run_hw(s: RunSpec, hws: Vec<Box<dyn HwErrorSource>>) -> (Vec<RunEvent>, RunSummary) {
+    let h = engine(B::Ok).start_with(s, vec![], hws).expect("start_with");
+    let (evs, sum, _) = collect(h, |_, _| {});
+    (evs, sum)
+}
+
+fn timed_spec() -> RunSpec {
+    let mut s = spec(Mode::Stress, 1);
+    s.max_iterations = Some(150);
+    s.stop_on_error = false;
+    s
+}
+
+fn hw_events(evs: &[RunEvent]) -> usize {
+    count(evs, |e| matches!(e, RunEvent::HardwareError { .. }))
+}
+
+#[test]
+fn hw_a_corrected_marks_run() {
+    let src = Scripted { name: "fake", on_poll: vec![hw(HwSeverity::Corrected, HwComponent::ProcessorCore, false)], on_finish: vec![] };
+    let (evs, sum) = run_hw(timed_spec(), vec![Box::new(src)]);
+    assert_eq!(hw_events(&evs), 1);
+    assert_eq!(sum.hw_errors, 1);
+    assert_eq!(sum.status, RunStatus::CompletedWithErrors);
+    assert_eq!(sum.hw_sources, ["fake"]);
+    assert!(matches!(evs.last(), Some(RunEvent::Finished(_))));
+}
+
+#[test]
+fn hw_b_preexisting_and_info_do_not_count() {
+    let src = Scripted {
+        name: "fake",
+        on_poll: vec![hw(HwSeverity::Corrected, HwComponent::ProcessorCore, true), hw(HwSeverity::Info, HwComponent::Generic, false)],
+        on_finish: vec![],
+    };
+    let (evs, sum) = run_hw(timed_spec(), vec![Box::new(src)]);
+    assert_eq!(hw_events(&evs), 2);
+    assert_eq!(sum.hw_errors, 0);
+    assert_eq!(sum.status, RunStatus::Completed);
+}
+
+#[test]
+fn hw_c_stop_on_error_ends_early() {
+    let src = Scripted { name: "fake", on_poll: vec![hw(HwSeverity::Corrected, HwComponent::ProcessorCore, false)], on_finish: vec![] };
+    let mut s = spec(Mode::Bench, 1);
+    s.repeats = 3;
+    s.duration = Duration::from_secs(30);
+    s.stop_on_error = true;
+    let (evs, sum) = run_hw(s, vec![Box::new(src)]);
+    assert_eq!(sum.status, RunStatus::CompletedWithErrors);
+    assert_eq!(sum.hw_errors, 1);
+    assert!(count(&evs, |e| matches!(e, RunEvent::RepeatFinished(_))) < 3);
+}
+
+#[test]
+fn hw_c2_pcie_reported_but_does_not_stop() {
+    let src = Scripted { name: "fake", on_poll: vec![hw(HwSeverity::Corrected, HwComponent::Pcie, false)], on_finish: vec![] };
+    let mut s = timed_spec();
+    s.stop_on_error = true;
+    let (evs, sum) = run_hw(s, vec![Box::new(src)]);
+    assert_eq!(hw_events(&evs), 1);
+    assert_eq!(sum.hw_errors, 0);
+    assert_eq!(sum.status, RunStatus::Completed);
+    assert_eq!(sum.iterations, 150);
+}
+
+#[test]
+fn hw_d_panicking_source_is_disabled() {
+    let good = Scripted { name: "fake", on_poll: vec![hw(HwSeverity::Fatal, HwComponent::Memory, false)], on_finish: vec![] };
+    let (evs, sum) = run_hw(timed_spec(), vec![Box::new(PanicPoll), Box::new(good)]);
+    assert_eq!(hw_events(&evs), 1);
+    assert_eq!(sum.hw_errors, 1);
+    assert_eq!(sum.hw_sources, ["panicky", "fake"]);
+}
+
+#[test]
+fn hw_e_start_old_signature_works() {
+    let mut s = timed_spec();
+    s.max_iterations = Some(5);
+    let (_, sum, _) = run(B::Ok, s, vec![]);
+    assert_eq!(sum.status, RunStatus::Completed);
+    assert_eq!(sum.hw_errors, 0);
+    assert!(sum.hw_sources.is_empty());
+}
+
+#[test]
+fn hw_f_finish_events_arrive_before_finished() {
+    let src = Scripted { name: "fake", on_poll: vec![], on_finish: vec![hw(HwSeverity::Corrected, HwComponent::ProcessorCore, false)] };
+    let mut s = timed_spec();
+    s.max_iterations = Some(5);
+    let (evs, sum) = run_hw(s, vec![Box::new(src)]);
+    assert_eq!(hw_events(&evs), 1);
+    let pos = evs.iter().position(|e| matches!(e, RunEvent::HardwareError { .. })).unwrap();
+    assert!(pos < evs.len() - 1);
+    assert_eq!(sum.hw_errors, 1);
+    assert_eq!(sum.status, RunStatus::CompletedWithErrors);
+}
+
+#[test]
+fn hw_g_event_and_summary_round_trip() {
+    let mut e = hw(HwSeverity::Uncorrected, HwComponent::ProcessorCore, false);
+    e.lp = Some(LogicalProcessor { group: 0, number: 3 });
+    e.mci_status = Some(0xB000_0000_0000_0001);
+    let ev = RunEvent::HardwareError { t_ns: 7, error: e.clone() };
+    let back: RunEvent = serde_json::from_value(serde_json::to_value(&ev).unwrap()).unwrap();
+    match back {
+        RunEvent::HardwareError { t_ns, error } => assert_eq!((t_ns, error), (7, e)),
+        _ => panic!("unexpected"),
+    }
+    // A summary stored before M1c has neither new field.
+    let src = Scripted { name: "fake", on_poll: vec![], on_finish: vec![] };
+    let (_, sum) = run_hw(
+        {
+            let mut s = timed_spec();
+            s.max_iterations = Some(2);
+            s
+        },
+        vec![Box::new(src)],
+    );
+    let mut v = serde_json::to_value(&sum).unwrap();
+    let o = v.as_object_mut().unwrap();
+    assert!(o.remove("hw_errors").is_some() && o.remove("hw_sources").is_some());
+    let old: RunSummary = serde_json::from_value(v).unwrap();
+    assert_eq!(old.hw_errors, 0);
+    assert!(old.hw_sources.is_empty());
 }

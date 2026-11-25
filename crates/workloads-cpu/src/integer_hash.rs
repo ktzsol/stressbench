@@ -1,4 +1,5 @@
 //! `cpu.integer-hash`: deterministic, self-verifying integer hash over a buffer.
+use crate::common::{param_u64, xorshift64star};
 use serde_json::{Value, json};
 use std::hint::black_box;
 use workload_api::{
@@ -43,15 +44,6 @@ impl WorkloadFactory for IntegerHashFactory {
     }
 }
 
-fn xorshift64star(state: &mut u64) -> u64 {
-    let mut x = *state;
-    x ^= x >> 12;
-    x ^= x << 25;
-    x ^= x >> 27;
-    *state = x;
-    x.wrapping_mul(0x2545_F491_4F6C_DD1D)
-}
-
 #[inline(never)]
 fn kernel(buf: &[u64], rounds: u32) -> u64 {
     let buf = black_box(buf);
@@ -63,21 +55,6 @@ fn kernel(buf: &[u64], rounds: u32) -> u64 {
         }
     }
     black_box(acc)
-}
-
-fn param_u64(params: &Value, key: &str, default: u64, min: u64, max: u64) -> Result<u64, WlError> {
-    match params.get(key) {
-        None => Ok(default),
-        Some(v) => {
-            let n = v
-                .as_u64()
-                .ok_or_else(|| WlError::new(ErrorKind::Config, format!("{key} must be a non-negative integer")))?;
-            if n < min || n > max {
-                return Err(WlError::new(ErrorKind::Config, format!("{key} must be in {min}..={max}")));
-            }
-            Ok(n)
-        }
-    }
 }
 
 #[derive(Default)]

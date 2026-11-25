@@ -69,6 +69,14 @@ pub enum Pinning {
     None,
     /// One worker per core first (first LP of each core), then SMT siblings.
     PhysicalFirst,
+    /// Pin to the cores in `RunSpec::cores`: first LP of each selected core, then their SMT siblings.
+    Cores,
+    /// One worker that moves through `RunSpec::cores` (or all cores) in order, `cycle_dwell` per core.
+    CoreCycle,
+}
+
+fn default_cycle_dwell() -> Duration {
+    Duration::from_secs(30)
 }
 
 /// Full specification of a run.
@@ -103,6 +111,13 @@ pub struct RunSpec {
     /// Thread pinning policy.
     #[serde(default)]
     pub pinning: Pinning,
+    /// Topology core ids (`platform::Core::id`) used by `Cores`/`CoreCycle`, in the order given.
+    /// Empty = all cores in topology order. Must be empty for `None`/`PhysicalFirst`.
+    #[serde(default)]
+    pub cores: Vec<u32>,
+    /// Time per core in `CoreCycle` (milliseconds when serialized). Default 30 s, minimum 100 ms.
+    #[serde(default = "default_cycle_dwell", with = "serde_ms")]
+    pub cycle_dwell: Duration,
 }
 
 impl RunSpec {
@@ -122,6 +137,8 @@ impl RunSpec {
             seed: 0x5EED,
             telemetry_interval: Duration::from_millis(500),
             pinning: Pinning::None,
+            cores: Vec::new(),
+            cycle_dwell: default_cycle_dwell(),
         }
     }
 }
@@ -145,6 +162,9 @@ pub struct IterationRecord {
     pub bytes: u64,
     /// Extra metrics.
     pub extra: Vec<Metric>,
+    /// Logical processor the iteration ran on; None when unpinned.
+    #[serde(default)]
+    pub lp: Option<platform::LogicalProcessor>,
 }
 
 /// Final status of a run.
@@ -197,6 +217,12 @@ pub struct RunSummary {
     pub repeats: Vec<RepeatSummary>,
     /// First workload error, if any.
     pub failure: Option<WlError>,
+    /// Number of hardware error detections with `counts() == true`.
+    #[serde(default)]
+    pub hw_errors: u64,
+    /// Names of the hardware error sources monitored during the run, in order.
+    #[serde(default)]
+    pub hw_sources: Vec<String>,
 }
 
 /// Typed event stream of a run.
@@ -226,6 +252,9 @@ pub enum RunEvent {
         /// Logical processor of each worker; empty when not pinned.
         #[serde(default)]
         affinity: Vec<platform::LogicalProcessor>,
+        /// Core-cycle order (first LP of each core); empty unless pinning is CoreCycle.
+        #[serde(default)]
+        cycle: Vec<platform::LogicalProcessor>,
     },
     /// A repeat began.
     RepeatStarted {
@@ -250,6 +279,9 @@ pub enum RunEvent {
         errors: u64,
         /// Detail text.
         detail: String,
+        /// Logical processor the worker was pinned to; None when unpinned or not worker-specific.
+        #[serde(default)]
+        lp: Option<platform::LogicalProcessor>,
     },
     /// A workload returned an error or panicked.
     WorkloadError {
@@ -261,6 +293,9 @@ pub enum RunEvent {
         t_ns: u64,
         /// The error.
         error: WlError,
+        /// Logical processor the worker was pinned to; None when unpinned or not worker-specific.
+        #[serde(default)]
+        lp: Option<platform::LogicalProcessor>,
     },
     /// One telemetry sample.
     Telemetry {
@@ -268,6 +303,13 @@ pub enum RunEvent {
         t_ns: u64,
         /// Readings.
         readings: Vec<Reading>,
+    },
+    /// A hardware error was detected (WHEA event or MCA bank).
+    HardwareError {
+        /// Nanoseconds since run start.
+        t_ns: u64,
+        /// The detection.
+        error: telemetry::hwerr::HwError,
     },
     /// A repeat finished.
     RepeatFinished(RepeatSummary),

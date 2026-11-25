@@ -6,11 +6,12 @@ use crossbeam_channel::{Receiver, Sender, unbounded};
 use serde_json::Value;
 use std::any::Any;
 use std::panic::{AssertUnwindSafe, catch_unwind};
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
 use telemetry::TelemetryProvider;
+use telemetry::hwerr::HwErrorSource;
 use workload_api::{
     CancelToken, ErrorKind, Mode, VerifyLevel, VerifyOutcome, WlError, Workload, WorkloadFactory, WorkerCtx,
 };
@@ -56,6 +57,8 @@ impl RunHandle {
                 errors: 0,
                 repeats: Vec::new(),
                 failure: Some(WlError::new(ErrorKind::Internal, format!("coordinator panicked: {}", panic_msg(&*p)))),
+                hw_errors: 0,
+                hw_sources: Vec::new(),
             },
         }
     }
@@ -81,6 +84,29 @@ fn merge_params(defaults: &Value, over: &Value) -> Value {
     Value::Object(out)
 }
 
+fn select_cores<'a>(topo: &'a platform::Topology, ids: &[u32]) -> Result<Vec<&'a platform::Core>, EngineError> {
+    let selected: Vec<&platform::Core> = if ids.is_empty() {
+        topo.cores.iter().filter(|c| !c.lps.is_empty()).collect()
+    } else {
+        let mut out: Vec<&platform::Core> = Vec::with_capacity(ids.len());
+        for &id in ids {
+            let core = topo.cores.iter().find(|c| c.id == id).ok_or_else(|| EngineError::InvalidSpec(format!("unknown core id {id}")))?;
+            if out.iter().any(|c| c.id == id) {
+                return Err(EngineError::InvalidSpec(format!("duplicate core id {id}")));
+            }
+            if core.lps.is_empty() {
+                return Err(EngineError::InvalidSpec(format!("core {id} has no logical processors")));
+            }
+            out.push(core);
+        }
+        out
+    };
+    if selected.is_empty() {
+        return Err(EngineError::InvalidSpec("no cores selected".into()));
+    }
+    Ok(selected)
+}
+
 impl Engine {
     /// Create an engine over a registry.
     pub fn new(registry: Registry) -> Self {
@@ -93,10 +119,16 @@ impl Engine {
     }
 
     /// Validates spec + params synchronously, then starts the run on background threads.
-    pub fn start(
+    pub fn start(&self, spec: RunSpec, telemetry: Vec<Box<dyn TelemetryProvider>>) -> Result<RunHandle, EngineError> {
+        self.start_with(spec, telemetry, Vec::new())
+    }
+
+    /// Like [`Engine::start`], with hardware error sources polled on their own thread for the duration of the run.
+    pub fn start_with(
         &self,
         mut spec: RunSpec,
         telemetry: Vec<Box<dyn TelemetryProvider>>,
+        hw: Vec<Box<dyn HwErrorSource>>,
     ) -> Result<RunHandle, EngineError> {
         let factory = self
             .registry
@@ -130,29 +162,72 @@ impl Engine {
         if spec.mode == Mode::Stress {
             spec.repeats = 1;
         }
-        let threads = if spec.threads == 0 {
-            thread::available_parallelism().map_or(1, |n| u32::try_from(n.get()).unwrap_or(1))
-        } else {
-            spec.threads
-        };
-        spec.threads = threads;
+        let requested = spec.threads;
+        let default_threads = || thread::available_parallelism().map_or(1, |n| u32::try_from(n.get()).unwrap_or(1));
 
         let sys = platform::cached().clone();
-        let affinity: Vec<platform::LogicalProcessor> = if spec.pinning == Pinning::PhysicalFirst {
-            let order = sys.topology.physical_first_order();
-            if order.is_empty() {
-                return Err(EngineError::InvalidSpec("pinning unavailable: topology detection failed".into()));
+        let topo = &sys.topology;
+        if matches!(spec.pinning, Pinning::None | Pinning::PhysicalFirst) && !spec.cores.is_empty() {
+            return Err(EngineError::InvalidSpec("cores requires pinning cores or core_cycle".into()));
+        }
+        if spec.pinning != Pinning::None && topo.cores.is_empty() {
+            return Err(EngineError::InvalidSpec("pinning unavailable: topology detection failed".into()));
+        }
+        let threads: u32;
+        let mut affinity: Vec<platform::LogicalProcessor> = Vec::new();
+        let mut cycle: Vec<platform::LogicalProcessor> = Vec::new();
+        match spec.pinning {
+            Pinning::None => {
+                threads = if requested == 0 { default_threads() } else { requested };
             }
-            if threads as usize > order.len() {
-                return Err(EngineError::InvalidSpec(format!(
-                    "pinning physical_first needs threads <= {} logical processors",
-                    order.len()
-                )));
+            Pinning::PhysicalFirst => {
+                threads = if requested == 0 { default_threads() } else { requested };
+                let order = topo.physical_first_order();
+                if order.is_empty() {
+                    return Err(EngineError::InvalidSpec("pinning unavailable: topology detection failed".into()));
+                }
+                if threads as usize > order.len() {
+                    return Err(EngineError::InvalidSpec(format!(
+                        "pinning physical_first needs threads <= {} logical processors",
+                        order.len()
+                    )));
+                }
+                affinity = order[..threads as usize].to_vec();
             }
-            order[..threads as usize].to_vec()
-        } else {
-            Vec::new()
-        };
+            Pinning::Cores => {
+                let selected = select_cores(topo, &spec.cores)?;
+                let max_lps = selected.iter().map(|c| c.lps.len()).max().unwrap_or(0);
+                let mut order = Vec::new();
+                for k in 0..max_lps {
+                    for core in &selected {
+                        if let Some(lp) = core.lps.get(k) {
+                            order.push(*lp);
+                        }
+                    }
+                }
+                threads = if requested == 0 { u32::try_from(selected.len()).unwrap_or(u32::MAX) } else { requested };
+                if threads as usize > order.len() {
+                    return Err(EngineError::InvalidSpec(format!(
+                        "pinning cores needs threads <= {} logical processors of the selected cores",
+                        order.len()
+                    )));
+                }
+                affinity = order[..threads as usize].to_vec();
+            }
+            Pinning::CoreCycle => {
+                if requested > 1 {
+                    return Err(EngineError::InvalidSpec("core_cycle runs exactly one worker; threads must be 0 or 1".into()));
+                }
+                if spec.cycle_dwell < Duration::from_millis(100) {
+                    return Err(EngineError::InvalidSpec("cycle_dwell must be >= 100 ms".into()));
+                }
+                let selected = select_cores(topo, &spec.cores)?;
+                threads = 1;
+                cycle = selected.iter().map(|c| c.lps[0]).collect();
+                affinity = vec![cycle[0]];
+            }
+        }
+        spec.threads = threads;
 
         let run_id = uuid::Uuid::new_v4();
         let user_cancel = CancelToken::new();
@@ -166,9 +241,11 @@ impl Engine {
             user: user_cancel.clone(),
             stop: CancelToken::child_of(&user_cancel),
             affinity: Arc::new(affinity.clone()),
+            cycle: Arc::new(cycle.clone()),
             failure: Mutex::new(None),
             failed: AtomicBool::new(false),
             repeats: Mutex::new(Vec::new()),
+            hw_errors: AtomicU64::new(0),
         });
         st.send(RunEvent::Started {
             run_id,
@@ -180,13 +257,14 @@ impl Engine {
             channels,
             system: sys,
             affinity,
+            cycle,
         });
 
         let spec = Arc::new(spec);
         let params = Arc::new(resolved);
         let join = thread::Builder::new()
             .name("sb-coordinator".into())
-            .spawn(move || coordinator(st, spec, factory, params, threads, telemetry))?;
+            .spawn(move || coordinator(st, spec, factory, params, threads, telemetry, hw))?;
         Ok(RunHandle { run_id, rx, user_cancel, join })
     }
 }
@@ -202,9 +280,13 @@ struct RunState {
     stop: CancelToken,
     /// Logical processor of each worker; empty when not pinned.
     affinity: Arc<Vec<platform::LogicalProcessor>>,
+    /// Core-cycle order; empty unless cycling.
+    cycle: Arc<Vec<platform::LogicalProcessor>>,
     failure: Mutex<Option<WlError>>,
     failed: AtomicBool,
     repeats: Mutex<Vec<RepeatSummary>>,
+    /// Counted hardware error detections.
+    hw_errors: AtomicU64,
 }
 
 impl RunState {
@@ -228,9 +310,9 @@ impl RunState {
         }
     }
     /// Report a workload error, record it, and stop the run when `stop` is set.
-    fn workload_error(&self, repeat: u32, worker: u32, error: WlError, stop: bool) {
+    fn workload_error(&self, repeat: u32, worker: u32, lp: Option<platform::LogicalProcessor>, error: WlError, stop: bool) {
         self.record_failure(&error);
-        self.send(RunEvent::WorkloadError { repeat, worker, t_ns: self.now_ns(), error });
+        self.send(RunEvent::WorkloadError { repeat, worker, t_ns: self.now_ns(), error, lp });
         if stop {
             self.stop.cancel();
         }
@@ -258,15 +340,15 @@ struct WorkerArgs {
     go_rx: Receiver<()>,
 }
 
-fn guarded_teardown(a: &WorkerArgs, w: &mut dyn Workload) {
+fn guarded_teardown(a: &WorkerArgs, w: &mut dyn Workload, lp: Option<platform::LogicalProcessor>) {
     if let Err(p) = catch_unwind(AssertUnwindSafe(|| w.teardown())) {
         let e = WlError::new(ErrorKind::Internal, format!("worker panicked in teardown: {}", panic_msg(&*p)));
-        a.st.workload_error(a.repeat, a.worker, e, false);
+        a.st.workload_error(a.repeat, a.worker, lp, e, false);
     }
 }
 
 /// Run verify; returns false when verify panicked (the worker must stop).
-fn do_verify(a: &WorkerArgs, ctx: &WorkerCtx, w: &mut dyn Workload, last_index: u64, t: &mut Totals) -> bool {
+fn do_verify(a: &WorkerArgs, ctx: &WorkerCtx, w: &mut dyn Workload, last_index: u64, lp: Option<platform::LogicalProcessor>, t: &mut Totals) -> bool {
     match catch_unwind(AssertUnwindSafe(|| w.verify(ctx, VerifyLevel::Full))) {
         Ok(VerifyOutcome::Pass) => true,
         Ok(VerifyOutcome::Fail { errors, detail }) => {
@@ -278,6 +360,7 @@ fn do_verify(a: &WorkerArgs, ctx: &WorkerCtx, w: &mut dyn Workload, last_index: 
                 t_ns: a.st.now_ns(),
                 errors,
                 detail,
+                lp,
             });
             if a.spec.stop_on_error {
                 a.st.stop.cancel();
@@ -286,7 +369,7 @@ fn do_verify(a: &WorkerArgs, ctx: &WorkerCtx, w: &mut dyn Workload, last_index: 
         }
         Err(p) => {
             let e = WlError::new(ErrorKind::Internal, format!("worker panicked: {}", panic_msg(&*p)));
-            a.st.workload_error(a.repeat, a.worker, e, a.spec.stop_on_error);
+            a.st.workload_error(a.repeat, a.worker, lp, e, a.spec.stop_on_error);
             false
         }
     }
@@ -299,11 +382,12 @@ fn worker_main(a: WorkerArgs) -> Totals {
         seed: a.spec.seed,
         cancel: a.st.stop.clone(),
     };
+    let mut cur_lp: Option<platform::LogicalProcessor> = a.st.affinity.get(a.worker as usize).copied();
     let pin_err = a.st.affinity.get(a.worker as usize).and_then(|&lp| {
         platform::pin_current_thread(lp).err().map(|e| format!("pin worker {} to {lp:?}: {e}", a.worker))
     });
     let prep = if let Some(msg) = pin_err {
-        a.st.workload_error(a.repeat, a.worker, WlError::new(ErrorKind::Resource, msg), true);
+        a.st.workload_error(a.repeat, a.worker, None, WlError::new(ErrorKind::Resource, msg), true);
         None
     } else {
         Some(catch_unwind(AssertUnwindSafe(|| {
@@ -317,20 +401,22 @@ fn worker_main(a: WorkerArgs) -> Totals {
         None => {}
         Some(Ok((w, Ok(())))) => workload = Some(w),
         Some(Ok((mut w, Err(e)))) => {
-            a.st.workload_error(a.repeat, a.worker, e, true);
-            guarded_teardown(&a, &mut *w);
+            a.st.workload_error(a.repeat, a.worker, cur_lp, e, true);
+            guarded_teardown(&a, &mut *w, cur_lp);
         }
         Some(Err(p)) => {
             let e = WlError::new(
                 ErrorKind::Internal,
                 format!("worker panicked during prepare: {}", panic_msg(&*p)),
             );
-            a.st.workload_error(a.repeat, a.worker, e, true);
+            a.st.workload_error(a.repeat, a.worker, cur_lp, e, true);
         }
     }
     // Always reach the start gate, whatever happened above.
     let _ = a.ready_tx.send(());
     let _ = a.go_rx.recv();
+    let mut slot: usize = 0;
+    let mut slot_start = Instant::now();
 
     let Some(mut w) = workload else {
         return Totals::default();
@@ -350,18 +436,40 @@ fn worker_main(a: WorkerArgs) -> Totals {
         if a.spec.max_iterations.is_some_and(|m| index >= m) {
             break;
         }
+        if a.st.cycle.len() > 1 && slot_start.elapsed() >= a.spec.cycle_dwell {
+            if since_verify > 0 {
+                since_verify = 0;
+                if !do_verify(&a, &ctx, &mut *w, index - 1, cur_lp, &mut t) {
+                    broke = true;
+                    break;
+                }
+            }
+            if a.st.should_stop() {
+                break;
+            }
+            slot = (slot + 1) % a.st.cycle.len();
+            let target = a.st.cycle[slot];
+            if let Err(e) = platform::pin_current_thread(target) {
+                let msg = format!("pin worker {} to {target:?}: {e}", a.worker);
+                a.st.workload_error(a.repeat, a.worker, cur_lp, WlError::new(ErrorKind::Resource, msg), true);
+                broke = true;
+                break;
+            }
+            cur_lp = Some(target);
+            slot_start = Instant::now();
+        }
         let t0 = Instant::now();
         let r = catch_unwind(AssertUnwindSafe(|| w.run_iteration(&ctx)));
         let dt = u64::try_from(t0.elapsed().as_nanos()).unwrap_or(u64::MAX);
         match r {
             Err(p) => {
                 let e = WlError::new(ErrorKind::Internal, format!("worker panicked: {}", panic_msg(&*p)));
-                a.st.workload_error(a.repeat, a.worker, e, a.spec.stop_on_error);
+                a.st.workload_error(a.repeat, a.worker, cur_lp, e, a.spec.stop_on_error);
                 broke = true;
                 break;
             }
             Ok(Err(e)) => {
-                a.st.workload_error(a.repeat, a.worker, e, a.spec.stop_on_error);
+                a.st.workload_error(a.repeat, a.worker, cur_lp, e, a.spec.stop_on_error);
                 broke = true;
                 break;
             }
@@ -379,12 +487,13 @@ fn worker_main(a: WorkerArgs) -> Totals {
                     ops: res.ops,
                     bytes: res.bytes,
                     extra: res.extra,
+                    lp: cur_lp,
                 }));
                 index += 1;
                 since_verify += 1;
                 if index.is_multiple_of(u64::from(a.spec.verify_every)) {
                     since_verify = 0;
-                    if !do_verify(&a, &ctx, &mut *w, index - 1, &mut t) {
+                    if !do_verify(&a, &ctx, &mut *w, index - 1, cur_lp, &mut t) {
                         broke = true;
                         break;
                     }
@@ -393,24 +502,37 @@ fn worker_main(a: WorkerArgs) -> Totals {
         }
     }
     if since_verify > 0 && !broke {
-        do_verify(&a, &ctx, &mut *w, index.saturating_sub(1), &mut t);
+        do_verify(&a, &ctx, &mut *w, index.saturating_sub(1), cur_lp, &mut t);
     }
-    guarded_teardown(&a, &mut *w);
+    guarded_teardown(&a, &mut *w, cur_lp);
     t
 }
 
 fn sampler_main(st: Arc<RunState>, mut providers: Vec<Box<dyn TelemetryProvider>>, interval: Duration, stop: Arc<AtomicBool>) {
+    // Best effort: lets pinned MSR reads preempt the stress workers promptly.
+    let _ = platform::raise_current_thread_priority();
+    let mut alive = vec![true; providers.len()];
     let mut next = Instant::now();
     loop {
         if stop.load(Ordering::Relaxed) {
             return;
         }
         let mut readings = Vec::new();
-        for p in providers.iter_mut() {
-            readings.extend(p.sample());
+        for (p, ok) in providers.iter_mut().zip(alive.iter_mut()) {
+            if !*ok {
+                continue;
+            }
+            match catch_unwind(AssertUnwindSafe(|| p.sample())) {
+                Ok(r) => readings.extend(r),
+                Err(_) => *ok = false,
+            }
         }
         st.send(RunEvent::Telemetry { t_ns: st.now_ns(), readings });
         next += interval;
+        // A slow sample causes one immediate resample, not a burst of catch-up samples.
+        if next < Instant::now() {
+            next = Instant::now();
+        }
         loop {
             let now = Instant::now();
             if now >= next {
@@ -420,6 +542,47 @@ fn sampler_main(st: Arc<RunState>, mut providers: Vec<Box<dyn TelemetryProvider>
                 return;
             }
             thread::sleep((next - now).min(Duration::from_millis(50)));
+        }
+    }
+}
+
+/// Send one detection; a counted one marks the run and, under stop_on_error, stops it like VerifyFailed does.
+fn handle_hw_errors(st: &RunState, errors: Vec<telemetry::hwerr::HwError>, stop_on_error: bool) {
+    for error in errors {
+        let counts = error.counts();
+        st.send(RunEvent::HardwareError { t_ns: st.now_ns(), error });
+        if counts {
+            st.hw_errors.fetch_add(1, Ordering::Relaxed);
+            if stop_on_error {
+                st.stop.cancel();
+            }
+        }
+    }
+}
+
+/// Polls hardware error sources at normal priority (a raised thread pinning onto loaded cores would preempt workers).
+fn hwerr_main(st: Arc<RunState>, mut sources: Vec<Box<dyn HwErrorSource>>, stop: Arc<AtomicBool>, stop_on_error: bool) {
+    let mut alive = vec![true; sources.len()];
+    while !stop.load(Ordering::Relaxed) {
+        for (s, ok) in sources.iter_mut().zip(alive.iter_mut()) {
+            if !*ok {
+                continue;
+            }
+            match catch_unwind(AssertUnwindSafe(|| s.poll())) {
+                Ok(errs) => handle_hw_errors(&st, errs, stop_on_error),
+                Err(_) => *ok = false,
+            }
+        }
+        thread::sleep(Duration::from_millis(100));
+    }
+    // Grace period for asynchronous WHEA delivery.
+    thread::sleep(Duration::from_millis(250));
+    for (s, ok) in sources.iter_mut().zip(alive.iter()) {
+        if !*ok {
+            continue;
+        }
+        if let Ok(errs) = catch_unwind(AssertUnwindSafe(|| s.finish())) {
+            handle_hw_errors(&st, errs, stop_on_error);
         }
     }
 }
@@ -450,7 +613,7 @@ fn run_repeats(st: &Arc<RunState>, spec: &Arc<RunSpec>, factory: &Arc<dyn Worklo
                 Ok(h) => handles.push((i, h)),
                 Err(e) => {
                     let err = WlError::new(ErrorKind::Resource, format!("failed to spawn worker: {e}"));
-                    st.workload_error(repeat, i, err, true);
+                    st.workload_error(repeat, i, None, err, true);
                     break;
                 }
             }
@@ -471,7 +634,7 @@ fn run_repeats(st: &Arc<RunState>, spec: &Arc<RunSpec>, factory: &Arc<dyn Worklo
                 Ok(t) => totals.push(t),
                 Err(p) => {
                     let e = WlError::new(ErrorKind::Internal, format!("worker panicked: {}", panic_msg(&*p)));
-                    st.workload_error(repeat, i, e, spec.stop_on_error);
+                    st.workload_error(repeat, i, None, e, spec.stop_on_error);
                 }
             }
         }
@@ -512,7 +675,21 @@ fn coordinator(
     params: Arc<Value>,
     threads: u32,
     providers: Vec<Box<dyn TelemetryProvider>>,
+    hw: Vec<Box<dyn HwErrorSource>>,
 ) -> RunSummary {
+    let hw_sources: Vec<String> = hw.iter().map(|s| s.name().to_string()).collect();
+    let hwerr_stop = Arc::new(AtomicBool::new(false));
+    let mut hwerr = None;
+    if !hw.is_empty() {
+        let (s2, stop2, stop_on_error) = (st.clone(), hwerr_stop.clone(), spec.stop_on_error);
+        match thread::Builder::new().name("sb-hwerr".into()).spawn(move || hwerr_main(s2, hw, stop2, stop_on_error)) {
+            Ok(h) => hwerr = Some(h),
+            Err(e) => {
+                let err = WlError::new(ErrorKind::Resource, format!("failed to spawn hwerr thread: {e}"));
+                st.workload_error(0, 0, None, err, true);
+            }
+        }
+    }
     let sampler_stop = Arc::new(AtomicBool::new(false));
     let mut sampler = None;
     if !providers.is_empty() {
@@ -524,7 +701,7 @@ fn coordinator(
             Ok(h) => sampler = Some(h),
             Err(e) => {
                 let err = WlError::new(ErrorKind::Resource, format!("failed to spawn telemetry thread: {e}"));
-                st.workload_error(0, 0, err, true);
+                st.workload_error(0, 0, None, err, true);
             }
         }
     }
@@ -535,6 +712,10 @@ fn coordinator(
     if let Some(h) = sampler {
         let _ = h.join();
     }
+    hwerr_stop.store(true, Ordering::Relaxed);
+    if let Some(h) = hwerr {
+        let _ = h.join();
+    }
     if let Err(p) = body {
         st.record_failure(&WlError::new(ErrorKind::Internal, format!("coordinator panicked: {}", panic_msg(&*p))));
     }
@@ -542,11 +723,12 @@ fn coordinator(
     let repeats = st.repeats.lock().expect("poisoned").clone();
     let iterations: u64 = repeats.iter().map(|r| r.iterations).sum();
     let errors: u64 = repeats.iter().map(|r| r.errors).sum();
+    let hw_errors = st.hw_errors.load(Ordering::Relaxed);
     let status = if st.failed() {
         RunStatus::Failed
     } else if st.user.is_cancelled() {
         RunStatus::Cancelled
-    } else if errors > 0 {
+    } else if errors > 0 || hw_errors > 0 {
         RunStatus::CompletedWithErrors
     } else {
         RunStatus::Completed
@@ -558,6 +740,8 @@ fn coordinator(
         errors,
         repeats,
         failure: st.failure.lock().expect("poisoned").clone(),
+        hw_errors,
+        hw_sources,
     };
     st.send(RunEvent::Finished(summary.clone()));
     summary
