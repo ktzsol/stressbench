@@ -287,11 +287,19 @@ fn build_report(rows: &[RunRow], labels: &[String], baseline: Option<&str>) -> R
     Ok((rows[0].workload_id.clone(), base, groups, notes))
 }
 
+/// Usable rows of a request plus what was learned while selecting them.
+pub(crate) struct Loaded {
+    pub rows: Vec<RunRow>,
+    pub notes: Vec<CompareNote>,
+    pub workload_id: String,
+    pub mixed: Option<String>,
+}
+
 impl Store {
-    /// Selects, validates, groups and tests runs as described by `req`.
-    pub fn compare(&self, req: &CompareRequest) -> Result<CompareReport, CompareError> {
+    /// Selects, validates and config-checks the runs of `req` (shared by compare and regression).
+    pub(crate) fn load_rows(&self, req: &CompareRequest) -> Result<Loaded, CompareError> {
         let rows = select(self, req)?;
-        let (rows, mut notes) = drop_unusable(rows, req.include_failed);
+        let (rows, notes) = drop_unusable(rows, req.include_failed);
         let fail = |error: StoreError, notes: &[CompareNote]| CompareError { error, notes: notes.to_vec() };
         if rows.is_empty() {
             return Err(fail(StoreError::Compare("no matching finished runs".into()), &notes));
@@ -308,8 +316,15 @@ impl Store {
         {
             return Err(fail(StoreError::MixedConfigs(desc.clone()), &notes));
         }
-        let (workload_id, baseline, groups, label_notes) =
-            build_report(&rows, &req.labels, req.baseline.as_deref()).map_err(|e| fail(e, &notes))?;
+        let workload_id = rows[0].workload_id.clone();
+        Ok(Loaded { rows, notes, workload_id, mixed })
+    }
+
+    /// Selects, validates, groups and tests runs as described by `req`.
+    pub fn compare(&self, req: &CompareRequest) -> Result<CompareReport, CompareError> {
+        let Loaded { rows, mut notes, mixed, .. } = self.load_rows(req)?;
+        let (workload_id, baseline, groups, label_notes) = build_report(&rows, &req.labels, req.baseline.as_deref())
+            .map_err(|e| CompareError { error: e, notes: notes.clone() })?;
         notes.extend(label_notes);
         Ok(CompareReport { workload_id, baseline, groups, notes, mixed })
     }

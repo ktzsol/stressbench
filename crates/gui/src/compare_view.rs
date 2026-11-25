@@ -1,11 +1,12 @@
 //! Compare view: labelled run groups with mean, CI, Welch significance and a chart.
+use analysis::RegressionParams;
 use eframe::egui;
 use egui_plot::{GridMark, HLine, Line, Plot, PlotPoints, Points};
 use std::path::Path;
 use store::compare::{
     BASELINE_NOT_FOUND, CompareNote, CompareReport, CompareRequest, GroupReport, MULTIPLE_WORKLOADS,
 };
-use store::{Store, StoreError};
+use store::{RegressionInput, RegressionReport, Store, StoreError};
 
 const CHART_HEIGHT: f32 = 260.0;
 const CAP_HALF_WIDTH: f64 = 0.1;
@@ -39,6 +40,9 @@ fn jitter(k: usize) -> f64 {
     ((k * 7) % 11) as f64 / 10.0 * JITTER_SPAN - JITTER_SPAN / 2.0
 }
 
+/// What the cached regression input was loaded for: (run ids, include_failed, allow_mixed).
+type RegKey = (Vec<i64>, bool, bool);
+
 /// The Compare view state.
 pub struct CompareView {
     run_ids: Vec<i64>,
@@ -48,6 +52,11 @@ pub struct CompareView {
     result: Option<Result<CompareReport, String>>,
     notes: Vec<CompareNote>,
     stale: bool,
+    params: RegressionParams,
+    /// Per-repeat points of the selected runs: expensive to load, so cached across recomputes (a baseline change
+    /// never reloads them).
+    reg_input: Option<(RegKey, Result<RegressionInput, String>)>,
+    regression: Option<Result<RegressionReport, String>>,
 }
 
 impl Default for CompareView {
@@ -67,6 +76,9 @@ impl CompareView {
             result: None,
             notes: Vec::new(),
             stale: true,
+            params: RegressionParams::default(),
+            reg_input: None,
+            regression: None,
         }
     }
 
@@ -74,6 +86,7 @@ impl CompareView {
     pub fn set_runs(&mut self, ids: Vec<i64>) {
         self.run_ids = ids;
         self.baseline = None;
+        self.reg_input = None;
         self.stale = true;
     }
 
@@ -113,6 +126,7 @@ impl CompareView {
     pub fn recompute(&mut self, db: &Path) {
         self.stale = false;
         self.notes.clear();
+        self.regression = None;
         if self.run_ids.is_empty() {
             self.result = None;
             return;
@@ -129,8 +143,41 @@ impl CompareView {
             self.baseline = None;
             (res, notes, _) = self.run_once(&store);
         }
+        let compared = res.is_ok();
         self.result = Some(res);
         self.notes = notes;
+        if compared {
+            let key: RegKey = (self.run_ids.clone(), self.include_failed, self.allow_mixed);
+            if self.reg_input.as_ref().is_none_or(|(k, _)| *k != key) {
+                let req = CompareRequest {
+                    run_ids: self.run_ids.clone(),
+                    include_failed: self.include_failed,
+                    allow_mixed: self.allow_mixed,
+                    ..CompareRequest::default()
+                };
+                let input = store.regression_input(&req).map_err(|e| user_error(&e.error));
+                self.reg_input = Some((key, input));
+            }
+            self.rebuild_regression();
+        }
+    }
+
+    /// Recomputes the report from the cached input (pure, no store access).
+    fn rebuild_regression(&mut self) {
+        self.regression = self.reg_input.as_ref().map(|(_, i)| i.as_ref().map(|i| i.report(&self.params)).map_err(Clone::clone));
+    }
+
+    /// Changes the regression thresholds; the report is rebuilt from the cached input without touching the store.
+    pub fn set_regression_params(&mut self, p: RegressionParams) {
+        self.params = p;
+        if self.regression.is_some() {
+            self.rebuild_regression();
+        }
+    }
+
+    /// The last regression analysis; `None` while no runs are selected or the comparison failed.
+    pub fn regression(&self) -> Option<&Result<RegressionReport, String>> {
+        self.regression.as_ref()
     }
 
     /// The last comparison; `None` while no runs are selected.
@@ -183,6 +230,31 @@ impl CompareView {
         }
     }
 
+    fn regression_ui(&mut self, ui: &mut egui::Ui) {
+        if !matches!(self.result, Some(Ok(_))) {
+            return;
+        }
+        egui::CollapsingHeader::new("Peak before regression (clock-normalised)").default_open(true).show(ui, |ui| {
+            let mut p = self.params;
+            ui.horizontal_wrapped(|ui| {
+                ui.label("Regression if ops/s drops ≥");
+                ui.add(egui::DragValue::new(&mut p.drop_pct).range(0.1..=50.0).speed(0.1).suffix(" %"));
+                ui.label("Clock held within");
+                ui.add(egui::DragValue::new(&mut p.clock_tol_pct).range(0.0..=50.0).speed(0.1).suffix(" %"));
+            });
+            if p != self.params {
+                self.set_regression_params(p);
+            }
+            match &self.regression {
+                None => {}
+                Some(Err(e)) => {
+                    ui.colored_label(egui::Color32::RED, e);
+                }
+                Some(Ok(r)) => crate::regression_view::ui(ui, r),
+            }
+        });
+    }
+
     /// Draws the view; recomputes first when stale.
     pub fn ui(&mut self, ui: &mut egui::Ui, db: &Path) {
         if self.stale {
@@ -205,6 +277,7 @@ impl CompareView {
                 }
                 Some(Ok(r)) => report_ui(ui, r),
             }
+            self.regression_ui(ui);
         });
     }
 }

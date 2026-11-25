@@ -1,7 +1,7 @@
 //! `compare` and `export` commands, plus the JSON shapes shared with `show` and `history`.
 
 use crate::ModeArg;
-use analysis::{SampleStats, sample_stats};
+use analysis::{RegressionParams, SampleStats, sample_stats};
 use clap::{Args, ValueEnum};
 use serde_json::{Value, json};
 use std::borrow::Cow;
@@ -9,7 +9,9 @@ use std::fmt::Display;
 use std::io::{self, BufWriter, Write};
 use std::path::PathBuf;
 use store::compare::{CompareNote, CompareReport, CompareRequest};
-use store::{RunDetail, RunRow, Store, StoreError};
+use store::{RegressionReport, RunDetail, RunRow, Store, StoreError};
+// the regression helpers live in the `store` crate's glob-exported module; alias them for readability
+use store as regression;
 
 /// Error type of the report commands.
 #[derive(Debug)]
@@ -246,6 +248,190 @@ pub fn run_compare(store: &Store, a: &CompareArgs) -> Result<(), ReportError> {
         println!("{}", serde_json::to_string_pretty(&render_json(&report))?);
     } else {
         print!("{}", render_text(&report));
+    }
+    Ok(())
+}
+
+// ===== regress =====
+
+/// Arguments of `regress`.
+#[derive(Args)]
+pub struct RegressArgs {
+    /// Run ids to analyse (omit to select by filters).
+    pub run_ids: Vec<i64>,
+    /// Only runs of this workload.
+    #[arg(long)]
+    pub workload: Option<String>,
+    /// Only runs with this label (repeatable; the order IS the progression order).
+    #[arg(long = "label")]
+    pub labels: Vec<String>,
+    /// Only runs of this mode.
+    #[arg(long, value_enum)]
+    pub mode: Option<ModeArg>,
+    /// Include failed and cancelled runs.
+    #[arg(long)]
+    pub include_failed: bool,
+    /// Analyse runs even if their mode, threads, pinning, cores or params differ.
+    #[arg(long)]
+    pub allow_mixed: bool,
+    /// A config regresses when ops/s is significantly lower than the running peak by at least this many percent.
+    #[arg(long, default_value_t = 2.0)]
+    pub drop_pct: f64,
+    /// The reference clock counts as held when it is at most this many percent below the peak's clock.
+    #[arg(long, default_value_t = 1.0)]
+    pub clock_tol_pct: f64,
+    /// Print JSON instead of a table.
+    #[arg(long)]
+    pub json: bool,
+}
+
+fn regress_text(r: &RegressionReport) -> String {
+    let p = &r.progression;
+    let mut s = format!(
+        "Workload {} — progression of {} configs (drop ≥ {} %, clock tolerance {} %)\n",
+        r.workload_id,
+        p.configs.len(),
+        r.params.drop_pct,
+        r.params.clock_tol_pct
+    );
+    let mut rows: Vec<Vec<String>> = vec![regression::COLUMNS.iter().map(|c| (*c).to_string()).collect()];
+    for (i, c) in p.configs.iter().enumerate() {
+        let mark = if p.peak_before_regression == Some(i) { " *" } else { "" };
+        let mut row = vec![format!("{}{mark}", regression::label_text(&c.label))];
+        row.extend(regression::row_cells(c));
+        rows.push(row);
+    }
+    let widths: Vec<usize> = (0..regression::COLUMNS.len())
+        .map(|j| rows.iter().map(|r| r[j].chars().count()).max().unwrap_or(0))
+        .collect();
+    for row in &rows {
+        let cells: Vec<String> = row
+            .iter()
+            .enumerate()
+            .map(|(j, c)| {
+                let pad = " ".repeat(widths[j] - c.chars().count());
+                if j == 0 || j == row.len() - 1 { format!("{c}{pad}") } else { format!("{pad}{c}") }
+            })
+            .collect();
+        s.push_str(cells.join("  ").trim_end());
+        s.push('\n');
+    }
+    s.push_str(&regression::summary_line(r));
+    s.push('\n');
+    for run in &r.runs {
+        if let Some(line) = regression::missing_clock_line(run) {
+            s.push_str(&line);
+            s.push('\n');
+        }
+    }
+    s
+}
+
+fn clock_json(c: &Result<regression::ClockStats, regression::NoClockReason>) -> (Value, Value) {
+    match c {
+        Ok(c) => (
+            json!({"mean_mhz": c.mean_mhz, "min_mhz": c.min_mhz, "max_mhz": c.max_mhz, "samples": c.samples}),
+            Value::Null,
+        ),
+        Err(r) => (Value::Null, json!(r.key())),
+    }
+}
+
+/// JSON of a regression report; non-finite numbers render as null.
+fn regress_json(r: &RegressionReport) -> Value {
+    let p = &r.progression;
+    let label_of = |i: Option<usize>| i.map_or(Value::Null, |i| json!(p.configs[i].label));
+    let configs: Vec<Value> = p
+        .configs
+        .iter()
+        .map(|c| {
+            let mut v = serde_json::to_value(c).unwrap_or(Value::Null);
+            if let Some(o) = v.as_object_mut() {
+                o.insert("verdict".into(), json!(c.verdict.key()));
+                o.insert("verdict_text".into(), json!(regression::verdict_text(c)));
+                o.insert("clock_coverage".into(), json!({"with_clock": c.clock_coverage.0, "total": c.clock_coverage.1}));
+            }
+            v
+        })
+        .collect();
+    let runs: Vec<Value> = r
+        .runs
+        .iter()
+        .map(|run| {
+            let repeats: Vec<Value> = run
+                .repeats
+                .iter()
+                .map(|p| {
+                    let (clock, reason) = clock_json(&p.clock);
+                    json!({
+                        "repeat": p.repeat,
+                        "ops_per_sec": p.ops_per_sec,
+                        "clock": clock,
+                        "no_clock_reason": reason,
+                        "ops_per_mhz": p.ops_per_mhz,
+                    })
+                })
+                .collect();
+            json!({"run_id": run.run_id, "label": run.label, "repeats": repeats})
+        })
+        .collect();
+    json!({
+        "workload_id": r.workload_id,
+        "params": {"drop_pct": r.params.drop_pct, "clock_tol_pct": r.params.clock_tol_pct},
+        "configs": configs,
+        "overall_peak": p.overall_peak,
+        "overall_peak_label": label_of(p.overall_peak),
+        "first_regression": p.first_regression,
+        "first_regression_label": label_of(p.first_regression),
+        "peak_before_regression": p.peak_before_regression,
+        "peak_before_regression_label": label_of(p.peak_before_regression),
+        "runs": runs,
+        "notes": r.notes.iter().map(ToString::to_string).collect::<Vec<_>>(),
+        "mixed": r.mixed,
+    })
+}
+
+/// Runs `regress` and prints the result to stdout.
+pub fn run_regress(store: &Store, a: &RegressArgs) -> Result<(), ReportError> {
+    if !(a.drop_pct.is_finite() && a.drop_pct > 0.0) {
+        return msg("--drop-pct must be a finite number > 0");
+    }
+    if !(a.clock_tol_pct.is_finite() && a.clock_tol_pct >= 0.0) {
+        return msg("--clock-tol-pct must be a finite number >= 0");
+    }
+    let req = CompareRequest {
+        run_ids: a.run_ids.clone(),
+        workload_id: a.workload.clone(),
+        labels: a.labels.clone(),
+        mode: a.mode.map(|m| m.as_str().to_string()),
+        baseline: None,
+        include_failed: a.include_failed,
+        allow_mixed: a.allow_mixed,
+    };
+    let params = RegressionParams { drop_pct: a.drop_pct, clock_tol_pct: a.clock_tol_pct };
+    let report = match store.regression(&req, &params) {
+        Ok(r) => r,
+        Err(e) => {
+            e.notes.iter().for_each(print_note);
+            return match e.error {
+                StoreError::MixedConfigs(d) => msg(format!("{d}\npass --allow-mixed to analyse anyway")),
+                other => Err(other.into()),
+            };
+        }
+    };
+    let is_label_note = |n: &&CompareNote| matches!(n, CompareNote::NoRunsForLabel(_));
+    report.notes.iter().filter(|n| !is_label_note(n)).for_each(print_note);
+    if let Some(desc) = &report.mixed {
+        eprintln!("warning: {desc}");
+    }
+    report.notes.iter().filter(is_label_note).for_each(print_note);
+    if regression::needs_more_repeats(&report) {
+        eprintln!("{}", regression::FEW_REPEATS_HINT);
+    }
+    if a.json {
+        println!("{}", serde_json::to_string_pretty(&regress_json(&report))?);
+    } else {
+        print!("{}", regress_text(&report));
     }
     Ok(())
 }
@@ -735,5 +921,80 @@ mod tests {
         let store = populated();
         let a = ExportArgs { run_ids: vec![1, 99], format: ExportFormat::Json, what: ExportWhat::Summary, out: None };
         assert!(matches!(run_export(&store, &a), Err(ReportError::Store(StoreError::NotFound(99)))));
+    }
+
+    fn point(repeat: u32, ops: f64, mhz: Option<f64>) -> store::RepeatPoint {
+        let clock = match mhz {
+            Some(m) => Ok(store::ClockStats { mean_mhz: m, min_mhz: m, max_mhz: m, samples: 5 }),
+            None => Err(store::NoClockReason::NoClockChannel),
+        };
+        store::RepeatPoint { repeat, ops_per_sec: ops, clock, ops_per_mhz: mhz.map(|m| ops / m) }
+    }
+
+    fn regress_report() -> RegressionReport {
+        let run = |id: i64, label: &str, ops: [f64; 3], mhz: Option<f64>| store::RunPoints {
+            run_id: id,
+            label: Some(label.into()),
+            repeats: ops.iter().enumerate().map(|(i, o)| point(i as u32, *o, mhz)).collect(),
+        };
+        let input = store::RegressionInput {
+            workload_id: "w".into(),
+            labels: Vec::new(),
+            runs: vec![
+                run(1, "a", [100.0, 101.0, 99.0], Some(4000.0)),
+                run(2, "b", [90.0, 91.0, f64::NAN], Some(4000.0)),
+                run(3, "c", [80.0, 81.0, 79.0], None),
+            ],
+            notes: Vec::new(),
+            mixed: None,
+        };
+        input.report(&RegressionParams::default())
+    }
+
+    #[derive(clap::Parser)]
+    struct T {
+        #[command(flatten)]
+        a: RegressArgs,
+    }
+
+    #[test]
+    fn regress_args_parse() {
+        use clap::Parser;
+        let t = T::try_parse_from(["t", "--label", "a", "--label", "b", "--drop-pct", "3"]).unwrap();
+        assert_eq!(t.a.labels, vec!["a", "b"]);
+        assert_eq!(t.a.drop_pct, 3.0);
+        assert_eq!(t.a.clock_tol_pct, 1.0);
+        let d = T::try_parse_from(["t", "5", "6"]).unwrap();
+        assert_eq!((d.a.run_ids, d.a.drop_pct, d.a.json), (vec![5, 6], 2.0, false));
+    }
+
+    #[test]
+    fn regress_json_has_no_nan_and_parses_back() {
+        let r = regress_report();
+        let text = serde_json::to_string_pretty(&regress_json(&r)).unwrap();
+        assert!(!text.contains("NaN") && !text.contains("inf"));
+        let v: Value = serde_json::from_str(&text).unwrap();
+        assert_eq!(v["configs"].as_array().unwrap().len(), 3);
+        assert_eq!(v["configs"][1]["verdict"], "regression_same_clock");
+        assert_eq!(v["first_regression"], 1);
+        assert_eq!(v["peak_before_regression"], 0);
+        assert_eq!(v["peak_before_regression_label"], "a");
+        assert_eq!(v["runs"][1]["repeats"][2]["ops_per_sec"], Value::Null);
+        assert_eq!(v["runs"][2]["repeats"][0]["clock"], Value::Null);
+        assert_eq!(v["runs"][2]["repeats"][0]["no_clock_reason"], "no_clock_channel");
+        assert_eq!(v["runs"][0]["repeats"][0]["clock"]["mean_mhz"], 4000.0);
+        assert_eq!(v["configs"][2]["clock_coverage"]["with_clock"], 0);
+        assert_eq!(v["mixed"], Value::Null);
+    }
+
+    #[test]
+    fn regress_text_marks_peak_and_missing_clocks() {
+        let t = regress_text(&regress_report());
+        assert!(t.starts_with("Workload w — progression of 3 configs (drop ≥ 2 %, clock tolerance 1 %)"));
+        assert!(t.contains("a *"), "{t}");
+        assert!(t.contains("Peak before regression: a ("), "{t}");
+        assert!(t.contains("first regression: b — REGRESSION (clock held or rose)"), "{t}");
+        assert!(t.contains("run 3: no reference clock in 3/3 repeats (no active_clock telemetry)"), "{t}");
+        assert!(!t.contains("run 1:"));
     }
 }

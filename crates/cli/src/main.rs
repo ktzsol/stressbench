@@ -63,6 +63,8 @@ enum Cmd {
     },
     /// Compare labelled configurations (mean, 95% CI, change vs baseline, significance).
     Compare(report::CompareArgs),
+    /// Find the peak before a throughput regression across labelled configurations, normalised by reference clock.
+    Regress(report::RegressArgs),
     /// Export stored runs as JSON or CSV.
     Export(report::ExportArgs),
     /// Print system information as JSON.
@@ -220,6 +222,7 @@ fn main() -> ExitCode {
         Cmd::Run(a) => cmd_run(a, &db),
         Cmd::History { limit, label, workload, mode, json } => cmd_history(&db, limit, label, workload, mode, json),
         Cmd::Compare(a) => cmd_compare(&db, &a),
+        Cmd::Regress(a) => cmd_regress(&db, &a),
         Cmd::Export(a) => cmd_export(&db, &a),
         Cmd::Sysinfo => cmd_sysinfo(),
         Cmd::Show { run_id } => cmd_show(&db, run_id),
@@ -300,6 +303,12 @@ fn cmd_history(
 fn cmd_compare(db: &std::path::Path, a: &report::CompareArgs) -> Result<u8, String> {
     let store = Store::open(db).map_err(|e| e.to_string())?;
     report::run_compare(&store, a).map_err(|e| e.to_string())?;
+    Ok(0)
+}
+
+fn cmd_regress(db: &std::path::Path, a: &report::RegressArgs) -> Result<u8, String> {
+    let store = Store::open(db).map_err(|e| e.to_string())?;
+    report::run_regress(&store, a).map_err(|e| e.to_string())?;
     Ok(0)
 }
 

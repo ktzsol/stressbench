@@ -3,9 +3,12 @@ use gui::compare_view::CompareView;
 use gui::controller::{HwErrorsChoice, RunController, RunOptions, TelemetryChoice, default_registry, lock_live};
 use gui::history::HistoryView;
 use gui::live::StoreStatus;
+use gui::regression_view;
+use analysis::{RegressionKind, RegressionParams, Verdict};
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 use store::compare::CompareNote;
+use store::{ClockStats, NoClockReason, RegressionInput, RepeatPoint, RunPoints};
 use workload_api::Mode;
 
 struct Fixture {
@@ -158,7 +161,67 @@ fn views_render_one_frame() {
     c.set_runs(vec![fx.a1, fx.a2, fx.b, fx.cancelled]);
     frame(&mut |ui| c.ui(ui, &fx.path));
     assert!(c.result().unwrap().is_ok());
+    assert!(matches!(c.regression(), Some(Ok(r)) if r.progression.configs.len() == 2));
     c.set_runs(vec![fx.a1, 9999]);
     frame(&mut |ui| c.ui(ui, &fx.path));
     assert!(c.result().unwrap().is_err());
+    assert!(c.regression().is_none());
+}
+
+fn remove_db(path: &Path) {
+    for ext in ["", "-wal", "-shm"] {
+        let mut p = path.to_path_buf().into_os_string();
+        p.push(ext);
+        let _ = std::fs::remove_file(p);
+    }
+}
+
+#[test]
+fn regression_orders_configs_and_params_use_the_cache() {
+    let fx = fixture();
+    let mut c = CompareView::new();
+    c.set_runs(vec![fx.b, fx.a2, fx.a1]);
+    c.recompute(&fx.path);
+    let r = c.regression().expect("regression").as_ref().expect("ok");
+    // ascending run id: label "a" (first run a1) before "b"
+    let labels: Vec<_> = r.progression.configs.iter().map(|g| g.label.clone()).collect();
+    assert_eq!(labels, vec![Some("a".to_string()), Some("b".to_string())]);
+    assert_eq!(r.progression.configs[0].run_ids, vec![fx.a1, fx.a2]);
+    assert_eq!(r.params, RegressionParams::default());
+    // the database is gone: a parameter edit must be served from the cached input
+    remove_db(&fx.path);
+    c.set_regression_params(RegressionParams { drop_pct: 7.5, clock_tol_pct: 3.0 });
+    let r = c.regression().expect("regression").as_ref().expect("still ok");
+    assert_eq!(r.params, RegressionParams { drop_pct: 7.5, clock_tol_pct: 3.0 });
+    assert_eq!(r.progression.configs.len(), 2);
+}
+
+#[test]
+fn regression_view_renders_clock_columns() {
+    let ok = |ops: f64, mhz: f64| RepeatPoint {
+        repeat: 0,
+        ops_per_sec: ops,
+        clock: Ok(ClockStats { mean_mhz: mhz, min_mhz: mhz - 10.0, max_mhz: mhz + 10.0, samples: 9 }),
+        ops_per_mhz: Some(ops / mhz),
+    };
+    let run = |id: i64, label: &str, ops: [f64; 3]| RunPoints {
+        run_id: id,
+        label: Some(label.into()),
+        repeats: ops.iter().map(|o| ok(*o, 4000.0)).collect(),
+    };
+    let mut broken = run(3, "c", [100.0, 100.5, 99.5]);
+    broken.repeats[0].clock = Err(NoClockReason::Unpinned);
+    broken.repeats[0].ops_per_mhz = None;
+    let input = RegressionInput {
+        workload_id: "w".into(),
+        labels: Vec::new(),
+        runs: vec![run(1, "a", [110.0, 111.0, 109.0]), run(2, "b", [100.0, 101.0, 99.0]), broken],
+        notes: Vec::new(),
+        mixed: None,
+    };
+    let report = input.report(&RegressionParams::default());
+    assert_eq!(report.progression.first_regression, Some(1));
+    assert_eq!(report.progression.peak_before_regression, Some(0));
+    assert_eq!(report.progression.configs[1].verdict, Verdict::Regression(RegressionKind::SameClock));
+    frame(&mut |ui| regression_view::ui(ui, &report));
 }

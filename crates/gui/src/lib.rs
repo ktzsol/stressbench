@@ -7,4 +7,5 @@ pub mod controller;
 pub mod form;
 pub mod history;
 pub mod live;
+pub mod regression_view;
 pub mod ring;

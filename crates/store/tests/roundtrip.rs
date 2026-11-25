@@ -1,9 +1,9 @@
-use engine::{Engine, Registry, RunEvent, RunSpec};
+use engine::{Engine, Pinning, Registry, RunEvent, RunSpec};
 use serde_json::json;
 use std::sync::Arc;
 use std::time::Duration;
 use store::compare::{CompareNote, CompareRequest};
-use store::{RunFilter, Store, StoreError};
+use store::{NoClockReason, RunFilter, Store, StoreError};
 use telemetry::synthetic::SyntheticProvider;
 use workload_api::*;
 
@@ -233,12 +233,17 @@ fn record_mock(store: &mut Store, label: Option<&str>, mode: Mode) -> i64 {
 }
 
 fn record_mock_threads(store: &mut Store, label: Option<&str>, mode: Mode, threads: u32) -> i64 {
+    record_mock_pinned(store, label, mode, threads, Pinning::None)
+}
+
+fn record_mock_pinned(store: &mut Store, label: Option<&str>, mode: Mode, threads: u32, pinning: Pinning) -> i64 {
     let mut reg = Registry::new();
     reg.register(Arc::new(Mock)).expect("register");
     let engine = Engine::new(reg);
     let mut spec = RunSpec::new("test.mock", mode);
     spec.threads = threads;
     spec.repeats = 2;
+    spec.pinning = pinning;
     spec.duration = Duration::from_millis(150);
     spec.telemetry_interval = Duration::from_millis(50);
     spec.label = label.map(str::to_string);
@@ -437,4 +442,41 @@ fn store_compare_groups_and_config_checks() {
     let r = store.compare(&req).expect("filters");
     assert_eq!(r.groups[0].group.label.as_deref(), Some("b"));
     assert_eq!(r.notes, vec![CompareNote::NoRunsForLabel("q".into())]);
+}
+
+#[test]
+fn regression_on_synthetic_runs_has_no_reference_clock() {
+    use analysis::{RegressionKind, RegressionParams, Verdict};
+    let mut store = Store::open_in_memory().expect("open");
+    let a = record_mock(&mut store, Some("a"), Mode::Bench);
+    let b = record_mock(&mut store, Some("b"), Mode::Bench);
+    let req = CompareRequest { run_ids: vec![a, b], ..CompareRequest::default() };
+    let r = store.regression(&req, &RegressionParams::default()).expect("regression");
+    assert_eq!(r.progression.configs.len(), 2);
+    assert_eq!(r.runs.len(), 2);
+    for run in &r.runs {
+        assert_eq!(run.repeats.len(), 2);
+        // synthetic telemetry has no amd.core*_active_clock channel (and the runs are unpinned)
+        assert!(run.repeats.iter().all(|p| p.clock == Err(NoClockReason::Unpinned) && p.ops_per_mhz.is_none()));
+    }
+    assert!(r.progression.configs.iter().all(|c| c.clock_coverage.0 == 0 && c.clock.is_none()));
+    assert!(r.progression.configs.iter().all(|c| c.verdict != Verdict::Regression(RegressionKind::SameClock)));
+}
+
+#[test]
+fn regression_on_pinned_synthetic_runs_reaches_clock_channel_check() {
+    use analysis::RegressionParams;
+    let mut store = Store::open_in_memory().expect("open");
+    let a = record_mock_pinned(&mut store, Some("a"), Mode::Bench, 1, Pinning::PhysicalFirst);
+    let b = record_mock_pinned(&mut store, Some("b"), Mode::Bench, 1, Pinning::PhysicalFirst);
+    let req = CompareRequest { run_ids: vec![a, b], ..CompareRequest::default() };
+    let r = store.regression(&req, &RegressionParams::default()).expect("regression");
+    assert_eq!(r.runs.len(), 2);
+    for run in &r.runs {
+        assert_eq!(run.repeats.len(), 2);
+        for p in &run.repeats {
+            // iterations are pinned and map into the stored topology; only the clock channel is missing
+            assert_eq!(p.clock, Err(NoClockReason::NoClockChannel));
+        }
+    }
 }

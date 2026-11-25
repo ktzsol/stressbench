@@ -3,6 +3,9 @@
 
 use serde::Serialize;
 
+mod progression;
+pub use progression::*;
+
 /// Descriptive statistics of one sample.
 #[derive(Debug, Clone, Copy, PartialEq, Serialize)]
 pub struct SampleStats {

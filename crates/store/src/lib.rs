@@ -2,6 +2,8 @@
 #![forbid(unsafe_code)]
 
 pub mod compare;
+mod regression;
+pub use regression::*;
 mod schema;
 
 use engine::RunEvent;
