@@ -1,0 +1,575 @@
+//! egui application: run-setup form, live dashboard and the headless-verifiable smoke mode.
+use crate::controller::{RunController, lock_live};
+use crate::form::{FieldKind, FieldValue, FormState};
+use crate::live::{LiveRun, LiveStatus};
+use eframe::egui;
+use egui_plot::{Legend, Line, Plot, PlotBounds, PlotPoint, PlotPoints};
+use engine::{Pinning, RunSpec};
+use std::collections::HashMap;
+use std::sync::atomic::{AtomicI32, Ordering};
+use std::time::{Duration, Instant};
+use telemetry::ChannelKind;
+use workload_api::{Descriptor, Mode};
+
+/// Exit code requested by smoke mode; read by the binary after `run_native` returns.
+pub static SMOKE_EXIT: AtomicI32 = AtomicI32::new(0);
+
+const SMOKE_TIMEOUT: Duration = Duration::from_secs(60);
+const SMOKE_CLOSE_GRACE: Duration = Duration::from_secs(10);
+const PLOT_HEIGHT: f32 = 170.0;
+const MAX_LEGEND_SERIES: usize = 12;
+
+/// Smoke-mode options.
+pub struct SmokeOpts {
+    /// Workload to run for a few seconds.
+    pub workload_id: String,
+}
+
+struct SmokeState {
+    opts: SmokeOpts,
+    started_at: Option<Instant>,
+    reported: bool,
+    timed_out_at: Option<Instant>,
+    closed: bool,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum WindowChoice {
+    Min1,
+    Min5,
+    Min15,
+    All,
+}
+
+impl WindowChoice {
+    fn secs(self) -> Option<f64> {
+        match self {
+            Self::Min1 => Some(60.0),
+            Self::Min5 => Some(300.0),
+            Self::Min15 => Some(900.0),
+            Self::All => None,
+        }
+    }
+}
+
+/// The application.
+pub struct GuiApp {
+    ctrl: RunController,
+    descriptors: Vec<Descriptor>,
+    selected: usize,
+    forms: HashMap<String, FormState>,
+    mode: Mode,
+    duration_secs: u64,
+    threads: u32,
+    max_threads: u32,
+    repeats: u32,
+    pinning: Pinning,
+    window: WindowChoice,
+    last_error: Option<String>,
+    scratch: Vec<Vec<PlotPoint>>,
+    smoke: Option<SmokeState>,
+}
+
+impl GuiApp {
+    /// Builds the app over a controller; `smoke` enables the automated run.
+    pub fn new(ctrl: RunController, smoke: Option<SmokeOpts>) -> Self {
+        let descriptors = ctrl.descriptors();
+        let mut forms = HashMap::new();
+        let mut last_error = None;
+        for d in &descriptors {
+            match FormState::from_descriptor(d) {
+                Ok(f) => {
+                    forms.insert(d.id.clone(), f);
+                }
+                Err(e) => last_error = Some(format!("{}: {e}", d.id)),
+            }
+        }
+        let max_threads =
+            std::thread::available_parallelism().map_or(1, |n| u32::try_from(n.get()).unwrap_or(1));
+        Self {
+            ctrl,
+            descriptors,
+            selected: 0,
+            forms,
+            mode: Mode::Stress,
+            duration_secs: 60,
+            threads: 0,
+            max_threads,
+            repeats: 3,
+            pinning: Pinning::None,
+            window: WindowChoice::Min1,
+            last_error,
+            scratch: Vec::new(),
+            smoke: smoke.map(|opts| SmokeState {
+                opts,
+                started_at: None,
+                reported: false,
+                timed_out_at: None,
+                closed: false,
+            }),
+        }
+    }
+
+    fn start_run(&mut self, spec: RunSpec) {
+        self.last_error = self.ctrl.start(spec).err();
+    }
+
+    fn build_spec(&self) -> Option<RunSpec> {
+        let d = self.descriptors.get(self.selected)?;
+        let params = self.forms.get(&d.id)?.build_params().ok()?;
+        let mut spec = RunSpec::new(d.id.clone(), self.mode);
+        spec.params = params;
+        spec.duration = Duration::from_secs(self.duration_secs);
+        spec.threads = self.threads;
+        if self.mode == Mode::Bench {
+            spec.repeats = self.repeats;
+        }
+        spec.pinning = self.pinning;
+        Some(spec)
+    }
+
+    fn smoke_step(&mut self, ctx: &egui::Context) {
+        let Some(mut sm) = self.smoke.take() else {
+            return;
+        };
+        if !sm.closed {
+            ctx.request_repaint_after(Duration::from_millis(100));
+            self.smoke_advance(&mut sm, ctx);
+        }
+        self.smoke = Some(sm);
+    }
+
+    fn smoke_fail(sm: &mut SmokeState, ctx: &egui::Context, msg: &str) {
+        println!("SMOKE: {msg}");
+        SMOKE_EXIT.store(1, Ordering::SeqCst);
+        sm.closed = true;
+        ctx.send_viewport_cmd(egui::ViewportCommand::Close);
+    }
+
+    fn smoke_advance(&mut self, sm: &mut SmokeState, ctx: &egui::Context) {
+        let Some(t0) = sm.started_at else {
+            let Some(idx) = self
+                .descriptors
+                .iter()
+                .position(|d| d.id == sm.opts.workload_id)
+            else {
+                Self::smoke_fail(sm, ctx, "unknown workload");
+                return;
+            };
+            self.selected = idx;
+            self.mode = Mode::Stress;
+            self.duration_secs = 5;
+            self.threads = 2;
+            self.pinning = Pinning::None;
+            if let Some(f) = self.forms.get_mut(&sm.opts.workload_id) {
+                f.reset();
+            }
+            let Some(spec) = self.build_spec() else {
+                Self::smoke_fail(sm, ctx, "invalid default params");
+                return;
+            };
+            self.start_run(spec);
+            if let Some(e) = self.last_error.clone() {
+                Self::smoke_fail(sm, ctx, &format!("start failed: {e}"));
+                return;
+            }
+            sm.started_at = Some(Instant::now());
+            return;
+        };
+        let line = self.ctrl.live().and_then(|l| {
+            let g = lock_live(&l);
+            let LiveStatus::Finished(s) = &g.status else { return None };
+            let telemetry_points: usize = g.series.iter().map(|s| s.ring.len()).sum();
+            let ok = s.status == engine::RunStatus::Completed && g.iterations > 0 && telemetry_points > 0;
+            Some((
+                format!(
+                    "SMOKE: status={:?} iterations={} errors={} telemetry_points={} throughput_points={}",
+                    s.status,
+                    g.iterations,
+                    g.errors,
+                    telemetry_points,
+                    g.throughput.len()
+                ),
+                ok,
+            ))
+        });
+        if let Some((text, ok)) = line {
+            if !sm.reported {
+                println!("{text}");
+                sm.reported = true;
+                if !ok {
+                    SMOKE_EXIT.store(1, Ordering::SeqCst);
+                }
+            }
+            sm.closed = true;
+            ctx.send_viewport_cmd(egui::ViewportCommand::Close);
+            return;
+        }
+        if sm.timed_out_at.is_none() && t0.elapsed() > SMOKE_TIMEOUT {
+            println!("SMOKE: timeout");
+            SMOKE_EXIT.store(1, Ordering::SeqCst);
+            self.ctrl.stop();
+            sm.timed_out_at = Some(Instant::now());
+        }
+        if sm
+            .timed_out_at
+            .is_some_and(|t| t.elapsed() > SMOKE_CLOSE_GRACE)
+        {
+            sm.closed = true;
+            ctx.send_viewport_cmd(egui::ViewportCommand::Close);
+        }
+    }
+
+    fn setup_panel(&mut self, ui: &mut egui::Ui) {
+        let running = self.ctrl.is_running();
+        egui::ScrollArea::vertical().show(ui, |ui| {
+            ui.heading("Run setup");
+            ui.add_enabled_ui(!running, |ui| {
+                self.setup_form(ui);
+            });
+            ui.separator();
+            let params = self
+                .descriptors
+                .get(self.selected)
+                .and_then(|d| self.forms.get(&d.id))
+                .map(FormState::build_params);
+            let valid = matches!(params, Some(Ok(_)));
+            if let Some(Err(errs)) = &params {
+                for e in errs {
+                    ui.colored_label(egui::Color32::RED, e);
+                }
+            }
+            ui.horizontal(|ui| {
+                if ui
+                    .add_enabled(!running && valid, egui::Button::new("Start"))
+                    .clicked()
+                    && let Some(spec) = self.build_spec()
+                {
+                    self.start_run(spec);
+                }
+                if ui.add_enabled(running, egui::Button::new("Stop")).clicked() {
+                    self.ctrl.stop();
+                }
+            });
+            if let Some(e) = &self.last_error {
+                ui.colored_label(egui::Color32::RED, e);
+            }
+        });
+    }
+
+    fn setup_form(&mut self, ui: &mut egui::Ui) {
+        let Some(cur) = self.descriptors.get(self.selected).cloned() else {
+            ui.label("No workloads registered.");
+            return;
+        };
+        egui::ComboBox::from_label("Workload")
+            .selected_text(&cur.name)
+            .show_ui(ui, |ui| {
+                for (i, d) in self.descriptors.iter().enumerate() {
+                    ui.selectable_value(&mut self.selected, i, &d.name);
+                }
+            });
+        ui.add(egui::Label::new(egui::RichText::new(&cur.description).weak()).wrap());
+        ui.label(format!("Unit: {}", cur.ops_unit));
+        ui.separator();
+        ui.horizontal(|ui| {
+            ui.label("Mode");
+            ui.radio_value(&mut self.mode, Mode::Stress, "Stress");
+            ui.radio_value(&mut self.mode, Mode::Bench, "Bench");
+        });
+        ui.horizontal(|ui| {
+            ui.label("Duration");
+            ui.add(
+                egui::DragValue::new(&mut self.duration_secs)
+                    .range(1..=86_400)
+                    .suffix(" s"),
+            );
+        });
+        ui.horizontal(|ui| {
+            ui.label("Threads");
+            ui.add(egui::DragValue::new(&mut self.threads).range(0..=self.max_threads))
+                .on_hover_text("0 = all");
+            ui.weak("0 = all");
+        });
+        if self.mode == Mode::Bench {
+            ui.horizontal(|ui| {
+                ui.label("Repeats");
+                ui.add(egui::DragValue::new(&mut self.repeats).range(1..=100));
+            });
+        }
+        ui.horizontal(|ui| {
+            ui.label("Pinning");
+            egui::ComboBox::from_id_salt("pinning")
+                .selected_text(if self.pinning == Pinning::None {
+                    "None"
+                } else {
+                    "Physical first"
+                })
+                .show_ui(ui, |ui| {
+                    ui.selectable_value(&mut self.pinning, Pinning::None, "None");
+                    ui.selectable_value(
+                        &mut self.pinning,
+                        Pinning::PhysicalFirst,
+                        "Physical first",
+                    );
+                });
+        });
+        ui.separator();
+        ui.heading("Parameters");
+        if let Some(form) = self.forms.get_mut(&cur.id) {
+            for f in &mut form.fields {
+                ui.horizontal(|ui| {
+                    ui.label(&f.label);
+                    let resp = match (&f.kind, &mut f.value) {
+                        (FieldKind::Integer { min, max }, FieldValue::Int(v)) => ui.add(
+                            egui::DragValue::new(v)
+                                .range(min.unwrap_or(i64::MIN)..=max.unwrap_or(i64::MAX)),
+                        ),
+                        (FieldKind::Number { min, max }, FieldValue::Num(v)) => {
+                            ui.add(egui::DragValue::new(v).range(
+                                min.unwrap_or(f64::NEG_INFINITY)..=max.unwrap_or(f64::INFINITY),
+                            ))
+                        }
+                        (FieldKind::Boolean, FieldValue::Bool(v)) => ui.checkbox(v, ""),
+                        (FieldKind::Enum(opts), FieldValue::Text(s)) => {
+                            egui::ComboBox::from_id_salt(&f.key)
+                                .selected_text(s.as_str())
+                                .show_ui(ui, |ui| {
+                                    for o in opts {
+                                        ui.selectable_value(s, o.clone(), o);
+                                    }
+                                })
+                                .response
+                        }
+                        (FieldKind::Text, FieldValue::Text(s)) => ui.text_edit_singleline(s),
+                        (FieldKind::Json, FieldValue::Text(s)) => ui.add(
+                            egui::TextEdit::multiline(s)
+                                .font(egui::TextStyle::Monospace)
+                                .desired_rows(3)
+                                .desired_width(f32::INFINITY),
+                        ),
+                        _ => ui.label("(invalid field state)"),
+                    };
+                    if let Some(h) = &f.help {
+                        resp.on_hover_text(h);
+                    }
+                });
+            }
+            if ui.button("Reset to defaults").clicked() {
+                form.reset();
+            }
+        }
+    }
+}
+
+const KIND_ORDER: [(ChannelKind, &str); 8] = [
+    (ChannelKind::ClockMhz, "Clock"),
+    (ChannelKind::EffectiveClockMhz, "Effective clock"),
+    (ChannelKind::TemperatureC, "Temperature"),
+    (ChannelKind::PowerW, "Power"),
+    (ChannelKind::VoltageV, "Voltage"),
+    (ChannelKind::Percent, "Percent"),
+    (ChannelKind::Counter, "Counter"),
+    (ChannelKind::Other, "Other"),
+];
+
+fn y_range(sets: &[&Vec<PlotPoint>]) -> (f64, f64) {
+    let (mut lo, mut hi) = (f64::INFINITY, f64::NEG_INFINITY);
+    for p in sets.iter().flat_map(|s| s.iter()) {
+        if p.y.is_finite() {
+            lo = lo.min(p.y);
+            hi = hi.max(p.y);
+        }
+    }
+    if !lo.is_finite() || !hi.is_finite() {
+        return (0.0, 1.0);
+    }
+    if hi - lo < 1e-12 {
+        return (lo - 1.0, hi + 1.0);
+    }
+    let pad = (hi - lo) * 0.05;
+    (lo - pad, hi + pad)
+}
+
+fn draw_plot(
+    ui: &mut egui::Ui,
+    id: &str,
+    title: &str,
+    x: (f64, f64),
+    lines: &[(&str, &Vec<PlotPoint>)],
+) {
+    ui.strong(title);
+    let sets: Vec<&Vec<PlotPoint>> = lines.iter().map(|l| l.1).collect();
+    let (y0, y1) = y_range(&sets);
+    let mut plot = Plot::new(id)
+        .height(PLOT_HEIGHT)
+        .allow_drag(false)
+        .allow_zoom(false)
+        .allow_scroll(false)
+        .allow_boxed_zoom(false)
+        .allow_double_click_reset(false);
+    if lines.len() <= MAX_LEGEND_SERIES {
+        plot = plot.legend(Legend::default());
+    }
+    plot.show(ui, |plot_ui| {
+        plot_ui.set_plot_bounds(PlotBounds::from_min_max([x.0, y0], [x.1, y1]));
+        for (name, pts) in lines {
+            plot_ui.line(Line::new(*name, PlotPoints::Borrowed(pts)));
+        }
+    });
+}
+
+fn dashboard(
+    ui: &mut egui::Ui,
+    live: &LiveRun,
+    window: &mut WindowChoice,
+    scratch: &mut Vec<Vec<PlotPoint>>,
+) {
+    // Status row.
+    ui.horizontal_wrapped(|ui| {
+        match &live.status {
+            LiveStatus::Running => ui.label("Running"),
+            LiveStatus::Finished(s) => ui.label(format!("Finished: {:?}", s.status)),
+        };
+        ui.label(live.workload_name.as_str());
+        ui.label(format!("elapsed {:.1} s", live.latest_t().unwrap_or(0.0)));
+        ui.label(format!("iterations {}", live.iterations));
+        let err = format!("errors {}", live.errors);
+        if live.errors > 0 {
+            ui.colored_label(egui::Color32::RED, err);
+        } else {
+            ui.label(err);
+        }
+        ui.label(format!("hw errors {}", live.hw_errors));
+        if let Some(v) = live.current_ops_per_sec() {
+            ui.label(format!("{v:.1} {}/s", live.ops_unit));
+        }
+    });
+    ui.horizontal(|ui| {
+        ui.label("Window");
+        ui.selectable_value(window, WindowChoice::Min1, "1 min");
+        ui.selectable_value(window, WindowChoice::Min5, "5 min");
+        ui.selectable_value(window, WindowChoice::Min15, "15 min");
+        ui.selectable_value(window, WindowChoice::All, "All");
+    });
+
+    // X range.
+    let x1 = live.latest_t().unwrap_or(0.0);
+    let x0 = match window.secs() {
+        // Clamp to the first sample so a young run fills the plot instead of hugging the right edge.
+        Some(w) => (x1 - w).max(live.earliest_t().unwrap_or(0.0)),
+        None => live.earliest_t().unwrap_or(0.0),
+    };
+    let x = if x1 > x0 { (x0, x1) } else { (0.0, 1.0) };
+
+    // Decimation into reused scratch vectors: slot 0 = throughput, 1.. = telemetry series.
+    let ppp = ui.ctx().pixels_per_point();
+    let columns = ((ui.available_width() * ppp) as usize).max(1);
+    while scratch.len() < live.series.len() + 1 {
+        scratch.push(Vec::new());
+    }
+    for v in scratch.iter_mut() {
+        v.clear();
+    }
+    live.throughput.decimate(x.0, x.1, columns, |t, v| {
+        scratch[0].push(PlotPoint::new(t, v))
+    });
+    for (i, s) in live.series.iter().enumerate() {
+        s.ring.decimate(x.0, x.1, columns, |t, v| {
+            scratch[i + 1].push(PlotPoint::new(t, v))
+        });
+    }
+    let scratch: &Vec<Vec<PlotPoint>> = scratch;
+
+    draw_plot(
+        ui,
+        "throughput",
+        &format!("Throughput ({}/s)", live.ops_unit),
+        x,
+        &[("throughput", &scratch[0])],
+    );
+    for (kind, label) in KIND_ORDER {
+        let idx: Vec<usize> = (0..live.series.len())
+            .filter(|&i| live.series[i].desc.kind == kind)
+            .collect();
+        let Some(&first) = idx.first() else { continue };
+        let lines: Vec<(&str, &Vec<PlotPoint>)> = idx
+            .iter()
+            .map(|&i| (live.series[i].desc.name.as_str(), &scratch[i + 1]))
+            .collect();
+        draw_plot(
+            ui,
+            &format!("kind-{label}"),
+            &format!("{label} ({})", live.series[first].desc.unit),
+            x,
+            &lines,
+        );
+    }
+
+    if let LiveStatus::Finished(s) = &live.status {
+        ui.group(|ui| {
+            ui.heading("Summary");
+            ui.label(format!("Status: {:?}", s.status));
+            ui.label(format!("Wall time: {:.2} s", s.wall_ns as f64 / 1e9));
+            ui.label(format!("Iterations: {}", s.iterations));
+            ui.label(format!("Errors: {}", s.errors));
+            ui.label(format!("Hardware errors: {}", s.hw_errors));
+            if let Some(f) = &s.failure {
+                ui.colored_label(egui::Color32::RED, format!("Failure: {f}"));
+            }
+            for r in &s.repeats {
+                ui.label(format!(
+                    "repeat {}: {:.2} {}/s",
+                    r.repeat, r.ops_per_sec, live.ops_unit
+                ));
+            }
+        });
+    }
+
+    egui::CollapsingHeader::new(format!("Event log ({})", live.log.len()))
+        .id_salt("event-log")
+        .default_open(true)
+        .show(ui, |ui| {
+            egui::ScrollArea::vertical()
+                .max_height(200.0)
+                .stick_to_bottom(true)
+                .show(ui, |ui| {
+                    for line in &live.log {
+                        ui.monospace(line);
+                    }
+                });
+        });
+}
+
+impl eframe::App for GuiApp {
+    fn logic(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
+        self.ctrl.poll();
+        if self.ctrl.is_running() {
+            ctx.request_repaint_after(Duration::from_millis(100));
+        }
+        self.smoke_step(ctx);
+    }
+
+    fn ui(&mut self, ui: &mut egui::Ui, _frame: &mut eframe::Frame) {
+        egui::Panel::left("setup")
+            .resizable(true)
+            .default_size(320.0)
+            .show(ui, |ui| {
+                self.setup_panel(ui);
+            });
+        egui::CentralPanel::default().show(ui, |ui| {
+            let Some(live) = self.ctrl.live() else {
+                ui.label("Configure a run and press Start.");
+                return;
+            };
+            let guard = lock_live(&live);
+            egui::ScrollArea::vertical().show(ui, |ui| {
+                dashboard(ui, &guard, &mut self.window, &mut self.scratch);
+            });
+        });
+    }
+
+    fn on_exit(&mut self, _gl: Option<&eframe::glow::Context>) {
+        self.ctrl.shutdown();
+    }
+}

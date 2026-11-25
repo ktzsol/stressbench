@@ -1001,10 +1001,19 @@ dependencies = [
 name = "gui"
 version = "0.1.0"
 dependencies = [
+ "chrono",
  "crossbeam-channel",
  "eframe",
  "egui_plot",
+ "embed-manifest",
+ "engine",
+ "jsonschema",
  "platform",
+ "serde_json",
+ "telemetry",
+ "uuid",
+ "workload-api",
+ "workloads-cpu",
 ]
 
 [[package]]
