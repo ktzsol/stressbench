@@ -162,3 +162,66 @@ fn v1_database_migrates_to_v3() {
         let _ = std::fs::remove_file(p);
     }
 }
+
+struct OneHw(Option<telemetry::hwerr::HwError>);
+
+impl telemetry::hwerr::HwErrorSource for OneHw {
+    fn name(&self) -> &str {
+        "fake"
+    }
+    fn poll(&mut self) -> Vec<telemetry::hwerr::HwError> {
+        self.0.take().into_iter().collect()
+    }
+}
+
+#[test]
+fn hardware_error_event_is_stored() {
+    use telemetry::hwerr::{HwComponent, HwError, HwErrorOrigin, HwSeverity};
+    let mut reg = Registry::new();
+    reg.register(Arc::new(Mock)).expect("register");
+    let engine = Engine::new(reg);
+    let mut spec = RunSpec::new("test.mock", Mode::Bench);
+    spec.threads = 1;
+    spec.repeats = 1;
+    spec.duration = Duration::from_millis(300);
+    spec.telemetry_interval = Duration::from_millis(50);
+    let hw = HwError {
+        origin: HwErrorOrigin::Mca,
+        severity: HwSeverity::Corrected,
+        component: HwComponent::ProcessorCore,
+        event_id: None,
+        record_id: None,
+        time_created: None,
+        apic_id: Some(4),
+        lp: None,
+        bank: Some(3),
+        mci_status: Some(0x8000_0000_0000_0001),
+        mci_addr: None,
+        mci_misc: None,
+        error_type: None,
+        preexisting: false,
+        detail: "x".into(),
+    };
+    let handle = engine.start_with(spec, vec![], vec![Box::new(OneHw(Some(hw.clone())))]).expect("start");
+    let mut store = Store::open_in_memory().expect("open");
+    let mut rec = store.recorder();
+    let mut id = None;
+    let mut saw = None;
+    for ev in handle.events().iter() {
+        if let RunEvent::HardwareError { error, .. } = &ev {
+            saw = Some(error.clone());
+        }
+        if let Some(i) = rec.record(&ev).expect("record") {
+            id = Some(i);
+        }
+        if matches!(ev, RunEvent::Finished(_)) {
+            break;
+        }
+    }
+    rec.finish().expect("finish");
+    handle.join();
+    assert_eq!(saw, Some(hw));
+    let d = store.get_run(id.expect("id")).expect("detail");
+    assert_eq!(d.event_count, 3); // repeat_started + hardware_error + repeat_finished
+    assert_eq!(store.list_runs(1).expect("list")[0].status.as_deref(), Some("completed_with_errors"));
+}

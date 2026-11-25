@@ -94,3 +94,70 @@ fn provider_samples_sane() {
     eprintln!("mean sample_ms {mean:.3}");
     assert!(mean < 10.0, "mean sample_ms {mean}");
 }
+
+use telemetry::hwerr::HwErrorSource;
+use telemetry::hwerr::mca::McaPoller;
+
+#[test]
+#[ignore = "needs PawnIO installed, admin and AMD Zen"]
+fn mca_open_and_baseline() {
+    let mut m = McaPoller::open(&module_dir()).expect("open mca");
+    assert!(m.banks() > 0);
+    eprintln!("mca banks: {}", m.banks());
+    let first = m.poll();
+    eprintln!("baseline hits: {}", first.len());
+    for e in &first {
+        eprintln!("  raw={:#018x} bank={:?} lp={:?} preexisting={} {}", e.mci_status.unwrap_or(0), e.bank, e.lp, e.preexisting, e.detail);
+        assert!(e.preexisting);
+    }
+}
+
+#[test]
+#[ignore = "needs PawnIO installed, admin and AMD Zen"]
+fn mca_and_zen_provider_coexist() {
+    let dir = module_dir();
+    let mut zen = AmdZenProvider::open(&dir).expect("open zen");
+    let mut mca = McaPoller::open(&dir).expect("open mca while zen is open");
+    zen.sample();
+    std::thread::sleep(Duration::from_millis(50));
+    let r = zen.sample();
+    assert!(r.iter().any(|x| x.channel == "amd.sample_ms"));
+    let f = mca.finish();
+    eprintln!("coexist ok; finish() returned {} events", f.len());
+}
+
+#[test]
+#[ignore = "needs PawnIO installed, admin and AMD Zen"]
+fn mca_finish_under_load() {
+    let mut mca = McaPoller::open(&module_dir()).expect("open mca");
+    let stop = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let n = std::thread::available_parallelism().map_or(1, |n| n.get());
+    let spinners: Vec<_> = (0..n)
+        .map(|_| {
+            let s = stop.clone();
+            std::thread::spawn(move || {
+                let mut acc = 1u64;
+                while !s.load(std::sync::atomic::Ordering::Relaxed) {
+                    for _ in 0..10_000 {
+                        acc = std::hint::black_box(acc.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407));
+                    }
+                }
+                acc
+            })
+        })
+        .collect();
+    std::thread::sleep(Duration::from_millis(500));
+    let mut ms = Vec::new();
+    for _ in 0..10 {
+        let t = Instant::now();
+        let _ = mca.finish();
+        ms.push(t.elapsed().as_secs_f64() * 1e3);
+    }
+    stop.store(true, std::sync::atomic::Ordering::Relaxed);
+    for s in spinners {
+        let _ = s.join();
+    }
+    let min = ms.iter().copied().fold(f64::INFINITY, f64::min);
+    let max = ms.iter().copied().fold(0.0, f64::max);
+    eprintln!("MCA finish() under load: min {min:.2} ms, max {max:.2} ms, all {ms:?}");
+}

@@ -779,3 +779,184 @@ fn r_serde_backcompat() {
     };
     assert!(cycle.is_empty());
 }
+
+// ---- hardware error sources ----
+
+use telemetry::hwerr::{HwComponent, HwError, HwErrorOrigin, HwErrorSource, HwSeverity};
+
+fn hw(sev: HwSeverity, comp: HwComponent, pre: bool) -> HwError {
+    HwError {
+        origin: HwErrorOrigin::Whea,
+        severity: sev,
+        component: comp,
+        event_id: Some(19),
+        record_id: None,
+        time_created: None,
+        apic_id: None,
+        lp: None,
+        bank: None,
+        mci_status: None,
+        mci_addr: None,
+        mci_misc: None,
+        error_type: None,
+        preexisting: pre,
+        detail: "scripted".into(),
+    }
+}
+
+/// First poll() returns `on_poll`; finish() returns `on_finish`.
+struct Scripted {
+    name: &'static str,
+    on_poll: Vec<HwError>,
+    on_finish: Vec<HwError>,
+}
+
+impl HwErrorSource for Scripted {
+    fn name(&self) -> &str {
+        self.name
+    }
+    fn poll(&mut self) -> Vec<HwError> {
+        std::mem::take(&mut self.on_poll)
+    }
+    fn finish(&mut self) -> Vec<HwError> {
+        std::mem::take(&mut self.on_finish)
+    }
+}
+
+struct PanicPoll;
+
+impl HwErrorSource for PanicPoll {
+    fn name(&self) -> &str {
+        "panicky"
+    }
+    fn poll(&mut self) -> Vec<HwError> {
+        panic!("boom poll");
+    }
+}
+
+fn run_hw(s: RunSpec, hws: Vec<Box<dyn HwErrorSource>>) -> (Vec<RunEvent>, RunSummary) {
+    let h = engine(B::Ok).start_with(s, vec![], hws).expect("start_with");
+    let (evs, sum, _) = collect(h, |_, _| {});
+    (evs, sum)
+}
+
+fn timed_spec() -> RunSpec {
+    let mut s = spec(Mode::Stress, 1);
+    s.max_iterations = Some(150);
+    s.stop_on_error = false;
+    s
+}
+
+fn hw_events(evs: &[RunEvent]) -> usize {
+    count(evs, |e| matches!(e, RunEvent::HardwareError { .. }))
+}
+
+#[test]
+fn hw_a_corrected_marks_run() {
+    let src = Scripted { name: "fake", on_poll: vec![hw(HwSeverity::Corrected, HwComponent::ProcessorCore, false)], on_finish: vec![] };
+    let (evs, sum) = run_hw(timed_spec(), vec![Box::new(src)]);
+    assert_eq!(hw_events(&evs), 1);
+    assert_eq!(sum.hw_errors, 1);
+    assert_eq!(sum.status, RunStatus::CompletedWithErrors);
+    assert_eq!(sum.hw_sources, ["fake"]);
+    assert!(matches!(evs.last(), Some(RunEvent::Finished(_))));
+}
+
+#[test]
+fn hw_b_preexisting_and_info_do_not_count() {
+    let src = Scripted {
+        name: "fake",
+        on_poll: vec![hw(HwSeverity::Corrected, HwComponent::ProcessorCore, true), hw(HwSeverity::Info, HwComponent::Generic, false)],
+        on_finish: vec![],
+    };
+    let (evs, sum) = run_hw(timed_spec(), vec![Box::new(src)]);
+    assert_eq!(hw_events(&evs), 2);
+    assert_eq!(sum.hw_errors, 0);
+    assert_eq!(sum.status, RunStatus::Completed);
+}
+
+#[test]
+fn hw_c_stop_on_error_ends_early() {
+    let src = Scripted { name: "fake", on_poll: vec![hw(HwSeverity::Corrected, HwComponent::ProcessorCore, false)], on_finish: vec![] };
+    let mut s = spec(Mode::Bench, 1);
+    s.repeats = 3;
+    s.duration = Duration::from_secs(30);
+    s.stop_on_error = true;
+    let (evs, sum) = run_hw(s, vec![Box::new(src)]);
+    assert_eq!(sum.status, RunStatus::CompletedWithErrors);
+    assert_eq!(sum.hw_errors, 1);
+    assert!(count(&evs, |e| matches!(e, RunEvent::RepeatFinished(_))) < 3);
+}
+
+#[test]
+fn hw_c2_pcie_reported_but_does_not_stop() {
+    let src = Scripted { name: "fake", on_poll: vec![hw(HwSeverity::Corrected, HwComponent::Pcie, false)], on_finish: vec![] };
+    let mut s = timed_spec();
+    s.stop_on_error = true;
+    let (evs, sum) = run_hw(s, vec![Box::new(src)]);
+    assert_eq!(hw_events(&evs), 1);
+    assert_eq!(sum.hw_errors, 0);
+    assert_eq!(sum.status, RunStatus::Completed);
+    assert_eq!(sum.iterations, 150);
+}
+
+#[test]
+fn hw_d_panicking_source_is_disabled() {
+    let good = Scripted { name: "fake", on_poll: vec![hw(HwSeverity::Fatal, HwComponent::Memory, false)], on_finish: vec![] };
+    let (evs, sum) = run_hw(timed_spec(), vec![Box::new(PanicPoll), Box::new(good)]);
+    assert_eq!(hw_events(&evs), 1);
+    assert_eq!(sum.hw_errors, 1);
+    assert_eq!(sum.hw_sources, ["panicky", "fake"]);
+}
+
+#[test]
+fn hw_e_start_old_signature_works() {
+    let mut s = timed_spec();
+    s.max_iterations = Some(5);
+    let (_, sum, _) = run(B::Ok, s, vec![]);
+    assert_eq!(sum.status, RunStatus::Completed);
+    assert_eq!(sum.hw_errors, 0);
+    assert!(sum.hw_sources.is_empty());
+}
+
+#[test]
+fn hw_f_finish_events_arrive_before_finished() {
+    let src = Scripted { name: "fake", on_poll: vec![], on_finish: vec![hw(HwSeverity::Corrected, HwComponent::ProcessorCore, false)] };
+    let mut s = timed_spec();
+    s.max_iterations = Some(5);
+    let (evs, sum) = run_hw(s, vec![Box::new(src)]);
+    assert_eq!(hw_events(&evs), 1);
+    let pos = evs.iter().position(|e| matches!(e, RunEvent::HardwareError { .. })).unwrap();
+    assert!(pos < evs.len() - 1);
+    assert_eq!(sum.hw_errors, 1);
+    assert_eq!(sum.status, RunStatus::CompletedWithErrors);
+}
+
+#[test]
+fn hw_g_event_and_summary_round_trip() {
+    let mut e = hw(HwSeverity::Uncorrected, HwComponent::ProcessorCore, false);
+    e.lp = Some(LogicalProcessor { group: 0, number: 3 });
+    e.mci_status = Some(0xB000_0000_0000_0001);
+    let ev = RunEvent::HardwareError { t_ns: 7, error: e.clone() };
+    let back: RunEvent = serde_json::from_value(serde_json::to_value(&ev).unwrap()).unwrap();
+    match back {
+        RunEvent::HardwareError { t_ns, error } => assert_eq!((t_ns, error), (7, e)),
+        _ => panic!("unexpected"),
+    }
+    // A summary stored before M1c has neither new field.
+    let src = Scripted { name: "fake", on_poll: vec![], on_finish: vec![] };
+    let (_, sum) = run_hw(
+        {
+            let mut s = timed_spec();
+            s.max_iterations = Some(2);
+            s
+        },
+        vec![Box::new(src)],
+    );
+    let mut v = serde_json::to_value(&sum).unwrap();
+    let o = v.as_object_mut().unwrap();
+    assert!(o.remove("hw_errors").is_some() && o.remove("hw_sources").is_some());
+    let old: RunSummary = serde_json::from_value(v).unwrap();
+    assert_eq!(old.hw_errors, 0);
+    assert!(old.hw_sources.is_empty());
+}

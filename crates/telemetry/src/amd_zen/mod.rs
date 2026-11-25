@@ -129,17 +129,23 @@ pub struct AmdZenProvider<B: ZenBackend = PawnioBackend> {
     pkg_prev: Option<(Instant, u64)>,
 }
 
+/// Accept only AuthenticAMD family 0x17..=0x1A; returns the family.
+pub(crate) fn require_zen_cpu() -> Result<u32, ZenError> {
+    let cpu = &platform::cached().cpu;
+    if cpu.vendor != "AuthenticAMD" || !(0x17..=0x1A).contains(&cpu.family) {
+        return Err(ZenError::Unsupported { vendor: cpu.vendor.clone(), family: cpu.family });
+    }
+    Ok(cpu.family)
+}
+
 impl AmdZenProvider<PawnioBackend> {
     /// Open the PawnIO backend and probe the CPU.
     pub fn open(module_dir: &Path) -> Result<Self, ZenError> {
-        let cpu = &platform::cached().cpu;
-        if cpu.vendor != "AuthenticAMD" || !(0x17..=0x1A).contains(&cpu.family) {
-            return Err(ZenError::Unsupported { vendor: cpu.vendor.clone(), family: cpu.family });
-        }
+        let family = require_zen_cpu()?;
         let topo = platform::Topology::detect()?;
         let cores: Vec<(u32, LogicalProcessor)> = topo.cores.iter().filter_map(|c| c.lps.first().map(|lp| (c.id, *lp))).collect();
         let backend = PawnioBackend::open(module_dir)?;
-        Self::with_backend(backend, cpu.family, cores)
+        Self::with_backend(backend, family, cores)
     }
 }
 

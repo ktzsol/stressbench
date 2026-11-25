@@ -10,3 +10,4 @@ serde.workspace = true
 thiserror.workspace = true
 pawnio.workspace = true
 platform.workspace = true
+roxmltree.workspace = true

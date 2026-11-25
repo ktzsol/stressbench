@@ -217,6 +217,12 @@ pub struct RunSummary {
     pub repeats: Vec<RepeatSummary>,
     /// First workload error, if any.
     pub failure: Option<WlError>,
+    /// Number of hardware error detections with `counts() == true`.
+    #[serde(default)]
+    pub hw_errors: u64,
+    /// Names of the hardware error sources monitored during the run, in order.
+    #[serde(default)]
+    pub hw_sources: Vec<String>,
 }
 
 /// Typed event stream of a run.
@@ -297,6 +303,13 @@ pub enum RunEvent {
         t_ns: u64,
         /// Readings.
         readings: Vec<Reading>,
+    },
+    /// A hardware error was detected (WHEA event or MCA bank).
+    HardwareError {
+        /// Nanoseconds since run start.
+        t_ns: u64,
+        /// The detection.
+        error: telemetry::hwerr::HwError,
     },
     /// A repeat finished.
     RepeatFinished(RepeatSummary),

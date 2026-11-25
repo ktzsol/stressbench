@@ -3,6 +3,9 @@
 #![warn(clippy::undocumented_unsafe_blocks)]
 
 mod affinity;
+mod apic;
+#[cfg(windows)]
+mod eventlog;
 mod gpu;
 mod mutex;
 mod smbios;
@@ -10,6 +13,9 @@ mod sysinfo;
 mod topology;
 
 pub use affinity::{AffinityGuard, current_processor, pin_current_thread, pin_current_thread_scoped, raise_current_thread_priority};
+pub use apic::apic_ids;
+#[cfg(windows)]
+pub use eventlog::{EventSubscription, query_xml};
 pub use mutex::{NamedMutex, NamedMutexGuard};
 pub use smbios::parse_smbios;
 pub use sysinfo::{CpuInfo, FirmwareInfo, GpuInfo, OsInfo, SystemInfo, cached, decode_family_model};

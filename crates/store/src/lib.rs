@@ -295,6 +295,7 @@ impl Recorder<'_> {
             }
             RunEvent::VerifyFailed { t_ns, .. } => self.push_event(*t_ns, "verify_failed", ev)?,
             RunEvent::WorkloadError { t_ns, .. } => self.push_event(*t_ns, "workload_error", ev)?,
+            RunEvent::HardwareError { t_ns, .. } => self.push_event(*t_ns, "hardware_error", ev)?,
             RunEvent::RepeatStarted { t_ns, .. } => self.push_event(*t_ns, "repeat_started", ev)?,
             RunEvent::RepeatFinished(_) => {
                 self.push_event(self.last_t_ns, "repeat_finished", ev)?;

@@ -6,11 +6,12 @@ use crossbeam_channel::{Receiver, Sender, unbounded};
 use serde_json::Value;
 use std::any::Any;
 use std::panic::{AssertUnwindSafe, catch_unwind};
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
 use telemetry::TelemetryProvider;
+use telemetry::hwerr::HwErrorSource;
 use workload_api::{
     CancelToken, ErrorKind, Mode, VerifyLevel, VerifyOutcome, WlError, Workload, WorkloadFactory, WorkerCtx,
 };
@@ -56,6 +57,8 @@ impl RunHandle {
                 errors: 0,
                 repeats: Vec::new(),
                 failure: Some(WlError::new(ErrorKind::Internal, format!("coordinator panicked: {}", panic_msg(&*p)))),
+                hw_errors: 0,
+                hw_sources: Vec::new(),
             },
         }
     }
@@ -116,10 +119,16 @@ impl Engine {
     }
 
     /// Validates spec + params synchronously, then starts the run on background threads.
-    pub fn start(
+    pub fn start(&self, spec: RunSpec, telemetry: Vec<Box<dyn TelemetryProvider>>) -> Result<RunHandle, EngineError> {
+        self.start_with(spec, telemetry, Vec::new())
+    }
+
+    /// Like [`Engine::start`], with hardware error sources polled on their own thread for the duration of the run.
+    pub fn start_with(
         &self,
         mut spec: RunSpec,
         telemetry: Vec<Box<dyn TelemetryProvider>>,
+        hw: Vec<Box<dyn HwErrorSource>>,
     ) -> Result<RunHandle, EngineError> {
         let factory = self
             .registry
@@ -236,6 +245,7 @@ impl Engine {
             failure: Mutex::new(None),
             failed: AtomicBool::new(false),
             repeats: Mutex::new(Vec::new()),
+            hw_errors: AtomicU64::new(0),
         });
         st.send(RunEvent::Started {
             run_id,
@@ -254,7 +264,7 @@ impl Engine {
         let params = Arc::new(resolved);
         let join = thread::Builder::new()
             .name("sb-coordinator".into())
-            .spawn(move || coordinator(st, spec, factory, params, threads, telemetry))?;
+            .spawn(move || coordinator(st, spec, factory, params, threads, telemetry, hw))?;
         Ok(RunHandle { run_id, rx, user_cancel, join })
     }
 }
@@ -275,6 +285,8 @@ struct RunState {
     failure: Mutex<Option<WlError>>,
     failed: AtomicBool,
     repeats: Mutex<Vec<RepeatSummary>>,
+    /// Counted hardware error detections.
+    hw_errors: AtomicU64,
 }
 
 impl RunState {
@@ -534,6 +546,47 @@ fn sampler_main(st: Arc<RunState>, mut providers: Vec<Box<dyn TelemetryProvider>
     }
 }
 
+/// Send one detection; a counted one marks the run and, under stop_on_error, stops it like VerifyFailed does.
+fn handle_hw_errors(st: &RunState, errors: Vec<telemetry::hwerr::HwError>, stop_on_error: bool) {
+    for error in errors {
+        let counts = error.counts();
+        st.send(RunEvent::HardwareError { t_ns: st.now_ns(), error });
+        if counts {
+            st.hw_errors.fetch_add(1, Ordering::Relaxed);
+            if stop_on_error {
+                st.stop.cancel();
+            }
+        }
+    }
+}
+
+/// Polls hardware error sources at normal priority (a raised thread pinning onto loaded cores would preempt workers).
+fn hwerr_main(st: Arc<RunState>, mut sources: Vec<Box<dyn HwErrorSource>>, stop: Arc<AtomicBool>, stop_on_error: bool) {
+    let mut alive = vec![true; sources.len()];
+    while !stop.load(Ordering::Relaxed) {
+        for (s, ok) in sources.iter_mut().zip(alive.iter_mut()) {
+            if !*ok {
+                continue;
+            }
+            match catch_unwind(AssertUnwindSafe(|| s.poll())) {
+                Ok(errs) => handle_hw_errors(&st, errs, stop_on_error),
+                Err(_) => *ok = false,
+            }
+        }
+        thread::sleep(Duration::from_millis(100));
+    }
+    // Grace period for asynchronous WHEA delivery.
+    thread::sleep(Duration::from_millis(250));
+    for (s, ok) in sources.iter_mut().zip(alive.iter()) {
+        if !*ok {
+            continue;
+        }
+        if let Ok(errs) = catch_unwind(AssertUnwindSafe(|| s.finish())) {
+            handle_hw_errors(&st, errs, stop_on_error);
+        }
+    }
+}
+
 fn run_repeats(st: &Arc<RunState>, spec: &Arc<RunSpec>, factory: &Arc<dyn WorkloadFactory>, params: &Arc<Value>, threads: u32) {
     for repeat in 0..spec.repeats {
         if st.should_stop() {
@@ -622,7 +675,21 @@ fn coordinator(
     params: Arc<Value>,
     threads: u32,
     providers: Vec<Box<dyn TelemetryProvider>>,
+    hw: Vec<Box<dyn HwErrorSource>>,
 ) -> RunSummary {
+    let hw_sources: Vec<String> = hw.iter().map(|s| s.name().to_string()).collect();
+    let hwerr_stop = Arc::new(AtomicBool::new(false));
+    let mut hwerr = None;
+    if !hw.is_empty() {
+        let (s2, stop2, stop_on_error) = (st.clone(), hwerr_stop.clone(), spec.stop_on_error);
+        match thread::Builder::new().name("sb-hwerr".into()).spawn(move || hwerr_main(s2, hw, stop2, stop_on_error)) {
+            Ok(h) => hwerr = Some(h),
+            Err(e) => {
+                let err = WlError::new(ErrorKind::Resource, format!("failed to spawn hwerr thread: {e}"));
+                st.workload_error(0, 0, None, err, true);
+            }
+        }
+    }
     let sampler_stop = Arc::new(AtomicBool::new(false));
     let mut sampler = None;
     if !providers.is_empty() {
@@ -645,6 +712,10 @@ fn coordinator(
     if let Some(h) = sampler {
         let _ = h.join();
     }
+    hwerr_stop.store(true, Ordering::Relaxed);
+    if let Some(h) = hwerr {
+        let _ = h.join();
+    }
     if let Err(p) = body {
         st.record_failure(&WlError::new(ErrorKind::Internal, format!("coordinator panicked: {}", panic_msg(&*p))));
     }
@@ -652,11 +723,12 @@ fn coordinator(
     let repeats = st.repeats.lock().expect("poisoned").clone();
     let iterations: u64 = repeats.iter().map(|r| r.iterations).sum();
     let errors: u64 = repeats.iter().map(|r| r.errors).sum();
+    let hw_errors = st.hw_errors.load(Ordering::Relaxed);
     let status = if st.failed() {
         RunStatus::Failed
     } else if st.user.is_cancelled() {
         RunStatus::Cancelled
-    } else if errors > 0 {
+    } else if errors > 0 || hw_errors > 0 {
         RunStatus::CompletedWithErrors
     } else {
         RunStatus::Completed
@@ -668,6 +740,8 @@ fn coordinator(
         errors,
         repeats,
         failure: st.failure.lock().expect("poisoned").clone(),
+        hw_errors,
+        hw_sources,
     };
     st.send(RunEvent::Finished(summary.clone()));
     summary

@@ -14,6 +14,9 @@ use std::time::{Duration, Instant};
 use store::{Recorder, Store};
 use telemetry::TelemetryProvider;
 use telemetry::amd_zen::{AmdZenProvider, resolve_module_dir};
+use telemetry::hwerr::HwErrorSource;
+use telemetry::hwerr::mca::McaPoller;
+use telemetry::hwerr::whea::{WheaSource, recent_events};
 use telemetry::synthetic::SyntheticProvider;
 use workload_api::Mode;
 
@@ -64,6 +67,20 @@ enum Cmd {
         #[arg(long, default_value_t = 3)]
         count: u32,
     },
+    /// Print recent WHEA-Logger events from the System log (no run).
+    HwErrors {
+        /// Maximum number of events.
+        #[arg(long, default_value_t = 20)]
+        max: usize,
+    },
+}
+
+#[derive(Clone, Copy, ValueEnum)]
+enum HwErrorsArg {
+    Auto,
+    Whea,
+    Mca,
+    None,
 }
 
 #[derive(Clone, Copy, ValueEnum)]
@@ -148,6 +165,9 @@ struct RunArgs {
     /// Disable telemetry (same as --telemetry none).
     #[arg(long)]
     no_telemetry: bool,
+    /// Hardware error detection: auto (WHEA + MCA, each if available), whea, mca, none.
+    #[arg(long, value_enum, default_value = "auto")]
+    hw_errors: HwErrorsArg,
 }
 
 fn default_db() -> PathBuf {
@@ -176,6 +196,7 @@ fn main() -> ExitCode {
         Cmd::Sysinfo => cmd_sysinfo(),
         Cmd::Show { run_id } => cmd_show(&db, run_id),
         Cmd::Sensors { pawnio_modules, interval, count } => cmd_sensors(pawnio_modules.as_deref(), interval, count),
+        Cmd::HwErrors { max } => cmd_hw_errors(max),
     };
     match res {
         Ok(code) => ExitCode::from(code),
@@ -281,6 +302,38 @@ fn cmd_sensors(modules: Option<&std::path::Path>, interval: Duration, count: u32
     Ok(0)
 }
 
+fn cmd_hw_errors(max: usize) -> Result<u8, String> {
+    let events = recent_events(max).map_err(|e| e.to_string())?;
+    if events.is_empty() {
+        println!("no WHEA-Logger events in the System log");
+    }
+    for ev in events {
+        match ev {
+            Ok(e) => {
+                let mut line = format!(
+                    "{}  id {}  {:?}  {:?}",
+                    e.time_created.as_deref().unwrap_or("-"),
+                    e.event_id.map_or("-".to_string(), |v| v.to_string()),
+                    e.severity,
+                    e.component
+                );
+                if let Some(a) = e.apic_id {
+                    line.push_str(&format!("  apic {a}"));
+                }
+                if let Some(b) = e.bank {
+                    line.push_str(&format!("  bank {b}"));
+                }
+                if let Some(st) = e.mci_status {
+                    line.push_str(&format!("  status {st:#018x}"));
+                }
+                println!("{line}");
+            }
+            Err(e) => println!("unparsed: {e}"),
+        }
+    }
+    Ok(0)
+}
+
 fn exit_code(s: RunStatus) -> u8 {
     match s {
         RunStatus::Completed => 0,
@@ -349,7 +402,37 @@ fn cmd_run(a: RunArgs, db: &std::path::Path) -> Result<u8, String> {
         },
     }
 
-    let handle = engine.start(spec, providers).map_err(|e| e.to_string())?;
+    let mut hw: Vec<Box<dyn HwErrorSource>> = Vec::new();
+    let (mut whea_on, mut mca_banks) = (false, None);
+    if matches!(a.hw_errors, HwErrorsArg::Auto | HwErrorsArg::Whea) {
+        match WheaSource::start() {
+            Ok(w) => {
+                whea_on = true;
+                hw.push(Box::new(w));
+            }
+            Err(e) if matches!(a.hw_errors, HwErrorsArg::Whea) => return Err(e.to_string()),
+            Err(e) => eprintln!("hw-errors: WHEA subscription unavailable ({e})"),
+        }
+    }
+    if matches!(a.hw_errors, HwErrorsArg::Auto | HwErrorsArg::Mca) {
+        match McaPoller::open(&resolve_module_dir(a.pawnio_modules.as_deref())) {
+            Ok(m) => {
+                mca_banks = Some(m.banks());
+                hw.push(Box::new(m));
+            }
+            Err(e) if matches!(a.hw_errors, HwErrorsArg::Mca) => return Err(e.to_string()),
+            Err(e) => eprintln!("hw-errors: MCA polling unavailable ({e})"),
+        }
+    }
+    if !matches!(a.hw_errors, HwErrorsArg::None) {
+        eprintln!(
+            "hw-errors: whea {}, mca {}",
+            if whea_on { "on" } else { "off" },
+            mca_banks.map_or("off".to_string(), |n| format!("on ({n} banks)"))
+        );
+    }
+
+    let handle = engine.start_with(spec, providers, hw).map_err(|e| e.to_string())?;
 
     let token = handle.cancel_token();
     let presses = AtomicU32::new(0);
@@ -495,6 +578,17 @@ impl Live {
                 let on = lp.map(|l| format!(" on cpu {}:{}", l.group, l.number)).unwrap_or_default();
                 eprintln!("WORKLOAD ERROR rep {repeat} worker {worker}: {error}{on}");
             }
+            RunEvent::HardwareError { error, .. } => {
+                let prefix = if error.preexisting {
+                    "HW (pre-existing)".to_string()
+                } else if error.counts() {
+                    "HW ERROR".to_string()
+                } else {
+                    "HW (non-counting)".to_string()
+                };
+                let lp = error.lp.map_or("-".to_string(), |l| format!("{}:{}", l.group, l.number));
+                eprintln!("{prefix} [{:?} {:?}] lp={lp} {}", error.origin, error.severity, error.detail);
+            }
             _ => {}
         }
     }
@@ -560,6 +654,9 @@ impl Live {
             let var = xs.iter().map(|x| (x - mean).powi(2)).sum::<f64>() / (n - 1.0);
             let cv = if mean > 0.0 { var.sqrt() / mean * 100.0 } else { 0.0 };
             println!("  mean: {:.3e} {}/s  CV: {:.2}%", mean, self.unit, cv);
+        }
+        if !s.hw_sources.is_empty() {
+            println!("hardware errors: {}  (sources: {})", s.hw_errors, s.hw_sources.join(", "));
         }
         if let Some(f) = &s.failure {
             println!("failure: {f}");
