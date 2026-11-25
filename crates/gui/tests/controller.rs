@@ -1,6 +1,6 @@
-use engine::{RunSpec, RunStatus};
-use gui::controller::{RunController, default_registry, lock_live};
-use gui::live::LiveStatus;
+use engine::{Pinning, RunSpec, RunStatus};
+use gui::controller::{HwErrorsChoice, RunController, RunOptions, TelemetryChoice, default_registry, lock_live};
+use gui::live::{LiveStatus, StoreStatus};
 use std::time::{Duration, Instant};
 use workload_api::Mode;
 
@@ -55,6 +55,7 @@ fn completes_with_data() {
     let g = lock_live(&live);
     assert!(g.iterations > 0);
     assert!(!g.throughput.is_empty());
+    assert_eq!(g.late_dropped(), 0);
     drop(g);
     assert!(series_last_t(&ctrl, "synthetic.package_temp").0 >= 5);
 }
@@ -93,6 +94,110 @@ fn bench_timestamps_run_continuously_across_repeats() {
     let live = ctrl.live().unwrap();
     let thr_last = lock_live(&live).throughput.last_t().unwrap_or(0.0);
     assert!(thr_last > 1.5, "throughput last t = {thr_last}");
+    assert_eq!(lock_live(&live).late_dropped(), 0);
     let (_, temp_last) = series_last_t(&ctrl, "synthetic.package_temp");
     assert!(temp_last > 1.5, "temp last t = {temp_last}");
+}
+
+fn log_lines(ctrl: &RunController) -> Vec<String> {
+    let live = ctrl.live().unwrap();
+    lock_live(&live).log.iter().cloned().collect()
+}
+
+#[test]
+fn stores_run_to_db() {
+    let path = std::env::temp_dir().join(format!("sb-gui-{}.db", uuid::Uuid::new_v4()));
+    let mut ctrl = RunController::new(default_registry().unwrap());
+    let opts = RunOptions {
+        telemetry: TelemetryChoice::Synthetic,
+        hw_errors: HwErrorsChoice::None,
+        store_path: Some(path.clone()),
+        module_dir: None,
+    };
+    ctrl.start_with(spec(Mode::Stress, 1, None), &opts).unwrap();
+    wait_idle(&mut ctrl, Duration::from_secs(30));
+    let live = ctrl.live().unwrap();
+    let st = lock_live(&live).store.clone();
+    let StoreStatus::Stored(id) = st else {
+        panic!("expected Stored, got {st:?}")
+    };
+    drop(live);
+    drop(ctrl);
+    let detail = store::Store::open(&path).unwrap().get_run(id).unwrap();
+    assert!(detail.row.status.is_some(), "run row has no final status");
+    for ext in ["", "-wal", "-shm"] {
+        let mut p = path.clone().into_os_string();
+        p.push(ext);
+        let _ = std::fs::remove_file(p);
+    }
+}
+
+#[test]
+fn auto_sources_never_fail_start() {
+    let mut ctrl = RunController::new(default_registry().unwrap());
+    let mut s = spec(Mode::Stress, 1, None);
+    s.stop_on_error = false;
+    let opts = RunOptions {
+        telemetry: TelemetryChoice::Auto,
+        hw_errors: HwErrorsChoice::Auto,
+        store_path: None,
+        module_dir: None,
+    };
+    ctrl.start_with(s, &opts).unwrap();
+    wait_idle(&mut ctrl, Duration::from_secs(30));
+    let _ = status_of(&ctrl); // reached Finished, any status
+    let live = ctrl.live().unwrap();
+    let notes = lock_live(&live).notes.clone();
+    eprintln!("auto notes: {notes:#?}");
+    assert!(notes.iter().any(|n| n.starts_with("telemetry:")));
+    assert!(notes.iter().any(|n| n.starts_with("hw-errors:")));
+}
+
+#[test]
+fn explicit_pawnio_with_bad_module_dir_errs() {
+    let bad = std::env::temp_dir().join(format!("sb-no-such-{}", uuid::Uuid::new_v4()));
+    let mut ctrl = RunController::new(default_registry().unwrap());
+    let opts = RunOptions {
+        telemetry: TelemetryChoice::Pawnio,
+        hw_errors: HwErrorsChoice::None,
+        store_path: None,
+        module_dir: Some(bad),
+    };
+    let err = ctrl.start_with(spec(Mode::Stress, 1, None), &opts).unwrap_err();
+    assert!(err.contains("PawnIO unavailable"), "{err}");
+    assert!(!ctrl.is_running());
+}
+
+#[test]
+fn pinning_cores_and_core_cycle_run() {
+    let ids: Vec<u32> = platform::cached()
+        .topology
+        .cores
+        .iter()
+        .filter(|c| !c.lps.is_empty())
+        .map(|c| c.id)
+        .collect();
+    if ids.len() < 2 {
+        eprintln!("skipping: fewer than 2 usable cores");
+        return;
+    }
+    let mut ctrl = RunController::new(default_registry().unwrap());
+    let mut s = spec(Mode::Stress, 1, None);
+    s.threads = 0;
+    s.pinning = Pinning::Cores;
+    s.cores = vec![ids[0]];
+    ctrl.start(s).unwrap();
+    wait_idle(&mut ctrl, Duration::from_secs(30));
+    let _ = status_of(&ctrl);
+    assert!(log_lines(&ctrl).iter().any(|l| l.starts_with("pinned 1 workers")));
+
+    let mut s = spec(Mode::Stress, 1, None);
+    s.threads = 0;
+    s.pinning = Pinning::CoreCycle;
+    s.cores = vec![ids[0], ids[1]];
+    s.cycle_dwell = Duration::from_millis(100);
+    ctrl.start(s).unwrap();
+    wait_idle(&mut ctrl, Duration::from_secs(30));
+    let _ = status_of(&ctrl);
+    assert!(log_lines(&ctrl).iter().any(|l| l.starts_with("core cycle: 2 cores")));
 }

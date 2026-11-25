@@ -14,6 +14,7 @@ engine.workspace = true
 workload-api.workspace = true
 workloads-cpu.workspace = true
 telemetry.workspace = true
+store.workspace = true
 serde_json.workspace = true
 jsonschema.workspace = true
 [build-dependencies]

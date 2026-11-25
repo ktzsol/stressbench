@@ -1,12 +1,68 @@
 //! Run controller: owns the engine and the run handle, and drains events on a pump thread
 //! so the UI never has to (a minimized window cannot let the unbounded channel grow).
-use crate::live::{LiveRun, LiveStatus};
+use crate::live::{LiveRun, LiveStatus, StoreStatus};
 use engine::{Engine, Registry, RunEvent, RunHandle, RunSpec};
+use std::path::PathBuf;
 use std::sync::{Arc, Mutex, MutexGuard};
 use std::thread::JoinHandle;
+use store::Store;
 use telemetry::TelemetryProvider;
+use telemetry::amd_zen::{AmdZenProvider, resolve_module_dir};
+use telemetry::hwerr::HwErrorSource;
+use telemetry::hwerr::mca::McaPoller;
+use telemetry::hwerr::whea::WheaSource;
 use telemetry::synthetic::SyntheticProvider;
 use workload_api::Descriptor;
+
+/// Telemetry source selection.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum TelemetryChoice {
+    /// PawnIO if available, else none.
+    Auto,
+    /// PawnIO; start fails if unavailable.
+    Pawnio,
+    /// Fake data.
+    #[default]
+    Synthetic,
+    /// No telemetry.
+    None,
+}
+
+/// Hardware-error source selection.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum HwErrorsChoice {
+    /// WHEA and MCA, each if available.
+    Auto,
+    /// WHEA; start fails if unavailable.
+    Whea,
+    /// MCA; start fails if unavailable.
+    Mca,
+    /// No hardware-error sources.
+    #[default]
+    None,
+}
+
+/// Sources and persistence for one run. Default = synthetic telemetry, no hw sources, not stored
+/// (keeps tests and smoke hardware-independent).
+#[derive(Debug, Clone, Default)]
+pub struct RunOptions {
+    /// Telemetry source.
+    pub telemetry: TelemetryChoice,
+    /// Hardware-error sources.
+    pub hw_errors: HwErrorsChoice,
+    /// SQLite file to record the run into; None = not stored.
+    pub store_path: Option<PathBuf>,
+    /// Directory holding the PawnIO module blobs; None = `resolve_module_dir(None)` (env var, else `<exe dir>\pawnio-modules`).
+    pub module_dir: Option<PathBuf>,
+}
+
+/// Same default as the CLI: %LOCALAPPDATA%\Stressbench\stressbench.db, else ./stressbench.db.
+pub fn default_db_path() -> PathBuf {
+    match std::env::var_os("LOCALAPPDATA") {
+        Some(d) => PathBuf::from(d).join("Stressbench").join("stressbench.db"),
+        None => PathBuf::from("./stressbench.db"),
+    }
+}
 
 /// Live state shared between the pump thread and the UI.
 pub type SharedLive = Arc<Mutex<LiveRun>>;
@@ -63,8 +119,14 @@ impl RunController {
         self.live.clone()
     }
 
-    /// Starts a run with the synthetic telemetry provider.
+    /// Starts a run with `RunOptions::default()` (synthetic telemetry, no hw sources, not stored).
     pub fn start(&mut self, spec: RunSpec) -> Result<(), String> {
+        self.start_with(spec, &RunOptions::default())
+    }
+
+    /// Starts a run with the sources and persistence in `opts`. Explicit-choice source failures
+    /// return `Err` before the engine starts and before the store opens; Auto failures become notes.
+    pub fn start_with(&mut self, spec: RunSpec, opts: &RunOptions) -> Result<(), String> {
         if self.is_running() {
             return Err("a run is already active".into());
         }
@@ -73,19 +135,100 @@ impl RunController {
         } else {
             spec.threads
         };
-        let providers = vec![
-            Box::new(SyntheticProvider::new(spec.seed, threads)) as Box<dyn TelemetryProvider>
-        ];
+        let module_dir = resolve_module_dir(opts.module_dir.as_deref());
+        let mut notes: Vec<String> = Vec::new();
+        let mut providers: Vec<Box<dyn TelemetryProvider>> = Vec::new();
+        match opts.telemetry {
+            TelemetryChoice::None => notes.push("telemetry: off".into()),
+            TelemetryChoice::Synthetic => {
+                notes.push("telemetry: synthetic (fake data)".into());
+                providers.push(Box::new(SyntheticProvider::new(spec.seed, threads)));
+            }
+            TelemetryChoice::Pawnio | TelemetryChoice::Auto => {
+                match AmdZenProvider::open(&module_dir) {
+                    Ok(p) => {
+                        let i = p.info();
+                        notes.push(format!(
+                            "telemetry: amd via PawnIO ({} cores, P0 {} MHz, tctl {})",
+                            i.cores,
+                            i.p0_mhz.map_or("n/a".to_string(), |v| format!("{v:.0}")),
+                            if i.tctl { "on" } else { "off" }
+                        ));
+                        providers.push(Box::new(p));
+                    }
+                    Err(e) if opts.telemetry == TelemetryChoice::Pawnio => {
+                        return Err(format!("telemetry: PawnIO unavailable: {e}"));
+                    }
+                    Err(e) => notes.push(format!(
+                        "telemetry: PawnIO unavailable ({e}); running without telemetry"
+                    )),
+                }
+            }
+        }
+
+        let mut hw: Vec<Box<dyn HwErrorSource>> = Vec::new();
+        let (mut whea_on, mut mca_banks) = (false, None);
+        if matches!(opts.hw_errors, HwErrorsChoice::Auto | HwErrorsChoice::Whea) {
+            match WheaSource::start() {
+                Ok(w) => {
+                    whea_on = true;
+                    hw.push(Box::new(w));
+                }
+                Err(e) if opts.hw_errors == HwErrorsChoice::Whea => {
+                    return Err(format!("hw-errors: WHEA unavailable: {e}"));
+                }
+                Err(e) => notes.push(format!("hw-errors: WHEA subscription unavailable ({e})")),
+            }
+        }
+        if matches!(opts.hw_errors, HwErrorsChoice::Auto | HwErrorsChoice::Mca) {
+            match McaPoller::open(&module_dir) {
+                Ok(m) => {
+                    mca_banks = Some(m.banks());
+                    hw.push(Box::new(m));
+                }
+                Err(e) if opts.hw_errors == HwErrorsChoice::Mca => {
+                    return Err(format!("hw-errors: MCA unavailable: {e}"));
+                }
+                Err(e) => notes.push(format!("hw-errors: MCA polling unavailable ({e})")),
+            }
+        }
+        if opts.hw_errors != HwErrorsChoice::None {
+            notes.push(format!(
+                "hw-errors: whea {}, mca {}",
+                if whea_on { "on" } else { "off" },
+                mca_banks.map_or("off".to_string(), |n| format!("on ({n} banks)"))
+            ));
+        }
+
+        let mut store_status = StoreStatus::Off;
+        let mut store: Option<Store> = None;
+        if let Some(path) = &opts.store_path {
+            match Store::open(path) {
+                Ok(s) => {
+                    notes.push(format!("store: {}", path.display()));
+                    store_status = StoreStatus::Pending;
+                    store = Some(s);
+                }
+                Err(e) => notes.push(format!("store disabled: {e}")),
+            }
+        }
+
         let handle = self
             .engine
-            .start(spec, providers)
+            .start_with(spec, providers, hw)
             .map_err(|e| e.to_string())?;
-        let live: SharedLive = Arc::new(Mutex::new(LiveRun::new()));
+        let mut initial = LiveRun::new();
+        initial.notes = notes;
+        initial.store = store_status;
+        let live: SharedLive = Arc::new(Mutex::new(initial));
         let rx = handle.events().clone();
         let pump_live = Arc::clone(&live);
         let pump = std::thread::Builder::new()
             .name("gui-event-pump".into())
             .spawn(move || {
+                let mut store = store;
+                let mut rec = store.as_mut().map(Store::recorder);
+                let mut stored_id: Option<i64> = None;
                 while let Ok(first) = rx.recv() {
                     let mut batch = vec![first];
                     while batch.len() < 4_096 && !batch.last().is_some_and(is_finished) {
@@ -95,15 +238,47 @@ impl RunController {
                         }
                     }
                     let done = batch.iter().any(is_finished);
+                    // Record outside the live lock so a slow disk never stalls the UI.
+                    let mut new_state: Option<StoreStatus> = None;
+                    if let Some(r) = rec.as_mut() {
+                        for ev in &batch {
+                            match r.record(ev) {
+                                Ok(Some(id)) => {
+                                    stored_id = Some(id);
+                                    new_state = Some(StoreStatus::Stored(id));
+                                }
+                                Ok(None) => {}
+                                Err(e) => {
+                                    new_state = Some(StoreStatus::Failed {
+                                        id: stored_id,
+                                        error: e.to_string(),
+                                    });
+                                    rec = None;
+                                    break;
+                                }
+                            }
+                        }
+                    }
                     {
                         let mut l = lock_live(&pump_live);
                         for ev in &batch {
                             l.apply(ev);
                         }
+                        if let Some(st) = new_state {
+                            l.store = st;
+                        }
                     }
                     if done {
                         break;
                     }
+                }
+                if let Some(r) = rec
+                    && let Err(e) = r.finish()
+                {
+                    lock_live(&pump_live).store = StoreStatus::Failed {
+                        id: stored_id,
+                        error: e.to_string(),
+                    };
                 }
             });
         let pump = match pump {

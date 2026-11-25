@@ -26,6 +26,25 @@ pub enum LiveStatus {
     Finished(RunSummary),
 }
 
+/// Persistence state of the run.
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub enum StoreStatus {
+    /// Not storing.
+    #[default]
+    Off,
+    /// Store open, `Started` not yet recorded.
+    Pending,
+    /// Run row id.
+    Stored(i64),
+    /// Recording failed; `id` is the row if one was created.
+    Failed {
+        /// Run row id, if any.
+        id: Option<i64>,
+        /// Error text.
+        error: String,
+    },
+}
+
 /// State of the current (or last) run as seen by the GUI.
 pub struct LiveRun {
     /// Workload display name.
@@ -40,15 +59,24 @@ pub struct LiveRun {
     pub iterations: u64,
     /// Verify failures and workload errors.
     pub errors: u64,
-    /// Hardware errors.
+    /// Hardware errors that count (matches `RunSummary.hw_errors`).
     pub hw_errors: u64,
+    /// Every hardware-error detection, counted or not.
+    pub hw_detections: u64,
+    /// Source/store status lines from the controller; survive `Started`.
+    pub notes: Vec<String>,
+    /// Persistence state; survives `Started`.
+    pub store: StoreStatus,
     /// Event log, oldest first, capped at [`LOG_CAP`].
     pub log: VecDeque<String>,
     /// Run status.
     pub status: LiveStatus,
     index: HashMap<String, usize>,
     pending: BTreeMap<u64, u64>,
-    max_bucket_seen: Option<u64>,
+    /// Per-worker watermark: latest iteration end in ns.
+    workers: Vec<u64>,
+    max_end_ns: u64,
+    max_iter_ns: u64,
     last_flushed: Option<u64>,
     late_dropped: u64,
 }
@@ -70,11 +98,16 @@ impl LiveRun {
             iterations: 0,
             errors: 0,
             hw_errors: 0,
+            hw_detections: 0,
+            notes: Vec::new(),
+            store: StoreStatus::Off,
             log: VecDeque::new(),
             status: LiveStatus::Running,
             index: HashMap::new(),
             pending: BTreeMap::new(),
-            max_bucket_seen: None,
+            workers: Vec::new(),
+            max_end_ns: 0,
+            max_iter_ns: 0,
             last_flushed: None,
             late_dropped: 0,
         }
@@ -99,6 +132,33 @@ impl LiveRun {
         }
     }
 
+    /// Flushes pending buckets that no worker can still contribute to. Each worker's iterations are
+    /// sequential, so nothing can land before the slowest active worker's watermark.
+    fn flush_safe(&mut self) {
+        let stall_ns = 10_000_000_000u64.max(self.max_iter_ns.saturating_mul(2));
+        let max_end = self.max_end_ns;
+        let safe = self
+            .workers
+            .iter()
+            .copied()
+            .filter(|wm| wm.saturating_add(stall_ns) >= max_end)
+            .min()
+            .unwrap_or(max_end);
+        while let Some((&b, &ops)) = self.pending.first_key_value() {
+            if b.saturating_add(1).saturating_mul(1_000_000_000) > safe {
+                break;
+            }
+            self.pending.remove(&b);
+            self.throughput.push((b + 1) as f64, ops as f64);
+            self.last_flushed = Some(b);
+        }
+    }
+
+    /// Iterations that had any share dropped as late.
+    pub fn late_dropped(&self) -> u64 {
+        self.late_dropped
+    }
+
     /// Applies one engine event.
     pub fn apply(&mut self, ev: &RunEvent) {
         match ev {
@@ -106,9 +166,17 @@ impl LiveRun {
                 spec,
                 descriptor,
                 channels,
+                threads,
+                affinity,
+                cycle,
                 ..
             } => {
+                let notes = std::mem::take(&mut self.notes);
+                let store = std::mem::take(&mut self.store);
                 *self = Self::new();
+                self.notes = notes;
+                self.store = store;
+                self.workers = vec![0; *threads as usize];
                 self.workload_name = descriptor.name.clone();
                 self.ops_unit = descriptor.ops_unit.clone();
                 let secs = spec.telemetry_interval.as_secs_f64().max(1e-3);
@@ -121,6 +189,26 @@ impl LiveRun {
                     });
                 }
                 self.push_log(format!("started {}", descriptor.name));
+                for n in self.notes.clone() {
+                    self.push_log(n);
+                }
+                if !affinity.is_empty() {
+                    let mut line = format!("pinned {} workers:", affinity.len());
+                    for lp in affinity.iter().take(16) {
+                        line.push_str(&format!(" {}:{}", lp.group, lp.number));
+                    }
+                    if affinity.len() > 16 {
+                        line.push_str(" …");
+                    }
+                    self.push_log(line);
+                }
+                if !cycle.is_empty() {
+                    self.push_log(format!(
+                        "core cycle: {} cores, dwell {:.1} s",
+                        cycle.len(),
+                        spec.cycle_dwell.as_secs_f64()
+                    ));
+                }
             }
             RunEvent::Telemetry { t_ns, readings } => {
                 let t = *t_ns as f64 / 1e9;
@@ -132,15 +220,53 @@ impl LiveRun {
             }
             RunEvent::Iteration(rec) => {
                 self.iterations += 1;
-                let b = rec.t_start_ns.saturating_add(rec.duration_ns) / 1_000_000_000;
-                if self.last_flushed.is_some_and(|lf| b <= lf) {
-                    self.late_dropped += 1;
+                const NS: u64 = 1_000_000_000;
+                let start = rec.t_start_ns;
+                let end = start.saturating_add(rec.duration_ns);
+                let (b0, b1) = (start / NS, end / NS);
+                let mut shares: Vec<(u64, u64)> = Vec::new();
+                let mut late = false;
+                if rec.duration_ns == 0 || b0 == b1 {
+                    // Fast path: no split, no allocation.
+                    if self.last_flushed.is_some_and(|lf| b1 <= lf) {
+                        late = true;
+                    } else {
+                        *self.pending.entry(b1).or_insert(0) += rec.ops;
+                    }
                 } else {
-                    *self.pending.entry(b).or_insert(0) += rec.ops;
+                    for b in b0..=b1 {
+                        let lo = start.max(b * NS);
+                        let hi = end.min(b.saturating_add(1).saturating_mul(NS));
+                        let overlap = hi.saturating_sub(lo);
+                        if overlap == 0 {
+                            continue;
+                        }
+                        let share = (rec.ops as u128 * overlap as u128 / rec.duration_ns as u128) as u64;
+                        shares.push((b, share));
+                    }
+                    let sum: u64 = shares.iter().map(|s| s.1).sum();
+                    if let Some(last) = shares.last_mut() {
+                        last.1 += rec.ops - sum;
+                    }
                 }
-                let max = self.max_bucket_seen.map_or(b, |m| m.max(b));
-                self.max_bucket_seen = Some(max);
-                self.flush_below(max);
+                for (b, share) in shares {
+                    if self.last_flushed.is_some_and(|lf| b <= lf) {
+                        late = true;
+                    } else {
+                        *self.pending.entry(b).or_insert(0) += share;
+                    }
+                }
+                if late {
+                    self.late_dropped += 1;
+                }
+                let w = rec.worker as usize;
+                if w >= self.workers.len() {
+                    self.workers.resize(w + 1, 0);
+                }
+                self.workers[w] = self.workers[w].max(end);
+                self.max_end_ns = self.max_end_ns.max(end);
+                self.max_iter_ns = self.max_iter_ns.max(rec.duration_ns);
+                self.flush_safe();
             }
             RunEvent::VerifyFailed {
                 worker,
@@ -159,8 +285,28 @@ impl LiveRun {
                 self.push_log(format!("workload error: worker {worker}: {error}"));
             }
             RunEvent::HardwareError { error, .. } => {
-                self.hw_errors += 1;
-                self.push_log(format!("hardware error: {error:?}"));
+                self.hw_detections += 1;
+                let counts = error.counts();
+                if counts {
+                    self.hw_errors += 1;
+                }
+                let mut line = format!(
+                    "hardware error: {:?} {:?} {:?}",
+                    error.origin, error.severity, error.component
+                );
+                if let Some(lp) = error.lp {
+                    line.push_str(&format!(" lp {}:{}", lp.group, lp.number));
+                }
+                if let Some(b) = error.bank {
+                    line.push_str(&format!(" bank {b}"));
+                }
+                if error.preexisting {
+                    line.push_str(" [pre-existing]");
+                } else if !counts {
+                    line.push_str(" [not counted]");
+                }
+                line.push_str(&format!(": {}", error.detail));
+                self.push_log(line);
             }
             RunEvent::RepeatStarted { repeat, .. } => {
                 self.push_log(format!("repeat {repeat} started"))
@@ -221,6 +367,10 @@ mod tests {
     use workload_api::{Mode, WorkloadClass};
 
     fn started(channels: &[&str]) -> RunEvent {
+        started_n(channels, 1)
+    }
+
+    fn started_n(channels: &[&str], threads: u32) -> RunEvent {
         let spec = RunSpec::new("x", Mode::Stress);
         RunEvent::Started {
             run_id: uuid::Uuid::nil(),
@@ -239,7 +389,7 @@ mod tests {
                 contract_version: workload_api::CONTRACT_VERSION,
             },
             resolved_params: serde_json::json!({}),
-            threads: 1,
+            threads,
             channels: channels
                 .iter()
                 .map(|c| ChannelDesc {
@@ -270,12 +420,17 @@ mod tests {
 
     /// Iteration ending in second `sec` (end = sec + 0.5 s).
     fn iter_ev(sec: u64, ops: u64) -> RunEvent {
+        iter_at(0, sec * 1_000_000_000, 500_000_000, ops)
+    }
+
+    /// Iteration of `worker` from `start_ns` lasting `dur_ns`.
+    fn iter_at(worker: u32, start_ns: u64, dur_ns: u64, ops: u64) -> RunEvent {
         RunEvent::Iteration(IterationRecord {
             repeat: 0,
-            worker: 0,
+            worker,
             index: 0,
-            t_start_ns: sec * 1_000_000_000,
-            duration_ns: 500_000_000,
+            t_start_ns: start_ns,
+            duration_ns: dur_ns,
             ops,
             bytes: 0,
             extra: Vec::new(),
@@ -316,16 +471,18 @@ mod tests {
     }
 
     #[test]
-    fn throughput_buckets_flush_with_one_second_lateness() {
+    fn throughput_buckets_flush_at_watermark() {
         let mut l = LiveRun::new();
         l.apply(&started(&[]));
-        for (s, o) in [(0, 10), (0, 5), (1, 7), (2, 1)] {
+        for (s, o) in [(0, 10), (0, 5), (1, 7)] {
             l.apply(&iter_ev(s, o));
         }
-        assert_eq!(points(&l), vec![[1.0, 15.0]]);
+        assert_eq!(points(&l), vec![[1.0, 15.0]]); // watermark 1.5 s
+        l.apply(&iter_ev(2, 1));
+        assert_eq!(points(&l), vec![[1.0, 15.0], [2.0, 7.0]]); // watermark 2.5 s
         l.apply(&iter_ev(3, 1));
-        assert_eq!(points(&l), vec![[1.0, 15.0], [2.0, 7.0]]);
-        assert_eq!(l.current_ops_per_sec(), Some(7.0));
+        assert_eq!(points(&l), vec![[1.0, 15.0], [2.0, 7.0], [3.0, 1.0]]);
+        assert_eq!(l.current_ops_per_sec(), Some(1.0));
         assert_eq!(l.iterations, 5);
     }
 
@@ -334,23 +491,88 @@ mod tests {
         let mut l = LiveRun::new();
         l.apply(&started(&[]));
         l.apply(&iter_ev(1, 7));
+        l.apply(&iter_ev(1, 3)); // same bucket, bucket 1 not yet flushed (watermark 1.5 s)
         l.apply(&iter_ev(2, 1));
-        l.apply(&iter_ev(1, 3)); // late, bucket 1 not yet flushed (needs max > 2)
-        l.apply(&iter_ev(3, 1));
         assert_eq!(points(&l), vec![[2.0, 10.0]]);
+        assert_eq!(l.late_dropped(), 0);
+        l.apply(&iter_ev(1, 3)); // bucket 1 already flushed: dropped
+        assert_eq!(points(&l), vec![[2.0, 10.0]]);
+        assert_eq!(l.late_dropped(), 1);
     }
 
     #[test]
     fn finished_flushes_all_but_highest() {
         let mut l = LiveRun::new();
-        l.apply(&started(&[]));
+        l.apply(&started_n(&[], 2)); // worker 1 never reports, so nothing flushes early
         for (s, o) in [(0, 1), (1, 2), (2, 3)] {
             l.apply(&iter_ev(s, o));
         }
-        assert_eq!(points(&l), vec![[1.0, 1.0]]);
+        assert!(points(&l).is_empty());
         l.apply(&RunEvent::Finished(summary()));
         assert_eq!(points(&l), vec![[1.0, 1.0], [2.0, 2.0]]);
         assert!(matches!(l.status, LiveStatus::Finished(_)));
+    }
+
+    #[test]
+    fn long_iteration_is_split_across_buckets() {
+        const S: u64 = 1_000_000_000;
+        let mut l = LiveRun::new();
+        l.apply(&started(&[]));
+        l.apply(&iter_at(0, S / 2, 3 * S, 3000)); // 0.5 -> 3.5 s
+        assert_eq!(points(&l), vec![[1.0, 500.0], [2.0, 1000.0], [3.0, 1000.0]]);
+        l.apply(&iter_at(0, 7 * S / 2, 27 * S / 10, 2700)); // 3.5 -> 6.2 s
+        assert_eq!(
+            points(&l),
+            vec![[1.0, 500.0], [2.0, 1000.0], [3.0, 1000.0], [4.0, 1000.0], [5.0, 1000.0], [6.0, 1000.0]]
+        );
+        assert_eq!(l.pending.get(&6), Some(&200));
+    }
+
+    #[test]
+    fn watermark_waits_for_slowest_worker() {
+        const S: u64 = 1_000_000_000;
+        let mut l = LiveRun::new();
+        l.apply(&started_n(&[], 2));
+        l.apply(&iter_at(0, S / 2, S, 1000)); // 0.5 -> 1.5 s
+        l.apply(&iter_at(0, 3 * S / 2, S, 1000)); // 1.5 -> 2.5 s
+        l.apply(&iter_at(0, 5 * S / 2, S, 1000)); // 2.5 -> 3.5 s
+        assert!(points(&l).is_empty());
+        l.apply(&iter_at(1, 2 * S, S / 5, 4)); // ends 2.2 s
+        assert_eq!(points(&l), vec![[1.0, 500.0], [2.0, 1000.0]]);
+    }
+
+    #[test]
+    fn stalled_worker_is_excluded() {
+        let mut l = LiveRun::new();
+        l.apply(&started_n(&[], 2)); // worker 1 never reports
+        for k in 0..20u64 {
+            l.apply(&iter_at(0, k * 500_000_000, 500_000_000, 1)); // ends up to 10.0 s
+        }
+        assert!(points(&l).is_empty());
+        for k in 20..24u64 {
+            l.apply(&iter_at(0, k * 500_000_000, 500_000_000, 1)); // ends up to 12.0 s
+        }
+        assert!(points(&l).len() >= 2);
+        assert!(points(&l).iter().all(|p| p[1] == 2.0));
+    }
+
+    #[test]
+    fn split_remainder_is_exact() {
+        let mut l = LiveRun::new();
+        l.apply(&started(&[]));
+        l.apply(&iter_at(0, 500_000_000, 2_000_000_000, 10)); // 0.5 -> 2.5 s over 3 buckets
+        let flushed: f64 = points(&l).iter().map(|p| p[1]).sum();
+        let pending: u64 = l.pending.values().sum();
+        assert_eq!(flushed as u64 + pending, 10);
+    }
+
+    #[test]
+    fn zero_duration_iteration_goes_to_start_bucket() {
+        let mut l = LiveRun::new();
+        l.apply(&started(&[]));
+        l.apply(&iter_at(0, 2_300_000_000, 0, 7));
+        assert_eq!(l.pending.get(&2), Some(&7));
+        assert!(points(&l).is_empty());
     }
 
     #[test]
@@ -370,6 +592,55 @@ mod tests {
         }
         assert_eq!(l.log.len(), LOG_CAP);
         assert_eq!(l.errors, 1200);
+    }
+
+    fn hw(preexisting: bool) -> RunEvent {
+        use telemetry::hwerr::{HwComponent, HwError, HwErrorOrigin, HwSeverity};
+        RunEvent::HardwareError {
+            t_ns: 0,
+            error: HwError {
+                origin: HwErrorOrigin::Mca,
+                severity: HwSeverity::Corrected,
+                component: HwComponent::ProcessorCore,
+                event_id: None,
+                record_id: None,
+                time_created: None,
+                apic_id: None,
+                lp: Some(platform::LogicalProcessor { group: 0, number: 3 }),
+                bank: Some(5),
+                mci_status: None,
+                mci_addr: None,
+                mci_misc: None,
+                error_type: None,
+                preexisting,
+                detail: "d".into(),
+            },
+        }
+    }
+
+    #[test]
+    fn hw_errors_count_only_counted_detections() {
+        let mut l = LiveRun::new();
+        l.apply(&started(&[]));
+        l.apply(&hw(false));
+        l.apply(&hw(true));
+        assert_eq!(l.hw_errors, 1);
+        assert_eq!(l.hw_detections, 2);
+        let log: Vec<&String> = l.log.iter().filter(|s| s.starts_with("hardware error:")).collect();
+        assert_eq!(log.len(), 2);
+        assert!(log[0].contains("lp 0:3") && log[0].contains("bank 5") && !log[0].contains('['));
+        assert!(log[1].contains("[pre-existing]"));
+    }
+
+    #[test]
+    fn notes_and_store_survive_started() {
+        let mut l = LiveRun::new();
+        l.notes = vec!["telemetry: off".into()];
+        l.store = StoreStatus::Pending;
+        l.apply(&started(&[]));
+        assert_eq!(l.notes, vec!["telemetry: off".to_string()]);
+        assert_eq!(l.store, StoreStatus::Pending);
+        assert!(l.log.iter().any(|s| s == "telemetry: off"));
     }
 
     #[test]
