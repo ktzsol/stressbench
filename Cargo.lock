@@ -1010,6 +1010,7 @@ dependencies = [
  "jsonschema",
  "platform",
  "serde_json",
+ "store",
  "telemetry",
  "uuid",
  "workload-api",

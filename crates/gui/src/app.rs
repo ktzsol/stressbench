@@ -1,7 +1,9 @@
 //! egui application: run-setup form, live dashboard and the headless-verifiable smoke mode.
-use crate::controller::{RunController, lock_live};
+use crate::controller::{
+    HwErrorsChoice, RunController, RunOptions, TelemetryChoice, default_db_path, lock_live,
+};
 use crate::form::{FieldKind, FieldValue, FormState};
-use crate::live::{LiveRun, LiveStatus};
+use crate::live::{LiveRun, LiveStatus, StoreStatus};
 use eframe::egui;
 use egui_plot::{Legend, Line, Plot, PlotBounds, PlotPoint, PlotPoints};
 use engine::{Pinning, RunSpec};
@@ -9,6 +11,7 @@ use std::collections::HashMap;
 use std::sync::atomic::{AtomicI32, Ordering};
 use std::time::{Duration, Instant};
 use telemetry::ChannelKind;
+use telemetry::amd_zen::resolve_module_dir;
 use workload_api::{Descriptor, Mode};
 
 /// Exit code requested by smoke mode; read by the binary after `run_native` returns.
@@ -61,19 +64,13 @@ pub(crate) fn selected_core_ids(ids: &[u32], sel: &[bool]) -> Vec<u32> {
         .collect()
 }
 
-/// How many of `n_cores` a core-cycle run of `duration_s` visits with `dwell_s` per core.
-pub(crate) fn cycle_coverage(duration_s: f64, dwell_s: f64, n_cores: usize) -> usize {
-    if n_cores == 0 {
-        return 0;
-    }
-    if dwell_s <= 0.0 {
-        return n_cores;
-    }
-    let steps = (duration_s / dwell_s).ceil();
-    if steps >= n_cores as f64 {
-        n_cores
+/// `Some(k)` when a core-cycle run of `duration_s` does not give every one of `n_cores` a full dwell of
+/// `dwell_s`; `k` is how many cores it visits. Mirrors the CLI warning.
+pub(crate) fn cycle_shortfall(duration_s: f64, dwell_s: f64, n_cores: usize) -> Option<usize> {
+    if n_cores > 1 && dwell_s > 0.0 && duration_s > 0.0 && duration_s < dwell_s * n_cores as f64 {
+        Some(((duration_s / dwell_s).ceil() as usize).min(n_cores))
     } else {
-        (steps.max(0.0) as usize).min(n_cores)
+        None
     }
 }
 
@@ -93,6 +90,11 @@ pub struct GuiApp {
     core_lps: Vec<usize>,
     core_sel: Vec<bool>,
     cycle_dwell_secs: f64,
+    telemetry: TelemetryChoice,
+    hw_errors: HwErrorsChoice,
+    module_dir: String,
+    store_enabled: bool,
+    db_path: std::path::PathBuf,
     window: WindowChoice,
     last_error: Option<String>,
     scratch: Vec<Vec<PlotPoint>>,
@@ -137,6 +139,11 @@ impl GuiApp {
             core_ids,
             core_lps,
             cycle_dwell_secs: 30.0,
+            telemetry: TelemetryChoice::Auto,
+            hw_errors: HwErrorsChoice::Auto,
+            module_dir: resolve_module_dir(None).display().to_string(),
+            store_enabled: true,
+            db_path: default_db_path(),
             window: WindowChoice::Min1,
             last_error,
             scratch: Vec::new(),
@@ -150,8 +157,18 @@ impl GuiApp {
         }
     }
 
-    fn start_run(&mut self, spec: RunSpec) {
-        self.last_error = self.ctrl.start(spec).err();
+    fn start_run(&mut self, spec: RunSpec, opts: RunOptions) {
+        self.last_error = self.ctrl.start_with(spec, &opts).err();
+    }
+
+    fn run_options(&self) -> RunOptions {
+        let md = self.module_dir.trim();
+        RunOptions {
+            telemetry: self.telemetry,
+            hw_errors: self.hw_errors,
+            store_path: self.store_enabled.then(|| self.db_path.clone()),
+            module_dir: (!md.is_empty()).then(|| std::path::PathBuf::from(md)),
+        }
     }
 
     fn build_spec(&self) -> Option<RunSpec> {
@@ -218,7 +235,7 @@ impl GuiApp {
                 Self::smoke_fail(sm, ctx, "invalid default params");
                 return;
             };
-            self.start_run(spec);
+            self.start_run(spec, RunOptions::default());
             if let Some(e) = self.last_error.clone() {
                 Self::smoke_fail(sm, ctx, &format!("start failed: {e}"));
                 return;
@@ -300,7 +317,8 @@ impl GuiApp {
                     .clicked()
                     && let Some(spec) = self.build_spec()
                 {
-                    self.start_run(spec);
+                    let opts = self.run_options();
+                    self.start_run(spec, opts);
                 }
                 if ui.add_enabled(running, egui::Button::new("Stop")).clicked() {
                     self.ctrl.stop();
@@ -346,12 +364,20 @@ impl GuiApp {
                 );
             });
             let n = self.core_sel.iter().filter(|s| **s).count();
-            let k = cycle_coverage(self.duration_secs as f64, self.cycle_dwell_secs, n);
-            if k < n {
-                ui.colored_label(
-                    egui::Color32::YELLOW,
-                    format!("duration covers only {k} of {n} cores"),
-                );
+            match cycle_shortfall(self.duration_secs as f64, self.cycle_dwell_secs, n) {
+                Some(k) if k < n => {
+                    ui.colored_label(
+                        egui::Color32::YELLOW,
+                        format!("duration covers only {k} of {n} cores"),
+                    );
+                }
+                Some(_) => {
+                    ui.colored_label(
+                        egui::Color32::YELLOW,
+                        "the last core gets less than a full dwell",
+                    );
+                }
+                None => {}
             }
         }
     }
@@ -411,7 +437,8 @@ impl GuiApp {
                 ui.weak("0 = all");
             }
         });
-        if !cycle {
+        let no_cores = self.pinning == Pinning::Cores && !self.core_sel.iter().any(|s| *s);
+        if !cycle && !no_cores {
             self.threads = self.threads.min(thread_max);
         }
         if self.mode == Mode::Bench {
@@ -443,6 +470,51 @@ impl GuiApp {
         if matches!(self.pinning, Pinning::Cores | Pinning::CoreCycle) {
             self.core_picker(ui);
         }
+        ui.separator();
+        ui.heading("Sources");
+        ui.horizontal(|ui| {
+            ui.label("Telemetry");
+            egui::ComboBox::from_id_salt("telemetry")
+                .selected_text(match self.telemetry {
+                    TelemetryChoice::Auto => "Auto (PawnIO, else none)",
+                    TelemetryChoice::Pawnio => "PawnIO",
+                    TelemetryChoice::Synthetic => "Synthetic (fake data)",
+                    TelemetryChoice::None => "None",
+                })
+                .show_ui(ui, |ui| {
+                    ui.selectable_value(&mut self.telemetry, TelemetryChoice::Auto, "Auto (PawnIO, else none)");
+                    ui.selectable_value(&mut self.telemetry, TelemetryChoice::Pawnio, "PawnIO");
+                    ui.selectable_value(&mut self.telemetry, TelemetryChoice::Synthetic, "Synthetic (fake data)");
+                    ui.selectable_value(&mut self.telemetry, TelemetryChoice::None, "None");
+                });
+        });
+        ui.horizontal(|ui| {
+            ui.label("Hardware errors");
+            egui::ComboBox::from_id_salt("hw-errors")
+                .selected_text(match self.hw_errors {
+                    HwErrorsChoice::Auto => "Auto (WHEA + MCA)",
+                    HwErrorsChoice::Whea => "WHEA",
+                    HwErrorsChoice::Mca => "MCA",
+                    HwErrorsChoice::None => "None",
+                })
+                .show_ui(ui, |ui| {
+                    ui.selectable_value(&mut self.hw_errors, HwErrorsChoice::Auto, "Auto (WHEA + MCA)");
+                    ui.selectable_value(&mut self.hw_errors, HwErrorsChoice::Whea, "WHEA");
+                    ui.selectable_value(&mut self.hw_errors, HwErrorsChoice::Mca, "MCA");
+                    ui.selectable_value(&mut self.hw_errors, HwErrorsChoice::None, "None");
+                });
+        });
+        if matches!(self.telemetry, TelemetryChoice::Auto | TelemetryChoice::Pawnio)
+            || matches!(self.hw_errors, HwErrorsChoice::Auto | HwErrorsChoice::Mca)
+        {
+            ui.horizontal(|ui| {
+                ui.label("PawnIO modules");
+                ui.add(egui::TextEdit::singleline(&mut self.module_dir).desired_width(200.0))
+                    .on_hover_text("folder containing AMDFamily17.bin");
+            });
+        }
+        ui.checkbox(&mut self.store_enabled, "Save run to history")
+            .on_hover_text(self.db_path.display().to_string());
         ui.separator();
         ui.heading("Parameters");
         if let Some(form) = self.forms.get_mut(&cur.id) {
@@ -569,7 +641,21 @@ fn dashboard(
         } else {
             ui.label(err);
         }
-        ui.label(format!("hw errors {}", live.hw_errors));
+        let mut hw = format!("hw errors {}", live.hw_errors);
+        if live.hw_detections > live.hw_errors {
+            hw.push_str(&format!(" (+{} not counted)", live.hw_detections - live.hw_errors));
+        }
+        if live.hw_errors > 0 {
+            ui.colored_label(egui::Color32::RED, hw);
+        } else {
+            ui.label(hw);
+        }
+        match &live.store {
+            StoreStatus::Off => ui.label("not stored"),
+            StoreStatus::Pending => ui.label("storing…"),
+            StoreStatus::Stored(id) => ui.label(format!("stored #{id}")),
+            StoreStatus::Failed { .. } => ui.colored_label(egui::Color32::RED, "store error"),
+        };
         if let Some(v) = live.current_ops_per_sec() {
             ui.label(format!("{v:.1} {}/s", live.ops_unit));
         }
@@ -642,7 +728,30 @@ fn dashboard(
             ui.label(format!("Wall time: {:.2} s", s.wall_ns as f64 / 1e9));
             ui.label(format!("Iterations: {}", s.iterations));
             ui.label(format!("Errors: {}", s.errors));
-            ui.label(format!("Hardware errors: {}", s.hw_errors));
+            let sources = if s.hw_sources.is_empty() {
+                "none".to_string()
+            } else {
+                s.hw_sources.join(", ")
+            };
+            ui.label(format!("Hardware errors: {} (sources: {sources})", s.hw_errors));
+            match &live.store {
+                StoreStatus::Stored(id) => {
+                    ui.label(format!("History: stored as run #{id}"));
+                }
+                StoreStatus::Failed { id, error } => {
+                    let mut t = format!("History: store error: {error}");
+                    if let Some(id) = id {
+                        t.push_str(&format!(" (run #{id} partially stored)"));
+                    }
+                    ui.colored_label(egui::Color32::RED, t);
+                }
+                StoreStatus::Off | StoreStatus::Pending => {
+                    ui.label("History: not stored");
+                }
+            }
+            if live.late_dropped() > 0 {
+                ui.weak(format!("chart dropped late ops from {} iterations", live.late_dropped()));
+            }
             if let Some(f) = &s.failure {
                 ui.colored_label(egui::Color32::RED, format!("Failure: {f}"));
             }
@@ -705,7 +814,7 @@ impl eframe::App for GuiApp {
 
 #[cfg(test)]
 mod tests {
-    use super::{cycle_coverage, selected_core_ids};
+    use super::{cycle_shortfall, selected_core_ids};
 
     #[test]
     fn selects_in_order() {
@@ -715,13 +824,13 @@ mod tests {
     }
 
     #[test]
-    fn coverage_edges() {
-        assert_eq!(cycle_coverage(60.0, 30.0, 0), 0);
-        assert_eq!(cycle_coverage(10.0, 30.0, 4), 1);
-        assert_eq!(cycle_coverage(60.0, 30.0, 4), 2);
-        assert_eq!(cycle_coverage(61.0, 30.0, 4), 3);
-        assert_eq!(cycle_coverage(600.0, 30.0, 4), 4);
-        assert_eq!(cycle_coverage(60.0, 0.0, 4), 4);
-        assert_eq!(cycle_coverage(60.0, -1.0, 4), 4);
+    fn shortfall_edges() {
+        assert_eq!(cycle_shortfall(61.0, 30.0, 3), Some(3));
+        assert_eq!(cycle_shortfall(60.0, 30.0, 2), None);
+        assert_eq!(cycle_shortfall(10.0, 30.0, 4), Some(1));
+        assert_eq!(cycle_shortfall(10.0, 30.0, 1), None);
+        assert_eq!(cycle_shortfall(10.0, 30.0, 0), None);
+        assert_eq!(cycle_shortfall(60.0, 0.0, 4), None);
+        assert_eq!(cycle_shortfall(60.0, 30.0, 4), Some(2));
     }
 }

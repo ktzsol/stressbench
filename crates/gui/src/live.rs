@@ -26,6 +26,25 @@ pub enum LiveStatus {
     Finished(RunSummary),
 }
 
+/// Persistence state of the run.
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub enum StoreStatus {
+    /// Not storing.
+    #[default]
+    Off,
+    /// Store open, `Started` not yet recorded.
+    Pending,
+    /// Run row id.
+    Stored(i64),
+    /// Recording failed; `id` is the row if one was created.
+    Failed {
+        /// Run row id, if any.
+        id: Option<i64>,
+        /// Error text.
+        error: String,
+    },
+}
+
 /// State of the current (or last) run as seen by the GUI.
 pub struct LiveRun {
     /// Workload display name.
@@ -40,8 +59,14 @@ pub struct LiveRun {
     pub iterations: u64,
     /// Verify failures and workload errors.
     pub errors: u64,
-    /// Hardware errors.
+    /// Hardware errors that count (matches `RunSummary.hw_errors`).
     pub hw_errors: u64,
+    /// Every hardware-error detection, counted or not.
+    pub hw_detections: u64,
+    /// Source/store status lines from the controller; survive `Started`.
+    pub notes: Vec<String>,
+    /// Persistence state; survives `Started`.
+    pub store: StoreStatus,
     /// Event log, oldest first, capped at [`LOG_CAP`].
     pub log: VecDeque<String>,
     /// Run status.
@@ -73,6 +98,9 @@ impl LiveRun {
             iterations: 0,
             errors: 0,
             hw_errors: 0,
+            hw_detections: 0,
+            notes: Vec::new(),
+            store: StoreStatus::Off,
             log: VecDeque::new(),
             status: LiveStatus::Running,
             index: HashMap::new(),
@@ -139,9 +167,15 @@ impl LiveRun {
                 descriptor,
                 channels,
                 threads,
+                affinity,
+                cycle,
                 ..
             } => {
+                let notes = std::mem::take(&mut self.notes);
+                let store = std::mem::take(&mut self.store);
                 *self = Self::new();
+                self.notes = notes;
+                self.store = store;
                 self.workers = vec![0; *threads as usize];
                 self.workload_name = descriptor.name.clone();
                 self.ops_unit = descriptor.ops_unit.clone();
@@ -155,6 +189,26 @@ impl LiveRun {
                     });
                 }
                 self.push_log(format!("started {}", descriptor.name));
+                for n in self.notes.clone() {
+                    self.push_log(n);
+                }
+                if !affinity.is_empty() {
+                    let mut line = format!("pinned {} workers:", affinity.len());
+                    for lp in affinity.iter().take(16) {
+                        line.push_str(&format!(" {}:{}", lp.group, lp.number));
+                    }
+                    if affinity.len() > 16 {
+                        line.push_str(" …");
+                    }
+                    self.push_log(line);
+                }
+                if !cycle.is_empty() {
+                    self.push_log(format!(
+                        "core cycle: {} cores, dwell {:.1} s",
+                        cycle.len(),
+                        spec.cycle_dwell.as_secs_f64()
+                    ));
+                }
             }
             RunEvent::Telemetry { t_ns, readings } => {
                 let t = *t_ns as f64 / 1e9;
@@ -171,8 +225,14 @@ impl LiveRun {
                 let end = start.saturating_add(rec.duration_ns);
                 let (b0, b1) = (start / NS, end / NS);
                 let mut shares: Vec<(u64, u64)> = Vec::new();
+                let mut late = false;
                 if rec.duration_ns == 0 || b0 == b1 {
-                    shares.push((b1, rec.ops));
+                    // Fast path: no split, no allocation.
+                    if self.last_flushed.is_some_and(|lf| b1 <= lf) {
+                        late = true;
+                    } else {
+                        *self.pending.entry(b1).or_insert(0) += rec.ops;
+                    }
                 } else {
                     for b in b0..=b1 {
                         let lo = start.max(b * NS);
@@ -189,7 +249,6 @@ impl LiveRun {
                         last.1 += rec.ops - sum;
                     }
                 }
-                let mut late = false;
                 for (b, share) in shares {
                     if self.last_flushed.is_some_and(|lf| b <= lf) {
                         late = true;
@@ -226,8 +285,28 @@ impl LiveRun {
                 self.push_log(format!("workload error: worker {worker}: {error}"));
             }
             RunEvent::HardwareError { error, .. } => {
-                self.hw_errors += 1;
-                self.push_log(format!("hardware error: {error:?}"));
+                self.hw_detections += 1;
+                let counts = error.counts();
+                if counts {
+                    self.hw_errors += 1;
+                }
+                let mut line = format!(
+                    "hardware error: {:?} {:?} {:?}",
+                    error.origin, error.severity, error.component
+                );
+                if let Some(lp) = error.lp {
+                    line.push_str(&format!(" lp {}:{}", lp.group, lp.number));
+                }
+                if let Some(b) = error.bank {
+                    line.push_str(&format!(" bank {b}"));
+                }
+                if error.preexisting {
+                    line.push_str(" [pre-existing]");
+                } else if !counts {
+                    line.push_str(" [not counted]");
+                }
+                line.push_str(&format!(": {}", error.detail));
+                self.push_log(line);
             }
             RunEvent::RepeatStarted { repeat, .. } => {
                 self.push_log(format!("repeat {repeat} started"))
@@ -513,6 +592,55 @@ mod tests {
         }
         assert_eq!(l.log.len(), LOG_CAP);
         assert_eq!(l.errors, 1200);
+    }
+
+    fn hw(preexisting: bool) -> RunEvent {
+        use telemetry::hwerr::{HwComponent, HwError, HwErrorOrigin, HwSeverity};
+        RunEvent::HardwareError {
+            t_ns: 0,
+            error: HwError {
+                origin: HwErrorOrigin::Mca,
+                severity: HwSeverity::Corrected,
+                component: HwComponent::ProcessorCore,
+                event_id: None,
+                record_id: None,
+                time_created: None,
+                apic_id: None,
+                lp: Some(platform::LogicalProcessor { group: 0, number: 3 }),
+                bank: Some(5),
+                mci_status: None,
+                mci_addr: None,
+                mci_misc: None,
+                error_type: None,
+                preexisting,
+                detail: "d".into(),
+            },
+        }
+    }
+
+    #[test]
+    fn hw_errors_count_only_counted_detections() {
+        let mut l = LiveRun::new();
+        l.apply(&started(&[]));
+        l.apply(&hw(false));
+        l.apply(&hw(true));
+        assert_eq!(l.hw_errors, 1);
+        assert_eq!(l.hw_detections, 2);
+        let log: Vec<&String> = l.log.iter().filter(|s| s.starts_with("hardware error:")).collect();
+        assert_eq!(log.len(), 2);
+        assert!(log[0].contains("lp 0:3") && log[0].contains("bank 5") && !log[0].contains('['));
+        assert!(log[1].contains("[pre-existing]"));
+    }
+
+    #[test]
+    fn notes_and_store_survive_started() {
+        let mut l = LiveRun::new();
+        l.notes = vec!["telemetry: off".into()];
+        l.store = StoreStatus::Pending;
+        l.apply(&started(&[]));
+        assert_eq!(l.notes, vec!["telemetry: off".to_string()]);
+        assert_eq!(l.store, StoreStatus::Pending);
+        assert!(l.log.iter().any(|s| s == "telemetry: off"));
     }
 
     #[test]
