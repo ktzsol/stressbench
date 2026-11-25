@@ -1,4 +1,5 @@
 //! Compare view: labelled run groups with mean, CI, Welch significance and a chart.
+use crate::theme;
 use analysis::RegressionParams;
 use eframe::egui;
 use egui_plot::{GridMark, HLine, Line, Plot, PlotPoints, Points};
@@ -11,14 +12,6 @@ use store::{RegressionInput, RegressionReport, Store, StoreError};
 const CHART_HEIGHT: f32 = 260.0;
 const CAP_HALF_WIDTH: f64 = 0.1;
 const JITTER_SPAN: f64 = 0.16;
-const PALETTE: [egui::Color32; 6] = [
-    egui::Color32::from_rgb(90, 160, 240),
-    egui::Color32::from_rgb(240, 150, 70),
-    egui::Color32::from_rgb(110, 200, 120),
-    egui::Color32::from_rgb(220, 100, 130),
-    egui::Color32::from_rgb(170, 130, 220),
-    egui::Color32::from_rgb(200, 190, 90),
-];
 const CAVEAT: &str = "* = Welch t-test p<0.05; samples are per-repeat ops/s pooled across runs (repeats within one run are correlated, so CIs are optimistic when a label has several runs)";
 
 fn label_str(l: &Option<String>) -> &str {
@@ -248,7 +241,7 @@ impl CompareView {
             match &self.regression {
                 None => {}
                 Some(Err(e)) => {
-                    ui.colored_label(egui::Color32::RED, e);
+                    ui.colored_label(theme::error(ui), e);
                 }
                 Some(Ok(r)) => crate::regression_view::ui(ui, r),
             }
@@ -273,7 +266,7 @@ impl CompareView {
             match &self.result {
                 None => {}
                 Some(Err(e)) => {
-                    ui.colored_label(egui::Color32::RED, e);
+                    ui.colored_label(theme::error(ui), e);
                 }
                 Some(Ok(r)) => report_ui(ui, r),
             }
@@ -318,7 +311,7 @@ fn group_row(ui: &mut egui::Ui, g: &GroupReport, is_baseline: bool) {
 
 fn report_ui(ui: &mut egui::Ui, r: &CompareReport) {
     if let Some(d) = &r.mixed {
-        ui.colored_label(egui::Color32::YELLOW, format!("warning: {d}"));
+        ui.colored_label(theme::warn(ui), format!("warning: {d}"));
     }
     ui.label(format!("workload: {}  baseline: {}", r.workload_id, label_str(&r.groups[r.baseline].group.label)));
     if r.groups.len() == 1 {
@@ -343,6 +336,8 @@ fn report_ui(ui: &mut egui::Ui, r: &CompareReport) {
 fn chart(ui: &mut egui::Ui, r: &CompareReport) {
     let names: Vec<String> = r.groups.iter().map(|g| label_str(&g.group.label).to_string()).collect();
     let n = names.len();
+    let dark = ui.visuals().dark_mode;
+    let muted = theme::muted(ui);
     Plot::new("compare-chart")
         .height(CHART_HEIGHT)
         .allow_drag(false)
@@ -363,10 +358,10 @@ fn chart(ui: &mut egui::Ui, r: &CompareReport) {
         })
         .show(ui, |plot_ui| {
             if let Some(st) = r.groups[r.baseline].group.stats {
-                plot_ui.hline(HLine::new("baseline mean", st.mean).color(egui::Color32::GRAY));
+                plot_ui.hline(HLine::new("baseline mean", st.mean).color(muted));
             }
             for (i, g) in r.groups.iter().enumerate() {
-                let color = PALETTE[i % PALETTE.len()];
+                let color = theme::series(i, dark);
                 let name = label_str(&g.group.label).to_string();
                 let x = i as f64;
                 let pts: Vec<[f64; 2]> = g.group.samples.iter().enumerate().map(|(k, y)| [x + jitter(k), *y]).collect();

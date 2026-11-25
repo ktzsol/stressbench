@@ -4,6 +4,8 @@
 use eframe::egui;
 use gui::app::{GuiApp, SMOKE_EXIT, SmokeOpts};
 use gui::controller::{RunController, default_registry};
+use gui::settings::{self, GuiSettings};
+use gui::theme;
 use std::sync::atomic::Ordering;
 
 const USAGE: &str = "usage: stressbench-gui [--smoke <workload-id>]";
@@ -37,7 +39,28 @@ fn main() {
     if let Err(e) = eframe::run_native(
         "Stressbench",
         opts,
-        Box::new(move |_cc| Ok(Box::new(GuiApp::new(ctrl, smoke)))),
+        Box::new(move |cc| {
+            let smoke_mode = smoke.is_some();
+            let app = GuiApp::new(ctrl, smoke);
+            if smoke_mode {
+                return Ok(Box::new(app));
+            }
+            let path = settings::settings_path();
+            let (s, err) = match settings::load(&path) {
+                Ok(Some(s)) => (s, None),
+                Ok(None) => (GuiSettings::default(), None),
+                Err(e) => (
+                    GuiSettings::default(),
+                    Some(format!("settings ignored ({}): {e}", path.display())),
+                ),
+            };
+            theme::apply(&cc.egui_ctx, s.theme);
+            let mut app = app.with_settings(s, path);
+            if let Some(msg) = err {
+                app = app.with_settings_error(msg);
+            }
+            Ok(Box::new(app))
+        }),
     ) {
         eprintln!("eframe error: {e}");
         std::process::exit(1);

@@ -6,6 +6,8 @@ use crate::controller::{
 use crate::form::{FieldKind, FieldValue, FormState};
 use crate::history::{HistoryAction, HistoryView};
 use crate::live::{LiveRun, LiveStatus, StoreStatus};
+use crate::settings::{self, GuiSettings, WindowChoice};
+use crate::theme::{self, ThemeChoice};
 use eframe::egui;
 use egui_plot::{Legend, Line, Plot, PlotBounds, PlotPoint, PlotPoints};
 use engine::{Pinning, RunSpec};
@@ -23,6 +25,7 @@ const SMOKE_TIMEOUT: Duration = Duration::from_secs(60);
 const SMOKE_CLOSE_GRACE: Duration = Duration::from_secs(10);
 const PLOT_HEIGHT: f32 = 170.0;
 const MAX_LEGEND_SERIES: usize = 12;
+const SETTINGS_DEBOUNCE: Duration = Duration::from_secs(1);
 
 /// Smoke-mode options.
 pub struct SmokeOpts {
@@ -36,25 +39,6 @@ struct SmokeState {
     reported: bool,
     timed_out_at: Option<Instant>,
     closed: bool,
-}
-
-#[derive(Clone, Copy, PartialEq, Eq)]
-enum WindowChoice {
-    Min1,
-    Min5,
-    Min15,
-    All,
-}
-
-impl WindowChoice {
-    fn secs(self) -> Option<f64> {
-        match self {
-            Self::Min1 => Some(60.0),
-            Self::Min5 => Some(300.0),
-            Self::Min15 => Some(900.0),
-            Self::All => None,
-        }
-    }
 }
 
 /// Core ids whose selection flag is set, in `ids` order.
@@ -114,6 +98,12 @@ pub struct GuiApp {
     history: HistoryView,
     compare: CompareView,
     was_running: bool,
+    settings_path: Option<std::path::PathBuf>,
+    saved: Option<GuiSettings>,
+    dirty_since: Option<Instant>,
+    theme: ThemeChoice,
+    settings_error: Option<String>,
+    default_module_dir: String,
 }
 
 impl GuiApp {
@@ -139,6 +129,7 @@ impl GuiApp {
             .filter(|c| !c.lps.is_empty())
             .map(|c| (c.id, c.lps.len()))
             .unzip();
+        let default_module_dir = resolve_module_dir(None).display().to_string();
         Self {
             ctrl,
             descriptors,
@@ -156,7 +147,7 @@ impl GuiApp {
             cycle_dwell_secs: 30.0,
             telemetry: TelemetryChoice::Auto,
             hw_errors: HwErrorsChoice::Auto,
-            module_dir: resolve_module_dir(None).display().to_string(),
+            module_dir: default_module_dir.clone(),
             store_enabled: true,
             db_path: default_db_path(),
             window: WindowChoice::Min1,
@@ -174,6 +165,86 @@ impl GuiApp {
             history: HistoryView::new(),
             compare: CompareView::new(),
             was_running: false,
+            settings_path: None,
+            saved: None,
+            dirty_since: None,
+            theme: ThemeChoice::System,
+            settings_error: None,
+            default_module_dir,
+        }
+    }
+
+    /// Applies loaded settings and enables persistence to `path`. Not used in smoke mode.
+    pub fn with_settings(mut self, settings: GuiSettings, path: std::path::PathBuf) -> Self {
+        let s = settings.sanitized(self.max_threads);
+        if let Some(i) = s
+            .workload_id
+            .as_ref()
+            .and_then(|id| self.descriptors.iter().position(|d| &d.id == id))
+        {
+            self.selected = i;
+        }
+        self.mode = s.mode;
+        self.duration_secs = s.duration_secs;
+        self.threads = s.threads;
+        self.repeats = s.repeats;
+        self.cycle_dwell_secs = s.cycle_dwell_secs;
+        self.telemetry = s.telemetry;
+        self.hw_errors = s.hw_errors;
+        self.module_dir = s.module_dir.clone().unwrap_or_else(|| self.default_module_dir.clone());
+        self.store_enabled = s.store_enabled;
+        self.window = s.window;
+        self.theme = s.theme;
+        self.settings_path = Some(path);
+        self.saved = Some(self.settings_snapshot());
+        self
+    }
+
+    /// Shows `msg` in the nav bar (e.g. a settings file that could not be loaded).
+    pub fn with_settings_error(mut self, msg: String) -> Self {
+        self.settings_error = Some(msg);
+        self
+    }
+
+    fn settings_snapshot(&self) -> GuiSettings {
+        GuiSettings {
+            version: 1,
+            theme: self.theme,
+            workload_id: self.descriptors.get(self.selected).map(|d| d.id.clone()),
+            mode: self.mode,
+            duration_secs: self.duration_secs,
+            threads: self.threads,
+            repeats: self.repeats,
+            cycle_dwell_secs: self.cycle_dwell_secs,
+            telemetry: self.telemetry,
+            hw_errors: self.hw_errors,
+            module_dir: if self.module_dir.trim() == self.default_module_dir {
+                None
+            } else {
+                Some(self.module_dir.clone())
+            },
+            store_enabled: self.store_enabled,
+            window: self.window,
+        }
+    }
+
+    /// Debounced save of changed settings (no-op without a settings path).
+    fn persist_settings(&mut self, ctx: &egui::Context) {
+        let Some(path) = &self.settings_path else { return };
+        let snap = self.settings_snapshot();
+        if Some(&snap) == self.saved.as_ref() {
+            self.dirty_since = None;
+            return;
+        }
+        let since = *self.dirty_since.get_or_insert_with(Instant::now);
+        if since.elapsed() >= SETTINGS_DEBOUNCE {
+            if let Err(e) = settings::save(path, &snap) {
+                self.settings_error = Some(format!("settings not saved: {e}"));
+            }
+            self.saved = Some(snap);
+            self.dirty_since = None;
+        } else {
+            ctx.request_repaint_after(SETTINGS_DEBOUNCE);
         }
     }
 
@@ -344,13 +415,13 @@ impl GuiApp {
             let valid = matches!(params, Some(Ok(_)));
             if let Some(Err(errs)) = &params {
                 for e in errs {
-                    ui.colored_label(egui::Color32::RED, e);
+                    ui.colored_label(theme::error(ui), e);
                 }
             }
             let no_cores = matches!(self.pinning, Pinning::Cores | Pinning::CoreCycle)
                 && !self.core_sel.iter().any(|s| *s);
             if no_cores {
-                ui.colored_label(egui::Color32::RED, "select at least one core");
+                ui.colored_label(theme::error(ui), "select at least one core");
             }
             ui.horizontal(|ui| {
                 if ui
@@ -366,14 +437,14 @@ impl GuiApp {
                 }
             });
             if let Some(e) = &self.last_error {
-                ui.colored_label(egui::Color32::RED, e);
+                ui.colored_label(theme::error(ui), e);
             }
         });
     }
 
     fn core_picker(&mut self, ui: &mut egui::Ui) {
         if self.core_ids.is_empty() {
-            ui.colored_label(egui::Color32::RED, "core topology unavailable");
+            ui.colored_label(theme::error(ui), "core topology unavailable");
             return;
         }
         ui.horizontal(|ui| {
@@ -408,13 +479,13 @@ impl GuiApp {
             match cycle_shortfall(self.duration_secs as f64, self.cycle_dwell_secs, n) {
                 Some(k) if k < n => {
                     ui.colored_label(
-                        egui::Color32::YELLOW,
+                        theme::warn(ui),
                         format!("duration covers only {k} of {n} cores"),
                     );
                 }
                 Some(_) => {
                     ui.colored_label(
-                        egui::Color32::YELLOW,
+                        theme::warn(ui),
                         "the last core gets less than a full dwell",
                     );
                 }
@@ -683,7 +754,7 @@ fn dashboard(
         ui.label(format!("iterations {}", live.iterations));
         let err = format!("errors {}", live.errors);
         if live.errors > 0 {
-            ui.colored_label(egui::Color32::RED, err);
+            ui.colored_label(theme::error(ui), err);
         } else {
             ui.label(err);
         }
@@ -692,7 +763,7 @@ fn dashboard(
             hw.push_str(&format!(" (+{} not counted)", live.hw_detections - live.hw_errors));
         }
         if live.hw_errors > 0 {
-            ui.colored_label(egui::Color32::RED, hw);
+            ui.colored_label(theme::error(ui), hw);
         } else {
             ui.label(hw);
         }
@@ -700,7 +771,7 @@ fn dashboard(
             StoreStatus::Off => ui.label("not stored"),
             StoreStatus::Pending => ui.label("storing…"),
             StoreStatus::Stored(id) => ui.label(format!("stored #{id}")),
-            StoreStatus::Failed { .. } => ui.colored_label(egui::Color32::RED, "store error"),
+            StoreStatus::Failed { .. } => ui.colored_label(theme::error(ui), "store error"),
         };
         if let Some(v) = live.current_ops_per_sec() {
             ui.label(format!("{v:.1} {}/s", live.ops_unit));
@@ -789,7 +860,7 @@ fn dashboard(
                     if let Some(id) = id {
                         t.push_str(&format!(" (run #{id} partially stored)"));
                     }
-                    ui.colored_label(egui::Color32::RED, t);
+                    ui.colored_label(theme::error(ui), t);
                 }
                 StoreStatus::Off | StoreStatus::Pending => {
                     ui.label("History: not stored");
@@ -799,7 +870,7 @@ fn dashboard(
                 ui.weak(format!("chart dropped late ops from {} iterations", live.late_dropped()));
             }
             if let Some(f) = &s.failure {
-                ui.colored_label(egui::Color32::RED, format!("Failure: {f}"));
+                ui.colored_label(theme::error(ui), format!("Failure: {f}"));
             }
             for r in &s.repeats {
                 ui.label(format!(
@@ -827,6 +898,8 @@ fn dashboard(
 
 impl eframe::App for GuiApp {
     fn logic(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
+        self.theme = theme::current(ctx);
+        self.persist_settings(ctx);
         self.ctrl.poll();
         let running = self.ctrl.is_running();
         if running {
@@ -852,6 +925,16 @@ impl eframe::App for GuiApp {
                 if self.ctrl.is_running() {
                     ui.weak("● run in progress");
                 }
+                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                    egui::global_theme_preference_buttons(ui);
+                    if let Some(msg) = &self.settings_error {
+                        let clear = ui.small_button("✕").clicked();
+                        ui.colored_label(theme::warn(ui), msg);
+                        if clear {
+                            self.settings_error = None;
+                        }
+                    }
+                });
             });
         });
         match self.view {
@@ -872,6 +955,12 @@ impl eframe::App for GuiApp {
     }
 
     fn on_exit(&mut self, _gl: Option<&eframe::glow::Context>) {
+        if let Some(path) = &self.settings_path {
+            let snap = self.settings_snapshot();
+            if Some(&snap) != self.saved.as_ref() {
+                let _ = settings::save(path, &snap);
+            }
+        }
         self.ctrl.shutdown();
     }
 }

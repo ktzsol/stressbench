@@ -1,4 +1,5 @@
 //! History view: filtered run table with mean ±CI, multi-select for Compare, and a run detail panel.
+use crate::theme;
 use analysis::sample_stats;
 use eframe::egui;
 use engine::RepeatSummary;
@@ -400,7 +401,7 @@ impl HistoryView {
         ui.horizontal_wrapped(|ui| {
             ui.label(format!("{} runs · db: {}", self.rows.len(), db.display()));
             if let Some(e) = &self.error {
-                ui.colored_label(egui::Color32::RED, e);
+                ui.colored_label(theme::error(ui), e);
             }
         });
         if let Some(id) = self.table(ui) {
