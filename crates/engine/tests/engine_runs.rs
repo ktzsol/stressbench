@@ -1,6 +1,6 @@
-use engine::{Engine, EngineError, Registry, RunEvent, RunHandle, RunSpec, RunStatus, RunSummary};
+use engine::{Engine, EngineError, LogicalProcessor, Pinning, Registry, RunEvent, RunHandle, RunSpec, RunStatus, RunSummary};
 use serde_json::json;
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 use telemetry::TelemetryProvider;
 use telemetry::synthetic::SyntheticProvider;
@@ -286,4 +286,138 @@ fn l_cancel_right_after_started() {
     });
     assert_eq!(count(&evs, |e| matches!(e, RunEvent::VerifyFailed { .. })), 0);
     assert_eq!(sum.status, RunStatus::Cancelled);
+}
+
+// ---- M0b: pinning and stop propagation ----
+
+type Seen = Arc<Mutex<Vec<(u32, LogicalProcessor)>>>;
+
+struct PinProbe(Seen);
+
+impl WorkloadFactory for PinProbe {
+    fn descriptor(&self) -> Descriptor {
+        Mock(B::Ok).descriptor()
+    }
+    fn create(&self) -> Box<dyn Workload> {
+        Box::new(PinProbeWl(self.0.clone()))
+    }
+}
+
+struct PinProbeWl(Seen);
+
+impl Workload for PinProbeWl {
+    fn prepare(&mut self, ctx: &WorkerCtx, _p: &serde_json::Value) -> Result<(), WlError> {
+        self.0.lock().expect("lock").push((ctx.worker_index, platform::current_processor()));
+        Ok(())
+    }
+    fn run_iteration(&mut self, ctx: &WorkerCtx) -> Result<IterationResult, WlError> {
+        std::thread::sleep(Duration::from_millis(1));
+        self.0.lock().expect("lock").push((ctx.worker_index, platform::current_processor()));
+        Ok(IterationResult { ops: 1, bytes: 0, extra: vec![] })
+    }
+    fn verify(&mut self, _c: &WorkerCtx, _l: VerifyLevel) -> VerifyOutcome {
+        VerifyOutcome::Pass
+    }
+}
+
+fn engine_of(f: Arc<dyn WorkloadFactory>) -> Engine {
+    let mut r = Registry::new();
+    r.register(f).expect("register");
+    Engine::new(r)
+}
+
+#[test]
+fn n_pinning_physical_first() {
+    let logical = platform::cached().topology.logical_count();
+    assert!(logical > 0, "topology detection failed: {:?}", platform::cached().warnings);
+    let threads = logical.min(2) as u32;
+    let seen: Seen = Arc::new(Mutex::new(Vec::new()));
+    let mut s = spec(Mode::Stress, threads);
+    s.pinning = Pinning::PhysicalFirst;
+    s.duration = Duration::from_secs(30);
+    s.max_iterations = Some(20);
+    let h = engine_of(Arc::new(PinProbe(seen.clone()))).start(s, vec![]).expect("start");
+    let (evs, sum, _) = collect(h, |_, _| {});
+    assert_eq!(sum.status, RunStatus::Completed);
+    let RunEvent::Started { affinity, system, .. } = &evs[0] else { panic!("no Started") };
+    assert_eq!(affinity.len(), threads as usize);
+    let mut uniq = affinity.clone();
+    uniq.sort();
+    uniq.dedup();
+    assert_eq!(uniq.len(), affinity.len());
+    assert!(!system.topology.cores.is_empty());
+    let seen = seen.lock().expect("lock");
+    assert!(seen.len() >= threads as usize * 2);
+    for (w, lp) in seen.iter() {
+        assert_eq!(*lp, affinity[*w as usize], "worker {w} ran off its LP");
+    }
+}
+
+#[test]
+fn n2_unpinned_has_empty_affinity() {
+    let (evs, sum, _) = run(B::Ok, { let mut s = spec(Mode::Stress, 1); s.duration = Duration::from_millis(100); s }, vec![]);
+    assert_eq!(sum.status, RunStatus::Completed);
+    let RunEvent::Started { affinity, .. } = &evs[0] else { panic!("no Started") };
+    assert!(affinity.is_empty());
+}
+
+#[test]
+fn o_pinning_more_threads_than_lps_is_invalid() {
+    let logical = platform::cached().topology.logical_count() as u32;
+    let mut s = spec(Mode::Stress, logical + 1);
+    s.pinning = Pinning::PhysicalFirst;
+    assert!(matches!(engine(B::Ok).start(s, vec![]), Err(EngineError::InvalidSpec(_))));
+}
+
+struct StopProbe;
+
+impl WorkloadFactory for StopProbe {
+    fn descriptor(&self) -> Descriptor {
+        Mock(B::Ok).descriptor()
+    }
+    fn create(&self) -> Box<dyn Workload> {
+        Box::new(StopProbeWl)
+    }
+}
+
+struct StopProbeWl;
+
+impl Workload for StopProbeWl {
+    fn prepare(&mut self, _c: &WorkerCtx, _p: &serde_json::Value) -> Result<(), WlError> {
+        Ok(())
+    }
+    fn run_iteration(&mut self, ctx: &WorkerCtx) -> Result<IterationResult, WlError> {
+        if ctx.worker_index == 0 {
+            return Err(WlError::new(ErrorKind::HardwareFault, "worker 0 fault"));
+        }
+        let t0 = Instant::now();
+        while !ctx.cancel.is_cancelled() {
+            if t0.elapsed() > Duration::from_secs(5) {
+                return Err(WlError::new(ErrorKind::Internal, "cancel not observed"));
+            }
+            std::thread::sleep(Duration::from_millis(1));
+        }
+        Ok(IterationResult { ops: 1, bytes: 0, extra: vec![] })
+    }
+    fn verify(&mut self, _c: &WorkerCtx, _l: VerifyLevel) -> VerifyOutcome {
+        VerifyOutcome::Pass
+    }
+}
+
+#[test]
+fn p_internal_stop_reaches_ctx_cancel() {
+    let mut s = spec(Mode::Stress, 2);
+    s.stop_on_error = true;
+    let h = engine_of(Arc::new(StopProbe)).start(s, vec![]).expect("start");
+    let (evs, sum, el) = collect(h, |_, _| {});
+    assert_eq!(sum.status, RunStatus::Failed);
+    assert!(el < Duration::from_secs(3), "took {el:?}");
+    let msgs: Vec<String> = evs
+        .iter()
+        .filter_map(|e| match e {
+            RunEvent::WorkloadError { error, .. } => Some(error.message.clone()),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(msgs, vec!["worker 0 fault".to_string()]);
 }

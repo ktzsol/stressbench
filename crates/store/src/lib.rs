@@ -106,12 +106,21 @@ impl Store {
         let found = self
             .conn
             .query_row(
-                "SELECT id, uuid, workload_id, mode, label, started_at, status, summary_json, spec_json, resolved_params_json FROM runs WHERE id = ?1",
+                "SELECT id, uuid, workload_id, mode, label, started_at, status, summary_json, spec_json, resolved_params_json, system_json, affinity_json FROM runs WHERE id = ?1",
                 params![id],
-                |r| Ok((row_to_run(r)?, r.get::<_, String>(8)?, r.get::<_, String>(9)?, r.get::<_, Option<String>>(7)?)),
+                |r| {
+                    Ok((
+                        row_to_run(r)?,
+                        r.get::<_, String>(8)?,
+                        r.get::<_, String>(9)?,
+                        r.get::<_, Option<String>>(7)?,
+                        r.get::<_, Option<String>>(10)?,
+                        r.get::<_, Option<String>>(11)?,
+                    ))
+                },
             )
             .optional()?;
-        let Some((row, spec_json, resolved_params_json, summary_json)) = found else {
+        let Some((row, spec_json, resolved_params_json, summary_json, system_json, affinity_json)) = found else {
             return Err(StoreError::NotFound(id));
         };
         let count = |sql: &str| -> Result<i64, StoreError> { Ok(self.conn.query_row(sql, params![id], |r| r.get(0))?) };
@@ -120,6 +129,8 @@ impl Store {
             spec_json,
             resolved_params_json,
             summary_json,
+            system_json,
+            affinity_json,
             iteration_count: count("SELECT COUNT(*) FROM iterations WHERE run_id = ?1")?,
             telemetry_count: count("SELECT COUNT(*) FROM telemetry WHERE run_id = ?1")?,
             event_count: count("SELECT COUNT(*) FROM events WHERE run_id = ?1")?,
@@ -182,6 +193,10 @@ pub struct RunDetail {
     pub resolved_params_json: String,
     /// Serialized RunSummary, if finished.
     pub summary_json: Option<String>,
+    /// Serialized SystemInfo captured at run start (None for runs recorded before schema v2).
+    pub system_json: Option<String>,
+    /// Serialized worker affinity, a JSON array (None for runs recorded before schema v2).
+    pub affinity_json: Option<String>,
     /// Stored iteration rows.
     pub iteration_count: i64,
     /// Stored telemetry rows.
@@ -220,13 +235,13 @@ pub struct Recorder<'a> {
 impl Recorder<'_> {
     /// Record one event; returns `Some(id)` after `Started`.
     pub fn record(&mut self, ev: &RunEvent) -> Result<Option<RunId>, StoreError> {
-        if let RunEvent::Started { run_id, started_at, spec, descriptor, resolved_params, threads, channels } = ev {
+        if let RunEvent::Started { run_id, started_at, spec, descriptor, resolved_params, threads, channels, system, affinity } = ev {
             if self.run_id.is_some() {
                 return Err(StoreError::Protocol("duplicate Started event".into()));
             }
             self.conn.execute(
-                "INSERT INTO runs(uuid, workload_id, workload_version, contract_version, mode, label, threads, spec_json, resolved_params_json, channels_json, started_at)
-                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11)",
+                "INSERT INTO runs(uuid, workload_id, workload_version, contract_version, mode, label, threads, spec_json, resolved_params_json, channels_json, started_at, system_json, affinity_json)
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13)",
                 params![
                     run_id.to_string(),
                     descriptor.id,
@@ -239,6 +254,8 @@ impl Recorder<'_> {
                     serde_json::to_string(resolved_params)?,
                     serde_json::to_string(channels)?,
                     started_at.to_rfc3339(),
+                    serde_json::to_string(system)?,
+                    serde_json::to_string(affinity)?,
                 ],
             )?;
             let id = self.conn.last_insert_rowid();

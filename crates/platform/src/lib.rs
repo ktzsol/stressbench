@@ -1,0 +1,47 @@
+//! Windows platform layer: CPU topology, thread pinning and per-run system information.
+#![deny(unsafe_op_in_unsafe_fn)]
+#![warn(clippy::undocumented_unsafe_blocks)]
+
+mod affinity;
+mod gpu;
+mod smbios;
+mod sysinfo;
+mod topology;
+
+pub use affinity::{current_processor, pin_current_thread};
+pub use smbios::parse_smbios;
+pub use sysinfo::{CpuInfo, FirmwareInfo, GpuInfo, OsInfo, SystemInfo, cached, decode_family_model};
+pub use topology::{CacheDomain, CacheKind, Core, GroupInfo, RawRecord, Topology, build_topology};
+
+use serde::{Deserialize, Serialize};
+
+/// One logical processor: processor group plus bit index within the group.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord, Serialize, Deserialize)]
+pub struct LogicalProcessor {
+    /// Processor group.
+    pub group: u16,
+    /// Bit index within the group (0..=63).
+    pub number: u8,
+}
+
+/// Platform errors.
+#[derive(Debug, thiserror::Error)]
+pub enum PlatformError {
+    /// A Win32 call failed.
+    #[error("{call}: {msg}")]
+    Win32 {
+        /// Call name.
+        call: &'static str,
+        /// Error text.
+        msg: String,
+    },
+    /// The logical processor does not exist.
+    #[error("invalid logical processor {0:?}")]
+    InvalidLp(LogicalProcessor),
+}
+
+impl PlatformError {
+    pub(crate) fn win32(call: &'static str, e: impl std::fmt::Display) -> Self {
+        PlatformError::Win32 { call, msg: e.to_string() }
+    }
+}

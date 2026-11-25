@@ -8,6 +8,7 @@ mod registry;
 mod run;
 
 pub use registry::Registry;
+pub use platform::{LogicalProcessor, SystemInfo, Topology};
 pub use run::{Engine, RunHandle};
 
 use serde::{Deserialize, Serialize};
@@ -59,6 +60,17 @@ pub mod serde_ms {
     }
 }
 
+/// Thread pinning policy.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Pinning {
+    /// No pinning.
+    #[default]
+    None,
+    /// One worker per core first (first LP of each core), then SMT siblings.
+    PhysicalFirst,
+}
+
 /// Full specification of a run.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct RunSpec {
@@ -88,6 +100,9 @@ pub struct RunSpec {
     /// Telemetry sampling interval (milliseconds when serialized); minimum 50 ms.
     #[serde(with = "serde_ms")]
     pub telemetry_interval: Duration,
+    /// Thread pinning policy.
+    #[serde(default)]
+    pub pinning: Pinning,
 }
 
 impl RunSpec {
@@ -106,6 +121,7 @@ impl RunSpec {
             label: None,
             seed: 0x5EED,
             telemetry_interval: Duration::from_millis(500),
+            pinning: Pinning::None,
         }
     }
 }
@@ -204,6 +220,12 @@ pub enum RunEvent {
         threads: u32,
         /// Telemetry channels.
         channels: Vec<ChannelDesc>,
+        /// System information captured at run start.
+        #[serde(default)]
+        system: platform::SystemInfo,
+        /// Logical processor of each worker; empty when not pinned.
+        #[serde(default)]
+        affinity: Vec<platform::LogicalProcessor>,
     },
     /// A repeat began.
     RepeatStarted {

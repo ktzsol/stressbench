@@ -1,6 +1,6 @@
 //! Engine, run handle and the coordinator/worker/sampler threads.
 use crate::{
-    EngineError, IterationRecord, Registry, RepeatSummary, RunEvent, RunSpec, RunStatus, RunSummary,
+    EngineError, IterationRecord, Pinning, Registry, RepeatSummary, RunEvent, RunSpec, RunStatus, RunSummary,
 };
 use crossbeam_channel::{Receiver, Sender, unbounded};
 use serde_json::Value;
@@ -137,6 +137,23 @@ impl Engine {
         };
         spec.threads = threads;
 
+        let sys = platform::cached().clone();
+        let affinity: Vec<platform::LogicalProcessor> = if spec.pinning == Pinning::PhysicalFirst {
+            let order = sys.topology.physical_first_order();
+            if order.is_empty() {
+                return Err(EngineError::InvalidSpec("pinning unavailable: topology detection failed".into()));
+            }
+            if threads as usize > order.len() {
+                return Err(EngineError::InvalidSpec(format!(
+                    "pinning physical_first needs threads <= {} logical processors",
+                    order.len()
+                )));
+            }
+            order[..threads as usize].to_vec()
+        } else {
+            Vec::new()
+        };
+
         let run_id = uuid::Uuid::new_v4();
         let user_cancel = CancelToken::new();
         let (tx, rx) = unbounded();
@@ -147,7 +164,8 @@ impl Engine {
             run_start,
             tx,
             user: user_cancel.clone(),
-            stop: CancelToken::new(),
+            stop: CancelToken::child_of(&user_cancel),
+            affinity: Arc::new(affinity.clone()),
             failure: Mutex::new(None),
             failed: AtomicBool::new(false),
             repeats: Mutex::new(Vec::new()),
@@ -160,6 +178,8 @@ impl Engine {
             resolved_params: resolved.clone(),
             threads,
             channels,
+            system: sys,
+            affinity,
         });
 
         let spec = Arc::new(spec);
@@ -177,8 +197,11 @@ struct RunState {
     tx: Sender<RunEvent>,
     /// Cancelled by the user (via the handle or its token).
     user: CancelToken,
-    /// Internal stop (stop_on_error, prepare/spawn failure); not a user cancel.
+    /// Stop token: child of `user`, so it reflects both user cancels and internal stops
+    /// (stop_on_error, prepare/spawn failure). Internal stops are not user cancels.
     stop: CancelToken,
+    /// Logical processor of each worker; empty when not pinned.
+    affinity: Arc<Vec<platform::LogicalProcessor>>,
     failure: Mutex<Option<WlError>>,
     failed: AtomicBool,
     repeats: Mutex<Vec<RepeatSummary>>,
@@ -192,7 +215,7 @@ impl RunState {
         let _ = self.tx.send(ev); // receiver may be gone
     }
     fn should_stop(&self) -> bool {
-        self.user.is_cancelled() || self.stop.is_cancelled()
+        self.stop.is_cancelled()
     }
     fn failed(&self) -> bool {
         self.failed.load(Ordering::Relaxed)
@@ -274,21 +297,30 @@ fn worker_main(a: WorkerArgs) -> Totals {
         worker_index: a.worker,
         worker_count: a.threads,
         seed: a.spec.seed,
-        cancel: a.st.user.clone(),
+        cancel: a.st.stop.clone(),
     };
-    let prep = catch_unwind(AssertUnwindSafe(|| {
-        let mut w = a.factory.create();
-        let r = w.prepare(&ctx, &a.params);
-        (w, r)
-    }));
+    let pin_err = a.st.affinity.get(a.worker as usize).and_then(|&lp| {
+        platform::pin_current_thread(lp).err().map(|e| format!("pin worker {} to {lp:?}: {e}", a.worker))
+    });
+    let prep = if let Some(msg) = pin_err {
+        a.st.workload_error(a.repeat, a.worker, WlError::new(ErrorKind::Resource, msg), true);
+        None
+    } else {
+        Some(catch_unwind(AssertUnwindSafe(|| {
+            let mut w = a.factory.create();
+            let r = w.prepare(&ctx, &a.params);
+            (w, r)
+        })))
+    };
     let mut workload: Option<Box<dyn Workload>> = None;
     match prep {
-        Ok((w, Ok(()))) => workload = Some(w),
-        Ok((mut w, Err(e))) => {
+        None => {}
+        Some(Ok((w, Ok(())))) => workload = Some(w),
+        Some(Ok((mut w, Err(e)))) => {
             a.st.workload_error(a.repeat, a.worker, e, true);
             guarded_teardown(&a, &mut *w);
         }
-        Err(p) => {
+        Some(Err(p)) => {
             let e = WlError::new(
                 ErrorKind::Internal,
                 format!("worker panicked during prepare: {}", panic_msg(&*p)),

@@ -60,7 +60,11 @@ fn engine_run_roundtrips_through_store() {
     let mut rec = store.recorder();
     let mut id = None;
     let mut summary = None;
+    let mut started = None;
     for ev in handle.events().iter() {
+        if let RunEvent::Started { system, affinity, .. } = &ev {
+            started = Some((system.clone(), affinity.clone()));
+        }
         if let Some(i) = rec.record(&ev).expect("record") {
             id = Some(i);
         }
@@ -85,6 +89,13 @@ fn engine_run_roundtrips_through_store() {
     assert!(d.telemetry_count > 0);
     assert!(d.event_count >= 4); // 2 x (repeat_started + repeat_finished)
     assert!(d.summary_json.is_some());
+    let (sys, aff) = started.expect("started");
+    let stored: engine::SystemInfo = serde_json::from_str(d.system_json.as_deref().expect("system_json")).expect("parse system");
+    assert_eq!(stored, sys);
+    let stored_aff: Vec<engine::LogicalProcessor> =
+        serde_json::from_str(d.affinity_json.as_deref().expect("affinity_json")).expect("parse affinity");
+    assert_eq!(stored_aff, aff);
+    assert!(stored_aff.is_empty());
     assert!(matches!(store.get_run(999), Err(store::StoreError::NotFound(999))));
 }
 
@@ -97,14 +108,54 @@ fn event_before_started_is_protocol_error() {
 }
 
 #[test]
-fn reopening_file_db_keeps_schema_v1() {
+fn reopening_file_db_keeps_schema_v2() {
     let path = std::env::temp_dir().join(format!("stressbench-test-{}.db", uuid::Uuid::new_v4()));
     for _ in 0..2 {
         drop(Store::open(&path).expect("open"));
         let c = rusqlite::Connection::open(&path).expect("raw open");
         let v: i64 = c.query_row("PRAGMA user_version", [], |r| r.get(0)).expect("version");
-        assert_eq!(v, 1);
+        assert_eq!(v, 2);
     }
+    for suffix in ["", "-wal", "-shm"] {
+        let mut p = path.clone().into_os_string();
+        p.push(suffix);
+        let _ = std::fs::remove_file(p);
+    }
+}
+
+#[test]
+fn v1_database_migrates_to_v2() {
+    let path = std::env::temp_dir().join(format!("stressbench-test-{}.db", uuid::Uuid::new_v4()));
+    {
+        let c = rusqlite::Connection::open(&path).expect("raw open");
+        c.execute_batch(
+            "CREATE TABLE runs(id INTEGER PRIMARY KEY, uuid TEXT UNIQUE NOT NULL, workload_id TEXT NOT NULL,
+                workload_version TEXT NOT NULL, contract_version INTEGER NOT NULL, mode TEXT NOT NULL, label TEXT,
+                threads INTEGER NOT NULL, spec_json TEXT NOT NULL, resolved_params_json TEXT NOT NULL,
+                channels_json TEXT NOT NULL, started_at TEXT NOT NULL, finished_at TEXT, status TEXT, summary_json TEXT);
+             CREATE TABLE iterations(run_id INTEGER NOT NULL REFERENCES runs(id) ON DELETE CASCADE, repeat INTEGER NOT NULL,
+                worker INTEGER NOT NULL, idx INTEGER NOT NULL, t_start_ns INTEGER NOT NULL, duration_ns INTEGER NOT NULL,
+                ops INTEGER NOT NULL, bytes INTEGER NOT NULL, extra_json TEXT);
+             CREATE TABLE telemetry(run_id INTEGER NOT NULL REFERENCES runs(id) ON DELETE CASCADE, t_ns INTEGER NOT NULL,
+                channel TEXT NOT NULL, value REAL NOT NULL);
+             CREATE TABLE events(run_id INTEGER NOT NULL REFERENCES runs(id) ON DELETE CASCADE, t_ns INTEGER NOT NULL,
+                kind TEXT NOT NULL, detail_json TEXT NOT NULL);
+             INSERT INTO runs(uuid, workload_id, workload_version, contract_version, mode, threads, spec_json,
+                resolved_params_json, channels_json, started_at)
+                VALUES ('u1', 'test.mock', '1.0.0', 1, 'stress', 1, '{}', '{}', '[]', '2026-01-01T00:00:00+00:00');
+             PRAGMA user_version = 1;",
+        )
+        .expect("build v1");
+    }
+    let store = Store::open(&path).expect("open + migrate");
+    let d = store.get_run(1).expect("old row readable");
+    assert!(d.system_json.is_none());
+    assert!(d.affinity_json.is_none());
+    drop(store);
+    let c = rusqlite::Connection::open(&path).expect("raw open");
+    let v: i64 = c.query_row("PRAGMA user_version", [], |r| r.get(0)).expect("version");
+    assert_eq!(v, 2);
+    drop(c);
     for suffix in ["", "-wal", "-shm"] {
         let mut p = path.clone().into_os_string();
         p.push(suffix);

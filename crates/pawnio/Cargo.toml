@@ -1,0 +1,11 @@
+[package]
+name = "pawnio"
+version.workspace = true
+license.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+
+[dependencies]
+libloading.workspace = true
+serde.workspace = true
+thiserror.workspace = true

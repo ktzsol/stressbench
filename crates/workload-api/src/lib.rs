@@ -68,22 +68,32 @@ pub struct Descriptor {
     pub contract_version: u32,
 }
 
-/// Shared cooperative cancellation flag.
+/// Shared cooperative cancellation flag, optionally linked to a parent.
 #[derive(Debug, Clone, Default)]
-pub struct CancelToken(Arc<AtomicBool>);
+pub struct CancelToken(Arc<CancelInner>);
+
+#[derive(Debug, Default)]
+struct CancelInner {
+    flag: AtomicBool,
+    parent: Option<CancelToken>,
+}
 
 impl CancelToken {
     /// Create an uncancelled token.
     pub fn new() -> Self {
         Self::default()
     }
-    /// Set the cancelled flag (visible to all clones).
-    pub fn cancel(&self) {
-        self.0.store(true, Ordering::Relaxed);
+    /// Cancelled when `parent` is cancelled or this token is. Cancelling the child never cancels the parent.
+    pub fn child_of(parent: &CancelToken) -> Self {
+        Self(Arc::new(CancelInner { flag: AtomicBool::new(false), parent: Some(parent.clone()) }))
     }
-    /// Whether cancellation was requested.
+    /// Set this token's own cancelled flag (visible to all clones and children).
+    pub fn cancel(&self) {
+        self.0.flag.store(true, Ordering::Relaxed);
+    }
+    /// Whether cancellation was requested on this token or any ancestor.
     pub fn is_cancelled(&self) -> bool {
-        self.0.load(Ordering::Relaxed)
+        self.0.flag.load(Ordering::Relaxed) || self.0.parent.as_ref().is_some_and(|p| p.is_cancelled())
     }
 }
 
@@ -219,5 +229,28 @@ mod tests {
         assert!(!b.is_cancelled());
         a.cancel();
         assert!(b.is_cancelled());
+    }
+
+    #[test]
+    fn child_sees_parent_cancel() {
+        let p = CancelToken::new();
+        let c = CancelToken::child_of(&p);
+        assert!(!c.is_cancelled());
+        p.cancel();
+        assert!(c.is_cancelled());
+    }
+
+    #[test]
+    fn parent_does_not_see_child_cancel() {
+        let p = CancelToken::new();
+        let c = CancelToken::child_of(&p);
+        c.cancel();
+        assert!(c.is_cancelled());
+        assert!(!p.is_cancelled());
+    }
+
+    #[test]
+    fn default_is_uncancelled() {
+        assert!(!CancelToken::default().is_cancelled());
     }
 }

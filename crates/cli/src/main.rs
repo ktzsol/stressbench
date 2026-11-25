@@ -4,7 +4,7 @@
 mod params;
 
 use clap::{Args, Parser, Subcommand, ValueEnum};
-use engine::{Engine, Registry, RunEvent, RunSpec, RunStatus, RunSummary};
+use engine::{Engine, Pinning, Registry, RunEvent, RunSpec, RunStatus, RunSummary, SystemInfo};
 use serde_json::{Value, json};
 use std::collections::VecDeque;
 use std::path::PathBuf;
@@ -43,6 +43,8 @@ enum Cmd {
         #[arg(long, default_value_t = 20)]
         limit: u32,
     },
+    /// Print system information as JSON.
+    Sysinfo,
     /// Show one stored run as JSON.
     Show {
         /// Run id.
@@ -54,6 +56,12 @@ enum Cmd {
 enum ModeArg {
     Stress,
     Bench,
+}
+
+#[derive(Clone, Copy, ValueEnum)]
+enum PinArg {
+    None,
+    PhysicalFirst,
 }
 
 #[derive(Args)]
@@ -95,6 +103,9 @@ struct RunArgs {
     /// Telemetry sampling interval.
     #[arg(long, default_value = "500ms", value_parser = humantime::parse_duration)]
     telemetry_interval: Duration,
+    /// Thread pinning policy.
+    #[arg(long, value_enum, default_value = "none")]
+    pin: PinArg,
     /// Do not store the run.
     #[arg(long)]
     no_store: bool,
@@ -126,6 +137,7 @@ fn main() -> ExitCode {
         Cmd::Describe { id } => cmd_describe(&id),
         Cmd::Run(a) => cmd_run(a, &db),
         Cmd::History { limit } => cmd_history(&db, limit),
+        Cmd::Sysinfo => cmd_sysinfo(),
         Cmd::Show { run_id } => cmd_show(&db, run_id),
     };
     match res {
@@ -186,6 +198,12 @@ fn parse_or_string(s: &str) -> Value {
     serde_json::from_str(s).unwrap_or_else(|_| Value::String(s.to_string()))
 }
 
+fn cmd_sysinfo() -> Result<u8, String> {
+    let v = serde_json::to_value(SystemInfo::collect()).map_err(|e| e.to_string())?;
+    println!("{}", pretty(&v));
+    Ok(0)
+}
+
 fn cmd_show(db: &std::path::Path, id: i64) -> Result<u8, String> {
     let store = Store::open(db).map_err(|e| e.to_string())?;
     let d = store.get_run(id).map_err(|e| e.to_string())?;
@@ -202,6 +220,8 @@ fn cmd_show(db: &std::path::Path, id: i64) -> Result<u8, String> {
         "spec": parse_or_string(&d.spec_json),
         "resolved_params": parse_or_string(&d.resolved_params_json),
         "summary": d.summary_json.as_deref().map(parse_or_string),
+        "system": d.system_json.as_deref().map(parse_or_string),
+        "affinity": d.affinity_json.as_deref().map(parse_or_string),
         "iteration_count": d.iteration_count,
         "telemetry_count": d.telemetry_count,
         "event_count": d.event_count,
@@ -240,6 +260,10 @@ fn cmd_run(a: RunArgs, db: &std::path::Path) -> Result<u8, String> {
     spec.label = a.label.clone();
     spec.seed = a.seed;
     spec.telemetry_interval = a.telemetry_interval;
+    spec.pinning = match a.pin {
+        PinArg::None => Pinning::None,
+        PinArg::PhysicalFirst => Pinning::PhysicalFirst,
+    };
 
     let threads = if a.threads == 0 {
         std::thread::available_parallelism().map_or(1, |n| u32::try_from(n.get()).unwrap_or(1))
