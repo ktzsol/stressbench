@@ -52,6 +52,31 @@ impl WindowChoice {
     }
 }
 
+/// Core ids whose selection flag is set, in `ids` order.
+pub(crate) fn selected_core_ids(ids: &[u32], sel: &[bool]) -> Vec<u32> {
+    ids.iter()
+        .zip(sel)
+        .filter(|(_, s)| **s)
+        .map(|(id, _)| *id)
+        .collect()
+}
+
+/// How many of `n_cores` a core-cycle run of `duration_s` visits with `dwell_s` per core.
+pub(crate) fn cycle_coverage(duration_s: f64, dwell_s: f64, n_cores: usize) -> usize {
+    if n_cores == 0 {
+        return 0;
+    }
+    if dwell_s <= 0.0 {
+        return n_cores;
+    }
+    let steps = (duration_s / dwell_s).ceil();
+    if steps >= n_cores as f64 {
+        n_cores
+    } else {
+        (steps.max(0.0) as usize).min(n_cores)
+    }
+}
+
 /// The application.
 pub struct GuiApp {
     ctrl: RunController,
@@ -64,6 +89,10 @@ pub struct GuiApp {
     max_threads: u32,
     repeats: u32,
     pinning: Pinning,
+    core_ids: Vec<u32>,
+    core_lps: Vec<usize>,
+    core_sel: Vec<bool>,
+    cycle_dwell_secs: f64,
     window: WindowChoice,
     last_error: Option<String>,
     scratch: Vec<Vec<PlotPoint>>,
@@ -86,6 +115,13 @@ impl GuiApp {
         }
         let max_threads =
             std::thread::available_parallelism().map_or(1, |n| u32::try_from(n.get()).unwrap_or(1));
+        let (core_ids, core_lps): (Vec<u32>, Vec<usize>) = platform::cached()
+            .topology
+            .cores
+            .iter()
+            .filter(|c| !c.lps.is_empty())
+            .map(|c| (c.id, c.lps.len()))
+            .unzip();
         Self {
             ctrl,
             descriptors,
@@ -97,6 +133,10 @@ impl GuiApp {
             max_threads,
             repeats: 3,
             pinning: Pinning::None,
+            core_sel: vec![true; core_ids.len()],
+            core_ids,
+            core_lps,
+            cycle_dwell_secs: 30.0,
             window: WindowChoice::Min1,
             last_error,
             scratch: Vec::new(),
@@ -125,6 +165,16 @@ impl GuiApp {
             spec.repeats = self.repeats;
         }
         spec.pinning = self.pinning;
+        if matches!(self.pinning, Pinning::Cores | Pinning::CoreCycle) {
+            spec.cores = selected_core_ids(&self.core_ids, &self.core_sel);
+            if spec.cores.is_empty() {
+                return None;
+            }
+        }
+        if self.pinning == Pinning::CoreCycle {
+            spec.threads = 0;
+            spec.cycle_dwell = Duration::from_secs_f64(self.cycle_dwell_secs.max(0.1));
+        }
         Some(spec)
     }
 
@@ -239,9 +289,14 @@ impl GuiApp {
                     ui.colored_label(egui::Color32::RED, e);
                 }
             }
+            let no_cores = matches!(self.pinning, Pinning::Cores | Pinning::CoreCycle)
+                && !self.core_sel.iter().any(|s| *s);
+            if no_cores {
+                ui.colored_label(egui::Color32::RED, "select at least one core");
+            }
             ui.horizontal(|ui| {
                 if ui
-                    .add_enabled(!running && valid, egui::Button::new("Start"))
+                    .add_enabled(!running && valid && !no_cores, egui::Button::new("Start"))
                     .clicked()
                     && let Some(spec) = self.build_spec()
                 {
@@ -255,6 +310,50 @@ impl GuiApp {
                 ui.colored_label(egui::Color32::RED, e);
             }
         });
+    }
+
+    fn core_picker(&mut self, ui: &mut egui::Ui) {
+        if self.core_ids.is_empty() {
+            ui.colored_label(egui::Color32::RED, "core topology unavailable");
+            return;
+        }
+        ui.horizontal(|ui| {
+            if ui.button("All").clicked() {
+                self.core_sel.fill(true);
+            }
+            if ui.button("None").clicked() {
+                self.core_sel.fill(false);
+            }
+        });
+        ui.horizontal_wrapped(|ui| {
+            for i in 0..self.core_ids.len() {
+                let id = self.core_ids[i];
+                ui.checkbox(&mut self.core_sel[i], format!("C{id}"))
+                    .on_hover_text(format!(
+                        "core {id}: {} logical processors",
+                        self.core_lps[i]
+                    ));
+            }
+        });
+        if self.pinning == Pinning::CoreCycle {
+            ui.horizontal(|ui| {
+                ui.label("Dwell");
+                ui.add(
+                    egui::DragValue::new(&mut self.cycle_dwell_secs)
+                        .range(0.1..=3600.0)
+                        .speed(0.5)
+                        .suffix(" s"),
+                );
+            });
+            let n = self.core_sel.iter().filter(|s| **s).count();
+            let k = cycle_coverage(self.duration_secs as f64, self.cycle_dwell_secs, n);
+            if k < n {
+                ui.colored_label(
+                    egui::Color32::YELLOW,
+                    format!("duration covers only {k} of {n} cores"),
+                );
+            }
+        }
     }
 
     fn setup_form(&mut self, ui: &mut egui::Ui) {
@@ -285,12 +384,36 @@ impl GuiApp {
                     .suffix(" s"),
             );
         });
+        let cycle = self.pinning == Pinning::CoreCycle;
+        let thread_max = if self.pinning == Pinning::Cores {
+            let n: usize = self
+                .core_lps
+                .iter()
+                .zip(&self.core_sel)
+                .filter(|(_, s)| **s)
+                .map(|(n, _)| *n)
+                .sum();
+            u32::try_from(n).unwrap_or(u32::MAX)
+        } else {
+            self.max_threads
+        };
         ui.horizontal(|ui| {
             ui.label("Threads");
-            ui.add(egui::DragValue::new(&mut self.threads).range(0..=self.max_threads))
-                .on_hover_text("0 = all");
-            ui.weak("0 = all");
+            if cycle {
+                ui.add_enabled(false, egui::Label::new("1 (core cycle)"));
+            } else if self.pinning == Pinning::Cores {
+                ui.add(egui::DragValue::new(&mut self.threads).range(0..=thread_max))
+                    .on_hover_text("0 = one per selected core");
+                ui.weak("0 = one per selected core");
+            } else {
+                ui.add(egui::DragValue::new(&mut self.threads).range(0..=thread_max))
+                    .on_hover_text("0 = all");
+                ui.weak("0 = all");
+            }
         });
+        if !cycle {
+            self.threads = self.threads.min(thread_max);
+        }
         if self.mode == Mode::Bench {
             ui.horizontal(|ui| {
                 ui.label("Repeats");
@@ -300,10 +423,11 @@ impl GuiApp {
         ui.horizontal(|ui| {
             ui.label("Pinning");
             egui::ComboBox::from_id_salt("pinning")
-                .selected_text(if self.pinning == Pinning::None {
-                    "None"
-                } else {
-                    "Physical first"
+                .selected_text(match self.pinning {
+                    Pinning::None => "None",
+                    Pinning::PhysicalFirst => "Physical first",
+                    Pinning::Cores => "Selected cores",
+                    Pinning::CoreCycle => "Core cycle",
                 })
                 .show_ui(ui, |ui| {
                     ui.selectable_value(&mut self.pinning, Pinning::None, "None");
@@ -312,8 +436,13 @@ impl GuiApp {
                         Pinning::PhysicalFirst,
                         "Physical first",
                     );
+                    ui.selectable_value(&mut self.pinning, Pinning::Cores, "Selected cores");
+                    ui.selectable_value(&mut self.pinning, Pinning::CoreCycle, "Core cycle");
                 });
         });
+        if matches!(self.pinning, Pinning::Cores | Pinning::CoreCycle) {
+            self.core_picker(ui);
+        }
         ui.separator();
         ui.heading("Parameters");
         if let Some(form) = self.forms.get_mut(&cur.id) {
@@ -571,5 +700,28 @@ impl eframe::App for GuiApp {
 
     fn on_exit(&mut self, _gl: Option<&eframe::glow::Context>) {
         self.ctrl.shutdown();
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{cycle_coverage, selected_core_ids};
+
+    #[test]
+    fn selects_in_order() {
+        assert_eq!(selected_core_ids(&[0, 1, 4, 7], &[true, false, true, true]), vec![0, 4, 7]);
+        assert!(selected_core_ids(&[], &[]).is_empty());
+        assert!(selected_core_ids(&[1, 2], &[false, false]).is_empty());
+    }
+
+    #[test]
+    fn coverage_edges() {
+        assert_eq!(cycle_coverage(60.0, 30.0, 0), 0);
+        assert_eq!(cycle_coverage(10.0, 30.0, 4), 1);
+        assert_eq!(cycle_coverage(60.0, 30.0, 4), 2);
+        assert_eq!(cycle_coverage(61.0, 30.0, 4), 3);
+        assert_eq!(cycle_coverage(600.0, 30.0, 4), 4);
+        assert_eq!(cycle_coverage(60.0, 0.0, 4), 4);
+        assert_eq!(cycle_coverage(60.0, -1.0, 4), 4);
     }
 }
