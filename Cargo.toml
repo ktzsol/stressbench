@@ -39,3 +39,5 @@ store = { path = "crates/store" }
 workloads-cpu = { path = "crates/workloads-cpu" }
 platform = { path = "crates/platform" }
 pawnio = { path = "crates/pawnio" }
+eframe = { version = "0.37.0", default-features = false, features = ["glow", "default_fonts"] }
+egui_plot = "0.38.0"

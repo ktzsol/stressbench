@@ -4,11 +4,13 @@
 
 mod affinity;
 mod gpu;
+mod process;
 mod smbios;
 mod sysinfo;
 mod topology;
 
 pub use affinity::{current_processor, pin_current_thread};
+pub use process::{ProcessMemory, process_memory};
 pub use smbios::parse_smbios;
 pub use sysinfo::{CpuInfo, FirmwareInfo, GpuInfo, OsInfo, SystemInfo, cached, decode_family_model};
 pub use topology::{CacheDomain, CacheKind, Core, GroupInfo, RawRecord, Topology, build_topology};
