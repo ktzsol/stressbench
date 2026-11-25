@@ -62,6 +62,8 @@ enum ModeArg {
 enum PinArg {
     None,
     PhysicalFirst,
+    Cores,
+    CoreCycle,
 }
 
 #[derive(Args)]
@@ -103,9 +105,15 @@ struct RunArgs {
     /// Telemetry sampling interval.
     #[arg(long, default_value = "500ms", value_parser = humantime::parse_duration)]
     telemetry_interval: Duration,
-    /// Thread pinning policy.
+    /// Thread pinning policy: none, physical-first, cores, core-cycle.
     #[arg(long, value_enum, default_value = "none")]
     pin: PinArg,
+    /// Core ids for --pin cores / core-cycle, comma-separated (default: all cores). Single-core: --pin cores --cores N.
+    #[arg(long, value_delimiter = ',')]
+    cores: Vec<u32>,
+    /// Time per core with --pin core-cycle.
+    #[arg(long, default_value = "30s", value_parser = humantime::parse_duration)]
+    dwell: Duration,
     /// Do not store the run.
     #[arg(long)]
     no_store: bool,
@@ -263,7 +271,11 @@ fn cmd_run(a: RunArgs, db: &std::path::Path) -> Result<u8, String> {
     spec.pinning = match a.pin {
         PinArg::None => Pinning::None,
         PinArg::PhysicalFirst => Pinning::PhysicalFirst,
+        PinArg::Cores => Pinning::Cores,
+        PinArg::CoreCycle => Pinning::CoreCycle,
     };
+    spec.cores = a.cores.clone();
+    spec.cycle_dwell = a.dwell;
 
     let threads = if a.threads == 0 {
         std::thread::available_parallelism().map_or(1, |n| u32::try_from(n.get()).unwrap_or(1))
@@ -363,12 +375,14 @@ impl Live {
                 self.iterations += 1;
                 self.window.push_back((Instant::now(), it.ops));
             }
-            RunEvent::VerifyFailed { repeat, worker, index, errors, detail, .. } => {
+            RunEvent::VerifyFailed { repeat, worker, index, errors, detail, lp, .. } => {
                 self.errors += errors;
-                eprintln!("VERIFY FAILED rep {repeat} worker {worker} iter {index}: {errors} error(s): {detail}");
+                let on = lp.map(|l| format!(" on cpu {}:{}", l.group, l.number)).unwrap_or_default();
+                eprintln!("VERIFY FAILED rep {repeat} worker {worker} iter {index}: {errors} error(s): {detail}{on}");
             }
-            RunEvent::WorkloadError { repeat, worker, error, .. } => {
-                eprintln!("WORKLOAD ERROR rep {repeat} worker {worker}: {error}");
+            RunEvent::WorkloadError { repeat, worker, error, lp, .. } => {
+                let on = lp.map(|l| format!(" on cpu {}:{}", l.group, l.number)).unwrap_or_default();
+                eprintln!("WORKLOAD ERROR rep {repeat} worker {worker}: {error}{on}");
             }
             _ => {}
         }

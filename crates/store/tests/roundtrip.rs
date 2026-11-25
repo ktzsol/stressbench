@@ -108,13 +108,13 @@ fn event_before_started_is_protocol_error() {
 }
 
 #[test]
-fn reopening_file_db_keeps_schema_v2() {
+fn reopening_file_db_keeps_schema_v3() {
     let path = std::env::temp_dir().join(format!("stressbench-test-{}.db", uuid::Uuid::new_v4()));
     for _ in 0..2 {
         drop(Store::open(&path).expect("open"));
         let c = rusqlite::Connection::open(&path).expect("raw open");
         let v: i64 = c.query_row("PRAGMA user_version", [], |r| r.get(0)).expect("version");
-        assert_eq!(v, 2);
+        assert_eq!(v, 3);
     }
     for suffix in ["", "-wal", "-shm"] {
         let mut p = path.clone().into_os_string();
@@ -124,7 +124,7 @@ fn reopening_file_db_keeps_schema_v2() {
 }
 
 #[test]
-fn v1_database_migrates_to_v2() {
+fn v1_database_migrates_to_v3() {
     let path = std::env::temp_dir().join(format!("stressbench-test-{}.db", uuid::Uuid::new_v4()));
     {
         let c = rusqlite::Connection::open(&path).expect("raw open");
@@ -154,7 +154,7 @@ fn v1_database_migrates_to_v2() {
     drop(store);
     let c = rusqlite::Connection::open(&path).expect("raw open");
     let v: i64 = c.query_row("PRAGMA user_version", [], |r| r.get(0)).expect("version");
-    assert_eq!(v, 2);
+    assert_eq!(v, 3);
     drop(c);
     for suffix in ["", "-wal", "-shm"] {
         let mut p = path.clone().into_os_string();

@@ -421,3 +421,309 @@ fn p_internal_stop_reaches_ctx_cancel() {
         .collect();
     assert_eq!(msgs, vec!["worker 0 fault".to_string()]);
 }
+
+// ---- M1a: explicit cores and core cycling ----
+
+fn core_count() -> usize {
+    platform::cached().topology.cores.len()
+}
+
+fn started(evs: &[RunEvent]) -> (u32, Vec<LogicalProcessor>, Vec<LogicalProcessor>) {
+    let RunEvent::Started {
+        threads,
+        affinity,
+        cycle,
+        ..
+    } = &evs[0]
+    else {
+        panic!("no Started")
+    };
+    (*threads, affinity.clone(), cycle.clone())
+}
+
+#[test]
+fn p_cores_single_core() {
+    if core_count() < 1 {
+        eprintln!("skip: needs 1 cores");
+        return;
+    }
+    let core = platform::cached()
+        .topology
+        .cores
+        .last()
+        .expect("core")
+        .clone();
+    let seen: Seen = Arc::new(Mutex::new(Vec::new()));
+    let mut s = spec(Mode::Stress, 0);
+    s.pinning = Pinning::Cores;
+    s.cores = vec![core.id];
+    s.max_iterations = Some(20);
+    let h = engine_of(Arc::new(PinProbe(seen.clone())))
+        .start(s, vec![])
+        .expect("start");
+    let (evs, sum, _) = collect(h, |_, _| {});
+    assert_eq!(sum.status, RunStatus::Completed);
+    let (threads, affinity, cycle) = started(&evs);
+    assert_eq!(threads, 1);
+    assert_eq!(affinity, vec![core.lps[0]]);
+    assert!(cycle.is_empty());
+    let seen = seen.lock().expect("lock");
+    assert!(!seen.is_empty());
+    for (_, lp) in seen.iter() {
+        assert_eq!(*lp, core.lps[0]);
+    }
+    let mut n = 0;
+    for e in &evs {
+        if let RunEvent::Iteration(it) = e {
+            assert_eq!(it.lp, Some(core.lps[0]));
+            n += 1;
+        }
+    }
+    assert!(n > 0);
+}
+
+#[test]
+fn p2_cores_threads_fill_smt() {
+    let Some(core) = platform::cached()
+        .topology
+        .cores
+        .iter()
+        .find(|c| c.lps.len() >= 2)
+        .cloned()
+    else {
+        eprintln!("skip: no SMT core");
+        return;
+    };
+    let mut s = spec(Mode::Stress, 2);
+    s.pinning = Pinning::Cores;
+    s.cores = vec![core.id];
+    s.max_iterations = Some(5);
+    let h = engine(B::Ok).start(s, vec![]).expect("start");
+    let (evs, sum, _) = collect(h, |_, _| {});
+    assert_eq!(sum.status, RunStatus::Completed);
+    let (_, affinity, _) = started(&evs);
+    assert_eq!(affinity, core.lps[..2].to_vec());
+}
+
+#[test]
+fn p3_cores_invalid() {
+    let Some(core0) = platform::cached().topology.cores.first().cloned() else {
+        eprintln!("skip: needs 1 cores");
+        return;
+    };
+    let invalid = |s: RunSpec| {
+        assert!(matches!(
+            engine(B::Ok).start(s, vec![]),
+            Err(EngineError::InvalidSpec(_))
+        ))
+    };
+    let mut s = spec(Mode::Stress, 0);
+    s.pinning = Pinning::Cores;
+    s.cores = vec![u32::MAX];
+    invalid(s);
+    let mut s = spec(Mode::Stress, 0);
+    s.pinning = Pinning::Cores;
+    s.cores = vec![0, 0];
+    invalid(s);
+    let mut s = spec(Mode::Stress, u32::try_from(core0.lps.len()).unwrap() + 1);
+    s.pinning = Pinning::Cores;
+    s.cores = vec![core0.id];
+    invalid(s);
+    let mut s = spec(Mode::Stress, 0);
+    s.cores = vec![0];
+    invalid(s);
+    let mut s = spec(Mode::Stress, 0);
+    s.pinning = Pinning::PhysicalFirst;
+    s.cores = vec![0];
+    invalid(s);
+}
+
+type Lps = Arc<Mutex<Vec<LogicalProcessor>>>;
+
+struct CycleProbe;
+
+impl WorkloadFactory for CycleProbe {
+    fn descriptor(&self) -> Descriptor {
+        Mock(B::Ok).descriptor()
+    }
+    fn create(&self) -> Box<dyn Workload> {
+        Box::new(CycleProbeWl(Lps::default()))
+    }
+}
+
+struct CycleProbeWl(Lps);
+
+impl Workload for CycleProbeWl {
+    fn prepare(&mut self, _c: &WorkerCtx, _p: &serde_json::Value) -> Result<(), WlError> {
+        Ok(())
+    }
+    fn run_iteration(&mut self, _c: &WorkerCtx) -> Result<IterationResult, WlError> {
+        std::thread::sleep(Duration::from_millis(2));
+        self.0
+            .lock()
+            .expect("lock")
+            .push(platform::current_processor());
+        Ok(IterationResult {
+            ops: 1,
+            bytes: 0,
+            extra: vec![],
+        })
+    }
+    fn verify(&mut self, _c: &WorkerCtx, _l: VerifyLevel) -> VerifyOutcome {
+        let now = platform::current_processor();
+        let mut g = self.0.lock().expect("lock");
+        let bad = g.iter().any(|lp| *lp != now);
+        g.clear();
+        if bad {
+            VerifyOutcome::Fail {
+                errors: 1,
+                detail: "iteration ran off the verify core".into(),
+            }
+        } else {
+            VerifyOutcome::Pass
+        }
+    }
+}
+
+#[test]
+fn q_core_cycle_visits_cores_in_order() {
+    if core_count() < 2 {
+        eprintln!("skip: needs 2 cores");
+        return;
+    }
+    let (c0, c1) = {
+        let cores = &platform::cached().topology.cores;
+        (cores[0].clone(), cores[1].clone())
+    };
+    let mut s = spec(Mode::Stress, 0);
+    s.pinning = Pinning::CoreCycle;
+    s.cores = vec![c0.id, c1.id];
+    s.cycle_dwell = Duration::from_millis(150);
+    s.duration = Duration::from_secs(1);
+    s.verify_every = 1000;
+    s.stop_on_error = true;
+    let h = engine_of(Arc::new(CycleProbe))
+        .start(s, vec![])
+        .expect("start");
+    let (evs, sum, _) = collect(h, |_, _| {});
+    assert_eq!(sum.status, RunStatus::Completed);
+    assert_eq!(
+        count(&evs, |e| matches!(e, RunEvent::VerifyFailed { .. })),
+        0
+    );
+    let (threads, affinity, cycle) = started(&evs);
+    assert_eq!(threads, 1);
+    assert_eq!(affinity, vec![c0.lps[0]]);
+    assert_eq!(cycle, vec![c0.lps[0], c1.lps[0]]);
+    let mut seq: Vec<LogicalProcessor> = Vec::new();
+    for e in &evs {
+        if let RunEvent::Iteration(it) = e {
+            let lp = it.lp.expect("lp");
+            if seq.last() != Some(&lp) {
+                seq.push(lp);
+            }
+        }
+    }
+    assert!(seq.len() >= 3, "sequence {seq:?}");
+    for (i, lp) in seq.iter().enumerate() {
+        assert_eq!(
+            *lp,
+            if i % 2 == 0 { c0.lps[0] } else { c1.lps[0] },
+            "sequence {seq:?}"
+        );
+    }
+}
+
+#[test]
+fn q2_core_cycle_invalid() {
+    let mut s = spec(Mode::Stress, 2);
+    s.pinning = Pinning::CoreCycle;
+    assert!(matches!(
+        engine(B::Ok).start(s, vec![]),
+        Err(EngineError::InvalidSpec(_))
+    ));
+    let mut s = spec(Mode::Stress, 0);
+    s.pinning = Pinning::CoreCycle;
+    s.cycle_dwell = Duration::from_millis(50);
+    assert!(matches!(
+        engine(B::Ok).start(s, vec![]),
+        Err(EngineError::InvalidSpec(_))
+    ));
+}
+
+#[test]
+fn r_serde_backcompat() {
+    // (a) RunSpec without cores / cycle_dwell.
+    let mut v = serde_json::to_value(RunSpec::new("x", Mode::Stress)).unwrap();
+    let o = v.as_object_mut().unwrap();
+    assert!(o.remove("cores").is_some());
+    assert!(o.remove("cycle_dwell").is_some());
+    let s: RunSpec = serde_json::from_value(v).unwrap();
+    assert!(s.cores.is_empty());
+    assert_eq!(s.cycle_dwell, Duration::from_secs(30));
+
+    // (b) events without lp.
+    let lp = Some(LogicalProcessor {
+        group: 0,
+        number: 1,
+    });
+    let evs = vec![
+        RunEvent::Iteration(engine::IterationRecord {
+            repeat: 0,
+            worker: 0,
+            index: 0,
+            t_start_ns: 0,
+            duration_ns: 1,
+            ops: 1,
+            bytes: 0,
+            extra: vec![],
+            lp,
+        }),
+        RunEvent::VerifyFailed {
+            repeat: 0,
+            worker: 0,
+            index: 0,
+            t_ns: 0,
+            errors: 1,
+            detail: "d".into(),
+            lp,
+        },
+        RunEvent::WorkloadError {
+            repeat: 0,
+            worker: 0,
+            t_ns: 0,
+            error: WlError::new(ErrorKind::Internal, "e"),
+            lp,
+        },
+    ];
+    for ev in evs {
+        let mut v = serde_json::to_value(&ev).unwrap();
+        assert!(v.as_object_mut().unwrap().remove("lp").is_some());
+        let back: RunEvent = serde_json::from_value(v).unwrap();
+        match back {
+            RunEvent::Iteration(it) => assert!(it.lp.is_none()),
+            RunEvent::VerifyFailed { lp, .. } | RunEvent::WorkloadError { lp, .. } => {
+                assert!(lp.is_none())
+            }
+            _ => panic!("unexpected"),
+        }
+    }
+
+    // (c) Started without cycle.
+    let (evs, _, _) = run(
+        B::Ok,
+        {
+            let mut s = spec(Mode::Stress, 1);
+            s.max_iterations = Some(1);
+            s
+        },
+        vec![],
+    );
+    let mut v = serde_json::to_value(&evs[0]).unwrap();
+    assert!(v.as_object_mut().unwrap().remove("cycle").is_some());
+    let back: RunEvent = serde_json::from_value(v).unwrap();
+    let RunEvent::Started { cycle, .. } = back else {
+        panic!("not Started")
+    };
+    assert!(cycle.is_empty());
+}
