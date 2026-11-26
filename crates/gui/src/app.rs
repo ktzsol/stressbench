@@ -6,6 +6,8 @@ use crate::controller::{
 use crate::form::{FieldKind, FieldValue, FormState};
 use crate::history::{HistoryAction, HistoryView};
 use crate::live::{LiveRun, LiveStatus, StoreStatus};
+use crate::settings::{self, GuiSettings, WindowChoice};
+use crate::theme::{self, ThemeChoice};
 use eframe::egui;
 use egui_plot::{Legend, Line, Plot, PlotBounds, PlotPoint, PlotPoints};
 use engine::{Pinning, RunSpec};
@@ -23,6 +25,21 @@ const SMOKE_TIMEOUT: Duration = Duration::from_secs(60);
 const SMOKE_CLOSE_GRACE: Duration = Duration::from_secs(10);
 const PLOT_HEIGHT: f32 = 170.0;
 const MAX_LEGEND_SERIES: usize = 12;
+const SETTINGS_DEBOUNCE: Duration = Duration::from_secs(1);
+const SETTINGS_ERROR_CHARS: usize = 60;
+
+/// `s` cut to at most `max_chars` characters, ending in "…" when cut; never splits a character.
+fn ellipsize(s: &str, max_chars: usize) -> std::borrow::Cow<'_, str> {
+    if s.chars().count() <= max_chars {
+        return std::borrow::Cow::Borrowed(s);
+    }
+    if max_chars == 0 {
+        return std::borrow::Cow::Owned(String::new());
+    }
+    let mut out: String = s.chars().take(max_chars - 1).collect();
+    out.push('…');
+    std::borrow::Cow::Owned(out)
+}
 
 /// Smoke-mode options.
 pub struct SmokeOpts {
@@ -36,25 +53,6 @@ struct SmokeState {
     reported: bool,
     timed_out_at: Option<Instant>,
     closed: bool,
-}
-
-#[derive(Clone, Copy, PartialEq, Eq)]
-enum WindowChoice {
-    Min1,
-    Min5,
-    Min15,
-    All,
-}
-
-impl WindowChoice {
-    fn secs(self) -> Option<f64> {
-        match self {
-            Self::Min1 => Some(60.0),
-            Self::Min5 => Some(300.0),
-            Self::Min15 => Some(900.0),
-            Self::All => None,
-        }
-    }
 }
 
 /// Core ids whose selection flag is set, in `ids` order.
@@ -114,6 +112,12 @@ pub struct GuiApp {
     history: HistoryView,
     compare: CompareView,
     was_running: bool,
+    settings_path: Option<std::path::PathBuf>,
+    saved: Option<GuiSettings>,
+    dirty_since: Option<Instant>,
+    theme: ThemeChoice,
+    settings_error: Option<String>,
+    default_module_dir: String,
 }
 
 impl GuiApp {
@@ -139,6 +143,7 @@ impl GuiApp {
             .filter(|c| !c.lps.is_empty())
             .map(|c| (c.id, c.lps.len()))
             .unzip();
+        let default_module_dir = resolve_module_dir(None).display().to_string();
         Self {
             ctrl,
             descriptors,
@@ -156,7 +161,7 @@ impl GuiApp {
             cycle_dwell_secs: 30.0,
             telemetry: TelemetryChoice::Auto,
             hw_errors: HwErrorsChoice::Auto,
-            module_dir: resolve_module_dir(None).display().to_string(),
+            module_dir: default_module_dir.clone(),
             store_enabled: true,
             db_path: default_db_path(),
             window: WindowChoice::Min1,
@@ -174,6 +179,86 @@ impl GuiApp {
             history: HistoryView::new(),
             compare: CompareView::new(),
             was_running: false,
+            settings_path: None,
+            saved: None,
+            dirty_since: None,
+            theme: ThemeChoice::System,
+            settings_error: None,
+            default_module_dir,
+        }
+    }
+
+    /// Applies loaded settings and enables persistence to `path`. Not used in smoke mode.
+    pub fn with_settings(mut self, settings: GuiSettings, path: std::path::PathBuf) -> Self {
+        let s = settings.sanitized(self.max_threads);
+        if let Some(i) = s
+            .workload_id
+            .as_ref()
+            .and_then(|id| self.descriptors.iter().position(|d| &d.id == id))
+        {
+            self.selected = i;
+        }
+        self.mode = s.mode;
+        self.duration_secs = s.duration_secs;
+        self.threads = s.threads;
+        self.repeats = s.repeats;
+        self.cycle_dwell_secs = s.cycle_dwell_secs;
+        self.telemetry = s.telemetry;
+        self.hw_errors = s.hw_errors;
+        self.module_dir = s.module_dir.clone().unwrap_or_else(|| self.default_module_dir.clone());
+        self.store_enabled = s.store_enabled;
+        self.window = s.window;
+        self.theme = s.theme;
+        self.settings_path = Some(path);
+        self.saved = Some(self.settings_snapshot());
+        self
+    }
+
+    /// Shows `msg` in the nav bar (e.g. a settings file that could not be loaded).
+    pub fn with_settings_error(mut self, msg: String) -> Self {
+        self.settings_error = Some(msg);
+        self
+    }
+
+    fn settings_snapshot(&self) -> GuiSettings {
+        GuiSettings {
+            version: 1,
+            theme: self.theme,
+            workload_id: self.descriptors.get(self.selected).map(|d| d.id.clone()),
+            mode: self.mode,
+            duration_secs: self.duration_secs,
+            threads: self.threads,
+            repeats: self.repeats,
+            cycle_dwell_secs: self.cycle_dwell_secs,
+            telemetry: self.telemetry,
+            hw_errors: self.hw_errors,
+            module_dir: if self.module_dir.trim() == self.default_module_dir {
+                None
+            } else {
+                Some(self.module_dir.clone())
+            },
+            store_enabled: self.store_enabled,
+            window: self.window,
+        }
+    }
+
+    /// Debounced save of changed settings (no-op without a settings path).
+    fn persist_settings(&mut self, ctx: &egui::Context) {
+        let Some(path) = &self.settings_path else { return };
+        let snap = self.settings_snapshot();
+        if Some(&snap) == self.saved.as_ref() {
+            self.dirty_since = None;
+            return;
+        }
+        let since = *self.dirty_since.get_or_insert_with(Instant::now);
+        if since.elapsed() >= SETTINGS_DEBOUNCE {
+            if let Err(e) = settings::save(path, &snap) {
+                self.settings_error = Some(format!("settings not saved: {e}"));
+            }
+            self.saved = Some(snap);
+            self.dirty_since = None;
+        } else {
+            ctx.request_repaint_after(SETTINGS_DEBOUNCE);
         }
     }
 
@@ -344,13 +429,13 @@ impl GuiApp {
             let valid = matches!(params, Some(Ok(_)));
             if let Some(Err(errs)) = &params {
                 for e in errs {
-                    ui.colored_label(egui::Color32::RED, e);
+                    ui.colored_label(theme::error(ui), e);
                 }
             }
             let no_cores = matches!(self.pinning, Pinning::Cores | Pinning::CoreCycle)
                 && !self.core_sel.iter().any(|s| *s);
             if no_cores {
-                ui.colored_label(egui::Color32::RED, "select at least one core");
+                ui.colored_label(theme::error(ui), "select at least one core");
             }
             ui.horizontal(|ui| {
                 if ui
@@ -366,14 +451,14 @@ impl GuiApp {
                 }
             });
             if let Some(e) = &self.last_error {
-                ui.colored_label(egui::Color32::RED, e);
+                ui.colored_label(theme::error(ui), e);
             }
         });
     }
 
     fn core_picker(&mut self, ui: &mut egui::Ui) {
         if self.core_ids.is_empty() {
-            ui.colored_label(egui::Color32::RED, "core topology unavailable");
+            ui.colored_label(theme::error(ui), "core topology unavailable");
             return;
         }
         ui.horizontal(|ui| {
@@ -402,19 +487,20 @@ impl GuiApp {
                         .range(0.1..=3600.0)
                         .speed(0.5)
                         .suffix(" s"),
-                );
+                )
+                .on_hover_text("Time on each selected core before moving to the next");
             });
             let n = self.core_sel.iter().filter(|s| **s).count();
             match cycle_shortfall(self.duration_secs as f64, self.cycle_dwell_secs, n) {
                 Some(k) if k < n => {
                     ui.colored_label(
-                        egui::Color32::YELLOW,
+                        theme::warn(ui),
                         format!("duration covers only {k} of {n} cores"),
                     );
                 }
                 Some(_) => {
                     ui.colored_label(
-                        egui::Color32::YELLOW,
+                        theme::warn(ui),
                         "the last core gets less than a full dwell",
                     );
                 }
@@ -440,8 +526,10 @@ impl GuiApp {
         ui.separator();
         ui.horizontal(|ui| {
             ui.label("Mode");
-            ui.radio_value(&mut self.mode, Mode::Stress, "Stress");
-            ui.radio_value(&mut self.mode, Mode::Bench, "Bench");
+            ui.radio_value(&mut self.mode, Mode::Stress, "Stress")
+                .on_hover_text("Runs continuously for the duration (one repeat); for stability testing");
+            ui.radio_value(&mut self.mode, Mode::Bench, "Bench")
+                .on_hover_text("Timed repeats; History shows mean ± CI across repeats");
         });
         ui.horizontal(|ui| {
             ui.label("Label");
@@ -455,7 +543,8 @@ impl GuiApp {
                 egui::DragValue::new(&mut self.duration_secs)
                     .range(1..=86_400)
                     .suffix(" s"),
-            );
+            )
+            .on_hover_text("Run time per repeat (Bench) or total run time (Stress)");
         });
         let cycle = self.pinning == Pinning::CoreCycle;
         let thread_max = if self.pinning == Pinning::Cores {
@@ -491,7 +580,8 @@ impl GuiApp {
         if self.mode == Mode::Bench {
             ui.horizontal(|ui| {
                 ui.label("Repeats");
-                ui.add(egui::DragValue::new(&mut self.repeats).range(1..=100));
+                ui.add(egui::DragValue::new(&mut self.repeats).range(1..=100))
+                    .on_hover_text("Number of timed repeats; more repeats give a tighter confidence interval");
             });
         }
         ui.horizontal(|ui| {
@@ -512,7 +602,16 @@ impl GuiApp {
                     );
                     ui.selectable_value(&mut self.pinning, Pinning::Cores, "Selected cores");
                     ui.selectable_value(&mut self.pinning, Pinning::CoreCycle, "Core cycle");
-                });
+                })
+                .response
+                .on_hover_text(
+                    concat!(
+                        "None: the OS schedules threads\n",
+                        "Physical first: one thread per core first, then SMT siblings\n",
+                        "Selected cores: pin to the ticked cores\n",
+                        "Core cycle: one thread moves through the cores, Dwell per core",
+                    ),
+                );
         });
         if matches!(self.pinning, Pinning::Cores | Pinning::CoreCycle) {
             self.core_picker(ui);
@@ -533,7 +632,15 @@ impl GuiApp {
                     ui.selectable_value(&mut self.telemetry, TelemetryChoice::Pawnio, "PawnIO");
                     ui.selectable_value(&mut self.telemetry, TelemetryChoice::Synthetic, "Synthetic (fake data)");
                     ui.selectable_value(&mut self.telemetry, TelemetryChoice::None, "None");
-                });
+                })
+                .response
+                .on_hover_text(
+                    concat!(
+                        "Clock, temperature and power sampling\n",
+                        "Auto: PawnIO if its modules load, otherwise none\n",
+                        "Synthetic: fake data for testing the GUI",
+                    ),
+                );
         });
         ui.horizontal(|ui| {
             ui.label("Hardware errors");
@@ -549,7 +656,15 @@ impl GuiApp {
                     ui.selectable_value(&mut self.hw_errors, HwErrorsChoice::Whea, "WHEA");
                     ui.selectable_value(&mut self.hw_errors, HwErrorsChoice::Mca, "MCA");
                     ui.selectable_value(&mut self.hw_errors, HwErrorsChoice::None, "None");
-                });
+                })
+                .response
+                .on_hover_text(
+                    concat!(
+                        "WHEA: Windows hardware error events\n",
+                        "MCA: machine-check bank polling (needs PawnIO)\n",
+                        "Auto: both",
+                    ),
+                );
         });
         if matches!(self.telemetry, TelemetryChoice::Auto | TelemetryChoice::Pawnio)
             || matches!(self.hw_errors, HwErrorsChoice::Auto | HwErrorsChoice::Mca)
@@ -683,7 +798,7 @@ fn dashboard(
         ui.label(format!("iterations {}", live.iterations));
         let err = format!("errors {}", live.errors);
         if live.errors > 0 {
-            ui.colored_label(egui::Color32::RED, err);
+            ui.colored_label(theme::error(ui), err);
         } else {
             ui.label(err);
         }
@@ -692,7 +807,7 @@ fn dashboard(
             hw.push_str(&format!(" (+{} not counted)", live.hw_detections - live.hw_errors));
         }
         if live.hw_errors > 0 {
-            ui.colored_label(egui::Color32::RED, hw);
+            ui.colored_label(theme::error(ui), hw);
         } else {
             ui.label(hw);
         }
@@ -700,7 +815,7 @@ fn dashboard(
             StoreStatus::Off => ui.label("not stored"),
             StoreStatus::Pending => ui.label("storing…"),
             StoreStatus::Stored(id) => ui.label(format!("stored #{id}")),
-            StoreStatus::Failed { .. } => ui.colored_label(egui::Color32::RED, "store error"),
+            StoreStatus::Failed { .. } => ui.colored_label(theme::error(ui), "store error"),
         };
         if let Some(v) = live.current_ops_per_sec() {
             ui.label(format!("{v:.1} {}/s", live.ops_unit));
@@ -789,7 +904,7 @@ fn dashboard(
                     if let Some(id) = id {
                         t.push_str(&format!(" (run #{id} partially stored)"));
                     }
-                    ui.colored_label(egui::Color32::RED, t);
+                    ui.colored_label(theme::error(ui), t);
                 }
                 StoreStatus::Off | StoreStatus::Pending => {
                     ui.label("History: not stored");
@@ -799,7 +914,7 @@ fn dashboard(
                 ui.weak(format!("chart dropped late ops from {} iterations", live.late_dropped()));
             }
             if let Some(f) = &s.failure {
-                ui.colored_label(egui::Color32::RED, format!("Failure: {f}"));
+                ui.colored_label(theme::error(ui), format!("Failure: {f}"));
             }
             for r in &s.repeats {
                 ui.label(format!(
@@ -827,6 +942,8 @@ fn dashboard(
 
 impl eframe::App for GuiApp {
     fn logic(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
+        self.theme = theme::current(ctx);
+        self.persist_settings(ctx);
         self.ctrl.poll();
         let running = self.ctrl.is_running();
         if running {
@@ -852,6 +969,16 @@ impl eframe::App for GuiApp {
                 if self.ctrl.is_running() {
                     ui.weak("● run in progress");
                 }
+                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                    egui::global_theme_preference_buttons(ui);
+                    if let Some(msg) = &self.settings_error {
+                        let clear = ui.small_button("✕").clicked();
+                        ui.colored_label(theme::warn(ui), ellipsize(msg, SETTINGS_ERROR_CHARS)).on_hover_text(msg.as_str());
+                        if clear {
+                            self.settings_error = None;
+                        }
+                    }
+                });
             });
         });
         match self.view {
@@ -872,13 +999,68 @@ impl eframe::App for GuiApp {
     }
 
     fn on_exit(&mut self, _gl: Option<&eframe::glow::Context>) {
+        if let Some(path) = &self.settings_path {
+            let snap = self.settings_snapshot();
+            if Some(&snap) != self.saved.as_ref() {
+                let _ = settings::save(path, &snap);
+            }
+        }
         self.ctrl.shutdown();
     }
 }
 
 #[cfg(test)]
 mod tests {
-    use super::{cycle_shortfall, selected_core_ids};
+    use super::{GuiApp, SETTINGS_ERROR_CHARS, cycle_shortfall, ellipsize, selected_core_ids};
+    use crate::controller::{RunController, default_registry};
+    use crate::settings::GuiSettings;
+    use std::borrow::Cow;
+
+    fn app() -> GuiApp {
+        GuiApp::new(RunController::new(default_registry().unwrap()), None)
+    }
+
+    #[test]
+    fn ellipsize_edges() {
+        assert!(matches!(ellipsize("short", SETTINGS_ERROR_CHARS), Cow::Borrowed("short")));
+        let exact = "a".repeat(60);
+        assert_eq!(ellipsize(&exact, 60), exact.as_str());
+        let s61 = "a".repeat(61);
+        let long = ellipsize(&s61, 60);
+        assert_eq!(long.chars().count(), 60);
+        assert!(long.ends_with('…'));
+        let s70 = "é".repeat(70);
+        let multi = ellipsize(&s70, 60);
+        assert_eq!(multi.chars().count(), 60);
+        assert!(multi.ends_with('…'));
+        assert_eq!(ellipsize("abc", 0), "");
+    }
+
+    #[test]
+    fn with_settings_sanitizes_and_does_not_write() {
+        let path = std::env::temp_dir().join(format!("sb-gui-settings-{}.json", uuid::Uuid::new_v4()));
+        let gs = GuiSettings {
+            duration_secs: 42,
+            threads: u32::MAX,
+            workload_id: Some("no.such.workload".into()),
+            ..GuiSettings::default()
+        };
+        let mut a = app().with_settings(gs, path.clone());
+        assert_eq!(a.duration_secs, 42);
+        assert!(a.threads <= a.max_threads);
+        assert_eq!(a.selected, 0);
+        assert_eq!(a.settings_path.as_ref(), Some(&path));
+        assert_eq!(a.saved, Some(a.settings_snapshot()));
+        assert!(!path.exists());
+        a.ctrl.shutdown();
+    }
+
+    #[test]
+    fn with_settings_error_sets_message() {
+        let mut a = app().with_settings_error("boom".into());
+        assert_eq!(a.settings_error.as_deref(), Some("boom"));
+        a.ctrl.shutdown();
+    }
 
     #[test]
     fn selects_in_order() {

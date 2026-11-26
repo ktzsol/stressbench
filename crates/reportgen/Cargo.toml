@@ -1,0 +1,17 @@
+[package]
+name = "reportgen"
+version.workspace = true
+license.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+
+[dependencies]
+store.workspace = true
+analysis.workspace = true
+engine.workspace = true
+serde_json.workspace = true
+chrono.workspace = true
+
+[dev-dependencies]
+uuid.workspace = true
+workload-api.workspace = true

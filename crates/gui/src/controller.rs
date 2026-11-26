@@ -15,7 +15,8 @@ use telemetry::synthetic::SyntheticProvider;
 use workload_api::Descriptor;
 
 /// Telemetry source selection.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, serde::Serialize, serde::Deserialize)]
+#[serde(rename_all = "snake_case")]
 pub enum TelemetryChoice {
     /// PawnIO if available, else none.
     Auto,
@@ -29,7 +30,8 @@ pub enum TelemetryChoice {
 }
 
 /// Hardware-error source selection.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, serde::Serialize, serde::Deserialize)]
+#[serde(rename_all = "snake_case")]
 pub enum HwErrorsChoice {
     /// WHEA and MCA, each if available.
     Auto,

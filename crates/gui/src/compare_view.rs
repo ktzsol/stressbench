@@ -1,8 +1,9 @@
 //! Compare view: labelled run groups with mean, CI, Welch significance and a chart.
+use crate::{export, theme};
 use analysis::RegressionParams;
 use eframe::egui;
 use egui_plot::{GridMark, HLine, Line, Plot, PlotPoints, Points};
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use store::compare::{
     BASELINE_NOT_FOUND, CompareNote, CompareReport, CompareRequest, GroupReport, MULTIPLE_WORKLOADS,
 };
@@ -11,15 +12,7 @@ use store::{RegressionInput, RegressionReport, Store, StoreError};
 const CHART_HEIGHT: f32 = 260.0;
 const CAP_HALF_WIDTH: f64 = 0.1;
 const JITTER_SPAN: f64 = 0.16;
-const PALETTE: [egui::Color32; 6] = [
-    egui::Color32::from_rgb(90, 160, 240),
-    egui::Color32::from_rgb(240, 150, 70),
-    egui::Color32::from_rgb(110, 200, 120),
-    egui::Color32::from_rgb(220, 100, 130),
-    egui::Color32::from_rgb(170, 130, 220),
-    egui::Color32::from_rgb(200, 190, 90),
-];
-const CAVEAT: &str = "* = Welch t-test p<0.05; samples are per-repeat ops/s pooled across runs (repeats within one run are correlated, so CIs are optimistic when a label has several runs)";
+const CAVEAT: &str = store::compare::CAVEAT;
 
 fn label_str(l: &Option<String>) -> &str {
     l.as_deref().unwrap_or("(unlabelled)")
@@ -57,6 +50,8 @@ pub struct CompareView {
     /// never reloads them).
     reg_input: Option<(RegKey, Result<RegressionInput, String>)>,
     regression: Option<Result<RegressionReport, String>>,
+    /// Outcome of the last report export.
+    export_result: Option<Result<PathBuf, String>>,
 }
 
 impl Default for CompareView {
@@ -79,6 +74,7 @@ impl CompareView {
             params: RegressionParams::default(),
             reg_input: None,
             regression: None,
+            export_result: None,
         }
     }
 
@@ -86,6 +82,7 @@ impl CompareView {
     pub fn set_runs(&mut self, ids: Vec<i64>) {
         self.run_ids = ids;
         self.baseline = None;
+        self.export_result = None;
         self.reg_input = None;
         self.stale = true;
     }
@@ -127,6 +124,7 @@ impl CompareView {
         self.stale = false;
         self.notes.clear();
         self.regression = None;
+        self.export_result = None;
         if self.run_ids.is_empty() {
             self.result = None;
             return;
@@ -170,6 +168,7 @@ impl CompareView {
     /// Changes the regression thresholds; the report is rebuilt from the cached input without touching the store.
     pub fn set_regression_params(&mut self, p: RegressionParams) {
         self.params = p;
+        self.export_result = None;
         if self.regression.is_some() {
             self.rebuild_regression();
         }
@@ -248,11 +247,24 @@ impl CompareView {
             match &self.regression {
                 None => {}
                 Some(Err(e)) => {
-                    ui.colored_label(egui::Color32::RED, e);
+                    ui.colored_label(theme::error(ui), e);
                 }
                 Some(Ok(r)) => crate::regression_view::ui(ui, r),
             }
         });
+    }
+
+    /// Exports the current comparison (and its regression section, if any); blocking, on the UI thread.
+    fn export(&mut self, fmt: reportgen::Format) {
+        let Some(Ok(c)) = &self.result else { return };
+        let reg = match &self.regression {
+            Some(Ok(r)) => Some(Ok(r)),
+            Some(Err(e)) => Some(Err(e.as_str())),
+            None => None,
+        };
+        let meta = reportgen::Meta::now();
+        let content = reportgen::render_compare(c, reg, fmt, &meta);
+        self.export_result = Some(export::write(&reportgen::compare_stem(&c.workload_id, &meta), fmt, &content));
     }
 
     /// Draws the view; recomputes first when stale.
@@ -261,19 +273,24 @@ impl CompareView {
             self.recompute(db);
         }
         if self.run_ids.is_empty() {
-            ui.label("Tick runs in History, then Compare selected");
+            ui.label("No runs selected. Tick runs in History, then press Compare selected.");
             return;
         }
         self.header(ui);
+        let ok = matches!(self.result, Some(Ok(_)));
+        if let Some(fmt) = export::buttons(ui, ok) {
+            self.export(fmt);
+        }
+        export::result_ui(ui, &self.export_result);
         if self.stale {
             self.recompute(db);
         }
-        egui::ScrollArea::vertical().id_salt("compare-scroll").show(ui, |ui| {
+        egui::ScrollArea::both().id_salt("compare-scroll").show(ui, |ui| {
             self.notes_ui(ui);
             match &self.result {
                 None => {}
                 Some(Err(e)) => {
-                    ui.colored_label(egui::Color32::RED, e);
+                    ui.colored_label(theme::error(ui), e);
                 }
                 Some(Ok(r)) => report_ui(ui, r),
             }
@@ -318,7 +335,7 @@ fn group_row(ui: &mut egui::Ui, g: &GroupReport, is_baseline: bool) {
 
 fn report_ui(ui: &mut egui::Ui, r: &CompareReport) {
     if let Some(d) = &r.mixed {
-        ui.colored_label(egui::Color32::YELLOW, format!("warning: {d}"));
+        ui.colored_label(theme::warn(ui), format!("warning: {d}"));
     }
     ui.label(format!("workload: {}  baseline: {}", r.workload_id, label_str(&r.groups[r.baseline].group.label)));
     if r.groups.len() == 1 {
@@ -343,6 +360,8 @@ fn report_ui(ui: &mut egui::Ui, r: &CompareReport) {
 fn chart(ui: &mut egui::Ui, r: &CompareReport) {
     let names: Vec<String> = r.groups.iter().map(|g| label_str(&g.group.label).to_string()).collect();
     let n = names.len();
+    let dark = ui.visuals().dark_mode;
+    let muted = theme::muted(ui);
     Plot::new("compare-chart")
         .height(CHART_HEIGHT)
         .allow_drag(false)
@@ -363,10 +382,10 @@ fn chart(ui: &mut egui::Ui, r: &CompareReport) {
         })
         .show(ui, |plot_ui| {
             if let Some(st) = r.groups[r.baseline].group.stats {
-                plot_ui.hline(HLine::new("baseline mean", st.mean).color(egui::Color32::GRAY));
+                plot_ui.hline(HLine::new("baseline mean", st.mean).color(muted));
             }
             for (i, g) in r.groups.iter().enumerate() {
-                let color = PALETTE[i % PALETTE.len()];
+                let color = theme::series(i, dark);
                 let name = label_str(&g.group.label).to_string();
                 let x = i as f64;
                 let pts: Vec<[f64; 2]> = g.group.samples.iter().enumerate().map(|(k, y)| [x + jitter(k), *y]).collect();
@@ -386,4 +405,18 @@ fn chart(ui: &mut egui::Ui, r: &CompareReport) {
                 plot_ui.points(Points::new(format!("{name} mean"), PlotPoints::new(vec![[x, st.mean]])).color(color).radius(5.0));
             }
         });
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::path::PathBuf;
+
+    #[test]
+    fn changing_params_clears_export_line() {
+        let mut v = CompareView::new();
+        v.export_result = Some(Ok(PathBuf::from("x.html")));
+        v.set_regression_params(RegressionParams { drop_pct: 7.5, clock_tol_pct: 3.0 });
+        assert!(v.export_result.is_none());
+    }
 }

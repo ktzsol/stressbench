@@ -8,7 +8,7 @@ use std::borrow::Cow;
 use std::fmt::Display;
 use std::io::{self, BufWriter, Write};
 use std::path::PathBuf;
-use store::compare::{CompareNote, CompareReport, CompareRequest};
+use store::compare::{CAVEAT, CompareNote, CompareReport, CompareRequest, GROUP_COLUMNS, group_cells};
 use store::{RegressionReport, RunDetail, RunRow, Store, StoreError};
 // the regression helpers live in the `store` crate's glob-exported module; alias them for readability
 use store as regression;
@@ -52,7 +52,7 @@ impl Display for ReportError {
     }
 }
 
-fn msg<T>(s: impl Into<String>) -> Result<T, ReportError> {
+pub(crate) fn msg<T>(s: impl Into<String>) -> Result<T, ReportError> {
     Err(ReportError::Msg(s.into()))
 }
 
@@ -140,48 +140,18 @@ fn label_str(l: &Option<String>) -> &str {
 
 fn render_text(r: &CompareReport) -> String {
     let mut s = format!("workload: {}  baseline: {}\n", r.workload_id, label_str(&r.groups[r.baseline].group.label));
-    s.push_str(&format!(
-        "{:<20} {:>4} {:>4} {:>6} {:>11} {:>8} {:>8} {:>11} {:>11}  {}\n",
-        "label", "runs", "n", "errors", "mean", "±CI95", "CV", "min", "max", "vs baseline"
-    ));
-    for (i, g) in r.groups.iter().enumerate() {
-        let dash = || "-".to_string();
-        let (n, mean, ci, cv, min, max) = match &g.group.stats {
-            Some(st) => (
-                st.n,
-                format!("{:.4e}", st.mean),
-                if st.n >= 2 && st.mean != 0.0 { format!("±{:.1}%", st.ci95_half / st.mean.abs() * 100.0) } else { dash() },
-                if st.n >= 2 { format!("{:.2}%", st.cv_pct) } else { dash() },
-                format!("{:.4e}", st.min),
-                format!("{:.4e}", st.max),
-            ),
-            None => (0, dash(), dash(), dash(), dash(), dash()),
-        };
-        let vs = if i == r.baseline {
-            "baseline".to_string()
-        } else {
-            match &g.vs_baseline {
-                Some(w) => format!("{:+.2}%{}", w.diff_pct, if w.significant_95 { " *" } else { "" }),
-                None => "n<2".to_string(),
-            }
-        };
-        s.push_str(&format!(
+    let line = |c: &[String]| {
+        format!(
             "{:<20} {:>4} {:>4} {:>6} {:>11} {:>8} {:>8} {:>11} {:>11}  {}\n",
-            label_str(&g.group.label),
-            g.group.run_ids.len(),
-            n,
-            g.errors,
-            mean,
-            ci,
-            cv,
-            min,
-            max,
-            vs
-        ));
+            c[0], c[1], c[2], c[3], c[4], c[5], c[6], c[7], c[8], c[9]
+        )
+    };
+    s.push_str(&line(&GROUP_COLUMNS.map(String::from)));
+    for i in 0..r.groups.len() {
+        s.push_str(&line(&group_cells(r, i)));
     }
-    s.push_str(
-        "* = Welch t-test p<0.05; samples are per-repeat ops/s pooled across runs (repeats within one run are correlated, so CIs are optimistic when a label has several runs)\n",
-    );
+    s.push_str(CAVEAT);
+    s.push('\n');
     s
 }
 
@@ -210,7 +180,7 @@ fn render_json(r: &CompareReport) -> Value {
 }
 
 /// Prints one note the way M2a did.
-fn print_note(n: &CompareNote) {
+pub(crate) fn print_note(n: &CompareNote) {
     match n {
         CompareNote::DroppedStatus { .. } => eprintln!("note: {n} (use --include-failed)"),
         _ => eprintln!("note: {n}"),

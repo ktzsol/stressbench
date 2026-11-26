@@ -11,6 +11,50 @@ pub const MULTIPLE_WORKLOADS: &str = "runs span multiple workloads";
 /// Start of the `StoreError::Compare` text raised when the requested baseline label is not among the groups.
 pub const BASELINE_NOT_FOUND: &str = "baseline label '";
 
+/// Compare table header (10 columns), same as the CLI text table.
+pub const GROUP_COLUMNS: [&str; 10] =
+    ["label", "runs", "n", "errors", "mean", "±CI95", "CV", "min", "max", "vs baseline"];
+
+/// Footnote explaining the `*` marker and the pooling of samples.
+pub const CAVEAT: &str = "* = Welch t-test p<0.05; samples are per-repeat ops/s pooled across runs (repeats within one run are correlated, so CIs are optimistic when a label has several runs)";
+
+/// Cells of group `i` in [`GROUP_COLUMNS`] order.
+pub fn group_cells(r: &CompareReport, i: usize) -> Vec<String> {
+    let g = &r.groups[i];
+    let dash = || "-".to_string();
+    let (n, mean, ci, cv, min, max) = match &g.group.stats {
+        Some(st) => (
+            st.n,
+            format!("{:.4e}", st.mean),
+            if st.n >= 2 && st.mean != 0.0 { format!("±{:.1}%", st.ci95_half / st.mean.abs() * 100.0) } else { dash() },
+            if st.n >= 2 { format!("{:.2}%", st.cv_pct) } else { dash() },
+            format!("{:.4e}", st.min),
+            format!("{:.4e}", st.max),
+        ),
+        None => (0, dash(), dash(), dash(), dash(), dash()),
+    };
+    let vs = if i == r.baseline {
+        "baseline".to_string()
+    } else {
+        match &g.vs_baseline {
+            Some(w) => format!("{:+.2}%{}", w.diff_pct, if w.significant_95 { " *" } else { "" }),
+            None => "n<2".to_string(),
+        }
+    };
+    vec![
+        g.group.label.as_deref().unwrap_or("(unlabelled)").to_string(),
+        g.group.run_ids.len().to_string(),
+        n.to_string(),
+        g.errors.to_string(),
+        mean,
+        ci,
+        cv,
+        min,
+        max,
+        vs,
+    ]
+}
+
 /// What to compare.
 #[derive(Debug, Clone, Default)]
 pub struct CompareRequest {
@@ -383,6 +427,23 @@ mod tests {
         let rows = vec![row(1, Some("x"), &[100.0]), row(2, Some("y"), &[200.0])];
         let (_, _, groups, _) = build_report(&rows, &[], None).unwrap();
         assert!(groups[1].vs_baseline.is_none());
+    }
+
+    #[test]
+    fn group_cells_format() {
+        let rows = vec![row(1, Some("x"), &[100.0, 101.0, 99.0]), row(2, Some("y"), &[110.0, 111.0, 109.0]), row(3, None, &[5.0])];
+        let (workload_id, baseline, groups, notes) = build_report(&rows, &[], None).unwrap();
+        let r = CompareReport { workload_id, baseline, groups, notes, mixed: None };
+        let c0 = group_cells(&r, 0);
+        assert_eq!(c0.len(), GROUP_COLUMNS.len());
+        assert_eq!(&c0[..4], ["x", "1", "3", "1"]);
+        assert_eq!(c0[4], "1.0000e2");
+        assert!(c0[5].starts_with('±') && c0[5].ends_with('%'));
+        assert_eq!(c0[9], "baseline");
+        let c1 = group_cells(&r, 1);
+        assert!(c1[9].starts_with('+') && c1[9].ends_with(" *"), "{c1:?}");
+        let c2 = group_cells(&r, 2);
+        assert_eq!((c2[0].as_str(), c2[5].as_str(), c2[6].as_str(), c2[9].as_str()), ("(unlabelled)", "-", "-", "n<2"));
     }
 
     #[test]
