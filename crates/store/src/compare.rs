@@ -163,6 +163,8 @@ struct ConfigKey {
     params: Value,
     pinning: Value,
     cores: Value,
+    /// Effective page kind ("large" | "normal" | "mixed a/b"); `Null` = not applicable or unknown.
+    pages: Value,
 }
 
 impl ConfigKey {
@@ -183,6 +185,9 @@ impl ConfigKey {
         if self.params != o.params {
             d.push("params");
         }
+        if self.pages != o.pages {
+            d.push("effective page kind");
+        }
         d
     }
 }
@@ -195,6 +200,7 @@ fn config_key(spec_json: &str, resolved_params_json: &str, mode: &str, run_id: R
             params: serde_json::from_str(resolved_params_json).unwrap_or_else(|_| Value::String(resolved_params_json.to_string())),
             pinning: serde_json::to_value(spec.pinning).unwrap_or(Value::Null),
             cores: json!(spec.cores),
+            pages: Value::Null,
         },
         Err(_) => ConfigKey {
             mode: mode.to_string(),
@@ -202,6 +208,7 @@ fn config_key(spec_json: &str, resolved_params_json: &str, mode: &str, run_id: R
             params: Value::String(format!("unparseable spec run {run_id}")),
             pinning: Value::Null,
             cores: Value::Null,
+            pages: Value::Null,
         },
     }
 }
@@ -219,10 +226,12 @@ fn mixed_description(keys: &[(RunId, ConfigKey)]) -> Option<String> {
         return None;
     }
     let ids = |v: &[RunId]| v.iter().map(RunId::to_string).collect::<Vec<_>>().join(",");
+    // Lines are per distinct key, so a wildcard-filled run (see `load_rows`) is listed under its group's page kind.
+    let pages = |k: &ConfigKey| k.pages.as_str().map(|p| format!(" (pages: {p})")).unwrap_or_default();
     let mut s = String::from("runs have differing configurations:");
-    s.push_str(&format!("\n  runs {}: first configuration", ids(&distinct[0].1)));
+    s.push_str(&format!("\n  runs {}: first configuration{}", ids(&distinct[0].1), pages(distinct[0].0)));
     for (k, v) in &distinct[1..] {
-        s.push_str(&format!("\n  runs {}: differs in {}", ids(v), k.diff(distinct[0].0).join(", ")));
+        s.push_str(&format!("\n  runs {}: differs in {}{}", ids(v), k.diff(distinct[0].0).join(", "), pages(k)));
     }
     Some(s)
 }
@@ -352,7 +361,22 @@ impl Store {
         let mut keys = Vec::with_capacity(rows.len());
         for r in &rows {
             let (spec, params) = self.run_config(r.id).map_err(|e| fail(e, &notes))?;
-            keys.push((r.id, config_key(&spec, &params, &r.mode, r.id)));
+            let mut key = config_key(&spec, &params, &r.mode, r.id);
+            // "auto" records only the request, so the page kind actually obtained comes from the samples.
+            if key.params.get("pages").and_then(Value::as_str) == Some("auto") {
+                key.pages = self
+                    .run_page_kind(r.id)
+                    .map_err(|e| fail(e, &notes))?
+                    .map_or(Value::Null, Value::String);
+            }
+            keys.push((r.id, key));
+        }
+        // A run without samples has no evidence of its page kind and must not by itself trigger MixedConfigs.
+        let is_auto = |k: &ConfigKey| k.params.get("pages").and_then(Value::as_str) == Some("auto");
+        if let Some(fill) = keys.iter().map(|(_, k)| &k.pages).find(|p| !p.is_null()).cloned() {
+            for (_, k) in keys.iter_mut().filter(|(_, k)| is_auto(k) && k.pages.is_null()) {
+                k.pages = fill.clone();
+            }
         }
         let mixed = mixed_description(&keys);
         if let Some(desc) = &mixed
@@ -478,8 +502,14 @@ mod tests {
             params: p,
             pinning: json!("none"),
             cores: json!([]),
+            pages: Value::Null,
         };
         assert!(mixed_description(&[(1, k(2, json!({"a": 1}))), (2, k(2, json!({"a": 1})))]).is_none());
+        let kp = |pages: Value| ConfigKey { pages, ..k(2, json!({"pages": "auto"})) };
+        assert!(mixed_description(&[(1, kp(Value::Null)), (2, kp(Value::Null))]).is_none());
+        let d = mixed_description(&[(1, kp(json!("large"))), (2, kp(json!("normal")))]).unwrap();
+        assert!(d.contains("runs 1: first configuration (pages: large)"), "{d}");
+        assert!(d.contains("runs 2: differs in effective page kind (pages: normal)"), "{d}");
         let d = mixed_description(&[(1, k(2, json!({"a": 1}))), (2, k(4, json!({"a": 1}))), (3, k(2, json!({"a": 2})))]).unwrap();
         assert!(d.contains("runs 2: differs in threads"));
         assert!(d.contains("runs 3: differs in params"));

@@ -41,6 +41,9 @@ pub enum StoreError {
     MixedConfigs(String),
 }
 
+/// Name of the per-iteration page-kind metric; must match workloads-mem common.rs `large_pages_metric`.
+const LARGE_PAGES_METRIC: &str = "large_pages";
+
 /// Cast u64 to i64 for SQLite; values above `i64::MAX` are clamped to `i64::MAX`.
 fn clamp(v: u64) -> i64 {
     i64::try_from(v).unwrap_or(i64::MAX)
@@ -234,6 +237,31 @@ impl Store {
             })
             .optional()?
             .ok_or(StoreError::NotFound(id))
+    }
+
+    /// Effective page kind of a run from its iterations' `large_pages` extra:
+    /// Some("large") if every sample is 1, Some("normal") if every sample is 0,
+    /// Some("mixed {large_workers}/{workers}") if both occur, None if no iteration carries the metric.
+    pub(crate) fn run_page_kind(&self, id: RunId) -> Result<Option<String>, StoreError> {
+        let (min, max, workers, large): (Option<f64>, Option<f64>, i64, i64) = self.conn.query_row(
+            "SELECT MIN(json_extract(j.value, '$.value')), MAX(json_extract(j.value, '$.value')), \
+             COUNT(DISTINCT i.worker), \
+             COUNT(DISTINCT CASE WHEN json_extract(j.value, '$.value') >= 0.5 THEN i.worker END) \
+             FROM iterations i, json_each(i.extra_json) j \
+             WHERE i.run_id = ?1 AND i.extra_json IS NOT NULL AND json_extract(j.value, '$.name') = ?2",
+            params![id, LARGE_PAGES_METRIC],
+            |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)),
+        )?;
+        Ok(match (min, max) {
+            (Some(min), Some(max)) => Some(if min >= 0.5 {
+                "large".to_string()
+            } else if max < 0.5 {
+                "normal".to_string()
+            } else {
+                format!("mixed {large}/{workers}")
+            }),
+            _ => None,
+        })
     }
 
     /// Full detail of one run.
