@@ -9,7 +9,7 @@ use clap::{Args, Parser, Subcommand, ValueEnum};
 use engine::{Engine, Pinning, Registry, RunEvent, RunSpec, RunStatus, RunSummary, SystemInfo};
 use serde_json::Value;
 use std::collections::{BTreeMap, HashMap, VecDeque};
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 use std::sync::atomic::{AtomicU32, Ordering};
 use std::time::{Duration, Instant};
@@ -17,10 +17,10 @@ use store::{Recorder, Store};
 use telemetry::TelemetryProvider;
 use telemetry::amd_zen::{AmdZenProvider, resolve_module_dir};
 use telemetry::hwerr::HwErrorSource;
-use telemetry::hwerr::mca::McaPoller;
+use telemetry::hwerr::mca::{McaBankKind, McaPoller};
 use telemetry::hwerr::whea::{WheaSource, recent_events};
 use telemetry::synthetic::SyntheticProvider;
-use workload_api::Mode;
+use workload_api::{Mode, WorkloadClass};
 
 #[derive(Parser)]
 #[command(name = "stressbench", version, about = "Stress and benchmark harness")]
@@ -95,6 +95,35 @@ enum Cmd {
         /// Maximum number of events.
         #[arg(long, default_value_t = 20)]
         max: usize,
+        /// List the MCA bank kinds (IPID) instead of WHEA events (needs PawnIO and elevation).
+        #[arg(long)]
+        banks: bool,
+        /// Directory with the PawnIO modules (with --banks).
+        #[arg(long)]
+        pawnio_modules: Option<PathBuf>,
+    },
+    /// Read and decode DIMM SPD over SMBus (read-only; needs PawnIO and elevation).
+    ///
+    /// Only allow-listed page-select writes are issued (SPD5118 MR11, EE1004 page 0/1) and page 0 is always restored.
+    /// The PIIX4 port is never switched unless --port is given. Interrupting the command (Ctrl+C) mid-scan can leave
+    /// an SPD5118 on a non-zero page; this command then refuses to touch it (MR0/MR1 read 0) until a power cycle.
+    /// The whole scan takes about 1-2 s.
+    Spd {
+        /// Directory holding the PawnIO module blobs.
+        #[arg(long)]
+        pawnio_modules: Option<PathBuf>,
+        /// Select this PIIX4 SMBus port (0..=2) for the scan; restored afterwards. Default: leave the port alone.
+        #[arg(long, value_parser = clap::value_parser!(u8).range(0..=2))]
+        port: Option<u8>,
+        /// Print JSON instead of text.
+        #[arg(long)]
+        json: bool,
+        /// Include a hex dump of the raw image (serial bytes masked unless --serial).
+        #[arg(long)]
+        raw: bool,
+        /// Show the DIMM serial number.
+        #[arg(long)]
+        serial: bool,
     },
 }
 
@@ -214,6 +243,9 @@ fn registry() -> Result<Registry, String> {
     for f in workloads_cpu::factories() {
         r.register(f).map_err(|e| e.to_string())?;
     }
+    for f in workloads_mem::factories() {
+        r.register(f).map_err(|e| e.to_string())?;
+    }
     Ok(r)
 }
 
@@ -232,7 +264,9 @@ fn main() -> ExitCode {
         Cmd::Sysinfo => cmd_sysinfo(),
         Cmd::Show { run_id } => cmd_show(&db, run_id),
         Cmd::Sensors { pawnio_modules, interval, count } => cmd_sensors(pawnio_modules.as_deref(), interval, count),
-        Cmd::HwErrors { max } => cmd_hw_errors(max),
+        Cmd::HwErrors { banks: true, pawnio_modules, .. } => cmd_hw_banks(pawnio_modules.as_deref()),
+        Cmd::HwErrors { max, .. } => cmd_hw_errors(max),
+        Cmd::Spd { pawnio_modules, port, json, raw, serial } => cmd_spd(pawnio_modules.as_deref(), port, json, raw, serial),
     };
     match res {
         Ok(code) => ExitCode::from(code),
@@ -356,6 +390,252 @@ fn cmd_sensors(modules: Option<&std::path::Path>, interval: Duration, count: u32
     Ok(0)
 }
 
+fn cmd_hw_banks(pawnio_modules: Option<&Path>) -> Result<u8, String> {
+    let poller = match McaPoller::open(&resolve_module_dir(pawnio_modules)) {
+        Ok(p) => p,
+        Err(e) => {
+            println!("{e}");
+            return Ok(1);
+        }
+    };
+    if poller.virtualized() {
+        println!(
+            "note: hypervisor present (e.g. Hyper-V/VBS): MCA banks are virtualized; reads are likely all zero. WHEA is the reliable error source here."
+        );
+    }
+    let kinds = poller.bank_kinds();
+    let summary = kinds.summary();
+    if !summary.iter().any(|(_, i, _)| i.raw != 0) {
+        if poller.virtualized() {
+            println!("IPID reads zero on all LPs (MCA banks virtualized by the hypervisor)");
+        } else {
+            println!("IPID unreadable on all LPs (module denied the read or not SMCA)");
+        }
+        return Ok(1);
+    }
+    for (bank, i, lps) in &summary {
+        let kind = match i.kind {
+            McaBankKind::Umc => "umc",
+            McaBankKind::Core => "core",
+            McaBankKind::Other => "other",
+            McaBankKind::Unknown => "unknown",
+        };
+        let (first, last) = (lps.first().map_or(0, |l| l.number), lps.last().map_or(0, |l| l.number));
+        println!(
+            "bank {bank:>2}  {kind:<7}  hwid {:#05x}  type {:#06x}  inst {:#010x}  ipid {:#018x}  lps {} [{first}..{last}]",
+            i.hwid,
+            i.mca_type,
+            i.instance,
+            i.raw,
+            lps.len()
+        );
+    }
+    println!("{} banks max, {} UMC (memory) banks", poller.banks(), kinds.umc_banks());
+    Ok(0)
+}
+
+/// Serial byte range inside the raw image, for masking.
+fn spd_serial_range(kind: telemetry::spd::SpdKind) -> std::ops::RangeInclusive<usize> {
+    match kind {
+        telemetry::spd::SpdKind::Ddr5Spd5118 => 517..=520,
+        telemetry::spd::SpdKind::Ddr4Ee1004 => 325..=328,
+    }
+}
+
+fn spd_raw_bytes(d: &telemetry::spd::DimmRead, serial: bool) -> Vec<String> {
+    let range = spd_serial_range(d.kind);
+    d.raw.iter().enumerate().map(|(i, b)| if !serial && range.contains(&i) { "xx".to_string() } else { format!("{b:02x}") }).collect()
+}
+
+fn spd_timings(t: &telemetry::spd::Timings) -> String {
+    format!("{} MT/s {}-{}-{}-{}", t.mts, t.cl, t.rcd, t.rp, t.ras)
+}
+
+fn spd_size(mib: u64) -> String {
+    if mib.is_multiple_of(1024) { format!("{} GiB", mib / 1024) } else { format!("{mib} MiB") }
+}
+
+fn print_spd_dimm(d: &telemetry::spd::DimmRead, serial: bool, raw: bool) {
+    let info = telemetry::spd::decode(&d.raw);
+    let mut l1 = format!("{:#04x}  {}", d.addr, info.dram_type);
+    if let Some(m) = &info.module_type {
+        l1 += &format!(" {m}");
+    }
+    if let Some(c) = info.capacity_mib {
+        l1 += &format!("  {}", spd_size(c));
+    }
+    if let (Some(r), Some(w)) = (info.ranks, info.device_width) {
+        l1 += &format!("  {r}R x{w}");
+    }
+    if let Some(g) = info.die_density_gbit {
+        l1 += &format!("  {g} Gb dies");
+    }
+    if info.ecc {
+        l1 += "  ECC";
+    }
+    if let Some(j) = &info.jedec {
+        l1 += &format!("  JEDEC {}", spd_timings(j));
+    }
+    let core_crc: Vec<bool> = info.crc_ok.iter().filter(|(n, _)| n == "base" || n == "module").map(|(_, ok)| *ok).collect();
+    l1 += if core_crc.is_empty() {
+        "  CRC n/a"
+    } else if core_crc.iter().all(|ok| *ok) {
+        "  CRC ok"
+    } else {
+        "  CRC MISMATCH"
+    };
+    println!("{l1}");
+    let mut l2 = Vec::new();
+    match (&info.module_maker, &info.part_number) {
+        (Some(m), Some(p)) => l2.push(format!("{m} {p}")),
+        (Some(m), None) => l2.push(m.clone()),
+        (None, Some(p)) => l2.push(p.clone()),
+        (None, None) => {}
+    }
+    if let Some(dt) = &info.mfg_date {
+        l2.push(format!("made {dt}"));
+    }
+    if let Some(m) = &info.dram_maker {
+        l2.push(format!("DRAM {m}"));
+    }
+    if serial && let Some(s) = &info.serial {
+        l2.push(format!("serial {s}"));
+    }
+    if !l2.is_empty() {
+        println!("      {}", l2.join(", "));
+    }
+    for p in &info.profiles {
+        let key = if p.source.starts_with("XMP 3") {
+            Some("xmp")
+        } else if p.source.starts_with("EXPO") {
+            Some("expo")
+        } else {
+            None
+        };
+        let Some(key) = key else {
+            println!("      {}", p.source);
+            continue;
+        };
+        let mut line = format!("      {} (unofficial layout): {}", p.source, spd_timings(&p.timings));
+        if let Some(mv) = p.vdd_mv {
+            line += &format!(" {:.2} V", f64::from(mv) / 1000.0);
+        }
+        if info.crc_ok.iter().any(|(n, ok)| n == key && !*ok) {
+            line += " (unverified layout, CRC differs)";
+        }
+        println!("{line}");
+    }
+    for n in &d.notes {
+        println!("      note: {n}");
+    }
+    if raw {
+        let bytes = spd_raw_bytes(d, serial);
+        for (i, chunk) in bytes.chunks(16).enumerate() {
+            println!("      {:04x}: {}", i * 16, chunk.join(" "));
+        }
+    }
+}
+
+/// Explains a `--port` request that was not applied (I801 has no port select; PIIX4 port read failed).
+fn spd_port_note(requested: Option<u8>, module: &str, port_now: Option<u8>) -> Option<String> {
+    let n = requested?;
+    if module != "SmbusPIIX4" {
+        Some(format!("--port {n} ignored: {module} has no port select"))
+    } else if port_now != Some(n) {
+        Some(format!("--port {n} ignored: current PIIX4 port could not be read"))
+    } else {
+        None
+    }
+}
+
+fn cmd_spd(modules: Option<&Path>, port: Option<u8>, as_json: bool, raw: bool, serial: bool) -> Result<u8, String> {
+    use telemetry::spd::{PawnioSmbus, SMBUS_MUTEX_NAME, scan};
+    let mutex = telemetry::spd::NamedMutex::open_or_create(SMBUS_MUTEX_NAME).map_err(|e| e.to_string())?;
+    let guard = mutex
+        .try_lock(Duration::from_secs(5))
+        .ok_or_else(|| "SMBus busy: another tool holds Access_SMBUS.HTP.Method".to_string())?;
+    let mut bus = match PawnioSmbus::open(&resolve_module_dir(modules), port) {
+        Ok(b) => b,
+        Err(e) => {
+            println!("{e}");
+            return Ok(1);
+        }
+    };
+    let generation = telemetry::spd::smbios_generation();
+    let write_protected = bus.write_protected();
+    let (module, port_now, identity) = (bus.module, bus.port, bus.identity);
+    let port_note = spd_port_note(port, module, port_now);
+    let res = scan(&mut bus, generation);
+    // Drop the bus (restores the PIIX4 port) while still holding the SMBus mutex.
+    drop(bus);
+    drop(guard);
+    if as_json {
+        let dimms: Vec<Value> = res
+            .dimms
+            .iter()
+            .map(|d| {
+                let mut decoded = serde_json::to_value(telemetry::spd::decode(&d.raw)).unwrap_or(Value::Null);
+                if !serial && let Some(o) = decoded.as_object_mut() {
+                    o.insert("serial".into(), Value::Null);
+                }
+                let mut v = serde_json::json!({ "addr": d.addr, "kind": d.kind, "notes": d.notes, "decoded": decoded });
+                if raw && let Some(o) = v.as_object_mut() {
+                    o.insert("raw".into(), Value::String(spd_raw_bytes(d, serial).concat()));
+                }
+                v
+            })
+            .collect();
+        let pair = |l: &[(u8, String)]| -> Vec<Value> {
+            l.iter().map(|(a, m)| serde_json::json!({ "addr": a, "message": m })).collect()
+        };
+        let v = serde_json::json!({
+            "module": module,
+            "port": port_now,
+            "port_note": port_note,
+            "write_protected": write_protected,
+            "dimms": dimms,
+            "unidentified": pair(&res.unidentified),
+            "errors": pair(&res.errors),
+        });
+        println!("{}", pretty(&v));
+        return Ok(u8::from(res.dimms.is_empty()));
+    }
+    let gen_name = match generation {
+        telemetry::spd::Generation::Ddr5 => "DDR5",
+        telemetry::spd::Generation::Ddr4 => "DDR4",
+        telemetry::spd::Generation::Unknown => "unknown",
+    };
+    let mut head = format!("module {module}  identity tag {:#x} io base {:#x}", identity[0], identity[1]);
+    if module == "SmbusPIIX4" {
+        head += &format!("  port {}", port_now.map_or("?".to_string(), |p| p.to_string()));
+    }
+    if let Some(wp) = write_protected {
+        head += &format!("  SPD write protection {}", if wp { "on" } else { "off" });
+    }
+    println!("{head}  SMBIOS: {gen_name}");
+    if let Some(n) = &port_note {
+        println!("note: {n}");
+    }
+    for d in &res.dimms {
+        print_spd_dimm(d, serial, raw);
+    }
+    for (a, m) in &res.unidentified {
+        println!("{a:#04x}  unidentified: {m}");
+    }
+    for (a, m) in &res.errors {
+        println!("{a:#04x}  error: {m}");
+    }
+    if res.dimms.is_empty() {
+        for (a, code) in &res.probe_failures {
+            match code {
+                Some(c) => println!("{a:#04x}: no response (HRESULT 0x{c:08X})"),
+                None => println!("{a:#04x}: no response"),
+            }
+        }
+    }
+    Ok(u8::from(res.dimms.is_empty()))
+}
+
 fn cmd_hw_errors(max: usize) -> Result<u8, String> {
     let events = recent_events(max).map_err(|e| e.to_string())?;
     if events.is_empty() {
@@ -458,9 +738,24 @@ fn cmd_run(a: RunArgs, db: &std::path::Path) -> Result<u8, String> {
 
     let mut hw: Vec<Box<dyn HwErrorSource>> = Vec::new();
     let (mut whea_on, mut mca_banks) = (false, None);
+    // MCA first: its bank kinds let WHEA classify UMC machine checks as memory errors.
+    let mut mca = None;
+    if matches!(a.hw_errors, HwErrorsArg::Auto | HwErrorsArg::Mca) {
+        match McaPoller::open(&resolve_module_dir(a.pawnio_modules.as_deref())) {
+            Ok(m) => mca = Some(m),
+            Err(e) if matches!(a.hw_errors, HwErrorsArg::Mca) => return Err(e.to_string()),
+            Err(e) => eprintln!("hw-errors: MCA polling unavailable ({e})"),
+        }
+    }
     if matches!(a.hw_errors, HwErrorsArg::Auto | HwErrorsArg::Whea) {
         match WheaSource::start() {
-            Ok(w) => {
+            Ok(mut w) => {
+                // Accepted limitation: whea-only mode, or auto with MCA unavailable, does not classify UMC banks
+                // (WHEA 18/19 stay ProcessorCore). Also under a hypervisor: IPIDs read 0, so bank kinds are all
+                // Unknown and WHEA 18/19 are not reclassified as Memory either.
+                if let Some(m) = &mca {
+                    w.set_bank_kinds(m.bank_kinds());
+                }
                 whea_on = true;
                 hw.push(Box::new(w));
             }
@@ -468,21 +763,15 @@ fn cmd_run(a: RunArgs, db: &std::path::Path) -> Result<u8, String> {
             Err(e) => eprintln!("hw-errors: WHEA subscription unavailable ({e})"),
         }
     }
-    if matches!(a.hw_errors, HwErrorsArg::Auto | HwErrorsArg::Mca) {
-        match McaPoller::open(&resolve_module_dir(a.pawnio_modules.as_deref())) {
-            Ok(m) => {
-                mca_banks = Some(m.banks());
-                hw.push(Box::new(m));
-            }
-            Err(e) if matches!(a.hw_errors, HwErrorsArg::Mca) => return Err(e.to_string()),
-            Err(e) => eprintln!("hw-errors: MCA polling unavailable ({e})"),
-        }
+    if let Some(m) = mca {
+        mca_banks = Some((m.banks(), m.bank_kinds().umc_banks(), m.virtualized()));
+        hw.push(Box::new(m));
     }
     if !matches!(a.hw_errors, HwErrorsArg::None) {
         eprintln!(
             "hw-errors: whea {}, mca {}",
             if whea_on { "on" } else { "off" },
-            mca_banks.map_or("off".to_string(), |n| format!("on ({n} banks)"))
+            mca_banks.map_or("off".to_string(), |(n, umc, virt)| telemetry::hwerr::mca::mca_status_text(n, umc, virt))
         );
     }
 
@@ -560,6 +849,10 @@ struct Live {
     last_print: Option<Instant>,
     units: HashMap<String, String>,
     stats: BTreeMap<String, Stat>,
+    /// Memory workload with `pages` auto: a large-page fallback is worth reporting.
+    mem_auto_pages: bool,
+    /// A large-page note was already printed.
+    lp_noted: bool,
 }
 
 #[derive(Clone, Copy)]
@@ -589,7 +882,14 @@ fn core_suffix(id: &str) -> Option<&str> {
 impl Live {
     fn on_event(&mut self, ev: &RunEvent) {
         match ev {
-            RunEvent::Started { descriptor, spec, cycle, channels, .. } => {
+            RunEvent::Started { descriptor, spec, cycle, channels, resolved_params, .. } => {
+                self.mem_auto_pages = descriptor.class == WorkloadClass::Memory
+                    && resolved_params.get("pages").is_none_or(|p| p.as_str() == Some("auto"));
+                let note = workloads_mem::large_page_note(descriptor, resolved_params);
+                self.lp_noted = note.is_some();
+                if let Some(n) = note {
+                    eprintln!("{n}");
+                }
                 self.units = channels.iter().map(|c| (c.id.clone(), c.unit.clone())).collect();
                 self.unit = descriptor.ops_unit.clone();
                 self.repeats_total = spec.repeats;
@@ -620,6 +920,10 @@ impl Live {
             }
             RunEvent::RepeatStarted { repeat, .. } => self.repeat = *repeat,
             RunEvent::Iteration(it) => {
+                if self.mem_auto_pages && !self.lp_noted && it.extra.iter().any(|m| m.name == "large_pages" && m.value == 0.0) {
+                    eprintln!("{}", workloads_mem::fallback_note());
+                    self.lp_noted = true;
+                }
                 self.iterations += 1;
                 self.window.push_back((Instant::now(), it.ops));
             }
@@ -709,7 +1013,8 @@ impl Live {
             }
         }
         if !s.hw_sources.is_empty() {
-            println!("hardware errors: {}  (sources: {})", s.hw_errors, s.hw_sources.join(", "));
+            let mem = if s.hw_memory_errors > 0 { format!(" ({} memory)", s.hw_memory_errors) } else { String::new() };
+            println!("hardware errors: {}{mem}  (sources: {})", s.hw_errors, s.hw_sources.join(", "));
         }
         if let Some(f) = &s.failure {
             println!("failure: {f}");
@@ -719,5 +1024,22 @@ impl Live {
             Some(id) => println!("stored run id: {id}"),
             None => println!("run not stored"),
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::spd_port_note;
+
+    #[test]
+    fn spd_port_note_cases() {
+        assert_eq!(spd_port_note(None, "SmbusI801", None), None);
+        let n = spd_port_note(Some(1), "SmbusI801", None).unwrap();
+        assert!(n.contains("ignored") && n.contains("SmbusI801"));
+        let n = spd_port_note(Some(1), "SmbusPIIX4", None).unwrap();
+        assert!(n.contains("could not be read"));
+        assert_eq!(spd_port_note(Some(1), "SmbusPIIX4", Some(1)), None);
+        assert_eq!(spd_port_note(Some(0), "SmbusPIIX4", Some(0)), None);
+        assert_eq!(spd_port_note(None, "SmbusPIIX4", None), None);
     }
 }

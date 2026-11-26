@@ -43,6 +43,8 @@ pub struct CpuInfo {
     pub model: u32,
     /// Stepping.
     pub stepping: u32,
+    /// CPUID.1:ECX[31]: running under a hypervisor (on Windows with VBS/Hyper-V this is the root partition).
+    pub hypervisor: bool,
 }
 
 /// Firmware (SMBIOS) identification.
@@ -59,6 +61,40 @@ pub struct FirmwareInfo {
     pub board_manufacturer: Option<String>,
     /// Baseboard product.
     pub board_product: Option<String>,
+    /// Populated memory devices (SMBIOS Type 17), in table order.
+    pub memory_devices: Vec<MemoryDevice>,
+}
+
+/// One populated memory device (SMBIOS Type 17). Every field is optional because the BIOS may omit it.
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct MemoryDevice {
+    /// Device locator, e.g. "DIMM_A2".
+    pub locator: Option<String>,
+    /// Bank locator.
+    pub bank_locator: Option<String>,
+    /// Size in MiB.
+    pub size_mib: Option<u64>,
+    /// Decoded memory type, e.g. "DDR5".
+    pub memory_type: Option<String>,
+    /// Decoded form factor, e.g. "DIMM".
+    pub form_factor: Option<String>,
+    /// Rated maximum speed in MT/s.
+    pub speed_mts: Option<u32>,
+    /// Configured speed in MT/s.
+    pub configured_speed_mts: Option<u32>,
+    /// Module manufacturer.
+    pub manufacturer: Option<String>,
+    /// Module part number.
+    pub part_number: Option<String>,
+    /// Rank count.
+    pub rank: Option<u8>,
+    /// Total width in bits (including ECC).
+    pub total_width: Option<u16>,
+    /// Data width in bits.
+    pub data_width: Option<u16>,
+    /// Configured voltage in mV.
+    pub configured_voltage_mv: Option<u16>,
 }
 
 /// One GPU adapter.
@@ -123,7 +159,9 @@ fn cpu_info() -> Result<CpuInfo, String> {
     for r in [l0.ebx, l0.edx, l0.ecx] {
         vendor.extend_from_slice(&r.to_le_bytes());
     }
-    let (family, model, stepping) = decode_family_model(__cpuid(1).eax);
+    let l1 = __cpuid(1);
+    let (family, model, stepping) = decode_family_model(l1.eax);
+    let hypervisor = (l1.ecx >> 31) & 1 == 1;
     let brand = if __cpuid(0x8000_0000).eax >= 0x8000_0004 {
         let mut b = Vec::with_capacity(48);
         for leaf in 0x8000_0002u32..=0x8000_0004 {
@@ -136,7 +174,7 @@ fn cpu_info() -> Result<CpuInfo, String> {
     } else {
         String::new()
     };
-    Ok(CpuInfo { vendor: String::from_utf8_lossy(&vendor).into_owned(), brand, family, model, stepping })
+    Ok(CpuInfo { vendor: String::from_utf8_lossy(&vendor).into_owned(), brand, family, model, stepping, hypervisor })
 }
 
 #[cfg(not(target_arch = "x86_64"))]
@@ -273,4 +311,10 @@ mod tests {
         assert_eq!(s.schema, 1);
     }
 
+    #[test]
+    fn cpu_info_without_hypervisor_field_defaults_false() {
+        let c: CpuInfo =
+            serde_json::from_str(r#"{"vendor":"AuthenticAMD","brand":"x","family":26,"model":68,"stepping":0}"#).unwrap();
+        assert!(!c.hypervisor);
+    }
 }

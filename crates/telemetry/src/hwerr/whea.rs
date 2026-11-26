@@ -1,4 +1,5 @@
 //! WHEA-Logger event parsing and the Event Log subscription source.
+use super::mca::{BankKinds, McaBankKind};
 use super::{HwComponent, HwError, HwErrorOrigin, HwSeverity};
 
 /// XPath selecting WHEA-Logger events.
@@ -104,9 +105,30 @@ pub fn parse_event_xml(xml: &str) -> Result<HwError, WheaParseError> {
         mci_addr,
         mci_misc,
         error_type,
+        mca_ipid: None,
+        mci_synd: None,
         preexisting: false,
         detail,
     })
+}
+
+/// Reclassify a WHEA 18/19 machine-check event whose bank is a UMC bank as a memory error.
+///
+/// WHEA's MCABank is assumed to be the SMCA bank index (unverified live; no memory error available on the dev box).
+/// The exact (lp, bank) entry wins; without an LP (or when that LP lacks the bank) the kind all LPs agree on for the
+/// bank is used. Other kinds leave the EventID-based component unchanged.
+#[cfg_attr(not(windows), allow(dead_code))]
+pub(crate) fn apply_bank_kind(ev: &mut HwError, kinds: &BankKinds) {
+    if !matches!(ev.event_id, Some(18 | 19)) {
+        return;
+    }
+    let Some(bank) = ev.bank else { return };
+    let ipid = ev.lp.and_then(|lp| kinds.get(lp, bank)).filter(|i| i.kind != McaBankKind::Unknown).or_else(|| kinds.bank_kind(bank));
+    if let Some(i) = ipid.filter(|i| i.kind == McaBankKind::Umc) {
+        ev.component = HwComponent::Memory;
+        ev.mca_ipid = Some(i.raw);
+        ev.detail.push_str(" [UMC]");
+    }
 }
 
 #[cfg(windows)]
@@ -114,7 +136,8 @@ pub use win::{WheaSource, recent_events};
 
 #[cfg(windows)]
 mod win {
-    use super::{WHEA_XPATH, WheaParseError, parse_event_xml};
+    use super::{WHEA_XPATH, WheaParseError, apply_bank_kind, parse_event_xml};
+    use crate::hwerr::mca::BankKinds;
     use crate::hwerr::{HwComponent, HwError, HwErrorOrigin, HwErrorSource, HwSeverity};
     use platform::{EventSubscription, LogicalProcessor};
     use std::collections::HashMap;
@@ -124,6 +147,7 @@ mod win {
         sub: EventSubscription,
         apic_to_lp: HashMap<u32, LogicalProcessor>,
         reported_err: bool,
+        kinds: BankKinds,
     }
 
     impl WheaSource {
@@ -136,7 +160,12 @@ mod win {
                 .and_then(|lps| platform::apic_ids(&lps).ok())
                 .map(|v| v.into_iter().map(|(lp, id)| (id, lp)).collect())
                 .unwrap_or_default();
-            Ok(Self { sub, apic_to_lp, reported_err: false })
+            Ok(Self { sub, apic_to_lp, reported_err: false, kinds: BankKinds::default() })
+        }
+
+        /// Bank kinds from the MCA poller, used to classify UMC machine-check events as memory errors.
+        pub fn set_bank_kinds(&mut self, kinds: BankKinds) {
+            self.kinds = kinds;
         }
     }
 
@@ -155,6 +184,8 @@ mod win {
             mci_addr: None,
             mci_misc: None,
             error_type: None,
+            mca_ipid: None,
+            mci_synd: None,
             preexisting: false,
             detail,
         }
@@ -180,6 +211,7 @@ mod win {
                 .map(|x| match parse_event_xml(x) {
                     Ok(mut ev) => {
                         ev.lp = ev.apic_id.and_then(|a| self.apic_to_lp.get(&a).copied());
+                        apply_bank_kind(&mut ev, &self.kinds);
                         ev
                     }
                     Err(e) => {

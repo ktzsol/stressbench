@@ -7,7 +7,9 @@ mod apic;
 #[cfg(windows)]
 mod eventlog;
 mod gpu;
+mod memory;
 mod mutex;
+mod numa;
 mod process;
 mod smbios;
 mod sysinfo;
@@ -17,10 +19,15 @@ pub use affinity::{AffinityGuard, current_processor, pin_current_thread, pin_cur
 pub use apic::apic_ids;
 #[cfg(windows)]
 pub use eventlog::{EventSubscription, query_xml};
+pub use memory::{
+    AllocError, MemBuffer, PageKind, PagePolicy, enable_lock_memory_privilege, large_page_minimum, large_pages_status,
+    total_physical_memory,
+};
 pub use mutex::{NamedMutex, NamedMutexGuard};
+pub use numa::{Residency, numa_node_count, numa_node_of};
 pub use process::{ProcessMemory, process_memory};
 pub use smbios::parse_smbios;
-pub use sysinfo::{CpuInfo, FirmwareInfo, GpuInfo, OsInfo, SystemInfo, cached, decode_family_model};
+pub use sysinfo::{CpuInfo, FirmwareInfo, GpuInfo, MemoryDevice, OsInfo, SystemInfo, cached, decode_family_model};
 pub use topology::{CacheDomain, CacheKind, Core, GroupInfo, RawRecord, Topology, build_topology};
 
 use serde::{Deserialize, Serialize};

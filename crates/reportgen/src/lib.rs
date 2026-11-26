@@ -284,6 +284,7 @@ mod tests {
             repeats: reps,
             failure: None,
             hw_errors: 0,
+            hw_memory_errors: 0,
             hw_sources: Vec::new(),
         }))
         .unwrap();
@@ -342,6 +343,40 @@ mod tests {
         assert!(text.contains("Windows 11 Pro 25H2 (build 26200.5)"));
         assert!(text.contains("\"Cores\", \"2\"") && text.contains("\"Logical processors\", \"3\""), "{text}");
         assert!(text.contains("V family 25 model 97 stepping 2"));
+    }
+
+    #[test]
+    fn system_section_memory_modules() {
+        let a = serde_json::json!({"locator": "DIMM_A2", "size_mib": 16384, "memory_type": "DDR5", "speed_mts": 4800,
+            "configured_speed_mts": 6000, "manufacturer": "G.Skill", "part_number": "F5-6000J3038F16G",
+            "serial": "SN-DIMM-1"});
+        let mut b = a.clone();
+        b["locator"] = "DIMM_B2".into();
+        let c = serde_json::json!({"locator": "DIMM_A1", "size_mib": 8192, "memory_type": "DDR5", "speed_mts": 4800,
+            "configured_speed_mts": 4800, "manufacturer": "Kingston", "part_number": "KF548C38-8"});
+        let d = serde_json::json!({"locator": "DIMM_X"});
+        let sys = serde_json::json!({"firmware": {"memory_devices": [a, b, c, d]}});
+        let rows = run::system_rows(&sys);
+        let find = |n: &str| rows.iter().find(|(k, _)| k == n).map(|(_, v)| v.as_str());
+        assert_eq!(
+            find("Memory modules"),
+            Some("2 × 16 GiB DDR5 6000 MT/s (rated 4800) G.Skill F5-6000J3038F16G; 1 × 8 GiB DDR5 4800 MT/s Kingston KF548C38-8")
+        );
+        assert_eq!(find("Memory slots"), Some("DIMM_A2, DIMM_B2, DIMM_A1, DIMM_X"));
+        assert!(!format!("{rows:?}").contains("SN-DIMM-1"));
+        let e = serde_json::json!({"locator": "DIMM 1", "bank_locator": "P0 CHANNEL A", "size_mib": 16384,
+            "memory_type": "DDR5", "speed_mts": 6000, "configured_speed_mts": 6000, "manufacturer": "CORSAIR",
+            "part_number": "CMH32GX5M2B6000Z30"});
+        let mut f = e.clone();
+        f["bank_locator"] = "P0 CHANNEL B".into();
+        let rows = run::system_rows(&serde_json::json!({"firmware": {"memory_devices": [e, f]}}));
+        let find = |n: &str| rows.iter().find(|(k, _)| k == n).map(|(_, v)| v.as_str());
+        assert_eq!(find("Memory slots"), Some("P0 CHANNEL A DIMM 1, P0 CHANNEL B DIMM 1"));
+        assert_eq!(find("Memory modules"), Some("2 × 16 GiB DDR5 6000 MT/s CORSAIR CMH32GX5M2B6000Z30"));
+        for sys in [serde_json::json!({"firmware": {}}), serde_json::json!({"firmware": {"memory_devices": []}})] {
+            let rows = run::system_rows(&sys);
+            assert!(rows.iter().all(|(k, _)| k != "Memory modules" && k != "Memory slots"), "{rows:?}");
+        }
     }
 
     #[test]

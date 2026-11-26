@@ -217,8 +217,8 @@ mod tests {
     use serde_json::json;
 
     #[test]
-    fn defaults_roundtrip_for_all_cpu_workloads() {
-        for f in workloads_cpu::factories() {
+    fn defaults_roundtrip_for_all_workloads() {
+        for f in workloads_cpu::factories().into_iter().chain(workloads_mem::factories()) {
             let d = f.descriptor();
             let form = FormState::from_descriptor(&d).unwrap();
             let p = form

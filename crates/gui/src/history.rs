@@ -112,7 +112,8 @@ fn load_detail(db: &Path, id: i64) -> Result<Detail, store::StoreError> {
     let (repeats, hw) = match summary {
         Some(s) => {
             let sources = if s.hw_sources.is_empty() { "none".to_string() } else { s.hw_sources.join(", ") };
-            (s.repeats, Some(format!("Hardware errors: {} (sources: {sources})", s.hw_errors)))
+            let mem = if s.hw_memory_errors > 0 { format!(" ({} memory)", s.hw_memory_errors) } else { String::new() };
+            (s.repeats, Some(format!("Hardware errors: {}{mem} (sources: {sources})", s.hw_errors)))
         }
         None => (Vec::new(), None),
     };

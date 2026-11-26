@@ -61,6 +61,36 @@ fn completes_with_data() {
 }
 
 #[test]
+fn memory_workloads_complete() {
+    let small = |kernel: &str| serde_json::json!({"kernel": kernel, "size_mib": 1, "passes": 1, "pages": "normal"});
+    let cases = [
+        ("mem.bandwidth", small("copy")),
+        ("mem.bandwidth", small("write")),
+        ("mem.bandwidth", small("read")),
+        ("mem.bandwidth", small("write_nt")),
+        ("mem.bandwidth", small("copy_nt")),
+        ("mem.latency", serde_json::json!({"size_mib": 1, "hops": 1000, "pages": "normal"})),
+        ("mem.latency", serde_json::json!({"size_mib": 1, "hops": 1000, "pages": "normal", "numa": "local"})),
+        ("mem.pattern", serde_json::json!({"size_mib": 1, "pages": "normal"})),
+        ("mem.pattern", serde_json::json!({"size_mib": 1, "pages": "normal", "test": "random"})),
+    ];
+    for (id, params) in cases {
+        let mut ctrl = RunController::new(default_registry().unwrap());
+        let mut s = RunSpec::new(id, Mode::Stress);
+        s.duration = Duration::from_secs(1);
+        s.threads = 2;
+        s.params = params.clone();
+        s.telemetry_interval = Duration::from_millis(100);
+        ctrl.start(s).unwrap();
+        wait_idle(&mut ctrl, Duration::from_secs(30));
+        let sum = status_of(&ctrl);
+        assert_eq!(sum.status, RunStatus::Completed, "{id} {params}: {:?}", sum.failure);
+        assert_eq!(sum.errors, 0, "{id} {params}");
+        assert!(sum.failure.is_none(), "{id} {params}");
+    }
+}
+
+#[test]
 fn cancel_yields_cancelled() {
     let mut ctrl = RunController::new(default_registry().unwrap());
     ctrl.start(spec(Mode::Stress, 60, None)).unwrap();

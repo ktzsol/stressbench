@@ -82,10 +82,13 @@ pub fn lock_live(l: &SharedLive) -> MutexGuard<'_, LiveRun> {
     l.lock().unwrap_or_else(std::sync::PoisonError::into_inner)
 }
 
-/// Registry with all built-in CPU workloads.
+/// Registry with all built-in workloads.
 pub fn default_registry() -> Result<Registry, String> {
     let mut r = Registry::new();
     for f in workloads_cpu::factories() {
+        r.register(f).map_err(|e| e.to_string())?;
+    }
+    for f in workloads_mem::factories() {
         r.register(f).map_err(|e| e.to_string())?;
     }
     Ok(r)
@@ -139,6 +142,13 @@ impl RunController {
         };
         let module_dir = resolve_module_dir(opts.module_dir.as_deref());
         let mut notes: Vec<String> = Vec::new();
+        let lp_note = self
+            .engine
+            .registry()
+            .get(&spec.workload_id)
+            .and_then(|f| workloads_mem::large_page_note(&f.descriptor(), &spec.params));
+        let lp_noted = lp_note.is_some();
+        notes.extend(lp_note);
         let mut providers: Vec<Box<dyn TelemetryProvider>> = Vec::new();
         match opts.telemetry {
             TelemetryChoice::None => notes.push("telemetry: off".into()),
@@ -170,9 +180,26 @@ impl RunController {
 
         let mut hw: Vec<Box<dyn HwErrorSource>> = Vec::new();
         let (mut whea_on, mut mca_banks) = (false, None);
+        // MCA first: its bank kinds let WHEA classify UMC machine checks as memory errors.
+        let mut mca = None;
+        if matches!(opts.hw_errors, HwErrorsChoice::Auto | HwErrorsChoice::Mca) {
+            match McaPoller::open(&module_dir) {
+                Ok(m) => mca = Some(m),
+                Err(e) if opts.hw_errors == HwErrorsChoice::Mca => {
+                    return Err(format!("hw-errors: MCA unavailable: {e}"));
+                }
+                Err(e) => notes.push(format!("hw-errors: MCA polling unavailable ({e})")),
+            }
+        }
         if matches!(opts.hw_errors, HwErrorsChoice::Auto | HwErrorsChoice::Whea) {
             match WheaSource::start() {
-                Ok(w) => {
+                Ok(mut w) => {
+                    // Accepted limitation: whea-only mode, or auto with MCA unavailable, does not classify UMC banks
+                    // (WHEA 18/19 stay ProcessorCore). Also under a hypervisor: IPIDs read 0, so bank kinds are all
+                    // Unknown and WHEA 18/19 are not reclassified as Memory either.
+                    if let Some(m) = &mca {
+                        w.set_bank_kinds(m.bank_kinds());
+                    }
                     whea_on = true;
                     hw.push(Box::new(w));
                 }
@@ -182,23 +209,15 @@ impl RunController {
                 Err(e) => notes.push(format!("hw-errors: WHEA subscription unavailable ({e})")),
             }
         }
-        if matches!(opts.hw_errors, HwErrorsChoice::Auto | HwErrorsChoice::Mca) {
-            match McaPoller::open(&module_dir) {
-                Ok(m) => {
-                    mca_banks = Some(m.banks());
-                    hw.push(Box::new(m));
-                }
-                Err(e) if opts.hw_errors == HwErrorsChoice::Mca => {
-                    return Err(format!("hw-errors: MCA unavailable: {e}"));
-                }
-                Err(e) => notes.push(format!("hw-errors: MCA polling unavailable ({e})")),
-            }
+        if let Some(m) = mca {
+            mca_banks = Some((m.banks(), m.bank_kinds().umc_banks(), m.virtualized()));
+            hw.push(Box::new(m));
         }
         if opts.hw_errors != HwErrorsChoice::None {
             notes.push(format!(
                 "hw-errors: whea {}, mca {}",
                 if whea_on { "on" } else { "off" },
-                mca_banks.map_or("off".to_string(), |n| format!("on ({n} banks)"))
+                mca_banks.map_or("off".to_string(), |(n, umc, virt)| telemetry::hwerr::mca::mca_status_text(n, umc, virt))
             ));
         }
 
@@ -221,6 +240,7 @@ impl RunController {
             .map_err(|e| e.to_string())?;
         let mut initial = LiveRun::new();
         initial.notes = notes;
+        initial.lp_noted = lp_noted;
         initial.store = store_status;
         let live: SharedLive = Arc::new(Mutex::new(initial));
         let rx = handle.events().clone();

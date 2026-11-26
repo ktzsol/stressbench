@@ -894,7 +894,8 @@ fn dashboard(
             } else {
                 s.hw_sources.join(", ")
             };
-            ui.label(format!("Hardware errors: {} (sources: {sources})", s.hw_errors));
+            let mem = if s.hw_memory_errors > 0 { format!(" ({} memory)", s.hw_memory_errors) } else { String::new() };
+            ui.label(format!("Hardware errors: {}{mem} (sources: {sources})", s.hw_errors));
             match &live.store {
                 StoreStatus::Stored(id) => {
                     ui.label(format!("History: stored as run #{id}"));

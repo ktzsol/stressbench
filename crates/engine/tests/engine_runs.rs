@@ -799,6 +799,8 @@ fn hw(sev: HwSeverity, comp: HwComponent, pre: bool) -> HwError {
         mci_addr: None,
         mci_misc: None,
         error_type: None,
+        mca_ipid: None,
+        mci_synd: None,
         preexisting: pre,
         detail: "scripted".into(),
     }
@@ -849,6 +851,18 @@ fn timed_spec() -> RunSpec {
 
 fn hw_events(evs: &[RunEvent]) -> usize {
     count(evs, |e| matches!(e, RunEvent::HardwareError { .. }))
+}
+
+#[test]
+fn hw_memory_errors_are_counted_separately() {
+    let on_poll = vec![
+        hw(HwSeverity::Corrected, HwComponent::Memory, false),
+        hw(HwSeverity::Corrected, HwComponent::ProcessorCore, false),
+        hw(HwSeverity::Corrected, HwComponent::Memory, true),
+    ];
+    let src = Scripted { name: "fake", on_poll, on_finish: vec![] };
+    let (_, sum) = run_hw(timed_spec(), vec![Box::new(src)]);
+    assert_eq!((sum.hw_errors, sum.hw_memory_errors), (2, 1));
 }
 
 #[test]
@@ -956,7 +970,8 @@ fn hw_g_event_and_summary_round_trip() {
     let mut v = serde_json::to_value(&sum).unwrap();
     let o = v.as_object_mut().unwrap();
     assert!(o.remove("hw_errors").is_some() && o.remove("hw_sources").is_some());
+    assert!(o.remove("hw_memory_errors").is_some());
     let old: RunSummary = serde_json::from_value(v).unwrap();
-    assert_eq!(old.hw_errors, 0);
+    assert_eq!((old.hw_errors, old.hw_memory_errors), (0, 0));
     assert!(old.hw_sources.is_empty());
 }
