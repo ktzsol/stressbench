@@ -72,7 +72,6 @@ fn unknown_reason(mr0: u8, mr1: u8, smbios: Generation) -> String {
 pub fn scan<B: SmbusBus>(bus: &mut B, smbios: Generation) -> ScanResult {
     let mut res = ScanResult { dimms: Vec::new(), unidentified: Vec::new(), errors: Vec::new(), probe_failures: Vec::new() };
     let mut responders: Vec<(u8, u8, u8)> = Vec::new();
-    let mut acked = false;
     for a in SPD_ADDRS {
         let mr0 = match bus.read_byte_data(a, 0x00) {
             Ok(v) => v,
@@ -81,7 +80,6 @@ pub fn scan<B: SmbusBus>(bus: &mut B, smbios: Generation) -> ScanResult {
                 continue;
             }
         };
-        acked = true;
         match bus.read_byte_data(a, 0x01) {
             Ok(mr1) => responders.push((a, mr0, mr1)),
             Err(e) => res.unidentified.push((a, e.to_string())),
@@ -107,7 +105,7 @@ pub fn scan<B: SmbusBus>(bus: &mut B, smbios: Generation) -> ScanResult {
         for (a, mr0, mr1) in others {
             res.unidentified.push((a, unknown_reason(mr0, mr1, smbios)));
         }
-    } else if acked {
+    } else if !others.is_empty() {
         read_ddr4(bus, &others, smbios, &mut res);
     }
     res.dimms.sort_by_key(|d| d.addr);
@@ -257,6 +255,7 @@ mod tests {
         D5 { page: u8, nvm: Vec<u8>, block: Block, fail_read_at: Option<(u8, u8)>, mr11_extra: u8 },
         D4 { nvm: Vec<u8> },
         Unknown { b0: u8, b1: u8 },
+        Mr0Only,
     }
 
     struct FakeBus {
@@ -301,6 +300,13 @@ mod tests {
             let ee_page = self.ee_page;
             match self.devs.get(&addr) {
                 None => Err(Self::nack("read", addr)),
+                Some(Dev::Mr0Only) => {
+                    if reg == 0 {
+                        Ok(0x23)
+                    } else {
+                        Err(Self::nack("read", addr))
+                    }
+                }
                 Some(Dev::Unknown { b0, b1 }) => Ok(match reg {
                     0 => *b0,
                     1 => *b1,
@@ -344,8 +350,8 @@ mod tests {
                     Block::Err => Err(Self::nack("write", addr)),
                     Block::Ignore => Ok(()),
                 },
+                Some(Dev::Mr0Only) | None => Err(Self::nack("write", addr)),
                 Some(_) => Ok(()),
-                None => Err(Self::nack("write", addr)),
             }
         }
 
@@ -516,5 +522,17 @@ mod tests {
         assert!(r.probe_failures.iter().all(|p| p.1 == Some(0x8007_0000)));
         assert!(r.dimms.is_empty() && bus.writes.is_empty());
         assert!(!bus.touched.iter().any(|a| *a == 0x36 || *a == 0x37));
+    }
+
+    #[test]
+    fn m_mr0_ack_without_mr1_no_ee1004_select() {
+        for generation in [Generation::Unknown, Generation::Ddr4] {
+            let mut bus = FakeBus::new(vec![(0x50, Dev::Mr0Only)]);
+            let r = scan(&mut bus, generation);
+            assert!(r.dimms.is_empty());
+            assert!(r.unidentified.len() == 1 && r.unidentified[0].0 == 0x50);
+            assert!(bus.writes.is_empty());
+            assert!(!bus.touched.iter().any(|a| *a == 0x36 || *a == 0x37));
+        }
     }
 }

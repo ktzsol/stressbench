@@ -536,6 +536,18 @@ fn print_spd_dimm(d: &telemetry::spd::DimmRead, serial: bool, raw: bool) {
     }
 }
 
+/// Explains a `--port` request that was not applied (I801 has no port select; PIIX4 port read failed).
+fn spd_port_note(requested: Option<u8>, module: &str, port_now: Option<u8>) -> Option<String> {
+    let n = requested?;
+    if module != "SmbusPIIX4" {
+        Some(format!("--port {n} ignored: {module} has no port select"))
+    } else if port_now != Some(n) {
+        Some(format!("--port {n} ignored: current PIIX4 port could not be read"))
+    } else {
+        None
+    }
+}
+
 fn cmd_spd(modules: Option<&Path>, port: Option<u8>, as_json: bool, raw: bool, serial: bool) -> Result<u8, String> {
     use telemetry::spd::{PawnioSmbus, SMBUS_MUTEX_NAME, scan};
     let mutex = telemetry::spd::NamedMutex::open_or_create(SMBUS_MUTEX_NAME).map_err(|e| e.to_string())?;
@@ -552,6 +564,7 @@ fn cmd_spd(modules: Option<&Path>, port: Option<u8>, as_json: bool, raw: bool, s
     let generation = telemetry::spd::smbios_generation();
     let write_protected = bus.write_protected();
     let (module, port_now, identity) = (bus.module, bus.port, bus.identity);
+    let port_note = spd_port_note(port, module, port_now);
     let res = scan(&mut bus, generation);
     // Drop the bus (restores the PIIX4 port) while still holding the SMBus mutex.
     drop(bus);
@@ -578,6 +591,7 @@ fn cmd_spd(modules: Option<&Path>, port: Option<u8>, as_json: bool, raw: bool, s
         let v = serde_json::json!({
             "module": module,
             "port": port_now,
+            "port_note": port_note,
             "write_protected": write_protected,
             "dimms": dimms,
             "unidentified": pair(&res.unidentified),
@@ -599,6 +613,9 @@ fn cmd_spd(modules: Option<&Path>, port: Option<u8>, as_json: bool, raw: bool, s
         head += &format!("  SPD write protection {}", if wp { "on" } else { "off" });
     }
     println!("{head}  SMBIOS: {gen_name}");
+    if let Some(n) = &port_note {
+        println!("note: {n}");
+    }
     for d in &res.dimms {
         print_spd_dimm(d, serial, raw);
     }
@@ -1007,5 +1024,22 @@ impl Live {
             Some(id) => println!("stored run id: {id}"),
             None => println!("run not stored"),
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::spd_port_note;
+
+    #[test]
+    fn spd_port_note_cases() {
+        assert_eq!(spd_port_note(None, "SmbusI801", None), None);
+        let n = spd_port_note(Some(1), "SmbusI801", None).unwrap();
+        assert!(n.contains("ignored") && n.contains("SmbusI801"));
+        let n = spd_port_note(Some(1), "SmbusPIIX4", None).unwrap();
+        assert!(n.contains("could not be read"));
+        assert_eq!(spd_port_note(Some(1), "SmbusPIIX4", Some(1)), None);
+        assert_eq!(spd_port_note(Some(0), "SmbusPIIX4", Some(0)), None);
+        assert_eq!(spd_port_note(None, "SmbusPIIX4", None), None);
     }
 }
