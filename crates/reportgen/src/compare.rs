@@ -1,0 +1,78 @@
+//! Comparison report with the clock-normalised regression section.
+
+use crate::doc::{Bar, Block};
+use crate::run::footer;
+use crate::Meta;
+use store::RegressionReport;
+use store::compare::{CAVEAT, CompareReport, GROUP_COLUMNS, group_cells};
+
+fn regression_blocks(reg: Result<&RegressionReport, &str>) -> Vec<Block> {
+    let heading = Block::Heading("Peak before regression (clock-normalised)".into());
+    let r = match reg {
+        Ok(r) => r,
+        Err(msg) => return vec![heading, Block::Warn(msg.to_string())],
+    };
+    let p = &r.progression;
+    let mut rows = Vec::new();
+    for (i, c) in p.configs.iter().enumerate() {
+        let mark = if p.peak_before_regression == Some(i) { " (peak)" } else { "" };
+        let mut row = vec![format!("{}{mark}", store::label_text(&c.label))];
+        row.extend(store::row_cells(c));
+        rows.push(row);
+    }
+    let mut b = vec![
+        heading,
+        Block::Para(format!("drop ≥ {} %, clock tolerance {} %", r.params.drop_pct, r.params.clock_tol_pct)),
+        Block::Table { head: store::COLUMNS.iter().map(|c| (*c).to_string()).collect(), rows, numeric_from: 1 },
+        Block::Para("(peak) = peak before the first regression".into()),
+        Block::Para(store::summary_line(r)),
+    ];
+    let missing: Vec<String> = r.runs.iter().filter_map(store::missing_clock_line).collect();
+    if !missing.is_empty() {
+        b.push(Block::List(missing));
+    }
+    if let Some(m) = &r.mixed {
+        b.push(Block::Warn(m.clone()));
+    }
+    b
+}
+
+pub(crate) fn compare_blocks(
+    c: &CompareReport,
+    reg: Option<Result<&RegressionReport, &str>>,
+    meta: &Meta,
+) -> (String, Vec<Block>) {
+    let title = format!("Stressbench comparison — {}", c.workload_id);
+    let baseline = store::label_text(&c.groups[c.baseline].group.label);
+    let mut b = vec![Block::Title(title.clone()), Block::Para(format!("Baseline: {baseline}"))];
+    if let Some(m) = &c.mixed {
+        b.push(Block::Warn(m.clone()));
+    }
+    if !c.notes.is_empty() {
+        b.push(Block::List(c.notes.iter().map(ToString::to_string).collect()));
+    }
+    b.push(Block::Table {
+        head: GROUP_COLUMNS.iter().map(|h| (*h).to_string()).collect(),
+        rows: (0..c.groups.len()).map(|i| group_cells(c, i)).collect(),
+        numeric_from: 1,
+    });
+    let items: Vec<Bar> = c
+        .groups
+        .iter()
+        .filter_map(|g| {
+            let st = g.group.stats.as_ref()?;
+            Some(Bar {
+                label: store::label_text(&g.group.label).to_string(),
+                value: st.mean,
+                ci: (st.n >= 2).then_some((st.ci95_low, st.ci95_high)),
+            })
+        })
+        .collect();
+    b.push(Block::Bars { title: "Mean ops/s (95% CI)".into(), unit: "ops/s".into(), items });
+    b.push(Block::Para(CAVEAT.to_string()));
+    if let Some(reg) = reg {
+        b.extend(regression_blocks(reg));
+    }
+    b.push(footer(meta));
+    (title, b)
+}

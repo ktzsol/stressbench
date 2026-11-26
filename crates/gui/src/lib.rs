@@ -4,6 +4,7 @@
 pub mod app;
 pub mod compare_view;
 pub mod controller;
+pub mod export;
 pub mod form;
 pub mod history;
 pub mod live;

@@ -1,9 +1,9 @@
 //! Compare view: labelled run groups with mean, CI, Welch significance and a chart.
-use crate::theme;
+use crate::{export, theme};
 use analysis::RegressionParams;
 use eframe::egui;
 use egui_plot::{GridMark, HLine, Line, Plot, PlotPoints, Points};
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use store::compare::{
     BASELINE_NOT_FOUND, CompareNote, CompareReport, CompareRequest, GroupReport, MULTIPLE_WORKLOADS,
 };
@@ -12,7 +12,7 @@ use store::{RegressionInput, RegressionReport, Store, StoreError};
 const CHART_HEIGHT: f32 = 260.0;
 const CAP_HALF_WIDTH: f64 = 0.1;
 const JITTER_SPAN: f64 = 0.16;
-const CAVEAT: &str = "* = Welch t-test p<0.05; samples are per-repeat ops/s pooled across runs (repeats within one run are correlated, so CIs are optimistic when a label has several runs)";
+const CAVEAT: &str = store::compare::CAVEAT;
 
 fn label_str(l: &Option<String>) -> &str {
     l.as_deref().unwrap_or("(unlabelled)")
@@ -50,6 +50,8 @@ pub struct CompareView {
     /// never reloads them).
     reg_input: Option<(RegKey, Result<RegressionInput, String>)>,
     regression: Option<Result<RegressionReport, String>>,
+    /// Outcome of the last report export.
+    export_result: Option<Result<PathBuf, String>>,
 }
 
 impl Default for CompareView {
@@ -72,6 +74,7 @@ impl CompareView {
             params: RegressionParams::default(),
             reg_input: None,
             regression: None,
+            export_result: None,
         }
     }
 
@@ -79,6 +82,7 @@ impl CompareView {
     pub fn set_runs(&mut self, ids: Vec<i64>) {
         self.run_ids = ids;
         self.baseline = None;
+        self.export_result = None;
         self.reg_input = None;
         self.stale = true;
     }
@@ -120,6 +124,7 @@ impl CompareView {
         self.stale = false;
         self.notes.clear();
         self.regression = None;
+        self.export_result = None;
         if self.run_ids.is_empty() {
             self.result = None;
             return;
@@ -248,6 +253,19 @@ impl CompareView {
         });
     }
 
+    /// Exports the current comparison (and its regression section, if any); blocking, on the UI thread.
+    fn export(&mut self, fmt: reportgen::Format) {
+        let Some(Ok(c)) = &self.result else { return };
+        let reg = match &self.regression {
+            Some(Ok(r)) => Some(Ok(r)),
+            Some(Err(e)) => Some(Err(e.as_str())),
+            None => None,
+        };
+        let meta = reportgen::Meta::now();
+        let content = reportgen::render_compare(c, reg, fmt, &meta);
+        self.export_result = Some(export::write(&reportgen::compare_stem(&c.workload_id, &meta), fmt, &content));
+    }
+
     /// Draws the view; recomputes first when stale.
     pub fn ui(&mut self, ui: &mut egui::Ui, db: &Path) {
         if self.stale {
@@ -258,6 +276,11 @@ impl CompareView {
             return;
         }
         self.header(ui);
+        let ok = matches!(self.result, Some(Ok(_)));
+        if let Some(fmt) = export::buttons(ui, ok) {
+            self.export(fmt);
+        }
+        export::result_ui(ui, &self.export_result);
         if self.stale {
             self.recompute(db);
         }

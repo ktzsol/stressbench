@@ -3,6 +3,7 @@
 
 mod params;
 mod report;
+mod report_cmd;
 
 use clap::{Args, Parser, Subcommand, ValueEnum};
 use engine::{Engine, Pinning, Registry, RunEvent, RunSpec, RunStatus, RunSummary, SystemInfo};
@@ -67,6 +68,9 @@ enum Cmd {
     Regress(report::RegressArgs),
     /// Export stored runs as JSON or CSV.
     Export(report::ExportArgs),
+    /// Write an HTML or Markdown report of a run or a comparison.
+    #[command(subcommand)]
+    Report(report_cmd::ReportCmd),
     /// Print system information as JSON.
     Sysinfo,
     /// Show one stored run as JSON.
@@ -224,6 +228,7 @@ fn main() -> ExitCode {
         Cmd::Compare(a) => cmd_compare(&db, &a),
         Cmd::Regress(a) => cmd_regress(&db, &a),
         Cmd::Export(a) => cmd_export(&db, &a),
+        Cmd::Report(c) => cmd_report(&db, &c),
         Cmd::Sysinfo => cmd_sysinfo(),
         Cmd::Show { run_id } => cmd_show(&db, run_id),
         Cmd::Sensors { pawnio_modules, interval, count } => cmd_sensors(pawnio_modules.as_deref(), interval, count),
@@ -315,6 +320,12 @@ fn cmd_regress(db: &std::path::Path, a: &report::RegressArgs) -> Result<u8, Stri
 fn cmd_export(db: &std::path::Path, a: &report::ExportArgs) -> Result<u8, String> {
     let store = Store::open(db).map_err(|e| e.to_string())?;
     report::run_export(&store, a).map_err(|e| e.to_string())?;
+    Ok(0)
+}
+
+fn cmd_report(db: &std::path::Path, c: &report_cmd::ReportCmd) -> Result<u8, String> {
+    let store = Store::open(db).map_err(|e| e.to_string())?;
+    report_cmd::run_report(&store, c).map_err(|e| e.to_string())?;
     Ok(0)
 }
 

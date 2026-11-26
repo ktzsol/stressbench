@@ -18,6 +18,7 @@ ctrlc.workspace = true
 chrono.workspace = true
 analysis.workspace = true
 serde.workspace = true
+reportgen.workspace = true
 
 [dev-dependencies]
 uuid.workspace = true

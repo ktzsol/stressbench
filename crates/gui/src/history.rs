@@ -1,10 +1,10 @@
 //! History view: filtered run table with mean ±CI, multi-select for Compare, and a run detail panel.
-use crate::theme;
+use crate::{export, theme};
 use analysis::sample_stats;
 use eframe::egui;
 use engine::RepeatSummary;
 use std::collections::BTreeSet;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use store::{RunFilter, RunRow, Store};
 use workload_api::Mode;
 
@@ -176,6 +176,8 @@ pub struct HistoryView {
     detail: Option<(i64, Detail)>,
     error: Option<String>,
     stale: bool,
+    /// Outcome of the last report export of the selected run.
+    export_result: Option<Result<PathBuf, String>>,
 }
 
 impl Default for HistoryView {
@@ -198,6 +200,7 @@ impl HistoryView {
             detail: None,
             error: None,
             stale: true,
+            export_result: None,
         }
     }
 
@@ -361,10 +364,13 @@ impl HistoryView {
         clicked
     }
 
-    fn detail_ui(&self, ui: &mut egui::Ui) {
-        let Some((_, d)) = &self.detail else { return };
+    /// Draws the detail panel; returns the export format when an export button was clicked.
+    fn detail_ui(&self, ui: &mut egui::Ui) -> Option<reportgen::Format> {
+        let (_, d) = self.detail.as_ref()?;
         ui.separator();
         ui.strong(&d.header);
+        let export = export::buttons(ui, true);
+        export::result_ui(ui, &self.export_result);
         ui.label(&d.stats);
         if !d.repeats.is_empty() {
             egui::Grid::new("history-repeats").striped(true).show(ui, |ui| {
@@ -390,6 +396,22 @@ impl HistoryView {
                 ui.monospace(text);
             });
         }
+        export
+    }
+
+    /// Exports the selected run's report (blocking, on the UI thread).
+    fn export_run(&mut self, db: &Path, fmt: reportgen::Format) {
+        let Some((id, _)) = &self.detail else { return };
+        let id = *id;
+        let result = Store::open(db)
+            .and_then(|s| reportgen::gather_run(&s, id))
+            .map_err(|e| format!("run {id}: {e}"))
+            .and_then(|r| {
+                let meta = reportgen::Meta::now();
+                let content = reportgen::render_run(&r, fmt, &meta);
+                export::write(&reportgen::run_stem(id, &meta), fmt, &content)
+            });
+        self.export_result = Some(result);
     }
 
     /// Draws the view; refreshes first if stale. Store reads happen only on refresh and on detail clicks.
@@ -408,6 +430,7 @@ impl HistoryView {
             match load_detail(db, id) {
                 Ok(d) => {
                     self.detail = Some((id, d));
+                    self.export_result = None;
                     self.error = None;
                 }
                 Err(e) => self.error = Some(format!("run {id}: {e}")),
@@ -425,7 +448,10 @@ impl HistoryView {
                 action = HistoryAction::Compare(self.checked.iter().copied().collect());
             }
         });
-        egui::ScrollArea::vertical().id_salt("history-detail-scroll").show(ui, |ui| self.detail_ui(ui));
+        let export = egui::ScrollArea::vertical().id_salt("history-detail-scroll").show(ui, |ui| self.detail_ui(ui)).inner;
+        if let Some(fmt) = export {
+            self.export_run(db, fmt);
+        }
         action
     }
 }

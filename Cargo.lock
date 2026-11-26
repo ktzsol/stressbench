@@ -362,6 +362,7 @@ dependencies = [
  "embed-manifest",
  "engine",
  "humantime",
+ "reportgen",
  "serde",
  "serde_json",
  "store",
@@ -1020,6 +1021,7 @@ dependencies = [
  "engine",
  "jsonschema",
  "platform",
+ "reportgen",
  "serde",
  "serde_json",
  "store",
@@ -2168,6 +2170,19 @@ name = "regex-syntax"
 version = "0.8.12"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "d902046e6a28a1e4c3cab97258a0ce11e994903f01c2d97a9447a0b3df85f4f6"
+
+[[package]]
+name = "reportgen"
+version = "0.1.0"
+dependencies = [
+ "analysis",
+ "chrono",
+ "engine",
+ "serde_json",
+ "store",
+ "uuid",
+ "workload-api",
+]
 
 [[package]]
 name = "roxmltree"
