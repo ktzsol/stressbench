@@ -239,6 +239,17 @@ impl Store {
             .ok_or(StoreError::NotFound(id))
     }
 
+    /// `system_json.cpu.hypervisor` of one run: Some(bool) when recorded, None when system_json is NULL/unparseable or
+    /// lacks the field (runs before M4c1b). `NotFound` if the run is missing.
+    pub(crate) fn run_hypervisor(&self, id: RunId) -> Result<Option<bool>, StoreError> {
+        let json: Option<String> = self
+            .conn
+            .query_row("SELECT system_json FROM runs WHERE id = ?1", params![id], |r| r.get(0))
+            .optional()?
+            .ok_or(StoreError::NotFound(id))?;
+        Ok(hypervisor_of(json.as_deref()))
+    }
+
     /// Effective page kind of a run from its iterations' `large_pages` extra:
     /// Some("large") if every sample is 1, Some("normal") if every sample is 0,
     /// Some("mixed {large_workers}/{workers}") if both occur, None if no iteration carries the metric.
@@ -599,11 +610,44 @@ impl Recorder<'_> {
     }
 }
 
+/// Pure parser used by `run_hypervisor`: None for None/invalid JSON/`schema` missing or 0 (a default, never-collected
+/// SystemInfo)/missing or non-bool `cpu.hypervisor`; else Some(value). Deliberately not a `SystemInfo` deserialize:
+/// `serde(default)` would turn a missing field into false, and old runs must stay unknown.
+fn hypervisor_of(system_json: Option<&str>) -> Option<bool> {
+    let v = serde_json::from_str::<serde_json::Value>(system_json?).ok()?;
+    match v.get("schema").and_then(serde_json::Value::as_u64) {
+        Some(n) if n > 0 => {}
+        _ => return None,
+    }
+    v.pointer("/cpu/hypervisor").and_then(serde_json::Value::as_bool)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
     use engine::{IterationRecord, LogicalProcessor, RunSpec};
     use workload_api::{Descriptor, Mode, Requirements, WorkloadClass};
+
+    #[test]
+    fn hypervisor_of_parses_only_real_blobs() {
+        assert_eq!(hypervisor_of(Some(r#"{"schema":1,"cpu":{"hypervisor":true}}"#)), Some(true));
+        assert_eq!(hypervisor_of(Some(r#"{"schema":1,"cpu":{"hypervisor":false}}"#)), Some(false));
+        assert_eq!(hypervisor_of(Some(r#"{"schema":1,"cpu":{}}"#)), None);
+        assert_eq!(hypervisor_of(Some(r#"{"schema":1,"cpu":{"hypervisor":"yes"}}"#)), None);
+        assert_eq!(hypervisor_of(Some(r#"{"schema":0,"cpu":{"hypervisor":true}}"#)), None);
+        assert_eq!(hypervisor_of(Some(r#"{"cpu":{"hypervisor":true}}"#)), None);
+        assert_eq!(hypervisor_of(None), None);
+        assert_eq!(hypervisor_of(Some("not json")), None);
+        let mut s = engine::SystemInfo { schema: 1, ..engine::SystemInfo::default() };
+        s.cpu.hypervisor = true;
+        assert_eq!(hypervisor_of(Some(&serde_json::to_string(&s).unwrap())), Some(true));
+    }
+
+    #[test]
+    fn run_hypervisor_missing_run_is_not_found() {
+        let store = Store::open_in_memory().unwrap();
+        assert!(matches!(store.run_hypervisor(42), Err(StoreError::NotFound(42))));
+    }
 
     fn iter(index: u64, lp: Option<LogicalProcessor>) -> RunEvent {
         RunEvent::Iteration(IterationRecord {
