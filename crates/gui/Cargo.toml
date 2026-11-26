@@ -14,6 +14,7 @@ engine.workspace = true
 analysis.workspace = true
 workload-api.workspace = true
 workloads-cpu.workspace = true
+workloads-mem.workspace = true
 telemetry.workspace = true
 store.workspace = true
 reportgen.workspace = true

@@ -82,10 +82,13 @@ pub fn lock_live(l: &SharedLive) -> MutexGuard<'_, LiveRun> {
     l.lock().unwrap_or_else(std::sync::PoisonError::into_inner)
 }
 
-/// Registry with all built-in CPU workloads.
+/// Registry with all built-in workloads.
 pub fn default_registry() -> Result<Registry, String> {
     let mut r = Registry::new();
     for f in workloads_cpu::factories() {
+        r.register(f).map_err(|e| e.to_string())?;
+    }
+    for f in workloads_mem::factories() {
         r.register(f).map_err(|e| e.to_string())?;
     }
     Ok(r)

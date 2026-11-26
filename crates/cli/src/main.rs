@@ -214,6 +214,9 @@ fn registry() -> Result<Registry, String> {
     for f in workloads_cpu::factories() {
         r.register(f).map_err(|e| e.to_string())?;
     }
+    for f in workloads_mem::factories() {
+        r.register(f).map_err(|e| e.to_string())?;
+    }
     Ok(r)
 }
 

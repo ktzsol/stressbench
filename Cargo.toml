@@ -40,6 +40,7 @@ engine = { path = "crates/engine" }
 store = { path = "crates/store" }
 analysis = { path = "crates/analysis" }
 workloads-cpu = { path = "crates/workloads-cpu" }
+workloads-mem = { path = "crates/workloads-mem" }
 platform = { path = "crates/platform" }
 pawnio = { path = "crates/pawnio" }
 reportgen = { path = "crates/reportgen" }

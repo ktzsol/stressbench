@@ -370,6 +370,7 @@ dependencies = [
  "uuid",
  "workload-api",
  "workloads-cpu",
+ "workloads-mem",
 ]
 
 [[package]]
@@ -1029,6 +1030,7 @@ dependencies = [
  "uuid",
  "workload-api",
  "workloads-cpu",
+ "workloads-mem",
 ]
 
 [[package]]
@@ -3059,6 +3061,16 @@ name = "workloads-cpu"
 version = "0.1.0"
 dependencies = [
  "jsonschema",
+ "serde_json",
+ "workload-api",
+]
+
+[[package]]
+name = "workloads-mem"
+version = "0.1.0"
+dependencies = [
+ "jsonschema",
+ "platform",
  "serde_json",
  "workload-api",
 ]
