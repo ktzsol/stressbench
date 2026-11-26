@@ -12,6 +12,7 @@ use workload_api::{
 
 const DEFAULT_SIZE_MIB: u64 = 256;
 const MAX_SIZE_MIB: u64 = 16384;
+const DEFAULT_PASSES: u64 = 4;
 const MAX_PASSES: u64 = 1000;
 /// One word per 4 KiB page.
 const QUICK_STRIDE: usize = 512;
@@ -34,7 +35,7 @@ impl WorkloadFactory for BandwidthFactory {
                 "properties": {
                     "kernel": { "type": "string", "enum": ["read", "write", "copy"], "default": "read" },
                     "size_mib": { "type": "integer", "minimum": 1, "maximum": MAX_SIZE_MIB, "default": DEFAULT_SIZE_MIB },
-                    "passes": { "type": "integer", "minimum": 1, "maximum": MAX_PASSES, "default": 1 },
+                    "passes": { "type": "integer", "minimum": 1, "maximum": MAX_PASSES, "default": DEFAULT_PASSES },
                     "pages": {
                         "type": "string",
                         "enum": ["auto", "large", "normal"],
@@ -43,7 +44,7 @@ impl WorkloadFactory for BandwidthFactory {
                     }
                 }
             }),
-            default_params: json!({ "kernel": "read", "size_mib": DEFAULT_SIZE_MIB, "passes": 1, "pages": "auto" }),
+            default_params: json!({ "kernel": "read", "size_mib": DEFAULT_SIZE_MIB, "passes": DEFAULT_PASSES, "pages": "auto" }),
             ops_unit: "MiB".into(),
             requirements: Requirements::default(),
             contract_version: CONTRACT_VERSION,
@@ -107,7 +108,7 @@ impl Workload for Bandwidth {
             _ => Kernel::Read,
         };
         let size_mib = param_u64(params, "size_mib", DEFAULT_SIZE_MIB, 1, MAX_SIZE_MIB)?;
-        let passes = param_u64(params, "passes", 1, 1, MAX_PASSES)?;
+        let passes = param_u64(params, "passes", DEFAULT_PASSES, 1, MAX_PASSES)?;
         let policy = page_policy(params)?;
         check_budget(size_mib << 20, ctx.worker_count, platform::total_physical_memory())?;
         // prepare runs on the pinned worker thread, so first-touch places the pages near this core.
