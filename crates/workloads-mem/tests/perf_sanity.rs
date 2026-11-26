@@ -6,7 +6,7 @@ use workload_api::{CancelToken, VerifyLevel, VerifyOutcome, WorkerCtx};
 #[ignore]
 fn defaults_report() {
     let ctx = WorkerCtx { worker_index: 0, worker_count: 1, seed: 0x5EED, cancel: CancelToken::new() };
-    let mut cases: Vec<(&str, Option<&str>)> = vec![("mem.bandwidth", Some("read")), ("mem.bandwidth", Some("write")), ("mem.bandwidth", Some("copy")), ("mem.latency", None)];
+    let mut cases: Vec<(&str, Option<&str>)> = vec![("mem.bandwidth", Some("read")), ("mem.bandwidth", Some("write")), ("mem.bandwidth", Some("copy")), ("mem.bandwidth", Some("write_nt")), ("mem.bandwidth", Some("copy_nt")), ("mem.latency", None)];
     for (id, kernel) in cases.drain(..) {
         let factories = workloads_mem::factories();
         let f = factories.iter().find(|f| f.descriptor().id == id).expect("factory");

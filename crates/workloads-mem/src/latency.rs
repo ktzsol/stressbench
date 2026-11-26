@@ -1,6 +1,7 @@
 //! `mem.latency`: DRAM pointer chase around one random cycle through every 64-byte line of a per-worker buffer.
 use crate::common::{
-    alloc_buffer, check_budget, large_pages_metric, page_policy, param_u64, worker_state, xorshift64star,
+    alloc_buffer, check_budget, large_pages_metric, numa_metrics, numa_mode, page_policy, param_u64, placement, worker_state,
+    xorshift64star,
 };
 use platform::MemBuffer;
 use serde_json::{Value, json};
@@ -25,10 +26,10 @@ impl WorkloadFactory for LatencyFactory {
     fn descriptor(&self) -> Descriptor {
         Descriptor {
             id: "mem.latency".into(),
-            version: "1.0.0".into(),
+            version: "1.1.0".into(),
             class: WorkloadClass::Memory,
             name: "Memory latency".into(),
-            description: "Dependent pointer chase around one random cycle through every 64-byte line of a per-worker buffer (large pages by default to keep TLB misses out). The walk continues across iterations so the whole buffer is covered, and each line stores its rank in the cycle so every iteration's end point is checked.".into(),
+            description: "Dependent pointer chase around one random cycle through every 64-byte line of a per-worker buffer (large pages by default to keep TLB misses out). The walk continues across iterations so the whole buffer is covered, and each line stores its rank in the cycle so every iteration's end point is checked. numa places the buffer on the worker CPU's NUMA node (local) or the next node (remote); the numa_node, numa_local_pct and bad_pages metrics come from sampled page residency via QueryWorkingSetEx (buffer offsets, not physical addresses).".into(),
             params_schema: json!({
                 "$schema": "https://json-schema.org/draft/2020-12/schema",
                 "type": "object",
@@ -41,10 +42,16 @@ impl WorkloadFactory for LatencyFactory {
                         "enum": ["auto", "large", "normal"],
                         "default": "auto",
                         "description": "auto falls back to normal pages; large requires the Lock pages in memory right and a re-logon"
+                    },
+                    "numa": {
+                        "type": "string",
+                        "enum": ["auto", "local", "remote"],
+                        "default": "auto",
+                        "description": "auto = OS first-touch placement; local/remote pin the buffer to the worker CPU's NUMA node or the next node"
                     }
                 }
             }),
-            default_params: json!({ "size_mib": DEFAULT_SIZE_MIB, "hops": DEFAULT_HOPS, "pages": "auto" }),
+            default_params: json!({ "size_mib": DEFAULT_SIZE_MIB, "hops": DEFAULT_HOPS, "pages": "auto", "numa": "auto" }),
             ops_unit: "loads".into(),
             requirements: Requirements::default(),
             contract_version: CONTRACT_VERSION,
@@ -76,6 +83,7 @@ struct Latency {
     pending_errors: u64,
     /// (start line, expected rank, got rank or None for out of range)
     first_bad: Option<(u64, u64, Option<u64>)>,
+    extra_base: Vec<Metric>,
 }
 
 impl Workload for Latency {
@@ -86,9 +94,10 @@ impl Workload for Latency {
         let size_mib = param_u64(params, "size_mib", DEFAULT_SIZE_MIB, 1, MAX_SIZE_MIB)?;
         let hops = param_u64(params, "hops", DEFAULT_HOPS, 1, MAX_HOPS)?;
         let policy = page_policy(params)?;
+        let place = placement(numa_mode(params)?)?;
         check_budget(size_mib << 20, ctx.worker_count, platform::total_physical_memory())?;
         // prepare runs on the pinned worker thread, so first-touch places the pages near this core.
-        let mut buf = alloc_buffer((size_mib << 20) as usize, policy)?;
+        let mut buf = alloc_buffer((size_mib << 20) as usize, policy, place.mem_node)?;
         let lines = (buf.len_bytes() / 64) as u32;
         let mut ord: Vec<u32> = Vec::new();
         ord.try_reserve_exact(lines as usize)
@@ -107,6 +116,10 @@ impl Workload for Latency {
         }
         self.cursor = u64::from(ord[0]);
         drop(ord);
+        // Pages are resident now; sample the residency once.
+        let mut extra_base = vec![large_pages_metric(&buf)];
+        extra_base.extend(numa_metrics(&buf, &place));
+        self.extra_base = extra_base;
         self.buf = Some(buf);
         self.lines = u64::from(lines);
         self.hops = hops;
@@ -137,10 +150,9 @@ impl Workload for Latency {
         Ok(IterationResult {
             ops: self.hops,
             bytes: self.hops * 64,
-            extra: vec![
-                Metric { name: "latency".into(), unit: "ns".into(), value: ns / self.hops as f64 },
-                large_pages_metric(buf),
-            ],
+            extra: std::iter::once(Metric { name: "latency".into(), unit: "ns".into(), value: ns / self.hops as f64 })
+                .chain(self.extra_base.iter().cloned())
+                .collect(),
         })
     }
 
@@ -271,6 +283,30 @@ mod tests {
         assert_eq!(w.cursor, 0);
         assert!(matches!(w.verify(&c, VerifyLevel::Full), VerifyOutcome::Fail { errors: 1, .. }));
         assert_eq!(w.verify(&c, VerifyLevel::Full), VerifyOutcome::Pass);
+    }
+
+    #[test]
+    fn numa_modes_and_extras() {
+        let c = ctx();
+        for mode in ["auto", "local"] {
+            let mut w = Latency::default();
+            w.prepare(&c, &json!({ "size_mib": 1, "hops": 100, "pages": "normal", "numa": mode })).expect(mode);
+            let r = w.run_iteration(&c).expect("iter");
+            assert_eq!(r.extra[0].name, "latency");
+            assert_eq!(r.extra[1].name, "large_pages");
+            if platform::numa_node_of(platform::current_processor()).is_some() {
+                let pct = r.extra.iter().find(|m| m.name == "numa_local_pct").expect("numa_local_pct");
+                assert!((0.0..=100.0).contains(&pct.value));
+            }
+        }
+        let r = Latency::default().prepare(&c, &json!({ "size_mib": 1, "hops": 100, "pages": "normal", "numa": "remote" }));
+        if platform::numa_node_count() < 2 {
+            assert_eq!(r.expect_err("single node").kind, ErrorKind::Unsupported);
+        } else {
+            r.expect("remote");
+        }
+        let e = Latency::default().prepare(&c, &json!({ "numa": "far" })).expect_err("config");
+        assert_eq!(e.kind, ErrorKind::Config);
     }
 
     #[test]

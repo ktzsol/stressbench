@@ -142,6 +142,13 @@ impl RunController {
         };
         let module_dir = resolve_module_dir(opts.module_dir.as_deref());
         let mut notes: Vec<String> = Vec::new();
+        let lp_note = self
+            .engine
+            .registry()
+            .get(&spec.workload_id)
+            .and_then(|f| workloads_mem::large_page_note(&f.descriptor(), &spec.params));
+        let lp_noted = lp_note.is_some();
+        notes.extend(lp_note);
         let mut providers: Vec<Box<dyn TelemetryProvider>> = Vec::new();
         match opts.telemetry {
             TelemetryChoice::None => notes.push("telemetry: off".into()),
@@ -224,6 +231,7 @@ impl RunController {
             .map_err(|e| e.to_string())?;
         let mut initial = LiveRun::new();
         initial.notes = notes;
+        initial.lp_noted = lp_noted;
         initial.store = store_status;
         let live: SharedLive = Arc::new(Mutex::new(initial));
         let rx = handle.events().clone();

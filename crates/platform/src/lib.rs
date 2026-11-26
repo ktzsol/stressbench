@@ -9,6 +9,7 @@ mod eventlog;
 mod gpu;
 mod memory;
 mod mutex;
+mod numa;
 mod process;
 mod smbios;
 mod sysinfo;
@@ -19,9 +20,11 @@ pub use apic::apic_ids;
 #[cfg(windows)]
 pub use eventlog::{EventSubscription, query_xml};
 pub use memory::{
-    AllocError, MemBuffer, PageKind, PagePolicy, enable_lock_memory_privilege, large_page_minimum, total_physical_memory,
+    AllocError, MemBuffer, PageKind, PagePolicy, enable_lock_memory_privilege, large_page_minimum, large_pages_status,
+    total_physical_memory,
 };
 pub use mutex::{NamedMutex, NamedMutexGuard};
+pub use numa::{Residency, numa_node_count, numa_node_of};
 pub use process::{ProcessMemory, process_memory};
 pub use smbios::parse_smbios;
 pub use sysinfo::{CpuInfo, FirmwareInfo, GpuInfo, OsInfo, SystemInfo, cached, decode_family_model};

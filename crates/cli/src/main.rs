@@ -20,7 +20,7 @@ use telemetry::hwerr::HwErrorSource;
 use telemetry::hwerr::mca::McaPoller;
 use telemetry::hwerr::whea::{WheaSource, recent_events};
 use telemetry::synthetic::SyntheticProvider;
-use workload_api::Mode;
+use workload_api::{Mode, WorkloadClass};
 
 #[derive(Parser)]
 #[command(name = "stressbench", version, about = "Stress and benchmark harness")]
@@ -563,6 +563,10 @@ struct Live {
     last_print: Option<Instant>,
     units: HashMap<String, String>,
     stats: BTreeMap<String, Stat>,
+    /// Memory workload with `pages` auto: a large-page fallback is worth reporting.
+    mem_auto_pages: bool,
+    /// A large-page note was already printed.
+    lp_noted: bool,
 }
 
 #[derive(Clone, Copy)]
@@ -592,7 +596,14 @@ fn core_suffix(id: &str) -> Option<&str> {
 impl Live {
     fn on_event(&mut self, ev: &RunEvent) {
         match ev {
-            RunEvent::Started { descriptor, spec, cycle, channels, .. } => {
+            RunEvent::Started { descriptor, spec, cycle, channels, resolved_params, .. } => {
+                self.mem_auto_pages = descriptor.class == WorkloadClass::Memory
+                    && resolved_params.get("pages").is_none_or(|p| p.as_str() == Some("auto"));
+                let note = workloads_mem::large_page_note(descriptor, resolved_params);
+                self.lp_noted = note.is_some();
+                if let Some(n) = note {
+                    eprintln!("{n}");
+                }
                 self.units = channels.iter().map(|c| (c.id.clone(), c.unit.clone())).collect();
                 self.unit = descriptor.ops_unit.clone();
                 self.repeats_total = spec.repeats;
@@ -623,6 +634,10 @@ impl Live {
             }
             RunEvent::RepeatStarted { repeat, .. } => self.repeat = *repeat,
             RunEvent::Iteration(it) => {
+                if self.mem_auto_pages && !self.lp_noted && it.extra.iter().any(|m| m.name == "large_pages" && m.value == 0.0) {
+                    eprintln!("{}", workloads_mem::fallback_note());
+                    self.lp_noted = true;
+                }
                 self.iterations += 1;
                 self.window.push_back((Instant::now(), it.ops));
             }

@@ -1,4 +1,5 @@
 //! Large-page-capable memory buffers for the memory workloads.
+use crate::{PlatformError, Residency};
 use serde::{Deserialize, Serialize};
 use std::ptr::NonNull;
 use std::sync::OnceLock;
@@ -8,8 +9,10 @@ use windows::Win32::Security::{
     TOKEN_ADJUST_PRIVILEGES, TOKEN_PRIVILEGES, TOKEN_QUERY,
 };
 use windows::Win32::System::Memory::{
-    GetLargePageMinimum, MEM_COMMIT, MEM_LARGE_PAGES, MEM_RELEASE, MEM_RESERVE, PAGE_READWRITE, VirtualAlloc, VirtualFree,
+    GetLargePageMinimum, MEM_COMMIT, MEM_LARGE_PAGES, MEM_RELEASE, MEM_RESERVE, PAGE_READWRITE, VIRTUAL_ALLOCATION_TYPE,
+    VirtualAlloc, VirtualAllocExNuma, VirtualFree,
 };
+use windows::Win32::System::ProcessStatus::{PSAPI_WORKING_SET_EX_INFORMATION, QueryWorkingSetEx};
 use windows::Win32::System::SystemInformation::{GlobalMemoryStatusEx, MEMORYSTATUSEX};
 use windows::Win32::System::Threading::{GetCurrentProcess, OpenProcessToken};
 
@@ -131,8 +134,6 @@ pub fn enable_lock_memory_privilege() -> Result<(), AllocError> {
 pub struct MemBuffer {
     ptr: NonNull<u64>,
     words: usize,
-    #[allow(dead_code)]
-    alloc_bytes: usize,
     kind: PageKind,
     fallback: Option<String>,
 }
@@ -144,26 +145,35 @@ fn os_err() -> String {
     std::io::Error::last_os_error().to_string()
 }
 
-fn alloc_normal(bytes: usize) -> Result<MemBuffer, AllocError> {
-    // SAFETY: a null base address lets the system choose; size is non-zero.
-    let p = unsafe { VirtualAlloc(None, bytes, MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE) };
+/// VirtualAlloc, or VirtualAllocExNuma with a preferred node.
+fn virtual_alloc(size: usize, flags: VIRTUAL_ALLOCATION_TYPE, node: Option<u16>) -> *mut std::ffi::c_void {
+    match node {
+        // SAFETY: a null base address lets the system choose; `size` is non-zero.
+        None => unsafe { VirtualAlloc(None, size, flags, PAGE_READWRITE) },
+        // SAFETY: as above; the pseudo handle of the current process is always valid.
+        Some(n) => unsafe { VirtualAllocExNuma(GetCurrentProcess(), None, size, flags, PAGE_READWRITE.0, u32::from(n)) },
+    }
+}
+
+fn alloc_normal(bytes: usize, node: Option<u16>) -> Result<MemBuffer, AllocError> {
+    let p = virtual_alloc(bytes, MEM_RESERVE | MEM_COMMIT, node);
     match NonNull::new(p.cast::<u64>()) {
-        Some(ptr) => Ok(MemBuffer { ptr, words: bytes / 8, alloc_bytes: bytes, kind: PageKind::Normal, fallback: None }),
+        Some(ptr) => Ok(MemBuffer { ptr, words: bytes / 8, kind: PageKind::Normal, fallback: None }),
         None => Err(AllocError::Alloc { bytes, msg: os_err() }),
     }
 }
 
-fn alloc_large(bytes: usize) -> Result<MemBuffer, AllocError> {
+fn alloc_large(bytes: usize, node: Option<u16>) -> Result<MemBuffer, AllocError> {
     let min = large_page_minimum();
     if min == 0 {
         return Err(AllocError::LargePagesUnsupported);
     }
     enable_lock_memory_privilege()?;
     let alloc_bytes = bytes.div_ceil(min).checked_mul(min).ok_or(AllocError::InvalidSize(bytes))?;
-    // SAFETY: a null base address lets the system choose; size is a non-zero multiple of the large-page minimum.
-    let p = unsafe { VirtualAlloc(None, alloc_bytes, MEM_LARGE_PAGES | MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE) };
+    // The size is a non-zero multiple of the large-page minimum.
+    let p = virtual_alloc(alloc_bytes, MEM_LARGE_PAGES | MEM_RESERVE | MEM_COMMIT, node);
     match NonNull::new(p.cast::<u64>()) {
-        Some(ptr) => Ok(MemBuffer { ptr, words: bytes / 8, alloc_bytes, kind: PageKind::Large, fallback: None }),
+        Some(ptr) => Ok(MemBuffer { ptr, words: bytes / 8, kind: PageKind::Large, fallback: None }),
         None => {
             // SAFETY: plain query right after the failed call.
             let code = unsafe { GetLastError() };
@@ -179,21 +189,67 @@ fn alloc_large(bytes: usize) -> Result<MemBuffer, AllocError> {
 impl MemBuffer {
     /// Allocate `bytes` (a non-zero multiple of 8) according to `policy`.
     pub fn alloc(bytes: usize, policy: PagePolicy) -> Result<MemBuffer, AllocError> {
+        Self::alloc_on(bytes, policy, None)
+    }
+
+    /// Like [`MemBuffer::alloc`], preferring physical memory on NUMA node `node` when given.
+    pub fn alloc_on(bytes: usize, policy: PagePolicy, node: Option<u16>) -> Result<MemBuffer, AllocError> {
         if bytes == 0 || !bytes.is_multiple_of(8) {
             return Err(AllocError::InvalidSize(bytes));
         }
         match policy {
-            PagePolicy::Normal => alloc_normal(bytes),
-            PagePolicy::Large => alloc_large(bytes),
-            PagePolicy::Auto => match alloc_large(bytes) {
+            PagePolicy::Normal => alloc_normal(bytes, node),
+            PagePolicy::Large => alloc_large(bytes, node),
+            PagePolicy::Auto => match alloc_large(bytes, node) {
                 Ok(b) => Ok(b),
                 Err(e) => {
-                    let mut b = alloc_normal(bytes)?;
+                    let mut b = alloc_normal(bytes, node)?;
                     b.fallback = Some(e.to_string());
                     Ok(b)
                 }
             },
         }
+    }
+
+    /// Query the working-set state of up to `max_samples` evenly spaced pages of the buffer.
+    pub fn residency(&self, max_samples: usize) -> Result<Residency, PlatformError> {
+        let page = if self.kind == PageKind::Large { large_page_minimum().max(4096) } else { 4096 } as u64;
+        let pages = (self.len_bytes() as u64).div_ceil(page);
+        let n = pages.min(max_samples.max(1) as u64);
+        let base = self.ptr.as_ptr() as u64;
+        let mut info: Vec<PSAPI_WORKING_SET_EX_INFORMATION> = (0..n)
+            .map(|k| PSAPI_WORKING_SET_EX_INFORMATION {
+                VirtualAddress: (base + (k * pages / n) * page) as *mut std::ffi::c_void,
+                ..Default::default()
+            })
+            .collect();
+        let cb = u32::try_from(info.len() * size_of::<PSAPI_WORKING_SET_EX_INFORMATION>())
+            .map_err(|_| PlatformError::win32("QueryWorkingSetEx", "too many samples"))?;
+        // SAFETY: `info` holds `n` initialised entries with VirtualAddress set and `cb` is its size in bytes; the
+        // pseudo handle of the current process is always valid.
+        unsafe { QueryWorkingSetEx(GetCurrentProcess(), info.as_mut_ptr().cast(), cb) }
+            .map_err(|e| PlatformError::win32("QueryWorkingSetEx", e))?;
+        let mut r = Residency { sampled: n as u32, ..Residency::default() };
+        let mut per_node: std::collections::BTreeMap<u16, u32> = std::collections::BTreeMap::new();
+        for e in &info {
+            // SAFETY: both union views are plain integers and the OS filled the whole word.
+            let flags = unsafe { e.VirtualAttributes.Flags };
+            // PSAPI_WORKING_SET_EX_BLOCK (psapi.h): Valid:1 @0, ShareCount:3, Win32Protection:11, Shared:1, Node:6 @16,
+            // Locked:1, LargePage:1 @23, Reserved:7, Bad:1 @31.
+            if flags & 1 == 0 {
+                continue;
+            }
+            r.resident += 1;
+            *per_node.entry(((flags >> 16) & 0x3F) as u16).or_insert(0) += 1;
+            if flags & (1 << 23) != 0 {
+                r.large += 1;
+            }
+            if flags & (1 << 31) != 0 {
+                r.bad += 1;
+            }
+        }
+        r.nodes = per_node.into_iter().collect();
+        Ok(r)
     }
 
     /// The page kind in use.
@@ -223,6 +279,17 @@ impl MemBuffer {
         // SAFETY: as in `as_slice`; `&mut self` guarantees the slice is the only access for its lifetime.
         unsafe { std::slice::from_raw_parts_mut(self.ptr.as_ptr(), self.words) }
     }
+}
+
+/// Whether large pages can be used by this process: Ok with the large-page minimum when supported and the Lock pages in
+/// memory right is held. Does not allocate.
+pub fn large_pages_status() -> Result<usize, AllocError> {
+    let min = large_page_minimum();
+    if min == 0 {
+        return Err(AllocError::LargePagesUnsupported);
+    }
+    enable_lock_memory_privilege()?;
+    Ok(min)
 }
 
 impl Drop for MemBuffer {
@@ -281,6 +348,45 @@ mod tests {
                     AllocError::PrivilegeNotHeld | AllocError::LargePageAlloc { .. } | AllocError::LargePagesUnsupported
                 ));
             }
+        }
+    }
+
+    #[test]
+    fn alloc_on_current_node() {
+        let node = crate::numa_node_of(crate::current_processor()).expect("node");
+        let b = MemBuffer::alloc_on(1 << 20, PagePolicy::Normal, Some(node)).expect("alloc_on");
+        assert_eq!(b.len_bytes(), 1 << 20);
+    }
+
+    #[test]
+    fn residency_of_written_buffer() {
+        let mut b = MemBuffer::alloc(1 << 20, PagePolicy::Normal).expect("alloc");
+        b.as_mut_slice().fill(1);
+        let r = b.residency(1024).expect("residency");
+        assert_eq!(r.sampled, 256);
+        assert_eq!(r.resident, r.sampled);
+        assert_eq!(r.nodes.iter().map(|n| n.1).sum::<u32>(), r.resident);
+        assert_eq!(r.bad, 0);
+        assert_eq!(b.residency(1).expect("residency").sampled, 1);
+    }
+
+    #[test]
+    fn residency_of_large_buffer() {
+        if let Ok(mut b) = MemBuffer::alloc(4 << 20, PagePolicy::Large) {
+            b.as_mut_slice().fill(1);
+            let r = b.residency(1024).expect("residency");
+            assert_eq!(r.large, r.resident);
+        }
+    }
+
+    #[test]
+    fn large_pages_status_never_panics() {
+        match large_pages_status() {
+            Ok(min) => assert!(min > 0),
+            Err(e) => assert!(matches!(
+                e,
+                AllocError::LargePagesUnsupported | AllocError::PrivilegeNotHeld | AllocError::Win32 { .. }
+            )),
         }
     }
 

@@ -3,6 +3,7 @@ use crate::ring::RingSeries;
 use engine::{RunEvent, RunSummary};
 use std::collections::{BTreeMap, HashMap, VecDeque};
 use telemetry::ChannelDesc;
+use workload_api::WorkloadClass;
 
 /// Retention of every series, in seconds.
 pub const RETENTION_SECS: f64 = 7200.0;
@@ -67,10 +68,14 @@ pub struct LiveRun {
     pub notes: Vec<String>,
     /// Persistence state; survives `Started`.
     pub store: StoreStatus,
+    /// A large-page note was already logged (set by the controller; survives `Started`).
+    pub lp_noted: bool,
     /// Event log, oldest first, capped at [`LOG_CAP`].
     pub log: VecDeque<String>,
     /// Run status.
     pub status: LiveStatus,
+    /// Memory workload with `pages` auto: a large-page fallback is worth reporting.
+    mem_auto_pages: bool,
     index: HashMap<String, usize>,
     pending: BTreeMap<u64, u64>,
     /// Per-worker watermark: latest iteration end in ns.
@@ -101,6 +106,8 @@ impl LiveRun {
             hw_detections: 0,
             notes: Vec::new(),
             store: StoreStatus::Off,
+            lp_noted: false,
+            mem_auto_pages: false,
             log: VecDeque::new(),
             status: LiveStatus::Running,
             index: HashMap::new(),
@@ -169,13 +176,18 @@ impl LiveRun {
                 threads,
                 affinity,
                 cycle,
+                resolved_params,
                 ..
             } => {
                 let notes = std::mem::take(&mut self.notes);
                 let store = std::mem::take(&mut self.store);
+                let lp_noted = self.lp_noted;
                 *self = Self::new();
                 self.notes = notes;
                 self.store = store;
+                self.lp_noted = lp_noted;
+                self.mem_auto_pages = descriptor.class == WorkloadClass::Memory
+                    && resolved_params.get("pages").is_none_or(|p| p.as_str() == Some("auto"));
                 self.workers = vec![0; *threads as usize];
                 self.workload_name = descriptor.name.clone();
                 self.ops_unit = descriptor.ops_unit.clone();
@@ -219,6 +231,13 @@ impl LiveRun {
                 }
             }
             RunEvent::Iteration(rec) => {
+                if self.mem_auto_pages
+                    && !self.lp_noted
+                    && rec.extra.iter().any(|m| m.name == "large_pages" && m.value == 0.0)
+                {
+                    self.push_log(workloads_mem::fallback_note().to_string());
+                    self.lp_noted = true;
+                }
                 self.iterations += 1;
                 const NS: u64 = 1_000_000_000;
                 let start = rec.t_start_ns;
@@ -641,6 +660,45 @@ mod tests {
         assert_eq!(l.notes, vec!["telemetry: off".to_string()]);
         assert_eq!(l.store, StoreStatus::Pending);
         assert!(l.log.iter().any(|s| s == "telemetry: off"));
+    }
+
+    fn mem_started() -> RunEvent {
+        let mut ev = started(&[]);
+        if let RunEvent::Started { descriptor, resolved_params, .. } = &mut ev {
+            descriptor.class = WorkloadClass::Memory;
+            *resolved_params = serde_json::json!({ "pages": "auto" });
+        }
+        ev
+    }
+
+    fn lp_iter(value: f64) -> RunEvent {
+        let mut ev = iter_ev(0, 1);
+        if let RunEvent::Iteration(rec) = &mut ev {
+            rec.extra.push(workload_api::Metric { name: "large_pages".into(), unit: "bool".into(), value });
+        }
+        ev
+    }
+
+    fn fallback_lines(l: &LiveRun) -> usize {
+        l.log.iter().filter(|s| s.as_str() == workloads_mem::fallback_note()).count()
+    }
+
+    #[test]
+    fn large_page_fallback_logged_once() {
+        let mut l = LiveRun::new();
+        l.apply(&mem_started());
+        l.apply(&lp_iter(1.0));
+        assert_eq!(fallback_lines(&l), 0);
+        l.apply(&lp_iter(0.0));
+        l.apply(&lp_iter(0.0));
+        assert_eq!(fallback_lines(&l), 1);
+        assert!(l.lp_noted);
+
+        let mut l = LiveRun::new();
+        l.lp_noted = true;
+        l.apply(&mem_started());
+        l.apply(&lp_iter(0.0));
+        assert_eq!(fallback_lines(&l), 0);
     }
 
     #[test]

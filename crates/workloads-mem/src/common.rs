@@ -1,5 +1,5 @@
 //! Helpers shared by the memory workloads.
-use platform::{AllocError, MemBuffer, PageKind, PagePolicy};
+use platform::{AllocError, MemBuffer, PageKind, PagePolicy, Residency};
 use serde_json::Value;
 use workload_api::{ErrorKind, Metric, WlError, WorkerCtx};
 
@@ -50,11 +50,6 @@ pub(crate) fn worker_state(ctx: &WorkerCtx, salt: u64) -> u64 {
     if s == 0 { 0xD1B5_4A32_D192_ED03 } else { s }
 }
 
-#[allow(dead_code)]
-pub(crate) fn fold(acc: u64, v: u64) -> u64 {
-    (acc ^ v).wrapping_mul(0x100_0000_01B3) ^ (acc >> 29)
-}
-
 /// The `pages` param: "auto" (default), "large" or "normal".
 pub(crate) fn page_policy(params: &Value) -> Result<PagePolicy, WlError> {
     Ok(match param_str(params, "pages", "auto", &["auto", "large", "normal"])? {
@@ -64,8 +59,55 @@ pub(crate) fn page_policy(params: &Value) -> Result<PagePolicy, WlError> {
     })
 }
 
-pub(crate) fn alloc_buffer(bytes: usize, policy: PagePolicy) -> Result<MemBuffer, WlError> {
-    MemBuffer::alloc(bytes, policy).map_err(|e| {
+/// The `numa` param: where the buffer's physical pages should live.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum NumaMode {
+    /// OS first-touch placement.
+    Auto,
+    /// The NUMA node of the worker CPU.
+    Local,
+    /// The next NUMA node after the worker CPU's.
+    Remote,
+}
+
+pub(crate) fn numa_mode(params: &Value) -> Result<NumaMode, WlError> {
+    Ok(match param_str(params, "numa", "auto", &["auto", "local", "remote"])? {
+        "local" => NumaMode::Local,
+        "remote" => NumaMode::Remote,
+        _ => NumaMode::Auto,
+    })
+}
+
+/// Resolved NUMA placement of one worker's buffer.
+#[derive(Debug, Clone, Copy)]
+pub(crate) struct Placement {
+    pub cpu_node: Option<u16>,
+    pub mem_node: Option<u16>,
+}
+
+/// Placement for the CPU this thread runs on (the pinned worker thread inside `prepare`).
+pub(crate) fn placement(mode: NumaMode) -> Result<Placement, WlError> {
+    let cpu_node = platform::numa_node_of(platform::current_processor());
+    let mem_node = match mode {
+        NumaMode::Auto => None,
+        NumaMode::Local => cpu_node,
+        NumaMode::Remote => {
+            let count = platform::numa_node_count();
+            if count < 2 {
+                return Err(WlError::new(
+                    ErrorKind::Unsupported,
+                    format!("numa=remote needs at least 2 NUMA nodes; this system has {count}"),
+                ));
+            }
+            // count <= 64 on Windows, so the cast is lossless.
+            Some(((u32::from(cpu_node.unwrap_or(0)) + 1) % count) as u16)
+        }
+    };
+    Ok(Placement { cpu_node, mem_node })
+}
+
+pub(crate) fn alloc_buffer(bytes: usize, policy: PagePolicy, node: Option<u16>) -> Result<MemBuffer, WlError> {
+    MemBuffer::alloc_on(bytes, policy, node).map_err(|e| {
         let kind = match e {
             AllocError::InvalidSize(_) => ErrorKind::Config,
             AllocError::LargePagesUnsupported | AllocError::PrivilegeNotHeld => ErrorKind::Unsupported,
@@ -101,6 +143,29 @@ pub(crate) fn large_pages_metric(buf: &MemBuffer) -> Metric {
         unit: "bool".into(),
         value: if buf.kind() == PageKind::Large { 1.0 } else { 0.0 },
     }
+}
+
+/// Core-to-memory metrics from one sampled residency query; call once (in `prepare`) and cache the result.
+pub(crate) fn numa_metrics(buf: &MemBuffer, p: &Placement) -> Vec<Metric> {
+    let r: Option<Residency> = buf.residency(1024).ok();
+    let mut out = Vec::new();
+    if let Some(n) = p.cpu_node {
+        out.push(Metric { name: "numa_node".into(), unit: "node".into(), value: f64::from(n) });
+    }
+    if let (Some(n), Some(r)) = (p.cpu_node, r.as_ref())
+        && r.resident > 0
+    {
+        let local = r.nodes.iter().find(|(node, _)| *node == n).map_or(0, |(_, c)| *c);
+        out.push(Metric {
+            name: "numa_local_pct".into(),
+            unit: "%".into(),
+            value: 100.0 * f64::from(local) / f64::from(r.resident),
+        });
+    }
+    if let Some(r) = r.as_ref() {
+        out.push(Metric { name: "bad_pages".into(), unit: "pages".into(), value: f64::from(r.bad) });
+    }
+    out
 }
 
 #[cfg(test)]
