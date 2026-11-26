@@ -200,6 +200,8 @@ fn hardware_error_event_is_stored() {
         mci_addr: None,
         mci_misc: None,
         error_type: None,
+        mca_ipid: None,
+        mci_synd: None,
         preexisting: false,
         detail: "x".into(),
     };

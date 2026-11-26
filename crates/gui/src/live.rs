@@ -466,6 +466,7 @@ mod tests {
             repeats: Vec::new(),
             failure: None,
             hw_errors: 0,
+            hw_memory_errors: 0,
             hw_sources: Vec::new(),
         }
     }
@@ -631,6 +632,8 @@ mod tests {
                 mci_addr: None,
                 mci_misc: None,
                 error_type: None,
+                mca_ipid: None,
+                mci_synd: None,
                 preexisting,
                 detail: "d".into(),
             },

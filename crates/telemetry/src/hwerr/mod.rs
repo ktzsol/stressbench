@@ -92,6 +92,12 @@ pub struct HwError {
     /// WHEA error type.
     #[serde(default)]
     pub error_type: Option<u32>,
+    /// MCA_IPID of the bank, when read.
+    #[serde(default)]
+    pub mca_ipid: Option<u64>,
+    /// MCA_SYND, when STATUS.SyndV was set.
+    #[serde(default)]
+    pub mci_synd: Option<u64>,
     /// MCA baseline hit (taken before the run).
     #[serde(default)]
     pub preexisting: bool,

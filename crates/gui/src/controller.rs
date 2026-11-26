@@ -180,9 +180,25 @@ impl RunController {
 
         let mut hw: Vec<Box<dyn HwErrorSource>> = Vec::new();
         let (mut whea_on, mut mca_banks) = (false, None);
+        // MCA first: its bank kinds let WHEA classify UMC machine checks as memory errors.
+        let mut mca = None;
+        if matches!(opts.hw_errors, HwErrorsChoice::Auto | HwErrorsChoice::Mca) {
+            match McaPoller::open(&module_dir) {
+                Ok(m) => mca = Some(m),
+                Err(e) if opts.hw_errors == HwErrorsChoice::Mca => {
+                    return Err(format!("hw-errors: MCA unavailable: {e}"));
+                }
+                Err(e) => notes.push(format!("hw-errors: MCA polling unavailable ({e})")),
+            }
+        }
         if matches!(opts.hw_errors, HwErrorsChoice::Auto | HwErrorsChoice::Whea) {
             match WheaSource::start() {
-                Ok(w) => {
+                Ok(mut w) => {
+                    // Accepted limitation: whea-only mode, or auto with MCA unavailable, does not classify UMC banks
+                    // (WHEA 18/19 stay ProcessorCore).
+                    if let Some(m) = &mca {
+                        w.set_bank_kinds(m.bank_kinds());
+                    }
                     whea_on = true;
                     hw.push(Box::new(w));
                 }
@@ -192,23 +208,19 @@ impl RunController {
                 Err(e) => notes.push(format!("hw-errors: WHEA subscription unavailable ({e})")),
             }
         }
-        if matches!(opts.hw_errors, HwErrorsChoice::Auto | HwErrorsChoice::Mca) {
-            match McaPoller::open(&module_dir) {
-                Ok(m) => {
-                    mca_banks = Some(m.banks());
-                    hw.push(Box::new(m));
-                }
-                Err(e) if opts.hw_errors == HwErrorsChoice::Mca => {
-                    return Err(format!("hw-errors: MCA unavailable: {e}"));
-                }
-                Err(e) => notes.push(format!("hw-errors: MCA polling unavailable ({e})")),
-            }
+        if let Some(m) = mca {
+            mca_banks = Some((m.banks(), m.bank_kinds().umc_banks()));
+            hw.push(Box::new(m));
         }
         if opts.hw_errors != HwErrorsChoice::None {
             notes.push(format!(
                 "hw-errors: whea {}, mca {}",
                 if whea_on { "on" } else { "off" },
-                mca_banks.map_or("off".to_string(), |n| format!("on ({n} banks)"))
+                mca_banks.map_or("off".to_string(), |(n, umc)| if umc > 0 {
+                    format!("on ({n} banks, {umc} memory)")
+                } else {
+                    format!("on ({n} banks)")
+                })
             ));
         }
 

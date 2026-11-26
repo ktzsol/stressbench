@@ -154,7 +154,8 @@ pub(crate) fn run_blocks(r: &RunReport, meta: &Meta) -> (String, Vec<Block>) {
         kv.push(("Iterations".into(), s.iterations.to_string()));
         kv.push(("Errors".into(), s.errors.to_string()));
         let src = if s.hw_sources.is_empty() { String::new() } else { format!(" (sources: {})", s.hw_sources.join(", ")) };
-        kv.push(("Hardware errors".into(), format!("{}{src}", s.hw_errors)));
+        let mem = if s.hw_memory_errors > 0 { format!(" ({} memory)", s.hw_memory_errors) } else { String::new() };
+        kv.push(("Hardware errors".into(), format!("{}{mem}{src}", s.hw_errors)));
     }
     b.push(Block::KeyValues(kv));
     if let Some(f) = r.summary.as_ref().and_then(|s| s.failure.as_ref()) {

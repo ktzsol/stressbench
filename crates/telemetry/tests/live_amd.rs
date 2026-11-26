@@ -161,3 +161,51 @@ fn mca_finish_under_load() {
     let max = ms.iter().copied().fold(0.0, f64::max);
     eprintln!("MCA finish() under load: min {min:.2} ms, max {max:.2} ms, all {ms:?}");
 }
+
+#[test]
+#[ignore = "needs PawnIO installed, admin and AMD Zen"]
+fn smca_read_probe() {
+    let dir = resolve_module_dir(Some(&match std::env::var_os(MODULE_DIR_ENV) {
+        Some(v) if !v.is_empty() => PathBuf::from(v),
+        _ => PathBuf::from("D:/Apps/release_0_2_12"),
+    }));
+    let mut b = PawnioBackend::open(&dir).expect("open backend");
+    let lps: Vec<platform::LogicalProcessor> = platform::Topology::detect().expect("topology").cores.iter().flat_map(|c| c.lps.iter().copied()).collect();
+    let mut caps = Vec::new();
+    for &lp in &lps {
+        let mut v = [0u64; 1];
+        let r = b.read_msrs_on(lp, &[0x179], &mut v);
+        caps.push((lp, r.ok().map(|_| v[0] & 0xFF)));
+    }
+    let line: Vec<String> = caps.iter().map(|(lp, c)| format!("{}:{}={}", lp.group, lp.number, c.map_or("err".to_string(), |c| c.to_string()))).collect();
+    eprintln!("MCG_CAP count per LP: {}", line.join(" "));
+    let mut picked = vec![lps[0]];
+    for want in [32u64, 7] {
+        if let Some((lp, _)) = caps.iter().find(|(_, c)| *c == Some(want))
+            && !picked.contains(lp)
+        {
+            picked.push(*lp);
+        }
+    }
+    let mut msrs: Vec<u32> = vec![0x10, 0x1B, 0x179, 0x17A, 0x17B, 0xC001_0015, 0x400, 0x401, 0x402, 0x403];
+    for bank in [0u32, 1, 5, 15, 16, 31] {
+        for off in [0u32, 1, 3, 4, 5, 6] {
+            msrs.push(0xC000_2000 + 0x10 * bank + off);
+        }
+    }
+    for lp in picked {
+        eprintln!("--- LP {}:{} ---", lp.group, lp.number);
+        for &m in &msrs {
+            let mut v = [0u64; 1];
+            match b.read_msrs_on(lp, &[m], &mut v) {
+                Ok(_) => eprintln!("{}:{} msr {m:#x} -> Ok({:#x})", lp.group, lp.number, v[0]),
+                Err(e) => eprintln!("{}:{} msr {m:#x} -> Err({e:?})", lp.group, lp.number),
+            }
+        }
+        let mut a = [0u64; 1];
+        let mut c = [0u64; 1];
+        let _ = b.read_msrs_on(lp, &[0x10], &mut a);
+        let _ = b.read_msrs_on(lp, &[0x10], &mut c);
+        eprintln!("TSC twice: {:#x} -> {:#x} changed={}", a[0], c[0], a[0] != c[0]);
+    }
+}

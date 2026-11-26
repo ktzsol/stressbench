@@ -284,6 +284,7 @@ mod tests {
             repeats: reps,
             failure: None,
             hw_errors: 0,
+            hw_memory_errors: 0,
             hw_sources: Vec::new(),
         }))
         .unwrap();

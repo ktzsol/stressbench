@@ -9,7 +9,7 @@ use clap::{Args, Parser, Subcommand, ValueEnum};
 use engine::{Engine, Pinning, Registry, RunEvent, RunSpec, RunStatus, RunSummary, SystemInfo};
 use serde_json::Value;
 use std::collections::{BTreeMap, HashMap, VecDeque};
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 use std::sync::atomic::{AtomicU32, Ordering};
 use std::time::{Duration, Instant};
@@ -17,7 +17,7 @@ use store::{Recorder, Store};
 use telemetry::TelemetryProvider;
 use telemetry::amd_zen::{AmdZenProvider, resolve_module_dir};
 use telemetry::hwerr::HwErrorSource;
-use telemetry::hwerr::mca::McaPoller;
+use telemetry::hwerr::mca::{McaBankKind, McaPoller};
 use telemetry::hwerr::whea::{WheaSource, recent_events};
 use telemetry::synthetic::SyntheticProvider;
 use workload_api::{Mode, WorkloadClass};
@@ -95,6 +95,12 @@ enum Cmd {
         /// Maximum number of events.
         #[arg(long, default_value_t = 20)]
         max: usize,
+        /// List the MCA bank kinds (IPID) instead of WHEA events (needs PawnIO and elevation).
+        #[arg(long)]
+        banks: bool,
+        /// Directory with the PawnIO modules (with --banks).
+        #[arg(long)]
+        pawnio_modules: Option<PathBuf>,
     },
 }
 
@@ -235,7 +241,8 @@ fn main() -> ExitCode {
         Cmd::Sysinfo => cmd_sysinfo(),
         Cmd::Show { run_id } => cmd_show(&db, run_id),
         Cmd::Sensors { pawnio_modules, interval, count } => cmd_sensors(pawnio_modules.as_deref(), interval, count),
-        Cmd::HwErrors { max } => cmd_hw_errors(max),
+        Cmd::HwErrors { banks: true, pawnio_modules, .. } => cmd_hw_banks(pawnio_modules.as_deref()),
+        Cmd::HwErrors { max, .. } => cmd_hw_errors(max),
     };
     match res {
         Ok(code) => ExitCode::from(code),
@@ -359,6 +366,41 @@ fn cmd_sensors(modules: Option<&std::path::Path>, interval: Duration, count: u32
     Ok(0)
 }
 
+fn cmd_hw_banks(pawnio_modules: Option<&Path>) -> Result<u8, String> {
+    let poller = match McaPoller::open(&resolve_module_dir(pawnio_modules)) {
+        Ok(p) => p,
+        Err(e) => {
+            println!("{e}");
+            return Ok(1);
+        }
+    };
+    let kinds = poller.bank_kinds();
+    let summary = kinds.summary();
+    if !summary.iter().any(|(_, i, _)| i.raw != 0) {
+        println!("IPID unreadable on all LPs (module denied the read or not SMCA)");
+        return Ok(1);
+    }
+    for (bank, i, lps) in &summary {
+        let kind = match i.kind {
+            McaBankKind::Umc => "umc",
+            McaBankKind::Core => "core",
+            McaBankKind::Other => "other",
+            McaBankKind::Unknown => "unknown",
+        };
+        let (first, last) = (lps.first().map_or(0, |l| l.number), lps.last().map_or(0, |l| l.number));
+        println!(
+            "bank {bank:>2}  {kind:<7}  hwid {:#05x}  type {:#06x}  inst {:#010x}  ipid {:#018x}  lps {} [{first}..{last}]",
+            i.hwid,
+            i.mca_type,
+            i.instance,
+            i.raw,
+            lps.len()
+        );
+    }
+    println!("{} banks max, {} UMC (memory) banks", poller.banks(), kinds.umc_banks());
+    Ok(0)
+}
+
 fn cmd_hw_errors(max: usize) -> Result<u8, String> {
     let events = recent_events(max).map_err(|e| e.to_string())?;
     if events.is_empty() {
@@ -461,9 +503,23 @@ fn cmd_run(a: RunArgs, db: &std::path::Path) -> Result<u8, String> {
 
     let mut hw: Vec<Box<dyn HwErrorSource>> = Vec::new();
     let (mut whea_on, mut mca_banks) = (false, None);
+    // MCA first: its bank kinds let WHEA classify UMC machine checks as memory errors.
+    let mut mca = None;
+    if matches!(a.hw_errors, HwErrorsArg::Auto | HwErrorsArg::Mca) {
+        match McaPoller::open(&resolve_module_dir(a.pawnio_modules.as_deref())) {
+            Ok(m) => mca = Some(m),
+            Err(e) if matches!(a.hw_errors, HwErrorsArg::Mca) => return Err(e.to_string()),
+            Err(e) => eprintln!("hw-errors: MCA polling unavailable ({e})"),
+        }
+    }
     if matches!(a.hw_errors, HwErrorsArg::Auto | HwErrorsArg::Whea) {
         match WheaSource::start() {
-            Ok(w) => {
+            Ok(mut w) => {
+                // Accepted limitation: whea-only mode, or auto with MCA unavailable, does not classify UMC banks
+                // (WHEA 18/19 stay ProcessorCore).
+                if let Some(m) = &mca {
+                    w.set_bank_kinds(m.bank_kinds());
+                }
                 whea_on = true;
                 hw.push(Box::new(w));
             }
@@ -471,21 +527,19 @@ fn cmd_run(a: RunArgs, db: &std::path::Path) -> Result<u8, String> {
             Err(e) => eprintln!("hw-errors: WHEA subscription unavailable ({e})"),
         }
     }
-    if matches!(a.hw_errors, HwErrorsArg::Auto | HwErrorsArg::Mca) {
-        match McaPoller::open(&resolve_module_dir(a.pawnio_modules.as_deref())) {
-            Ok(m) => {
-                mca_banks = Some(m.banks());
-                hw.push(Box::new(m));
-            }
-            Err(e) if matches!(a.hw_errors, HwErrorsArg::Mca) => return Err(e.to_string()),
-            Err(e) => eprintln!("hw-errors: MCA polling unavailable ({e})"),
-        }
+    if let Some(m) = mca {
+        mca_banks = Some((m.banks(), m.bank_kinds().umc_banks()));
+        hw.push(Box::new(m));
     }
     if !matches!(a.hw_errors, HwErrorsArg::None) {
         eprintln!(
             "hw-errors: whea {}, mca {}",
             if whea_on { "on" } else { "off" },
-            mca_banks.map_or("off".to_string(), |n| format!("on ({n} banks)"))
+            mca_banks.map_or("off".to_string(), |(n, umc)| if umc > 0 {
+                format!("on ({n} banks, {umc} memory)")
+            } else {
+                format!("on ({n} banks)")
+            })
         );
     }
 
@@ -727,7 +781,8 @@ impl Live {
             }
         }
         if !s.hw_sources.is_empty() {
-            println!("hardware errors: {}  (sources: {})", s.hw_errors, s.hw_sources.join(", "));
+            let mem = if s.hw_memory_errors > 0 { format!(" ({} memory)", s.hw_memory_errors) } else { String::new() };
+            println!("hardware errors: {}{mem}  (sources: {})", s.hw_errors, s.hw_sources.join(", "));
         }
         if let Some(f) = &s.failure {
             println!("failure: {f}");

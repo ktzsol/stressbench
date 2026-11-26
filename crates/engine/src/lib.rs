@@ -220,6 +220,10 @@ pub struct RunSummary {
     /// Number of hardware error detections with `counts() == true`.
     #[serde(default)]
     pub hw_errors: u64,
+    /// Counted hardware detections whose component is Memory (a subset of `hw_errors`; one fault seen by both WHEA and
+    /// MCA counts twice).
+    #[serde(default)]
+    pub hw_memory_errors: u64,
     /// Names of the hardware error sources monitored during the run, in order.
     #[serde(default)]
     pub hw_sources: Vec<String>,

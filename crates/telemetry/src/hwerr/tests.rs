@@ -172,6 +172,8 @@ const MISCV: u64 = 1 << 59;
 struct State {
     msr: HashMap<(LogicalProcessor, u32), u64>,
     fail: HashSet<LogicalProcessor>,
+    /// (LP, MSR) pairs whose read fails; a batch containing one fails as a whole.
+    fail_msr: HashSet<(LogicalProcessor, u32)>,
     cap: u64,
     cap_lp: HashMap<LogicalProcessor, u64>,
 }
@@ -184,6 +186,9 @@ impl ZenBackend for Fake {
         let st = self.0.lock().unwrap();
         if st.fail.contains(&lp) {
             return Err(ZenError::Probe("denied".into()));
+        }
+        if msrs.iter().any(|m| st.fail_msr.contains(&(lp, *m))) {
+            return Err(ZenError::Probe("denied msr".into()));
         }
         for (m, o) in msrs.iter().zip(out.iter_mut()) {
             *o = if *m == MCG_CAP { st.cap_lp.get(&lp).copied().unwrap_or(st.cap) } else { st.msr.get(&(lp, *m)).copied().unwrap_or(0) };
@@ -336,4 +341,167 @@ fn mca_per_lp_bank_counts() {
     // LP 1 has only 2 banks: a value at bank 7 there must never be read.
     set(&f, 1, st_msr(7), VAL | 3);
     assert!(p.poll().is_empty());
+}
+
+// ---- bank kinds (IPID) ----
+
+const SYNDV: u64 = 1 << 53;
+const UMC_IPID: u64 = 0x0000_0096_0015_0000;
+const CORE_IPID: u64 = 0x0000_00B0_0000_0001;
+
+fn ipid_msr(bank: u32) -> u32 {
+    st_msr(bank) + SMCA_IPID_OFFSET
+}
+
+#[test]
+fn decode_ipid_table() {
+    let z = decode_ipid(0);
+    assert_eq!((z.kind, z.hwid, z.mca_type, z.instance), (McaBankKind::Unknown, 0, 0, 0));
+    let u = decode_ipid(UMC_IPID | (0x2u64 << 48));
+    assert_eq!((u.kind, u.hwid, u.mca_type, u.instance), (McaBankKind::Umc, 0x096, 2, 0x0015_0000));
+    assert_eq!(decode_ipid(CORE_IPID).kind, McaBankKind::Core);
+    assert_eq!(decode_ipid(CORE_IPID).hwid, HWID_CORE);
+    assert_eq!(decode_ipid(0x0000_002E_0000_0000).kind, McaBankKind::Other);
+    assert_eq!(component_of_kind(McaBankKind::Umc), HwComponent::Memory);
+    assert_eq!(component_of_kind(McaBankKind::Core), HwComponent::ProcessorCore);
+    assert_eq!(component_of_kind(McaBankKind::Unknown), HwComponent::ProcessorCore);
+    assert_eq!(component_of_kind(McaBankKind::Other), HwComponent::Northbridge);
+}
+
+#[test]
+fn mca_kind_classifies_hits() {
+    let f = fake(4);
+    set(&f, 0, ipid_msr(1), UMC_IPID);
+    set(&f, 0, ipid_msr(2), CORE_IPID);
+    set(&f, 0, ipid_msr(3), 0x0000_002E_0000_0007);
+    let mut p = poller(&f, 1, Duration::ZERO).unwrap();
+    assert!(p.poll().is_empty());
+    for b in 0..4 {
+        set(&f, 0, st_msr(b), VAL | 0x11);
+    }
+    let ev = p.poll();
+    assert_eq!(ev.len(), 4);
+    assert_eq!((ev[0].component, ev[0].mca_ipid), (HwComponent::ProcessorCore, None));
+    assert!(ev[0].detail.starts_with("MCA bank 0 status"), "{}", ev[0].detail);
+    assert_eq!((ev[1].component, ev[1].mca_ipid), (HwComponent::Memory, Some(UMC_IPID)));
+    assert!(ev[1].detail.contains("MCA bank 1 [UMC inst 0x00150000]"), "{}", ev[1].detail);
+    assert!(ev[1].counts());
+    assert_eq!((ev[2].component, ev[2].mca_ipid), (HwComponent::ProcessorCore, Some(CORE_IPID)));
+    assert!(ev[2].detail.contains("MCA bank 2 [core] status"), "{}", ev[2].detail);
+    assert_eq!(ev[3].component, HwComponent::Northbridge);
+    assert!(ev[3].detail.contains("[hwid 0x02e]"), "{}", ev[3].detail);
+}
+
+#[test]
+fn mca_baseline_umc_hit_is_memory_and_preexisting() {
+    let f = fake(2);
+    set(&f, 0, ipid_msr(1), UMC_IPID);
+    set(&f, 0, st_msr(1), VAL | 0x11);
+    let mut p = poller(&f, 1, Duration::ZERO).unwrap();
+    let ev = p.poll();
+    assert_eq!(ev.len(), 1);
+    assert_eq!(ev[0].component, HwComponent::Memory);
+    assert!(ev[0].preexisting && !ev[0].counts());
+}
+
+#[test]
+fn mca_synd_read_only_when_syndv() {
+    let f = fake(3);
+    let mut p = poller(&f, 1, Duration::ZERO).unwrap();
+    set(&f, 0, st_msr(1), VAL | SYNDV | 3);
+    set(&f, 0, st_msr(1) + SMCA_SYND_OFFSET, 0xABCD);
+    set(&f, 0, st_msr(2), VAL | ADDRV | 4);
+    set(&f, 0, st_msr(2) + SMCA_SYND_OFFSET, 0x1234);
+    set(&f, 0, st_msr(2) + 1, 0x10);
+    let ev = p.poll();
+    assert_eq!(ev.len(), 2);
+    assert_eq!((ev[0].mci_synd, ev[0].mci_addr), (Some(0xABCD), None));
+    assert_eq!((ev[1].mci_synd, ev[1].mci_addr), (None, Some(0x10)));
+}
+
+#[test]
+fn mca_ipid_read_failure_is_not_fatal() {
+    let f = fake(2);
+    for l in 0..2 {
+        set(&f, l, ipid_msr(1), UMC_IPID);
+    }
+    f.0.lock().unwrap().fail_msr.insert((lp(1), ipid_msr(0)));
+    let mut p = poller(&f, 2, Duration::ZERO).unwrap();
+    assert!(p.bank_kinds().get(lp(1), 1).is_none() && p.bank_kinds().get(lp(0), 1).is_some());
+    assert!(p.poll().is_empty());
+    set(&f, 0, st_msr(1), VAL | 1);
+    set(&f, 1, st_msr(1), VAL | 2);
+    let ev = p.poll();
+    assert_eq!(ev.len(), 2);
+    assert_eq!(ev[0].component, HwComponent::Memory);
+    assert_eq!((ev[1].component, ev[1].mca_ipid), (HwComponent::ProcessorCore, None));
+}
+
+fn kinds_of(f: &Fake, n: u8) -> BankKinds {
+    poller(f, n, Duration::ZERO).unwrap().bank_kinds()
+}
+
+fn whea_ev(id: u32, lp: Option<LogicalProcessor>, bank: Option<u32>) -> HwError {
+    let mut e = parse_event_xml(&event(id, 3, "")).unwrap();
+    (e.lp, e.bank) = (lp, bank);
+    e
+}
+
+#[test]
+fn whea_apply_bank_kind() {
+    let f = fake(3);
+    for l in 0..2 {
+        set(&f, l, ipid_msr(1), UMC_IPID);
+        set(&f, l, ipid_msr(2), CORE_IPID);
+    }
+    let kinds = kinds_of(&f, 2);
+    let mut e = whea_ev(19, Some(lp(0)), Some(1));
+    apply_bank_kind(&mut e, &kinds);
+    assert_eq!((e.component, e.mca_ipid), (HwComponent::Memory, Some(UMC_IPID)));
+    assert!(e.detail.ends_with(" [UMC]") && e.counts());
+    let mut e = whea_ev(19, Some(lp(0)), Some(2));
+    apply_bank_kind(&mut e, &kinds);
+    assert_eq!((e.component, e.mca_ipid), (HwComponent::ProcessorCore, None));
+    let mut e = whea_ev(47, Some(lp(0)), Some(1));
+    apply_bank_kind(&mut e, &kinds);
+    assert_eq!(e.mca_ipid, None);
+    // Fallback: no LP, all LPs agree on bank 1.
+    let mut e = whea_ev(18, None, Some(1));
+    apply_bank_kind(&mut e, &kinds);
+    assert_eq!(e.component, HwComponent::Memory);
+    // LP beyond the map (fewer banks there): fallback too.
+    let mut e = whea_ev(18, Some(lp(9)), Some(1));
+    apply_bank_kind(&mut e, &kinds);
+    assert_eq!(e.component, HwComponent::Memory);
+    // Bank None: untouched.
+    let mut e = whea_ev(19, Some(lp(0)), None);
+    apply_bank_kind(&mut e, &kinds);
+    assert_eq!(e.component, HwComponent::ProcessorCore);
+    // Entries disagree on bank 2: untouched.
+    set(&f, 1, ipid_msr(2), UMC_IPID);
+    let kinds = kinds_of(&f, 2);
+    assert!(kinds.bank_kind(2).is_none());
+    let mut e = whea_ev(19, None, Some(2));
+    apply_bank_kind(&mut e, &kinds);
+    assert_eq!(e.component, HwComponent::ProcessorCore);
+    let mut e = whea_ev(19, None, Some(1));
+    apply_bank_kind(&mut e, &BankKinds::default());
+    assert_eq!(e.component, HwComponent::ProcessorCore);
+}
+
+#[test]
+fn bank_kinds_summary_collapses_lps() {
+    let f = fake(2);
+    for l in 0..2 {
+        set(&f, l, ipid_msr(0), CORE_IPID);
+    }
+    set(&f, 0, ipid_msr(1), UMC_IPID);
+    set(&f, 1, ipid_msr(1), UMC_IPID | 1);
+    let kinds = kinds_of(&f, 2);
+    assert!(!kinds.is_empty());
+    let s = kinds.summary();
+    assert_eq!(s.len(), 3);
+    assert_eq!((s[0].0, s[0].1.raw, s[0].2.clone()), (0, CORE_IPID, vec![lp(0), lp(1)]));
+    assert_eq!((s[1].0, s[1].1.raw, s[1].2.clone()), (1, UMC_IPID, vec![lp(0)]));
+    assert_eq!((s[2].0, s[2].1.raw, s[2].2.clone()), (1, UMC_IPID | 1, vec![lp(1)]));
 }

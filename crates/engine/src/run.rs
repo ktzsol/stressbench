@@ -58,6 +58,7 @@ impl RunHandle {
                 repeats: Vec::new(),
                 failure: Some(WlError::new(ErrorKind::Internal, format!("coordinator panicked: {}", panic_msg(&*p)))),
                 hw_errors: 0,
+                hw_memory_errors: 0,
                 hw_sources: Vec::new(),
             },
         }
@@ -246,6 +247,7 @@ impl Engine {
             failed: AtomicBool::new(false),
             repeats: Mutex::new(Vec::new()),
             hw_errors: AtomicU64::new(0),
+            hw_memory_errors: AtomicU64::new(0),
         });
         st.send(RunEvent::Started {
             run_id,
@@ -287,6 +289,8 @@ struct RunState {
     repeats: Mutex<Vec<RepeatSummary>>,
     /// Counted hardware error detections.
     hw_errors: AtomicU64,
+    /// Counted hardware detections on memory (subset of `hw_errors`).
+    hw_memory_errors: AtomicU64,
 }
 
 impl RunState {
@@ -550,9 +554,13 @@ fn sampler_main(st: Arc<RunState>, mut providers: Vec<Box<dyn TelemetryProvider>
 fn handle_hw_errors(st: &RunState, errors: Vec<telemetry::hwerr::HwError>, stop_on_error: bool) {
     for error in errors {
         let counts = error.counts();
+        let is_memory = error.component == telemetry::hwerr::HwComponent::Memory;
         st.send(RunEvent::HardwareError { t_ns: st.now_ns(), error });
         if counts {
             st.hw_errors.fetch_add(1, Ordering::Relaxed);
+            if is_memory {
+                st.hw_memory_errors.fetch_add(1, Ordering::Relaxed);
+            }
             if stop_on_error {
                 st.stop.cancel();
             }
@@ -724,6 +732,7 @@ fn coordinator(
     let iterations: u64 = repeats.iter().map(|r| r.iterations).sum();
     let errors: u64 = repeats.iter().map(|r| r.errors).sum();
     let hw_errors = st.hw_errors.load(Ordering::Relaxed);
+    let hw_memory_errors = st.hw_memory_errors.load(Ordering::Relaxed);
     let status = if st.failed() {
         RunStatus::Failed
     } else if st.user.is_cancelled() {
@@ -741,6 +750,7 @@ fn coordinator(
         repeats,
         failure: st.failure.lock().expect("poisoned").clone(),
         hw_errors,
+        hw_memory_errors,
         hw_sources,
     };
     st.send(RunEvent::Finished(summary.clone()));

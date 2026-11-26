@@ -85,6 +85,7 @@ fn record(store: &mut Store, label: &str, resolved_params: Value, events: Vec<Ru
         repeats,
         failure: None,
         hw_errors: 0,
+        hw_memory_errors: 0,
         hw_sources: Vec::new(),
     }))
     .expect("finished");
