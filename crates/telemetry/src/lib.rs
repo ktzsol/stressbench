@@ -3,6 +3,7 @@
 
 pub mod amd_zen;
 pub mod hwerr;
+pub mod spd;
 pub mod synthetic;
 
 use serde::{Deserialize, Serialize};

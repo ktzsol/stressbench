@@ -102,6 +102,29 @@ enum Cmd {
         #[arg(long)]
         pawnio_modules: Option<PathBuf>,
     },
+    /// Read and decode DIMM SPD over SMBus (read-only; needs PawnIO and elevation).
+    ///
+    /// Only allow-listed page-select writes are issued (SPD5118 MR11, EE1004 page 0/1) and page 0 is always restored.
+    /// The PIIX4 port is never switched unless --port is given. Interrupting the command (Ctrl+C) mid-scan can leave
+    /// an SPD5118 on a non-zero page; this command then refuses to touch it (MR0/MR1 read 0) until a power cycle.
+    /// The whole scan takes about 1-2 s.
+    Spd {
+        /// Directory holding the PawnIO module blobs.
+        #[arg(long)]
+        pawnio_modules: Option<PathBuf>,
+        /// Select this PIIX4 SMBus port (0..=2) for the scan; restored afterwards. Default: leave the port alone.
+        #[arg(long, value_parser = clap::value_parser!(u8).range(0..=2))]
+        port: Option<u8>,
+        /// Print JSON instead of text.
+        #[arg(long)]
+        json: bool,
+        /// Include a hex dump of the raw image (serial bytes masked unless --serial).
+        #[arg(long)]
+        raw: bool,
+        /// Show the DIMM serial number.
+        #[arg(long)]
+        serial: bool,
+    },
 }
 
 #[derive(Clone, Copy, ValueEnum)]
@@ -243,6 +266,7 @@ fn main() -> ExitCode {
         Cmd::Sensors { pawnio_modules, interval, count } => cmd_sensors(pawnio_modules.as_deref(), interval, count),
         Cmd::HwErrors { banks: true, pawnio_modules, .. } => cmd_hw_banks(pawnio_modules.as_deref()),
         Cmd::HwErrors { max, .. } => cmd_hw_errors(max),
+        Cmd::Spd { pawnio_modules, port, json, raw, serial } => cmd_spd(pawnio_modules.as_deref(), port, json, raw, serial),
     };
     match res {
         Ok(code) => ExitCode::from(code),
@@ -408,6 +432,191 @@ fn cmd_hw_banks(pawnio_modules: Option<&Path>) -> Result<u8, String> {
     }
     println!("{} banks max, {} UMC (memory) banks", poller.banks(), kinds.umc_banks());
     Ok(0)
+}
+
+/// Serial byte range inside the raw image, for masking.
+fn spd_serial_range(kind: telemetry::spd::SpdKind) -> std::ops::RangeInclusive<usize> {
+    match kind {
+        telemetry::spd::SpdKind::Ddr5Spd5118 => 517..=520,
+        telemetry::spd::SpdKind::Ddr4Ee1004 => 325..=328,
+    }
+}
+
+fn spd_raw_bytes(d: &telemetry::spd::DimmRead, serial: bool) -> Vec<String> {
+    let range = spd_serial_range(d.kind);
+    d.raw.iter().enumerate().map(|(i, b)| if !serial && range.contains(&i) { "xx".to_string() } else { format!("{b:02x}") }).collect()
+}
+
+fn spd_timings(t: &telemetry::spd::Timings) -> String {
+    format!("{} MT/s {}-{}-{}-{}", t.mts, t.cl, t.rcd, t.rp, t.ras)
+}
+
+fn spd_size(mib: u64) -> String {
+    if mib.is_multiple_of(1024) { format!("{} GiB", mib / 1024) } else { format!("{mib} MiB") }
+}
+
+fn print_spd_dimm(d: &telemetry::spd::DimmRead, serial: bool, raw: bool) {
+    let info = telemetry::spd::decode(&d.raw);
+    let mut l1 = format!("{:#04x}  {}", d.addr, info.dram_type);
+    if let Some(m) = &info.module_type {
+        l1 += &format!(" {m}");
+    }
+    if let Some(c) = info.capacity_mib {
+        l1 += &format!("  {}", spd_size(c));
+    }
+    if let (Some(r), Some(w)) = (info.ranks, info.device_width) {
+        l1 += &format!("  {r}R x{w}");
+    }
+    if let Some(g) = info.die_density_gbit {
+        l1 += &format!("  {g} Gb dies");
+    }
+    if info.ecc {
+        l1 += "  ECC";
+    }
+    if let Some(j) = &info.jedec {
+        l1 += &format!("  JEDEC {}", spd_timings(j));
+    }
+    let core_crc: Vec<bool> = info.crc_ok.iter().filter(|(n, _)| n == "base" || n == "module").map(|(_, ok)| *ok).collect();
+    l1 += if core_crc.is_empty() {
+        "  CRC n/a"
+    } else if core_crc.iter().all(|ok| *ok) {
+        "  CRC ok"
+    } else {
+        "  CRC MISMATCH"
+    };
+    println!("{l1}");
+    let mut l2 = Vec::new();
+    match (&info.module_maker, &info.part_number) {
+        (Some(m), Some(p)) => l2.push(format!("{m} {p}")),
+        (Some(m), None) => l2.push(m.clone()),
+        (None, Some(p)) => l2.push(p.clone()),
+        (None, None) => {}
+    }
+    if let Some(dt) = &info.mfg_date {
+        l2.push(format!("made {dt}"));
+    }
+    if let Some(m) = &info.dram_maker {
+        l2.push(format!("DRAM {m}"));
+    }
+    if serial && let Some(s) = &info.serial {
+        l2.push(format!("serial {s}"));
+    }
+    if !l2.is_empty() {
+        println!("      {}", l2.join(", "));
+    }
+    for p in &info.profiles {
+        let key = if p.source.starts_with("XMP 3") {
+            Some("xmp")
+        } else if p.source.starts_with("EXPO") {
+            Some("expo")
+        } else {
+            None
+        };
+        let Some(key) = key else {
+            println!("      {}", p.source);
+            continue;
+        };
+        let mut line = format!("      {} (unofficial layout): {}", p.source, spd_timings(&p.timings));
+        if let Some(mv) = p.vdd_mv {
+            line += &format!(" {:.2} V", f64::from(mv) / 1000.0);
+        }
+        if info.crc_ok.iter().any(|(n, ok)| n == key && !*ok) {
+            line += " (unverified layout, CRC differs)";
+        }
+        println!("{line}");
+    }
+    for n in &d.notes {
+        println!("      note: {n}");
+    }
+    if raw {
+        let bytes = spd_raw_bytes(d, serial);
+        for (i, chunk) in bytes.chunks(16).enumerate() {
+            println!("      {:04x}: {}", i * 16, chunk.join(" "));
+        }
+    }
+}
+
+fn cmd_spd(modules: Option<&Path>, port: Option<u8>, as_json: bool, raw: bool, serial: bool) -> Result<u8, String> {
+    use telemetry::spd::{PawnioSmbus, SMBUS_MUTEX_NAME, scan};
+    let mutex = telemetry::spd::NamedMutex::open_or_create(SMBUS_MUTEX_NAME).map_err(|e| e.to_string())?;
+    let guard = mutex
+        .try_lock(Duration::from_secs(5))
+        .ok_or_else(|| "SMBus busy: another tool holds Access_SMBUS.HTP.Method".to_string())?;
+    let mut bus = match PawnioSmbus::open(&resolve_module_dir(modules), port) {
+        Ok(b) => b,
+        Err(e) => {
+            println!("{e}");
+            return Ok(1);
+        }
+    };
+    let generation = telemetry::spd::smbios_generation();
+    let write_protected = bus.write_protected();
+    let (module, port_now, identity) = (bus.module, bus.port, bus.identity);
+    let res = scan(&mut bus, generation);
+    // Drop the bus (restores the PIIX4 port) while still holding the SMBus mutex.
+    drop(bus);
+    drop(guard);
+    if as_json {
+        let dimms: Vec<Value> = res
+            .dimms
+            .iter()
+            .map(|d| {
+                let mut decoded = serde_json::to_value(telemetry::spd::decode(&d.raw)).unwrap_or(Value::Null);
+                if !serial && let Some(o) = decoded.as_object_mut() {
+                    o.insert("serial".into(), Value::Null);
+                }
+                let mut v = serde_json::json!({ "addr": d.addr, "kind": d.kind, "notes": d.notes, "decoded": decoded });
+                if raw && let Some(o) = v.as_object_mut() {
+                    o.insert("raw".into(), Value::String(spd_raw_bytes(d, serial).concat()));
+                }
+                v
+            })
+            .collect();
+        let pair = |l: &[(u8, String)]| -> Vec<Value> {
+            l.iter().map(|(a, m)| serde_json::json!({ "addr": a, "message": m })).collect()
+        };
+        let v = serde_json::json!({
+            "module": module,
+            "port": port_now,
+            "write_protected": write_protected,
+            "dimms": dimms,
+            "unidentified": pair(&res.unidentified),
+            "errors": pair(&res.errors),
+        });
+        println!("{}", pretty(&v));
+        return Ok(u8::from(res.dimms.is_empty()));
+    }
+    let gen_name = match generation {
+        telemetry::spd::Generation::Ddr5 => "DDR5",
+        telemetry::spd::Generation::Ddr4 => "DDR4",
+        telemetry::spd::Generation::Unknown => "unknown",
+    };
+    let mut head = format!("module {module}  identity tag {:#x} io base {:#x}", identity[0], identity[1]);
+    if module == "SmbusPIIX4" {
+        head += &format!("  port {}", port_now.map_or("?".to_string(), |p| p.to_string()));
+    }
+    if let Some(wp) = write_protected {
+        head += &format!("  SPD write protection {}", if wp { "on" } else { "off" });
+    }
+    println!("{head}  SMBIOS: {gen_name}");
+    for d in &res.dimms {
+        print_spd_dimm(d, serial, raw);
+    }
+    for (a, m) in &res.unidentified {
+        println!("{a:#04x}  unidentified: {m}");
+    }
+    for (a, m) in &res.errors {
+        println!("{a:#04x}  error: {m}");
+    }
+    if res.dimms.is_empty() {
+        for (a, code) in &res.probe_failures {
+            match code {
+                Some(c) => println!("{a:#04x}: no response (HRESULT 0x{c:08X})"),
+                None => println!("{a:#04x}: no response"),
+            }
+        }
+    }
+    Ok(u8::from(res.dimms.is_empty()))
 }
 
 fn cmd_hw_errors(max: usize) -> Result<u8, String> {
