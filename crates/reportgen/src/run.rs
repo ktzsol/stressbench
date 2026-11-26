@@ -27,6 +27,64 @@ fn flatten(json: &str) -> Vec<(String, String)> {
     }
 }
 
+/// Milliseconds as "{ms} ms" below one second, otherwise seconds.
+fn ms_text(ms: u64) -> String {
+    if ms < 1000 { format!("{ms} ms") } else { format!("{} s", ms as f64 / 1000.0) }
+}
+
+/// Readable run configuration: known RunSpec fields in a fixed order with units, then unknown fields verbatim.
+/// Falls back to `flatten` when the spec is not a JSON object.
+fn config_rows(spec_json: &str) -> Vec<(String, String)> {
+    let Ok(Value::Object(m)) = serde_json::from_str::<Value>(spec_json) else { return flatten(spec_json) };
+    const SKIP: [&str; 4] = ["workload_id", "mode", "label", "params"];
+    const KNOWN: [(&str, &str); 11] = [
+        ("threads", "Threads"),
+        ("duration", "Duration per repeat"),
+        ("repeats", "Repeats"),
+        ("max_iterations", "Max iterations"),
+        ("verify_every", "Verify every (iterations)"),
+        ("stop_on_error", "Stop on error"),
+        ("pinning", "Pinning"),
+        ("cores", "Cores"),
+        ("cycle_dwell", "Core cycle dwell"),
+        ("telemetry_interval", "Telemetry interval"),
+        ("seed", "Seed"),
+    ];
+    let pinning = m.get("pinning").and_then(Value::as_str);
+    let show_cores = match pinning {
+        Some(p) => p == "cores" || p == "core_cycle",
+        None => m.get("cores").and_then(Value::as_array).is_some_and(|a| !a.is_empty()),
+    };
+    let show_dwell = pinning == Some("core_cycle");
+    let text = |key: &str, v: &Value| -> String {
+        match v {
+            Value::Null => "none".to_string(),
+            Value::Number(_) if matches!(key, "duration" | "telemetry_interval" | "cycle_dwell") => {
+                v.as_u64().map_or_else(|| val_text(v), ms_text)
+            }
+            Value::Number(_) if key == "threads" && v.as_u64() == Some(0) => "0 (auto)".to_string(),
+            Value::Array(a) if key == "cores" && a.is_empty() => "all".to_string(),
+            other => val_text(other),
+        }
+    };
+    let mut rows = Vec::new();
+    for (key, name) in KNOWN {
+        if (key == "cores" && !show_cores) || (key == "cycle_dwell" && !show_dwell) {
+            continue;
+        }
+        if let Some(v) = m.get(key) {
+            rows.push((name.to_string(), text(key, v)));
+        }
+    }
+    for (k, v) in &m {
+        if SKIP.contains(&k.as_str()) || KNOWN.iter().any(|(key, _)| key == k) {
+            continue;
+        }
+        rows.push((k.clone(), text(k, v)));
+    }
+    rows
+}
+
 fn str_at<'a>(v: &'a Value, ptr: &str) -> Option<&'a str> {
     v.pointer(ptr).and_then(Value::as_str).map(str::trim).filter(|s| !s.is_empty())
 }
@@ -113,7 +171,7 @@ pub(crate) fn run_blocks(r: &RunReport, meta: &Meta) -> (String, Vec<Block>) {
     }
 
     b.push(Block::Heading("Configuration".into()));
-    b.push(Block::KeyValues(flatten(&r.detail.spec_json)));
+    b.push(Block::KeyValues(config_rows(&r.detail.spec_json)));
     b.push(Block::Heading("Parameters".into()));
     b.push(Block::KeyValues(flatten(&r.detail.resolved_params_json)));
 
@@ -170,4 +228,67 @@ pub(crate) fn run_blocks(r: &RunReport, meta: &Meta) -> (String, Vec<Block>) {
     }
     b.push(footer(meta));
     (title, b)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    const SPEC: &str = r#"{"workload_id":"w","mode":"bench","label":"L","params":{"size":1},"threads":0,"duration":60000,"telemetry_interval":250,"cycle_dwell":1500,"max_iterations":null,"cores":[],"seed":7,"pinning":"core_cycle","future_field":true}"#;
+
+    fn pos(rows: &[(String, String)], k: &str) -> usize {
+        rows.iter().position(|(n, _)| n == k).unwrap_or_else(|| panic!("missing row {k}"))
+    }
+
+    fn has(rows: &[(String, String)], k: &str, v: &str) -> bool {
+        rows.iter().any(|(n, x)| n == k && x == v)
+    }
+
+    #[test]
+    fn config_rows_readable() {
+        let rows = config_rows(SPEC);
+        for k in ["workload_id", "mode", "label", "params"] {
+            assert!(rows.iter().all(|(n, _)| n != k), "{k} should be skipped");
+        }
+        for (k, v) in [
+            ("Threads", "0 (auto)"),
+            ("Duration per repeat", "60 s"),
+            ("Telemetry interval", "250 ms"),
+            ("Core cycle dwell", "1.5 s"),
+            ("Max iterations", "none"),
+            ("Cores", "all"),
+            ("Pinning", "core_cycle"),
+            ("Seed", "7"),
+            ("future_field", "true"),
+        ] {
+            assert!(has(&rows, k, v), "missing {k}={v}: {rows:?}");
+        }
+        assert!(pos(&rows, "Threads") < pos(&rows, "Duration per repeat"));
+        assert!(pos(&rows, "Duration per repeat") < pos(&rows, "Seed"));
+        assert!(pos(&rows, "Seed") < pos(&rows, "future_field"));
+    }
+
+    #[test]
+    fn config_rows_hides_irrelevant_core_fields() {
+        let rows = config_rows(&SPEC.replace("core_cycle", "none"));
+        for k in ["Cores", "Core cycle dwell", "cores", "cycle_dwell"] {
+            assert!(rows.iter().all(|(n, _)| n != k), "{k} should be hidden");
+        }
+    }
+
+    #[test]
+    fn ms_text_units() {
+        assert_eq!(ms_text(0), "0 ms");
+        assert_eq!(ms_text(999), "999 ms");
+        assert_eq!(ms_text(1000), "1 s");
+        assert_eq!(ms_text(60000), "60 s");
+        assert_eq!(ms_text(1500), "1.5 s");
+    }
+
+    #[test]
+    fn config_rows_fallback() {
+        for j in ["[1]", "{"] {
+            assert_eq!(config_rows(j), flatten(j));
+        }
+    }
 }

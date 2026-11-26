@@ -168,6 +168,7 @@ impl CompareView {
     /// Changes the regression thresholds; the report is rebuilt from the cached input without touching the store.
     pub fn set_regression_params(&mut self, p: RegressionParams) {
         self.params = p;
+        self.export_result = None;
         if self.regression.is_some() {
             self.rebuild_regression();
         }
@@ -272,7 +273,7 @@ impl CompareView {
             self.recompute(db);
         }
         if self.run_ids.is_empty() {
-            ui.label("Tick runs in History, then Compare selected");
+            ui.label("No runs selected. Tick runs in History, then press Compare selected.");
             return;
         }
         self.header(ui);
@@ -284,7 +285,7 @@ impl CompareView {
         if self.stale {
             self.recompute(db);
         }
-        egui::ScrollArea::vertical().id_salt("compare-scroll").show(ui, |ui| {
+        egui::ScrollArea::both().id_salt("compare-scroll").show(ui, |ui| {
             self.notes_ui(ui);
             match &self.result {
                 None => {}
@@ -404,4 +405,18 @@ fn chart(ui: &mut egui::Ui, r: &CompareReport) {
                 plot_ui.points(Points::new(format!("{name} mean"), PlotPoints::new(vec![[x, st.mean]])).color(color).radius(5.0));
             }
         });
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::path::PathBuf;
+
+    #[test]
+    fn changing_params_clears_export_line() {
+        let mut v = CompareView::new();
+        v.export_result = Some(Ok(PathBuf::from("x.html")));
+        v.set_regression_params(RegressionParams { drop_pct: 7.5, clock_tol_pct: 3.0 });
+        assert!(v.export_result.is_none());
+    }
 }

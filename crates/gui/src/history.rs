@@ -176,6 +176,8 @@ pub struct HistoryView {
     detail: Option<(i64, Detail)>,
     error: Option<String>,
     stale: bool,
+    /// Whether the last successful refresh used any filter.
+    filtered: bool,
     /// Outcome of the last report export of the selected run.
     export_result: Option<Result<PathBuf, String>>,
 }
@@ -200,6 +202,7 @@ impl HistoryView {
             detail: None,
             error: None,
             stale: true,
+            filtered: false,
             export_result: None,
         }
     }
@@ -229,6 +232,7 @@ impl HistoryView {
             Ok(rows) => {
                 self.texts = rows.iter().map(RowText::new).collect();
                 self.rows = rows;
+                self.filtered = filter.label.is_some() || filter.workload_id.is_some() || filter.mode.is_some();
                 let visible: BTreeSet<i64> = self.rows.iter().map(|r| r.id).collect();
                 self.checked.retain(|id| visible.contains(id));
                 self.error = None;
@@ -414,6 +418,19 @@ impl HistoryView {
         self.export_result = Some(result);
     }
 
+    /// Message to show instead of the table when the last refresh succeeded with zero rows; `None` otherwise.
+    /// Distinguishes "no match" from "empty db" using the filters of the last successful refresh.
+    pub fn empty_hint(&self) -> Option<&'static str> {
+        if self.error.is_some() || !self.rows.is_empty() {
+            return None;
+        }
+        if self.filtered {
+            Some("No runs match these filters.")
+        } else {
+            Some("No runs saved yet. Start a run with \"Save run to history\" ticked and it appears here.")
+        }
+    }
+
     /// Draws the view; refreshes first if stale. Store reads happen only on refresh and on detail clicks.
     pub fn ui(&mut self, ui: &mut egui::Ui, db: &Path, workloads: &[String]) -> HistoryAction {
         let mut action = HistoryAction::None;
@@ -426,28 +443,32 @@ impl HistoryView {
                 ui.colored_label(theme::error(ui), e);
             }
         });
-        if let Some(id) = self.table(ui) {
-            match load_detail(db, id) {
-                Ok(d) => {
-                    self.detail = Some((id, d));
-                    self.export_result = None;
-                    self.error = None;
+        if let Some(h) = self.empty_hint() {
+            ui.weak(h);
+        } else {
+            if let Some(id) = self.table(ui) {
+                match load_detail(db, id) {
+                    Ok(d) => {
+                        self.detail = Some((id, d));
+                        self.export_result = None;
+                        self.error = None;
+                    }
+                    Err(e) => self.error = Some(format!("run {id}: {e}")),
                 }
-                Err(e) => self.error = Some(format!("run {id}: {e}")),
             }
+            ui.horizontal(|ui| {
+                if ui.button("Select all").clicked() {
+                    self.checked = self.rows.iter().map(|r| r.id).collect();
+                }
+                if ui.button("Clear").clicked() {
+                    self.checked.clear();
+                }
+                let n = self.checked.len();
+                if ui.add_enabled(n >= 1, egui::Button::new(format!("Compare selected ({n})"))).clicked() {
+                    action = HistoryAction::Compare(self.checked.iter().copied().collect());
+                }
+            });
         }
-        ui.horizontal(|ui| {
-            if ui.button("Select all").clicked() {
-                self.checked = self.rows.iter().map(|r| r.id).collect();
-            }
-            if ui.button("Clear").clicked() {
-                self.checked.clear();
-            }
-            let n = self.checked.len();
-            if ui.add_enabled(n >= 1, egui::Button::new(format!("Compare selected ({n})"))).clicked() {
-                action = HistoryAction::Compare(self.checked.iter().copied().collect());
-            }
-        });
         let export = egui::ScrollArea::vertical().id_salt("history-detail-scroll").show(ui, |ui| self.detail_ui(ui)).inner;
         if let Some(fmt) = export {
             self.export_run(db, fmt);

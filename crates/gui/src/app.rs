@@ -26,6 +26,20 @@ const SMOKE_CLOSE_GRACE: Duration = Duration::from_secs(10);
 const PLOT_HEIGHT: f32 = 170.0;
 const MAX_LEGEND_SERIES: usize = 12;
 const SETTINGS_DEBOUNCE: Duration = Duration::from_secs(1);
+const SETTINGS_ERROR_CHARS: usize = 60;
+
+/// `s` cut to at most `max_chars` characters, ending in "…" when cut; never splits a character.
+fn ellipsize(s: &str, max_chars: usize) -> std::borrow::Cow<'_, str> {
+    if s.chars().count() <= max_chars {
+        return std::borrow::Cow::Borrowed(s);
+    }
+    if max_chars == 0 {
+        return std::borrow::Cow::Owned(String::new());
+    }
+    let mut out: String = s.chars().take(max_chars - 1).collect();
+    out.push('…');
+    std::borrow::Cow::Owned(out)
+}
 
 /// Smoke-mode options.
 pub struct SmokeOpts {
@@ -473,7 +487,8 @@ impl GuiApp {
                         .range(0.1..=3600.0)
                         .speed(0.5)
                         .suffix(" s"),
-                );
+                )
+                .on_hover_text("Time on each selected core before moving to the next");
             });
             let n = self.core_sel.iter().filter(|s| **s).count();
             match cycle_shortfall(self.duration_secs as f64, self.cycle_dwell_secs, n) {
@@ -511,8 +526,10 @@ impl GuiApp {
         ui.separator();
         ui.horizontal(|ui| {
             ui.label("Mode");
-            ui.radio_value(&mut self.mode, Mode::Stress, "Stress");
-            ui.radio_value(&mut self.mode, Mode::Bench, "Bench");
+            ui.radio_value(&mut self.mode, Mode::Stress, "Stress")
+                .on_hover_text("Runs continuously for the duration (one repeat); for stability testing");
+            ui.radio_value(&mut self.mode, Mode::Bench, "Bench")
+                .on_hover_text("Timed repeats; History shows mean ± CI across repeats");
         });
         ui.horizontal(|ui| {
             ui.label("Label");
@@ -526,7 +543,8 @@ impl GuiApp {
                 egui::DragValue::new(&mut self.duration_secs)
                     .range(1..=86_400)
                     .suffix(" s"),
-            );
+            )
+            .on_hover_text("Run time per repeat (Bench) or total run time (Stress)");
         });
         let cycle = self.pinning == Pinning::CoreCycle;
         let thread_max = if self.pinning == Pinning::Cores {
@@ -562,7 +580,8 @@ impl GuiApp {
         if self.mode == Mode::Bench {
             ui.horizontal(|ui| {
                 ui.label("Repeats");
-                ui.add(egui::DragValue::new(&mut self.repeats).range(1..=100));
+                ui.add(egui::DragValue::new(&mut self.repeats).range(1..=100))
+                    .on_hover_text("Number of timed repeats; more repeats give a tighter confidence interval");
             });
         }
         ui.horizontal(|ui| {
@@ -583,7 +602,16 @@ impl GuiApp {
                     );
                     ui.selectable_value(&mut self.pinning, Pinning::Cores, "Selected cores");
                     ui.selectable_value(&mut self.pinning, Pinning::CoreCycle, "Core cycle");
-                });
+                })
+                .response
+                .on_hover_text(
+                    concat!(
+                        "None: the OS schedules threads\n",
+                        "Physical first: one thread per core first, then SMT siblings\n",
+                        "Selected cores: pin to the ticked cores\n",
+                        "Core cycle: one thread moves through the cores, Dwell per core",
+                    ),
+                );
         });
         if matches!(self.pinning, Pinning::Cores | Pinning::CoreCycle) {
             self.core_picker(ui);
@@ -604,7 +632,15 @@ impl GuiApp {
                     ui.selectable_value(&mut self.telemetry, TelemetryChoice::Pawnio, "PawnIO");
                     ui.selectable_value(&mut self.telemetry, TelemetryChoice::Synthetic, "Synthetic (fake data)");
                     ui.selectable_value(&mut self.telemetry, TelemetryChoice::None, "None");
-                });
+                })
+                .response
+                .on_hover_text(
+                    concat!(
+                        "Clock, temperature and power sampling\n",
+                        "Auto: PawnIO if its modules load, otherwise none\n",
+                        "Synthetic: fake data for testing the GUI",
+                    ),
+                );
         });
         ui.horizontal(|ui| {
             ui.label("Hardware errors");
@@ -620,7 +656,15 @@ impl GuiApp {
                     ui.selectable_value(&mut self.hw_errors, HwErrorsChoice::Whea, "WHEA");
                     ui.selectable_value(&mut self.hw_errors, HwErrorsChoice::Mca, "MCA");
                     ui.selectable_value(&mut self.hw_errors, HwErrorsChoice::None, "None");
-                });
+                })
+                .response
+                .on_hover_text(
+                    concat!(
+                        "WHEA: Windows hardware error events\n",
+                        "MCA: machine-check bank polling (needs PawnIO)\n",
+                        "Auto: both",
+                    ),
+                );
         });
         if matches!(self.telemetry, TelemetryChoice::Auto | TelemetryChoice::Pawnio)
             || matches!(self.hw_errors, HwErrorsChoice::Auto | HwErrorsChoice::Mca)
@@ -929,7 +973,7 @@ impl eframe::App for GuiApp {
                     egui::global_theme_preference_buttons(ui);
                     if let Some(msg) = &self.settings_error {
                         let clear = ui.small_button("✕").clicked();
-                        ui.colored_label(theme::warn(ui), msg);
+                        ui.colored_label(theme::warn(ui), ellipsize(msg, SETTINGS_ERROR_CHARS)).on_hover_text(msg.as_str());
                         if clear {
                             self.settings_error = None;
                         }
@@ -967,7 +1011,56 @@ impl eframe::App for GuiApp {
 
 #[cfg(test)]
 mod tests {
-    use super::{cycle_shortfall, selected_core_ids};
+    use super::{GuiApp, SETTINGS_ERROR_CHARS, cycle_shortfall, ellipsize, selected_core_ids};
+    use crate::controller::{RunController, default_registry};
+    use crate::settings::GuiSettings;
+    use std::borrow::Cow;
+
+    fn app() -> GuiApp {
+        GuiApp::new(RunController::new(default_registry().unwrap()), None)
+    }
+
+    #[test]
+    fn ellipsize_edges() {
+        assert!(matches!(ellipsize("short", SETTINGS_ERROR_CHARS), Cow::Borrowed("short")));
+        let exact = "a".repeat(60);
+        assert_eq!(ellipsize(&exact, 60), exact.as_str());
+        let s61 = "a".repeat(61);
+        let long = ellipsize(&s61, 60);
+        assert_eq!(long.chars().count(), 60);
+        assert!(long.ends_with('…'));
+        let s70 = "é".repeat(70);
+        let multi = ellipsize(&s70, 60);
+        assert_eq!(multi.chars().count(), 60);
+        assert!(multi.ends_with('…'));
+        assert_eq!(ellipsize("abc", 0), "");
+    }
+
+    #[test]
+    fn with_settings_sanitizes_and_does_not_write() {
+        let path = std::env::temp_dir().join(format!("sb-gui-settings-{}.json", uuid::Uuid::new_v4()));
+        let gs = GuiSettings {
+            duration_secs: 42,
+            threads: u32::MAX,
+            workload_id: Some("no.such.workload".into()),
+            ..GuiSettings::default()
+        };
+        let mut a = app().with_settings(gs, path.clone());
+        assert_eq!(a.duration_secs, 42);
+        assert!(a.threads <= a.max_threads);
+        assert_eq!(a.selected, 0);
+        assert_eq!(a.settings_path.as_ref(), Some(&path));
+        assert_eq!(a.saved, Some(a.settings_snapshot()));
+        assert!(!path.exists());
+        a.ctrl.shutdown();
+    }
+
+    #[test]
+    fn with_settings_error_sets_message() {
+        let mut a = app().with_settings_error("boom".into());
+        assert_eq!(a.settings_error.as_deref(), Some("boom"));
+        a.ctrl.shutdown();
+    }
 
     #[test]
     fn selects_in_order() {

@@ -73,15 +73,19 @@ fn fixture() -> Fixture {
     Fixture { path, a1, a2, b, cancelled }
 }
 
-fn frame(f: &mut dyn FnMut(&mut egui::Ui)) {
+fn frame_sized(size: egui::Vec2, f: &mut dyn FnMut(&mut egui::Ui)) {
     let ctx = egui::Context::default();
     let input = egui::RawInput {
-        screen_rect: Some(egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(1200.0, 800.0))),
+        screen_rect: Some(egui::Rect::from_min_size(egui::Pos2::ZERO, size)),
         ..Default::default()
     };
     for _ in 0..2 {
         ctx.run_ui(input.clone(), |ui| f(ui)).drop_without_applying_deltas();
     }
+}
+
+fn frame(f: &mut dyn FnMut(&mut egui::Ui)) {
+    frame_sized(egui::vec2(1200.0, 800.0), f);
 }
 
 #[test]
@@ -224,4 +228,63 @@ fn regression_view_renders_clock_columns() {
     assert_eq!(report.progression.peak_before_regression, Some(0));
     assert_eq!(report.progression.configs[1].verdict, Verdict::Regression(RegressionKind::SameClock));
     frame(&mut |ui| regression_view::ui(ui, &report));
+}
+
+#[test]
+fn history_empty_hints() {
+    let fx = fixture();
+    let workloads = vec!["cpu.int-mix".to_string()];
+    let mut h = HistoryView::new();
+    h.refresh(&fx.path);
+    assert_eq!(h.empty_hint(), None);
+    h.set_label_filter("no-such-label");
+    h.refresh(&fx.path);
+    assert_eq!(h.empty_hint(), Some("No runs match these filters."));
+    frame(&mut |ui| {
+        h.ui(ui, &fx.path, &workloads);
+    });
+    h.set_label_filter("");
+    assert_eq!(h.empty_hint(), Some("No runs match these filters."));
+    h.refresh(&fx.path);
+    assert_eq!(h.empty_hint(), None);
+    remove_db(&fx.path);
+
+    let fresh =std::env::temp_dir().join(format!("sb-gui-empty-{}.db", uuid::Uuid::new_v4()));
+    let mut e = HistoryView::new();
+    e.refresh(&fresh);
+    assert!(e.error().is_none());
+    assert!(e.empty_hint().is_some_and(|m| m.starts_with("No runs saved yet")));
+    remove_db(&fresh);
+}
+
+#[test]
+fn views_render_narrow() {
+    let fx = fixture();
+    let workloads = vec!["cpu.int-mix".to_string()];
+    let size = egui::vec2(960.0, 600.0);
+    let mut h = HistoryView::new();
+    frame_sized(size, &mut |ui| {
+        h.ui(ui, &fx.path, &workloads);
+    });
+    assert_eq!(h.rows().len(), 4);
+    let mut c = CompareView::new();
+    c.set_runs(vec![fx.a1, fx.a2, fx.b, fx.cancelled]);
+    frame_sized(size, &mut |ui| c.ui(ui, &fx.path));
+    assert!(c.result().unwrap().is_ok());
+    remove_db(&fx.path);
+}
+
+#[test]
+fn one_config_hint_for_single_label() {
+    let fx = fixture();
+    let mut c = CompareView::new();
+    c.set_runs(vec![fx.a1, fx.a2]);
+    frame(&mut |ui| c.ui(ui, &fx.path));
+    let r = c.regression().expect("regression").as_ref().expect("single-config compare is ok");
+    assert!(regression_view::one_config_hint(r).is_some());
+    c.set_runs(vec![fx.a1, fx.a2, fx.b]);
+    frame(&mut |ui| c.ui(ui, &fx.path));
+    let r = c.regression().expect("regression").as_ref().expect("ok");
+    assert!(regression_view::one_config_hint(r).is_none());
+    remove_db(&fx.path);
 }

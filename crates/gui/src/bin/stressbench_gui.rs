@@ -33,6 +33,7 @@ fn main() {
     let opts = eframe::NativeOptions {
         viewport: egui::ViewportBuilder::default()
             .with_inner_size([1400.0, 900.0])
+            .with_min_inner_size([960.0, 600.0])
             .with_title("Stressbench"),
         ..Default::default()
     };
