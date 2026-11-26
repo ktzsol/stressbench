@@ -71,6 +71,8 @@ fn memory_workloads_complete() {
         ("mem.bandwidth", small("copy_nt")),
         ("mem.latency", serde_json::json!({"size_mib": 1, "hops": 1000, "pages": "normal"})),
         ("mem.latency", serde_json::json!({"size_mib": 1, "hops": 1000, "pages": "normal", "numa": "local"})),
+        ("mem.pattern", serde_json::json!({"size_mib": 1, "pages": "normal"})),
+        ("mem.pattern", serde_json::json!({"size_mib": 1, "pages": "normal", "test": "random"})),
     ];
     for (id, params) in cases {
         let mut ctrl = RunController::new(default_registry().unwrap());

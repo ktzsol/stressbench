@@ -89,6 +89,113 @@ mod imp {
         // SAFETY: SSE2 is baseline on x86_64; the fence has no memory-safety preconditions.
         unsafe { _mm_sfence() };
     }
+
+    pub(crate) fn fill_nt(words: &mut [u64], mut f: impl FnMut(usize) -> u64) {
+        let p = words.as_mut_ptr();
+        for i in 0..words.len() {
+            // SAFETY: `i < len`, pointer from the `&mut` slice, 8-byte aligned.
+            unsafe { stream_word(p.add(i), f(i)) };
+        }
+        // SAFETY: SSE2 is baseline on x86_64; the fence has no memory-safety preconditions.
+        unsafe { _mm_sfence() };
+    }
+
+    /// Check word `i` against `expect(i)`, report a mismatch, then stream `next(i)` into it.
+    ///
+    /// # Safety
+    /// `p.add(i)` must be valid for an 8-byte read and write and 8-byte aligned.
+    #[inline(always)]
+    unsafe fn check_word(
+        p: *mut u64,
+        i: usize,
+        expect: &impl Fn(usize) -> u64,
+        next: &impl Fn(usize) -> u64,
+        on_err: &mut impl FnMut(usize, u64, u64),
+    ) {
+        let e = expect(i);
+        // SAFETY: the caller guarantees the word is valid and aligned.
+        let got = unsafe { p.add(i).read() };
+        if got != e {
+            on_err(i, e, got);
+        }
+        // SAFETY: as above.
+        unsafe { stream_word(p.add(i), next(i)) };
+    }
+
+    /// Check one 64-byte block starting at word `i`: load all 8 words, report mismatches, then stream the 8 stores.
+    ///
+    /// # Safety
+    /// `p.add(i)..p.add(i + 8)` must be valid for reads and writes and 8-byte aligned.
+    #[inline(always)]
+    unsafe fn check_block(
+        p: *mut u64,
+        i: usize,
+        descending: bool,
+        expect: &impl Fn(usize) -> u64,
+        next: &impl Fn(usize) -> u64,
+        on_err: &mut impl FnMut(usize, u64, u64),
+    ) {
+        let mut got = [0u64; BLOCK];
+        for (j, g) in got.iter_mut().enumerate() {
+            // SAFETY: `j < 8`, inside the block the caller guarantees valid.
+            *g = unsafe { p.add(i + j).read() };
+        }
+        for k in 0..BLOCK {
+            let j = if descending { BLOCK - 1 - k } else { k };
+            let e = expect(i + j);
+            if got[j] != e {
+                on_err(i + j, e, got[j]);
+            }
+        }
+        for j in 0..BLOCK {
+            // SAFETY: `j < 8`, inside the block the caller guarantees valid and aligned.
+            unsafe { stream_word(p.add(i + j), next(i + j)) };
+        }
+    }
+
+    pub(crate) fn check_store_nt(
+        words: &mut [u64],
+        descending: bool,
+        expect: impl Fn(usize) -> u64,
+        next: impl Fn(usize) -> u64,
+        mut on_err: impl FnMut(usize, u64, u64),
+    ) {
+        let len = words.len();
+        let p = words.as_mut_ptr();
+        // Scalar head up to the next 64-byte boundary (at most 7 words), then whole blocks, then the scalar tail.
+        let head = (((64 - (p as usize & 63)) & 63) / 8).min(len);
+        let blocks = (len - head) / BLOCK;
+        let tail = head + blocks * BLOCK;
+        if descending {
+            for i in (tail..len).rev() {
+                // SAFETY: `i < len`, pointer from the `&mut` slice, 8-byte aligned.
+                unsafe { check_word(p, i, &expect, &next, &mut on_err) };
+            }
+            for b in (0..blocks).rev() {
+                // SAFETY: the block lies within `head..tail`, inside the slice; 8-byte aligned.
+                unsafe { check_block(p, head + b * BLOCK, true, &expect, &next, &mut on_err) };
+            }
+            for i in (0..head).rev() {
+                // SAFETY: `i < len`, pointer from the `&mut` slice, 8-byte aligned.
+                unsafe { check_word(p, i, &expect, &next, &mut on_err) };
+            }
+        } else {
+            for i in 0..head {
+                // SAFETY: `i < len`, pointer from the `&mut` slice, 8-byte aligned.
+                unsafe { check_word(p, i, &expect, &next, &mut on_err) };
+            }
+            for b in 0..blocks {
+                // SAFETY: the block lies within `head..tail`, inside the slice; 8-byte aligned.
+                unsafe { check_block(p, head + b * BLOCK, false, &expect, &next, &mut on_err) };
+            }
+            for i in tail..len {
+                // SAFETY: `i < len`, pointer from the `&mut` slice, 8-byte aligned.
+                unsafe { check_word(p, i, &expect, &next, &mut on_err) };
+            }
+        }
+        // SAFETY: SSE2 is baseline on x86_64; the fence has no memory-safety preconditions.
+        unsafe { _mm_sfence() };
+    }
 }
 
 #[cfg(not(target_arch = "x86_64"))]
@@ -100,6 +207,37 @@ mod imp {
     pub(crate) fn copy_nt(dst: &mut [u64], src: &[u64]) {
         dst.copy_from_slice(src);
     }
+
+    pub(crate) fn fill_nt(words: &mut [u64], mut f: impl FnMut(usize) -> u64) {
+        for (i, w) in words.iter_mut().enumerate() {
+            *w = f(i);
+        }
+    }
+
+    pub(crate) fn check_store_nt(
+        words: &mut [u64],
+        descending: bool,
+        expect: impl Fn(usize) -> u64,
+        next: impl Fn(usize) -> u64,
+        mut on_err: impl FnMut(usize, u64, u64),
+    ) {
+        let mut step = |i: usize, w: &mut u64| {
+            let e = expect(i);
+            if *w != e {
+                on_err(i, e, *w);
+            }
+            *w = next(i);
+        };
+        if descending {
+            for (i, w) in words.iter_mut().enumerate().rev() {
+                step(i, w);
+            }
+        } else {
+            for (i, w) in words.iter_mut().enumerate() {
+                step(i, w);
+            }
+        }
+    }
 }
 
 /// Fill `words` with `v` using non-temporal stores, then fence.
@@ -110,6 +248,23 @@ pub(crate) fn fill_nt_splat(words: &mut [u64], v: u64) {
 /// Copy `src` to `dst` (equal lengths) using non-temporal stores, then fence.
 pub(crate) fn copy_nt(dst: &mut [u64], src: &[u64]) {
     imp::copy_nt(dst, src);
+}
+
+/// Set `words[i] = f(i)` for ascending `i` using non-temporal stores, then fence.
+pub(crate) fn fill_nt(words: &mut [u64], f: impl FnMut(usize) -> u64) {
+    imp::fill_nt(words, f);
+}
+
+/// Visit every index once (ascending or descending): compare `words[i]` with `expect(i)` (evaluated once per index),
+/// call `on_err(i, expected, got)` on a mismatch, then store `next(i)` with a non-temporal store. Fences at the end.
+pub(crate) fn check_store_nt(
+    words: &mut [u64],
+    descending: bool,
+    expect: impl Fn(usize) -> u64,
+    next: impl Fn(usize) -> u64,
+    on_err: impl FnMut(usize, u64, u64),
+) {
+    imp::check_store_nt(words, descending, expect, next, on_err);
 }
 
 #[cfg(test)]
@@ -139,6 +294,74 @@ mod tests {
                 copy_nt(&mut dst[doff..], &src[soff..]);
                 assert_eq!(&dst[doff..], &src[soff..], "n={n} doff={doff} soff={soff}");
                 assert!(dst[..doff].iter().all(|&w| w == 0xAA));
+            }
+        }
+    }
+
+    const LENS2: [usize; 9] = [0, 1, 2, 3, 7, 8, 9, 17, 1024];
+
+    fn exp(i: usize) -> u64 {
+        (i as u64).wrapping_mul(0x9E37_79B9_7F4A_7C15) ^ 0x55
+    }
+
+    fn nxt(i: usize) -> u64 {
+        !exp(i) ^ 3
+    }
+
+    #[test]
+    fn fill_nt_matches_scalar() {
+        for &n in &LENS2 {
+            for off in [0usize, 1, 3] {
+                let mut buf = vec![0xAAu64; n + off];
+                let mut order = Vec::new();
+                fill_nt(&mut buf[off..], |i| {
+                    order.push(i);
+                    exp(i)
+                });
+                assert!(buf[..off].iter().all(|&w| w == 0xAA), "n={n} off={off}");
+                assert!(buf[off..].iter().enumerate().all(|(i, &w)| w == exp(i)), "n={n} off={off}");
+                assert!(order.iter().copied().eq(0..n), "n={n} off={off}");
+            }
+        }
+    }
+
+    #[test]
+    fn check_store_nt_reports_and_rewrites() {
+        for &n in &LENS2 {
+            for off in [0usize, 1, 3] {
+                for desc in [false, true] {
+                    let mut buf = vec![0xAAu64; n + off];
+                    for (i, w) in buf[off..].iter_mut().enumerate() {
+                        *w = exp(i);
+                    }
+                    let mut bad: Vec<usize> = if n == 0 { vec![] } else { vec![0, n / 2, n - 1] };
+                    bad.sort_unstable();
+                    bad.dedup();
+                    for &i in &bad {
+                        buf[off + i] ^= 1 << (i % 64);
+                    }
+                    let calls = std::cell::Cell::new(0usize);
+                    let mut seen = Vec::new();
+                    check_store_nt(
+                        &mut buf[off..],
+                        desc,
+                        |i| {
+                            calls.set(calls.get() + 1);
+                            exp(i)
+                        },
+                        nxt,
+                        |i, e, g| seen.push((i, e, g)),
+                    );
+                    let ctx = format!("n={n} off={off} desc={desc}");
+                    assert_eq!(calls.get(), n, "{ctx}");
+                    let mut want: Vec<(usize, u64, u64)> = bad.iter().map(|&i| (i, exp(i), exp(i) ^ (1 << (i % 64)))).collect();
+                    if desc {
+                        want.reverse();
+                    }
+                    assert_eq!(seen, want, "{ctx}");
+                    assert!(buf[off..].iter().enumerate().all(|(i, &w)| w == nxt(i)), "{ctx}");
+                    assert!(buf[..off].iter().all(|&w| w == 0xAA), "{ctx}");
+                }
             }
         }
     }

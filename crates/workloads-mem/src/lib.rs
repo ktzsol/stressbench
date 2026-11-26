@@ -8,6 +8,7 @@ mod common;
 mod latency;
 #[allow(unsafe_code)]
 mod nt;
+mod pattern;
 
 use serde_json::Value;
 use std::sync::Arc;
@@ -15,7 +16,11 @@ use workload_api::{Descriptor, WorkloadClass, WorkloadFactory};
 
 /// All memory workload factories.
 pub fn factories() -> Vec<Arc<dyn WorkloadFactory>> {
-    vec![Arc::new(bandwidth::BandwidthFactory), Arc::new(latency::LatencyFactory)]
+    vec![
+        Arc::new(bandwidth::BandwidthFactory),
+        Arc::new(latency::LatencyFactory),
+        Arc::new(pattern::PatternFactory),
+    ]
 }
 
 fn pages_auto(descriptor: &Descriptor, params: &Value) -> bool {

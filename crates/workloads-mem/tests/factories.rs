@@ -6,7 +6,7 @@ use workload_api::{CONTRACT_VERSION, WorkloadClass};
 fn all_descriptors_are_valid() {
     let mut ids = HashSet::new();
     let factories = workloads_mem::factories();
-    assert_eq!(factories.len(), 2);
+    assert_eq!(factories.len(), 3);
     for f in factories {
         let d = f.descriptor();
         assert!(d.id.starts_with("mem."), "{}", d.id);

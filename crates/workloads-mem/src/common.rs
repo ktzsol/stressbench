@@ -137,6 +137,13 @@ pub(crate) fn check_budget(bytes_per_worker: u64, workers: u32, total_phys: Opti
     Ok(())
 }
 
+/// Per-worker buffer size in MiB for a `memory_pct` share of physical memory split across `workers`, clamped to
+/// 1..=16384.
+pub(crate) fn per_worker_mib(total_phys: Option<u64>, memory_pct: u64, workers: u32) -> Result<u64, WlError> {
+    let t = total_phys.ok_or_else(|| WlError::new(ErrorKind::Config, "cannot determine physical memory; set size_mib"))?;
+    Ok(((t >> 20) * memory_pct / 100 / u64::from(workers.max(1))).clamp(1, 16384))
+}
+
 pub(crate) fn large_pages_metric(buf: &MemBuffer) -> Metric {
     Metric {
         name: "large_pages".into(),
@@ -171,6 +178,16 @@ pub(crate) fn numa_metrics(buf: &MemBuffer, p: &Placement) -> Vec<Metric> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn per_worker_mib_cases() {
+        assert_eq!(per_worker_mib(None, 50, 4).expect_err("none").kind, ErrorKind::Config);
+        assert_eq!(per_worker_mib(Some(32 << 30), 50, 32).unwrap(), 512);
+        assert_eq!(per_worker_mib(Some(1 << 20), 1, 8).unwrap(), 1);
+        assert_eq!(per_worker_mib(Some(1 << 40), 75, 1).unwrap(), 16384);
+        assert_eq!(per_worker_mib(Some(32 << 30), 50, 0).unwrap(), 16384);
+        assert_eq!(per_worker_mib(Some(8 << 30), 50, 0).unwrap(), 4096);
+    }
 
     #[test]
     fn budget_boundaries() {

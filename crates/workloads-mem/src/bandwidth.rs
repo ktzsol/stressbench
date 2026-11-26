@@ -48,7 +48,7 @@ impl WorkloadFactory for BandwidthFactory {
                         "type": "string",
                         "enum": ["auto", "local", "remote"],
                         "default": "auto",
-                        "description": "auto = OS first-touch placement; local/remote pin the buffer to the worker CPU's NUMA node or the next node"
+                        "description": "auto = OS first-touch placement; local/remote prefer the worker CPU's NUMA node or the next node"
                     }
                 }
             }),

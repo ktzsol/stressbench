@@ -44,3 +44,37 @@ fn defaults_report() {
         w.teardown();
     }
 }
+
+/// mem.pattern with an explicit 512 MiB buffer (the defaults would derive a share of all RAM): one warmup iteration,
+/// then 10 timed iterations (one full test cycle for the `cycle` case; each fixed test runs 2-3 full tests).
+#[test]
+#[ignore]
+fn pattern_report() {
+    let ctx = WorkerCtx { worker_index: 0, worker_count: 1, seed: 0x5EED, cancel: CancelToken::new() };
+    for test in ["moving_inversions", "random", "address"] {
+        let factories = workloads_mem::factories();
+        let f = factories.iter().find(|f| f.descriptor().id == "mem.pattern").expect("factory");
+        let mut w = f.create();
+        w.prepare(&ctx, &serde_json::json!({ "size_mib": 512, "test": test })).expect("prepare");
+        w.run_iteration(&ctx).expect("warmup");
+        let (mut secs, mut mib, mut pages) = (0.0, 0.0, f64::NAN);
+        let mut per_phase = Vec::new();
+        for _ in 0..10 {
+            let t = Instant::now();
+            let r = w.run_iteration(&ctx).expect("iter");
+            let s = t.elapsed().as_secs_f64();
+            secs += s;
+            mib += r.bytes as f64 / 1048576.0;
+            per_phase.push(format!("{:.0}", r.bytes as f64 / 1048576.0 / s));
+            pages = r.extra.iter().find(|m| m.name == "large_pages").map_or(pages, |m| m.value);
+        }
+        eprintln!(
+            "mem.pattern {test} large_pages={pages} {:.1} ms/iter {:.0} MiB/s (per iteration MiB/s: {})",
+            secs * 100.0,
+            mib / secs,
+            per_phase.join(" ")
+        );
+        assert_eq!(w.verify(&ctx, VerifyLevel::Full), VerifyOutcome::Pass, "{test} verify");
+        w.teardown();
+    }
+}
