@@ -487,6 +487,35 @@ fn whea_apply_bank_kind() {
     let mut e = whea_ev(19, None, Some(1));
     apply_bank_kind(&mut e, &BankKinds::default());
     assert_eq!(e.component, HwComponent::ProcessorCore);
+    // Exact (lp, bank) entry is Unknown (raw 0) while the other LPs agree on Umc: fallback applies.
+    let f = fake(3);
+    for l in 1..3 {
+        set(&f, l, ipid_msr(1), UMC_IPID);
+    }
+    let kinds = kinds_of(&f, 3);
+    assert_eq!(kinds.get(lp(0), 1).map(|i| i.raw), Some(0));
+    let mut e = whea_ev(19, Some(lp(0)), Some(1));
+    apply_bank_kind(&mut e, &kinds);
+    assert_eq!(e.component, HwComponent::Memory);
+}
+
+#[test]
+fn mca_status_text_rows() {
+    assert_eq!(mca_status_text(32, 0, false), "on (32 banks)");
+    assert_eq!(mca_status_text(32, 16, false), "on (32 banks, 16 memory)");
+    assert_eq!(mca_status_text(32, 0, true), "on (32 banks; virtualized: hypervisor present, likely blind)");
+    assert_eq!(mca_status_text(32, 16, true), "on (32 banks, 16 memory; virtualized: hypervisor present, likely blind)");
+}
+
+#[test]
+fn mca_virtualized_name() {
+    let f = fake(4);
+    let mut p = poller(&f, 2, Duration::ZERO).unwrap();
+    assert!(!p.virtualized());
+    assert_eq!(p.name(), "mca");
+    p.set_virtualized(true);
+    assert!(p.virtualized());
+    assert_eq!(p.name(), "mca (virtualized)");
 }
 
 #[test]

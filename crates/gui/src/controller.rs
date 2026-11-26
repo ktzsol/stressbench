@@ -195,7 +195,8 @@ impl RunController {
             match WheaSource::start() {
                 Ok(mut w) => {
                     // Accepted limitation: whea-only mode, or auto with MCA unavailable, does not classify UMC banks
-                    // (WHEA 18/19 stay ProcessorCore).
+                    // (WHEA 18/19 stay ProcessorCore). Also under a hypervisor: IPIDs read 0, so bank kinds are all
+                    // Unknown and WHEA 18/19 are not reclassified as Memory either.
                     if let Some(m) = &mca {
                         w.set_bank_kinds(m.bank_kinds());
                     }
@@ -209,18 +210,14 @@ impl RunController {
             }
         }
         if let Some(m) = mca {
-            mca_banks = Some((m.banks(), m.bank_kinds().umc_banks()));
+            mca_banks = Some((m.banks(), m.bank_kinds().umc_banks(), m.virtualized()));
             hw.push(Box::new(m));
         }
         if opts.hw_errors != HwErrorsChoice::None {
             notes.push(format!(
                 "hw-errors: whea {}, mca {}",
                 if whea_on { "on" } else { "off" },
-                mca_banks.map_or("off".to_string(), |(n, umc)| if umc > 0 {
-                    format!("on ({n} banks, {umc} memory)")
-                } else {
-                    format!("on ({n} banks)")
-                })
+                mca_banks.map_or("off".to_string(), |(n, umc, virt)| telemetry::hwerr::mca::mca_status_text(n, umc, virt))
             ));
         }
 

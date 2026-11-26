@@ -193,6 +193,7 @@ pub struct McaPoller<B: ZenBackend> {
     pending: Vec<HwError>,
     last_poll: Instant,
     interval: Duration,
+    virtualized: bool,
 }
 
 struct Hit {
@@ -252,6 +253,7 @@ impl<B: ZenBackend> McaPoller<B> {
             pending: Vec::new(),
             last_poll: Instant::now(),
             interval,
+            virtualized: false,
         };
         let baseline = p.scan(true)?;
         p.pending = baseline;
@@ -262,6 +264,16 @@ impl<B: ZenBackend> McaPoller<B> {
     /// The bank kinds read at start.
     pub fn bank_kinds(&self) -> BankKinds {
         self.kinds.clone()
+    }
+
+    /// True when opened under a hypervisor: MCA banks are virtualized and polling likely sees no real errors.
+    pub fn virtualized(&self) -> bool {
+        self.virtualized
+    }
+
+    /// Override the flag (tests; `open` sets it from CPUID).
+    pub fn set_virtualized(&mut self, v: bool) {
+        self.virtualized = v;
     }
 
     /// Largest MCA bank count of any processor.
@@ -373,13 +385,30 @@ impl McaPoller<PawnioBackend> {
         let lps: Vec<LogicalProcessor> = topo.cores.iter().flat_map(|c| c.lps.clone()).collect();
         let backend = PawnioBackend::open(module_dir)?;
         let apic = platform::apic_ids(&lps).map(|v| v.into_iter().collect()).unwrap_or_default();
-        Self::with_backend(backend, lps, apic, MCA_POLL_INTERVAL)
+        let mut p = Self::with_backend(backend, lps, apic, MCA_POLL_INTERVAL)?;
+        p.virtualized = platform::cached().cpu.hypervisor;
+        Ok(p)
     }
+}
+
+/// Source name used when the poller runs under a hypervisor.
+pub const MCA_VIRTUALIZED_NAME: &str = "mca (virtualized)";
+
+/// Text after "mca " in the run start line. Under a hypervisor the banks are virtualized: the Hyper-V root
+/// partition (VBS) exposes virtualized banks whose STATUS/IPID read 0 (measured on the dev box).
+pub fn mca_status_text(banks: u32, umc_banks: usize, virtualized: bool) -> String {
+    let mem = if umc_banks > 0 { format!(", {umc_banks} memory") } else { String::new() };
+    let virt = if virtualized { "; virtualized: hypervisor present, likely blind" } else { "" };
+    format!("on ({banks} banks{mem}{virt})")
 }
 
 impl<B: ZenBackend> HwErrorSource for McaPoller<B> {
     fn name(&self) -> &str {
-        "mca"
+        if self.virtualized {
+            MCA_VIRTUALIZED_NAME
+        } else {
+            "mca"
+        }
     }
 
     fn poll(&mut self) -> Vec<HwError> {

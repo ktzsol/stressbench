@@ -374,10 +374,19 @@ fn cmd_hw_banks(pawnio_modules: Option<&Path>) -> Result<u8, String> {
             return Ok(1);
         }
     };
+    if poller.virtualized() {
+        println!(
+            "note: hypervisor present (e.g. Hyper-V/VBS): MCA banks are virtualized; reads are likely all zero. WHEA is the reliable error source here."
+        );
+    }
     let kinds = poller.bank_kinds();
     let summary = kinds.summary();
     if !summary.iter().any(|(_, i, _)| i.raw != 0) {
-        println!("IPID unreadable on all LPs (module denied the read or not SMCA)");
+        if poller.virtualized() {
+            println!("IPID reads zero on all LPs (MCA banks virtualized by the hypervisor)");
+        } else {
+            println!("IPID unreadable on all LPs (module denied the read or not SMCA)");
+        }
         return Ok(1);
     }
     for (bank, i, lps) in &summary {
@@ -516,7 +525,8 @@ fn cmd_run(a: RunArgs, db: &std::path::Path) -> Result<u8, String> {
         match WheaSource::start() {
             Ok(mut w) => {
                 // Accepted limitation: whea-only mode, or auto with MCA unavailable, does not classify UMC banks
-                // (WHEA 18/19 stay ProcessorCore).
+                // (WHEA 18/19 stay ProcessorCore). Also under a hypervisor: IPIDs read 0, so bank kinds are all
+                // Unknown and WHEA 18/19 are not reclassified as Memory either.
                 if let Some(m) = &mca {
                     w.set_bank_kinds(m.bank_kinds());
                 }
@@ -528,18 +538,14 @@ fn cmd_run(a: RunArgs, db: &std::path::Path) -> Result<u8, String> {
         }
     }
     if let Some(m) = mca {
-        mca_banks = Some((m.banks(), m.bank_kinds().umc_banks()));
+        mca_banks = Some((m.banks(), m.bank_kinds().umc_banks(), m.virtualized()));
         hw.push(Box::new(m));
     }
     if !matches!(a.hw_errors, HwErrorsArg::None) {
         eprintln!(
             "hw-errors: whea {}, mca {}",
             if whea_on { "on" } else { "off" },
-            mca_banks.map_or("off".to_string(), |(n, umc)| if umc > 0 {
-                format!("on ({n} banks, {umc} memory)")
-            } else {
-                format!("on ({n} banks)")
-            })
+            mca_banks.map_or("off".to_string(), |(n, umc, virt)| telemetry::hwerr::mca::mca_status_text(n, umc, virt))
         );
     }
 

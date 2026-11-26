@@ -123,7 +123,7 @@ pub(crate) fn apply_bank_kind(ev: &mut HwError, kinds: &BankKinds) {
         return;
     }
     let Some(bank) = ev.bank else { return };
-    let ipid = ev.lp.and_then(|lp| kinds.get(lp, bank)).or_else(|| kinds.bank_kind(bank));
+    let ipid = ev.lp.and_then(|lp| kinds.get(lp, bank)).filter(|i| i.kind != McaBankKind::Unknown).or_else(|| kinds.bank_kind(bank));
     if let Some(i) = ipid.filter(|i| i.kind == McaBankKind::Umc) {
         ev.component = HwComponent::Memory;
         ev.mca_ipid = Some(i.raw);

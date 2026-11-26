@@ -12,3 +12,6 @@ thiserror.workspace = true
 
 [target.'cfg(windows)'.dependencies]
 windows = { workspace = true, features = ["Win32_System_EventLog", "Win32_System_Memory", "Win32_System_ProcessStatus"] }
+
+[dev-dependencies]
+serde_json.workspace = true

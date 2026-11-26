@@ -43,6 +43,8 @@ pub struct CpuInfo {
     pub model: u32,
     /// Stepping.
     pub stepping: u32,
+    /// CPUID.1:ECX[31]: running under a hypervisor (on Windows with VBS/Hyper-V this is the root partition).
+    pub hypervisor: bool,
 }
 
 /// Firmware (SMBIOS) identification.
@@ -123,7 +125,9 @@ fn cpu_info() -> Result<CpuInfo, String> {
     for r in [l0.ebx, l0.edx, l0.ecx] {
         vendor.extend_from_slice(&r.to_le_bytes());
     }
-    let (family, model, stepping) = decode_family_model(__cpuid(1).eax);
+    let l1 = __cpuid(1);
+    let (family, model, stepping) = decode_family_model(l1.eax);
+    let hypervisor = (l1.ecx >> 31) & 1 == 1;
     let brand = if __cpuid(0x8000_0000).eax >= 0x8000_0004 {
         let mut b = Vec::with_capacity(48);
         for leaf in 0x8000_0002u32..=0x8000_0004 {
@@ -136,7 +140,7 @@ fn cpu_info() -> Result<CpuInfo, String> {
     } else {
         String::new()
     };
-    Ok(CpuInfo { vendor: String::from_utf8_lossy(&vendor).into_owned(), brand, family, model, stepping })
+    Ok(CpuInfo { vendor: String::from_utf8_lossy(&vendor).into_owned(), brand, family, model, stepping, hypervisor })
 }
 
 #[cfg(not(target_arch = "x86_64"))]
@@ -273,4 +277,10 @@ mod tests {
         assert_eq!(s.schema, 1);
     }
 
+    #[test]
+    fn cpu_info_without_hypervisor_field_defaults_false() {
+        let c: CpuInfo =
+            serde_json::from_str(r#"{"vendor":"AuthenticAMD","brand":"x","family":26,"model":68,"stepping":0}"#).unwrap();
+        assert!(!c.hypervisor);
+    }
 }
