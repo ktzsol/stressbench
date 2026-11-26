@@ -90,7 +90,8 @@ fn str_at<'a>(v: &'a Value, ptr: &str) -> Option<&'a str> {
 }
 
 /// Allowlisted machine facts: CPU, OS, memory, core counts, BIOS and board model. Nothing that identifies a person
-/// or a machine instance (no host/user name, serials, hardware UUIDs, paths).
+/// or a machine instance (no host/user name, serials, hardware UUIDs, paths). Memory module models and slot names are
+/// included (hardware models, not instance identifiers).
 pub(crate) fn system_rows(sys: &Value) -> Vec<(String, String)> {
     let mut rows = Vec::new();
     if let Some(brand) = str_at(sys, "/cpu/brand") {
@@ -134,6 +135,71 @@ pub(crate) fn system_rows(sys: &Value) -> Vec<(String, String)> {
         ["/firmware/board_manufacturer", "/firmware/board_product"].iter().filter_map(|p| str_at(sys, p)).collect();
     if !board.is_empty() {
         rows.push(("Board".to_string(), board.join(" ")));
+    }
+    if let Some(devs) = sys.pointer("/firmware/memory_devices").and_then(Value::as_array) {
+        let nz = |d: &Value, k: &str| d.get(k).and_then(Value::as_u64).filter(|v| *v != 0);
+        fn txt<'a>(d: &'a Value, k: &str) -> Option<&'a str> {
+            d.get(k).and_then(Value::as_str).map(str::trim).filter(|s| !s.is_empty())
+        }
+        type Key<'a> = (Option<u64>, Option<&'a str>, Option<u64>, Option<u64>, Option<&'a str>, Option<&'a str>);
+        let mut groups: Vec<(Key, usize)> = Vec::new();
+        let mut slots: Vec<(Option<&str>, Option<&str>)> = Vec::new();
+        for d in devs {
+            let key: Key = (
+                d.get("size_mib").and_then(Value::as_u64),
+                txt(d, "memory_type"),
+                nz(d, "configured_speed_mts"),
+                nz(d, "speed_mts"),
+                txt(d, "manufacturer"),
+                txt(d, "part_number"),
+            );
+            match groups.iter_mut().find(|(k, _)| *k == key) {
+                Some((_, n)) => *n += 1,
+                None => groups.push((key, 1)),
+            }
+            let (loc, bank) = (txt(d, "locator"), txt(d, "bank_locator"));
+            if loc.is_some() || bank.is_some() {
+                slots.push((loc, bank));
+            }
+        }
+        let mut rendered = Vec::new();
+        for ((size, kind, conf, rated, maker, part), count) in groups {
+            let mut parts: Vec<String> = Vec::new();
+            if let Some(mib) = size {
+                parts.push(if mib % 1024 == 0 { format!("{} GiB", mib / 1024) } else { format!("{mib} MiB") });
+            }
+            parts.extend(kind.map(str::to_string));
+            match (conf, rated) {
+                (Some(c), Some(r)) if c != r => parts.push(format!("{c} MT/s (rated {r})")),
+                (Some(v), _) | (None, Some(v)) => parts.push(format!("{v} MT/s")),
+                (None, None) => {}
+            }
+            parts.extend(maker.map(str::to_string));
+            parts.extend(part.map(str::to_string));
+            if !parts.is_empty() {
+                rendered.push(format!("{count} × {}", parts.join(" ")));
+            }
+        }
+        if !rendered.is_empty() {
+            rows.push(("Memory modules".to_string(), rendered.join("; ")));
+        }
+        if !slots.is_empty() {
+            let mut locs: Vec<&str> = slots.iter().filter_map(|(l, _)| *l).collect();
+            let all_have = locs.len() == slots.len();
+            locs.sort_unstable();
+            let n = locs.len();
+            locs.dedup();
+            let labels: Vec<String> = slots
+                .iter()
+                .map(|(l, b)| match (all_have && locs.len() == n, l, b) {
+                    (true, Some(l), _) => l.to_string(),
+                    (_, Some(l), Some(b)) => format!("{b} {l}"),
+                    (_, Some(x), None) | (_, None, Some(x)) => x.to_string(),
+                    (_, None, None) => String::new(),
+                })
+                .collect();
+            rows.push(("Memory slots".to_string(), labels.join(", ")));
+        }
     }
     rows
 }

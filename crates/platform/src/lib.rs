@@ -27,7 +27,7 @@ pub use mutex::{NamedMutex, NamedMutexGuard};
 pub use numa::{Residency, numa_node_count, numa_node_of};
 pub use process::{ProcessMemory, process_memory};
 pub use smbios::parse_smbios;
-pub use sysinfo::{CpuInfo, FirmwareInfo, GpuInfo, OsInfo, SystemInfo, cached, decode_family_model};
+pub use sysinfo::{CpuInfo, FirmwareInfo, GpuInfo, MemoryDevice, OsInfo, SystemInfo, cached, decode_family_model};
 pub use topology::{CacheDomain, CacheKind, Core, GroupInfo, RawRecord, Topology, build_topology};
 
 use serde::{Deserialize, Serialize};

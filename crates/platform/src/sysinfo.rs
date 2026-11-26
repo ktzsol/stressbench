@@ -61,6 +61,40 @@ pub struct FirmwareInfo {
     pub board_manufacturer: Option<String>,
     /// Baseboard product.
     pub board_product: Option<String>,
+    /// Populated memory devices (SMBIOS Type 17), in table order.
+    pub memory_devices: Vec<MemoryDevice>,
+}
+
+/// One populated memory device (SMBIOS Type 17). Every field is optional because the BIOS may omit it.
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct MemoryDevice {
+    /// Device locator, e.g. "DIMM_A2".
+    pub locator: Option<String>,
+    /// Bank locator.
+    pub bank_locator: Option<String>,
+    /// Size in MiB.
+    pub size_mib: Option<u64>,
+    /// Decoded memory type, e.g. "DDR5".
+    pub memory_type: Option<String>,
+    /// Decoded form factor, e.g. "DIMM".
+    pub form_factor: Option<String>,
+    /// Rated maximum speed in MT/s.
+    pub speed_mts: Option<u32>,
+    /// Configured speed in MT/s.
+    pub configured_speed_mts: Option<u32>,
+    /// Module manufacturer.
+    pub manufacturer: Option<String>,
+    /// Module part number.
+    pub part_number: Option<String>,
+    /// Rank count.
+    pub rank: Option<u8>,
+    /// Total width in bits (including ECC).
+    pub total_width: Option<u16>,
+    /// Data width in bits.
+    pub data_width: Option<u16>,
+    /// Configured voltage in mV.
+    pub configured_voltage_mv: Option<u16>,
 }
 
 /// One GPU adapter.
