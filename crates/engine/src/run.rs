@@ -13,7 +13,8 @@ use std::time::{Duration, Instant};
 use telemetry::TelemetryProvider;
 use telemetry::hwerr::HwErrorSource;
 use workload_api::{
-    CancelToken, ErrorKind, Mode, VerifyLevel, VerifyOutcome, WlError, Workload, WorkloadFactory, WorkerCtx,
+    CancelToken, ErrorKind, Mode, VerifyLevel, VerifyOutcome, WlError, Workload, WorkloadClass, WorkloadFactory,
+    WorkerCtx,
 };
 
 /// Runs workloads from a registry.
@@ -164,6 +165,10 @@ impl Engine {
             spec.repeats = 1;
         }
         let requested = spec.threads;
+        let is_gpu = descriptor.class == WorkloadClass::Gpu;
+        if is_gpu && spec.pinning != Pinning::None {
+            return Err(EngineError::InvalidSpec("gpu workloads do not support pinning".into()));
+        }
         let default_threads = || thread::available_parallelism().map_or(1, |n| u32::try_from(n.get()).unwrap_or(1));
 
         let sys = platform::cached().clone();
@@ -179,7 +184,15 @@ impl Engine {
         let mut cycle: Vec<platform::LogicalProcessor> = Vec::new();
         match spec.pinning {
             Pinning::None => {
-                threads = if requested == 0 { default_threads() } else { requested };
+                // GPU workloads always run exactly one worker; a persisted non-zero thread count (the GUI saves one
+                // in its settings) is overridden rather than rejected so GPU runs keep working from there.
+                threads = if is_gpu {
+                    1
+                } else if requested == 0 {
+                    default_threads()
+                } else {
+                    requested
+                };
             }
             Pinning::PhysicalFirst => {
                 threads = if requested == 0 { default_threads() } else { requested };

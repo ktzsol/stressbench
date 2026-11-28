@@ -94,6 +94,9 @@ pub fn default_registry() -> Result<Registry, String> {
     for f in workloads_mem::factories() {
         r.register(f).map_err(|e| e.to_string())?;
     }
+    for f in workloads_gpu::factories() {
+        r.register(f).map_err(|e| e.to_string())?;
+    }
     Ok(r)
 }
 

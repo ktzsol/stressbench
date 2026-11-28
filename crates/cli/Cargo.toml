@@ -11,6 +11,7 @@ store.workspace = true
 telemetry.workspace = true
 workloads-cpu.workspace = true
 workloads-mem.workspace = true
+workloads-gpu.workspace = true
 workload-api.workspace = true
 clap.workspace = true
 humantime.workspace = true

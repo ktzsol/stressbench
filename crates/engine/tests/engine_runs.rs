@@ -975,3 +975,50 @@ fn hw_g_event_and_summary_round_trip() {
     assert_eq!((old.hw_errors, old.hw_memory_errors), (0, 0));
     assert!(old.hw_sources.is_empty());
 }
+
+/// A Gpu-class wrapper around the mock workload.
+struct GpuMock;
+
+impl WorkloadFactory for GpuMock {
+    fn descriptor(&self) -> Descriptor {
+        Descriptor { id: "test.gpumock".into(), class: WorkloadClass::Gpu, ..Mock(B::Ok).descriptor() }
+    }
+    fn create(&self) -> Box<dyn Workload> {
+        Mock(B::Ok).create()
+    }
+}
+
+fn gpu_engine() -> Engine {
+    let mut r = Registry::new();
+    r.register(Arc::new(GpuMock)).expect("register");
+    Engine::new(r)
+}
+
+fn gpu_spec(threads: u32) -> RunSpec {
+    let mut s = spec(Mode::Stress, threads);
+    s.workload_id = "test.gpumock".into();
+    s.max_iterations = Some(3);
+    s.duration = Duration::from_secs(10);
+    s
+}
+
+#[test]
+fn gpu_class_runs_one_worker_for_any_thread_count() {
+    for requested in [0, 4] {
+        let h = gpu_engine().start(gpu_spec(requested), vec![]).expect("start");
+        let (evs, sum, _) = collect(h, |_, _| {});
+        match &evs[0] {
+            RunEvent::Started { spec, threads, .. } => assert_eq!((spec.threads, *threads), (1, 1)),
+            _ => panic!("first event is not Started"),
+        }
+        assert_eq!(sum.status, RunStatus::Completed);
+        assert_eq!(sum.iterations, 3);
+    }
+}
+
+#[test]
+fn gpu_class_rejects_pinning() {
+    let mut s = gpu_spec(0);
+    s.pinning = Pinning::Cores;
+    assert!(matches!(gpu_engine().start(s, vec![]), Err(EngineError::InvalidSpec(m)) if m.contains("pinning")));
+}
