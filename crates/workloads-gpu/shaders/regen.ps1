@@ -1,4 +1,5 @@
 # Dev-only: regenerates fp32_logistic.spv from fp32_logistic.hlsl. The .spv is committed; end users never run this.
+# Usage (script execution may be disabled by policy): powershell -ExecutionPolicy Bypass -File crates/workloads-gpu/shaders/regen.ps1
 $ErrorActionPreference = 'Stop'
 $here = Split-Path -Parent $MyInvocation.MyCommand.Path
 $repo = Resolve-Path (Join-Path $here '..\..\..')
