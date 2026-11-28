@@ -1,0 +1,105 @@
+//! GPU compute workloads (Vulkan via ash).
+#![deny(unsafe_code)]
+#![deny(unsafe_op_in_unsafe_fn)]
+#![warn(clippy::undocumented_unsafe_blocks)]
+
+mod chain;
+mod check;
+mod fp16;
+mod fp32;
+mod int;
+mod power;
+#[allow(unsafe_code)]
+mod vk;
+mod vram;
+
+use chain::ChainFactory;
+use power::PowerFactory;
+use std::sync::Arc;
+use vram::VramFactory;
+use workload_api::{WlError, WorkloadFactory};
+
+/// All GPU workload factories. They register without a GPU; only `prepare` touches Vulkan.
+pub fn factories() -> Vec<Arc<dyn WorkloadFactory>> {
+    vec![
+        Arc::new(ChainFactory(&fp32::FP32)),
+        Arc::new(ChainFactory(&fp16::FP16)),
+        Arc::new(ChainFactory(&int::INT)),
+        Arc::new(PowerFactory),
+        Arc::new(VramFactory),
+    ]
+}
+
+/// The embedded FP32 kernel (SPIR-V), for sanity tests.
+#[doc(hidden)]
+pub fn fp32_spirv() -> &'static [u8] {
+    fp32::SPIRV
+}
+
+/// Every embedded kernel as (name, SPIR-V), for sanity tests.
+#[doc(hidden)]
+pub fn all_spirv() -> Vec<(&'static str, &'static [u8])> {
+    vec![
+        ("fp32", fp32::SPIRV),
+        ("fp16", fp16::SPIRV),
+        ("int", int::SPIRV),
+        ("check_eq_u32", check::CHECK_EQ_SPIRV),
+        ("power_mix", power::SPIRV),
+        ("fill_hash", power::FILL_SPIRV),
+        ("vram_pattern", vram::SPIRV),
+    ]
+}
+
+/// Spike helper: one GPU pass of the INT kernel with one dispatch. Returns (input words, output words).
+#[doc(hidden)]
+pub fn spike_int_once(seed: u64, elements: u32, inner_iters: u32) -> Result<(Vec<u32>, Vec<u32>), WlError> {
+    chain::run_once(&int::INT, seed, elements, inner_iters)
+}
+
+/// Spike helper: one GPU pass of the FP16 kernel with one dispatch. Returns (input words, output words); each word
+/// holds two halves, the first in the low 16 bits.
+#[doc(hidden)]
+pub fn spike_fp16_once(seed: u64, elements: u32, inner_iters: u32) -> Result<(Vec<u32>, Vec<u32>), WlError> {
+    chain::run_once(&fp16::FP16, seed, elements, inner_iters)
+}
+
+/// Spike helper: one GPU pass of the FP16 kernel over explicit input words (elements / 2 of them).
+#[doc(hidden)]
+pub fn spike_fp16_words(input: &[u32], elements: u32, inner_iters: u32) -> Result<Vec<u32>, WlError> {
+    chain::run_words(&fp16::FP16, input, elements, inner_iters)
+}
+
+/// CPU reference of the INT kernel step, applied `iters` times.
+#[doc(hidden)]
+pub fn int_hash_cpu(x: u32, iters: u32) -> u32 {
+    int::hash_cpu(x, iters)
+}
+
+/// Spike helper: one GPU pass of the FP32 kernel with one dispatch. Returns (input floats, GPU output floats).
+#[doc(hidden)]
+pub fn spike_fp32_once(seed: u64, elements: u32, inner_iters: u32) -> Result<(Vec<f32>, Vec<f32>), WlError> {
+    fp32::spike_once(seed, elements, inner_iters)
+}
+
+/// Spike helper: one-line description of the Vulkan device the workloads would use.
+#[doc(hidden)]
+pub fn spike_device_info() -> Result<String, WlError> {
+    let gpu = vk::Gpu::open(None)?;
+    let i = gpu.info();
+    Ok(format!(
+        "{} (vendor {:#06x} device {:#06x}) driver_version {:#010x} api {}.{}.{} discrete {} timestamps {} \
+         (valid bits {}, period {} ns) shader_float16 {}",
+        i.name,
+        i.vendor_id,
+        i.device_id,
+        i.driver_version,
+        i.api_version >> 22,
+        (i.api_version >> 12) & 0x3ff,
+        i.api_version & 0xfff,
+        i.discrete,
+        gpu.has_timestamps(),
+        i.timestamp_valid_bits,
+        i.timestamp_period_ns,
+        i.shader_float16
+    ))
+}

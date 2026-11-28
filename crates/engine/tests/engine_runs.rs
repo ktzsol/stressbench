@@ -16,6 +16,7 @@ enum B {
     ErrOnPrepareForWorker(u32),
     Sticky(u64),
     CancelSensitive,
+    Describe,
 }
 
 struct Mock(B);
@@ -74,6 +75,9 @@ impl Workload for MockWl {
         }
         self.count += 1;
         Ok(IterationResult { ops: 10, bytes: 80, extra: vec![] })
+    }
+    fn describe(&self) -> Option<serde_json::Value> {
+        matches!(self.b, B::Describe).then(|| json!({"kind": "mock"}))
     }
     fn verify(&mut self, _ctx: &WorkerCtx, _l: VerifyLevel) -> VerifyOutcome {
         match self.b {
@@ -974,4 +978,127 @@ fn hw_g_event_and_summary_round_trip() {
     let old: RunSummary = serde_json::from_value(v).unwrap();
     assert_eq!((old.hw_errors, old.hw_memory_errors), (0, 0));
     assert!(old.hw_sources.is_empty());
+}
+
+/// A Gpu-class wrapper around the mock workload.
+struct GpuMock;
+
+impl WorkloadFactory for GpuMock {
+    fn descriptor(&self) -> Descriptor {
+        Descriptor { id: "test.gpumock".into(), class: WorkloadClass::Gpu, ..Mock(B::Ok).descriptor() }
+    }
+    fn create(&self) -> Box<dyn Workload> {
+        Mock(B::Ok).create()
+    }
+}
+
+fn gpu_engine() -> Engine {
+    let mut r = Registry::new();
+    r.register(Arc::new(GpuMock)).expect("register");
+    Engine::new(r)
+}
+
+fn gpu_spec(threads: u32) -> RunSpec {
+    let mut s = spec(Mode::Stress, threads);
+    s.workload_id = "test.gpumock".into();
+    s.max_iterations = Some(3);
+    s.duration = Duration::from_secs(10);
+    s
+}
+
+#[test]
+fn gpu_class_runs_one_worker_for_any_thread_count() {
+    for requested in [0, 4] {
+        let h = gpu_engine().start(gpu_spec(requested), vec![]).expect("start");
+        let (evs, sum, _) = collect(h, |_, _| {});
+        match &evs[0] {
+            RunEvent::Started { spec, threads, .. } => assert_eq!((spec.threads, *threads), (1, 1)),
+            _ => panic!("first event is not Started"),
+        }
+        assert_eq!(sum.status, RunStatus::Completed);
+        assert_eq!(sum.iterations, 3);
+    }
+}
+
+#[test]
+fn gpu_class_rejects_pinning() {
+    let mut s = gpu_spec(0);
+    s.pinning = Pinning::Cores;
+    assert!(matches!(gpu_engine().start(s, vec![]), Err(EngineError::InvalidSpec(m)) if m.contains("pinning")));
+}
+
+#[test]
+fn k_workload_info_per_repeat_and_worker() {
+    let mut s = spec(Mode::Bench, 2);
+    s.max_iterations = Some(3);
+    s.repeats = 2;
+    let (evs, sum, _) = run(B::Describe, s, vec![]);
+    assert_eq!(sum.status, RunStatus::Completed);
+    let infos: Vec<(usize, u32, u32)> = evs
+        .iter()
+        .enumerate()
+        .filter_map(|(i, e)| match e {
+            RunEvent::WorkloadInfo { repeat, worker, info, .. } => {
+                assert_eq!(info["kind"], "mock");
+                Some((i, *repeat, *worker))
+            }
+            _ => None,
+        })
+        .collect();
+    assert_eq!(infos.len(), 4);
+    for repeat in 0..2u32 {
+        let started = evs.iter().position(|e| matches!(e, RunEvent::RepeatStarted { repeat: r, .. } if *r == repeat)).unwrap();
+        let first_iter = evs.iter().position(|e| matches!(e, RunEvent::Iteration(it) if it.repeat == repeat)).unwrap();
+        for worker in 0..2u32 {
+            let (i, _, _) = *infos.iter().find(|(_, r, w)| *r == repeat && *w == worker).expect("info per worker");
+            assert!(started < i && i < first_iter, "repeat {repeat} worker {worker}: {started} {i} {first_iter}");
+        }
+    }
+}
+
+#[test]
+fn k2_no_workload_info_without_describe() {
+    let mut s = spec(Mode::Stress, 1);
+    s.max_iterations = Some(2);
+    let (evs, _, _) = run(B::Ok, s, vec![]);
+    assert_eq!(count(&evs, |e| matches!(e, RunEvent::WorkloadInfo { .. })), 0);
+    assert_eq!(count(&evs, |e| matches!(e, RunEvent::TelemetryDevices { .. })), 0);
+}
+
+struct WithDevice;
+
+impl TelemetryProvider for WithDevice {
+    fn name(&self) -> &str {
+        "withdev"
+    }
+    fn channels(&self) -> Vec<telemetry::ChannelDesc> {
+        vec![]
+    }
+    fn devices(&self) -> Vec<telemetry::TelemetryDevice> {
+        vec![telemetry::TelemetryDevice {
+            provider: "withdev".into(),
+            channel_prefix: "withdev.gpu0_".into(),
+            name: "Dev".into(),
+            pci_bus_id: None,
+        }]
+    }
+    fn sample(&mut self) -> Vec<telemetry::Reading> {
+        vec![]
+    }
+}
+
+#[test]
+fn k3_telemetry_devices_after_started() {
+    let mut s = spec(Mode::Bench, 1);
+    s.max_iterations = Some(2);
+    s.repeats = 2;
+    let (evs, _, _) = run(B::Ok, s, vec![Box::new(WithDevice)]);
+    let devs: Vec<usize> =
+        evs.iter().enumerate().filter(|(_, e)| matches!(e, RunEvent::TelemetryDevices { .. })).map(|(i, _)| i).collect();
+    assert_eq!(devs.len(), 1);
+    let first_repeat = evs.iter().position(|e| matches!(e, RunEvent::RepeatStarted { .. })).unwrap();
+    assert!(0 < devs[0] && devs[0] < first_repeat);
+    if let RunEvent::TelemetryDevices { devices, .. } = &evs[devs[0]] {
+        assert_eq!(devices[0].channel_prefix, "withdev.gpu0_");
+    }
 }

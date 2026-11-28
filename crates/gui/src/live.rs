@@ -222,6 +222,7 @@ impl LiveRun {
                     ));
                 }
             }
+            RunEvent::TelemetryDevices { .. } | RunEvent::WorkloadInfo { .. } => {}
             RunEvent::Telemetry { t_ns, readings } => {
                 let t = *t_ns as f64 / 1e9;
                 for r in readings {

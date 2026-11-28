@@ -14,7 +14,7 @@ use engine::{Pinning, RunSpec};
 use std::collections::HashMap;
 use std::sync::atomic::{AtomicI32, Ordering};
 use std::time::{Duration, Instant};
-use telemetry::ChannelKind;
+use telemetry::{ChannelDesc, ChannelKind};
 use telemetry::amd_zen::resolve_module_dir;
 use workload_api::{Descriptor, Mode};
 
@@ -622,14 +622,16 @@ impl GuiApp {
             ui.label("Telemetry");
             egui::ComboBox::from_id_salt("telemetry")
                 .selected_text(match self.telemetry {
-                    TelemetryChoice::Auto => "Auto (PawnIO, else none)",
+                    TelemetryChoice::Auto => "Auto (PawnIO + NVML, else none)",
                     TelemetryChoice::Pawnio => "PawnIO",
+                    TelemetryChoice::Nvml => "NVIDIA (NVML)",
                     TelemetryChoice::Synthetic => "Synthetic (fake data)",
                     TelemetryChoice::None => "None",
                 })
                 .show_ui(ui, |ui| {
-                    ui.selectable_value(&mut self.telemetry, TelemetryChoice::Auto, "Auto (PawnIO, else none)");
+                    ui.selectable_value(&mut self.telemetry, TelemetryChoice::Auto, "Auto (PawnIO + NVML, else none)");
                     ui.selectable_value(&mut self.telemetry, TelemetryChoice::Pawnio, "PawnIO");
+                    ui.selectable_value(&mut self.telemetry, TelemetryChoice::Nvml, "NVIDIA (NVML)");
                     ui.selectable_value(&mut self.telemetry, TelemetryChoice::Synthetic, "Synthetic (fake data)");
                     ui.selectable_value(&mut self.telemetry, TelemetryChoice::None, "None");
                 })
@@ -637,7 +639,8 @@ impl GuiApp {
                 .on_hover_text(
                     concat!(
                         "Clock, temperature and power sampling\n",
-                        "Auto: PawnIO if its modules load, otherwise none\n",
+                        "Auto: PawnIO (AMD CPU) and NVML (NVIDIA GPU), each if available\n",
+                        "NVIDIA: GPU clocks, power, temperature, utilisation and clock-limit reasons via NVML\n",
                         "Synthetic: fake data for testing the GUI",
                     ),
                 );
@@ -734,6 +737,46 @@ const KIND_ORDER: [(ChannelKind, &str); 8] = [
     (ChannelKind::Counter, "Counter"),
     (ChannelKind::Other, "Other"),
 ];
+
+/// One telemetry plot: the series (indices into the descriptor slice) that share a kind, provider and unit.
+#[derive(Debug, PartialEq)]
+struct ChartGroup {
+    id: String,
+    title: String,
+    series: Vec<usize>,
+}
+
+/// Group channels into plots by (kind, provider, unit): clocks of a CPU and a GPU must not share one y-axis, and `Other`
+/// mixes units. The provider is the id text before the first '.'. Titles carry a `provider · ` prefix only when the
+/// channels span more than one provider.
+fn chart_groups(descs: &[&ChannelDesc]) -> Vec<ChartGroup> {
+    fn provider(d: &ChannelDesc) -> &str {
+        d.id.split_once('.').map_or(d.id.as_str(), |(p, _)| p)
+    }
+    let mut providers: Vec<&str> = descs.iter().map(|d| provider(d)).collect();
+    providers.sort_unstable();
+    providers.dedup();
+    let multi = providers.len() > 1;
+    let mut groups = Vec::new();
+    for (kind, label) in KIND_ORDER {
+        let mut keys: Vec<(&str, &str)> = Vec::new();
+        for d in descs.iter().filter(|d| d.kind == kind) {
+            let key = (provider(d), d.unit.as_str());
+            if !keys.contains(&key) {
+                keys.push(key);
+            }
+        }
+        for (prov, unit) in keys {
+            let series: Vec<usize> = (0..descs.len())
+                .filter(|&i| descs[i].kind == kind && provider(descs[i]) == prov && descs[i].unit == unit)
+                .collect();
+            let base = if unit.is_empty() { label.to_string() } else { format!("{label} ({unit})") };
+            let title = if multi { format!("{prov} \u{b7} {base}") } else { base };
+            groups.push(ChartGroup { id: format!("kind-{label}-{prov}-{unit}"), title, series });
+        }
+    }
+    groups
+}
 
 fn y_range(sets: &[&Vec<PlotPoint>]) -> (f64, f64) {
     let (mut lo, mut hi) = (f64::INFINITY, f64::NEG_INFINITY);
@@ -864,22 +907,14 @@ fn dashboard(
         x,
         &[("throughput", &scratch[0])],
     );
-    for (kind, label) in KIND_ORDER {
-        let idx: Vec<usize> = (0..live.series.len())
-            .filter(|&i| live.series[i].desc.kind == kind)
-            .collect();
-        let Some(&first) = idx.first() else { continue };
-        let lines: Vec<(&str, &Vec<PlotPoint>)> = idx
+    let descs: Vec<&ChannelDesc> = live.series.iter().map(|s| &s.desc).collect();
+    for group in chart_groups(&descs) {
+        let lines: Vec<(&str, &Vec<PlotPoint>)> = group
+            .series
             .iter()
             .map(|&i| (live.series[i].desc.name.as_str(), &scratch[i + 1]))
             .collect();
-        draw_plot(
-            ui,
-            &format!("kind-{label}"),
-            &format!("{label} ({})", live.series[first].desc.unit),
-            x,
-            &lines,
-        );
+        draw_plot(ui, &group.id, &group.title, x, &lines);
     }
 
     if let LiveStatus::Finished(s) = &live.status {
@@ -1012,10 +1047,68 @@ impl eframe::App for GuiApp {
 
 #[cfg(test)]
 mod tests {
-    use super::{GuiApp, SETTINGS_ERROR_CHARS, cycle_shortfall, ellipsize, selected_core_ids};
+    use super::{GuiApp, SETTINGS_ERROR_CHARS, chart_groups, cycle_shortfall, ellipsize, selected_core_ids};
     use crate::controller::{RunController, default_registry};
     use crate::settings::GuiSettings;
     use std::borrow::Cow;
+    use telemetry::{ChannelDesc, ChannelKind};
+
+    fn ch(id: &str, unit: &str, kind: ChannelKind) -> ChannelDesc {
+        ChannelDesc { id: id.into(), name: id.into(), unit: unit.into(), kind }
+    }
+
+    fn titles(descs: &[ChannelDesc]) -> Vec<String> {
+        let refs: Vec<&ChannelDesc> = descs.iter().collect();
+        chart_groups(&refs).into_iter().map(|g| g.title).collect()
+    }
+
+    #[test]
+    fn chart_groups_single_provider_matches_kind_titles() {
+        let d = [
+            ch("amd.core0_active_clock", "MHz", ChannelKind::ClockMhz),
+            ch("amd.core1_active_clock", "MHz", ChannelKind::ClockMhz),
+            ch("amd.tctl", "C", ChannelKind::TemperatureC),
+            ch("amd.package_power", "W", ChannelKind::PowerW),
+        ];
+        assert_eq!(titles(&d), ["Clock (MHz)", "Temperature (C)", "Power (W)"]);
+        let refs: Vec<&ChannelDesc> = d.iter().collect();
+        assert_eq!(chart_groups(&refs)[0].series, [0, 1]);
+    }
+
+    #[test]
+    fn chart_groups_split_by_provider() {
+        let d = [
+            ch("amd.core0_active_clock", "MHz", ChannelKind::ClockMhz),
+            ch("nvml.gpu0_graphics_clock", "MHz", ChannelKind::ClockMhz),
+            ch("amd.core1_active_clock", "MHz", ChannelKind::ClockMhz),
+        ];
+        assert_eq!(titles(&d), ["amd \u{b7} Clock (MHz)", "nvml \u{b7} Clock (MHz)"]);
+        let refs: Vec<&ChannelDesc> = d.iter().collect();
+        let g = chart_groups(&refs);
+        assert_eq!(g[0].series, [0, 2]);
+        assert_eq!(g[1].series, [1]);
+        assert_ne!(g[0].id, g[1].id);
+        let d = [d[1].clone(), d[0].clone()];
+        assert_eq!(titles(&d), ["nvml \u{b7} Clock (MHz)", "amd \u{b7} Clock (MHz)"]);
+    }
+
+    #[test]
+    fn chart_groups_other_splits_by_unit() {
+        let d = [
+            ch("nvml.sample_ms", "ms", ChannelKind::Other),
+            ch("nvml.gpu0_pstate", "", ChannelKind::Other),
+            ch("nvml.gpu0_clock_reasons", "bits", ChannelKind::Other),
+            ch("nvml.gpu0_pcie_gen", "", ChannelKind::Other),
+        ];
+        assert_eq!(titles(&d), ["Other (ms)", "Other", "Other (bits)"]);
+        let refs: Vec<&ChannelDesc> = d.iter().collect();
+        assert_eq!(chart_groups(&refs)[1].series, [1, 3]);
+    }
+
+    #[test]
+    fn chart_groups_empty() {
+        assert!(chart_groups(&[]).is_empty());
+    }
 
     fn app() -> GuiApp {
         GuiApp::new(RunController::new(default_registry().unwrap()), None)

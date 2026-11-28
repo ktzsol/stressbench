@@ -33,6 +33,8 @@ windows = { version = "0.62.2", features = [
     "Wdk_System_SystemServices",
 ] }
 roxmltree = "0.21.2"
+nvml-wrapper = "0.13.0"
+ash = { version = "0.38", default-features = false, features = ["loaded", "std"] }
 uuid = { version = "1.29.3", features = ["v4", "serde"] }
 workload-api = { path = "crates/workload-api" }
 telemetry = { path = "crates/telemetry" }
@@ -41,6 +43,7 @@ store = { path = "crates/store" }
 analysis = { path = "crates/analysis" }
 workloads-cpu = { path = "crates/workloads-cpu" }
 workloads-mem = { path = "crates/workloads-mem" }
+workloads-gpu = { path = "crates/workloads-gpu" }
 platform = { path = "crates/platform" }
 pawnio = { path = "crates/pawnio" }
 reportgen = { path = "crates/reportgen" }

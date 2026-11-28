@@ -1,0 +1,205 @@
+use super::*;
+use std::collections::{HashMap, HashSet};
+
+struct FakeBackend {
+    count: Result<u32, String>,
+    /// Devices whose `device()` call fails.
+    bad_devices: HashSet<u32>,
+    /// Per-(index, metric) result; missing = NotSupported.
+    values: HashMap<(u32, GpuMetric), Result<f64, ReadError>>,
+    /// Devices whose `read()` fails outright.
+    outer_fail: HashSet<u32>,
+}
+
+impl FakeBackend {
+    fn new(count: u32) -> Self {
+        Self { count: Ok(count), bad_devices: HashSet::new(), values: HashMap::new(), outer_fail: HashSet::new() }
+    }
+
+    fn with(mut self, index: u32, metric: GpuMetric, v: f64) -> Self {
+        self.values.insert((index, metric), Ok(v));
+        self
+    }
+}
+
+impl NvmlBackend for FakeBackend {
+    fn device_count(&mut self) -> Result<u32, NvmlOpenError> {
+        self.count.clone().map_err(NvmlOpenError::Call)
+    }
+
+    fn device(&mut self, index: u32) -> Result<GpuDevice, NvmlOpenError> {
+        if self.bad_devices.contains(&index) {
+            return Err(NvmlOpenError::Call(format!("device {index} gone")));
+        }
+        Ok(GpuDevice { index, name: format!("Fake GPU {index}"), pci_bus_id: format!("0000:0{index}:00.0") })
+    }
+
+    fn read(&mut self, index: u32, metrics: &[GpuMetric]) -> Result<Vec<Result<f64, ReadError>>, ReadError> {
+        if self.outer_fail.contains(&index) {
+            return Err(ReadError::Failed("GPU lost".into()));
+        }
+        Ok(metrics
+            .iter()
+            .map(|m| self.values.get(&(index, *m)).cloned().unwrap_or(Err(ReadError::NotSupported)))
+            .collect())
+    }
+}
+
+fn basic(index: u32, b: FakeBackend) -> FakeBackend {
+    b.with(index, GpuMetric::GraphicsClock, 2700.0)
+        .with(index, GpuMetric::Power, 250.5)
+        .with(index, GpuMetric::Temperature, 61.0)
+        .with(index, GpuMetric::ClockReasons, 0.0)
+}
+
+fn get(r: &[Reading], id: &str) -> Option<f64> {
+    r.iter().find(|x| x.channel == id).map(|x| x.value)
+}
+
+#[test]
+fn unsupported_and_failed_are_omitted_with_table_units() {
+    let mut b = basic(0, FakeBackend::new(1));
+    b.values.insert((0, GpuMetric::Fan), Err(ReadError::NotSupported));
+    b.values.insert((0, GpuMetric::PcieGen), Err(ReadError::Failed("boom".into())));
+    let p = NvmlProvider::with_backend(b).unwrap();
+    let ch = p.channels();
+    let find = |id: &str| ch.iter().find(|c| c.id == id);
+    assert!(find("nvml.gpu0_fan").is_none());
+    assert!(find("nvml.gpu0_pcie_gen").is_none());
+    assert!(find("nvml.gpu0_sm_clock").is_none());
+    let clk = find("nvml.gpu0_graphics_clock").unwrap();
+    assert_eq!((clk.unit.as_str(), clk.kind), ("MHz", ChannelKind::ClockMhz));
+    let pw = find("nvml.gpu0_power").unwrap();
+    assert_eq!((pw.unit.as_str(), pw.kind), ("W", ChannelKind::PowerW));
+    let t = find("nvml.gpu0_temp").unwrap();
+    assert_eq!((t.unit.as_str(), t.kind), ("C", ChannelKind::TemperatureC));
+    let sm = find("nvml.sample_ms").unwrap();
+    assert_eq!((sm.unit.as_str(), sm.kind), ("ms", ChannelKind::Other));
+    assert_eq!(ch.last().unwrap().id, "nvml.sample_ms");
+    // ClockReasons kept: derived flags follow it directly.
+    let pos = ch.iter().position(|c| c.id == "nvml.gpu0_clock_reasons").unwrap();
+    assert_eq!(ch[pos + 1].id, "nvml.gpu0_limit_power");
+    assert_eq!(ch[pos + 2].id, "nvml.gpu0_limit_thermal");
+    assert_eq!(ch[pos + 3].id, "nvml.gpu0_limit_hw");
+    assert_eq!(p.info().channels, ch.len() - 1);
+    let skipped = &p.info().skipped;
+    assert!(skipped.contains(&(0, GpuMetric::Fan, ReadError::NotSupported)));
+    assert!(skipped.contains(&(0, GpuMetric::PcieGen, ReadError::Failed("boom".into()))));
+    let text = p.info().skipped_summary().unwrap();
+    assert!(text.contains("gpu0 fan (not supported)") && text.contains("gpu0 pcie_gen (boom)"), "{text}");
+}
+
+#[test]
+fn channels_stable_and_samples_within_channels() {
+    let mut p = NvmlProvider::with_backend(basic(1, basic(0, FakeBackend::new(2)))).unwrap();
+    let before: Vec<String> = p.channels().iter().map(|c| c.id.clone()).collect();
+    for _ in 0..3 {
+        let r = p.sample();
+        assert!(!r.is_empty());
+        for x in &r {
+            assert!(before.contains(&x.channel), "{} not in channels()", x.channel);
+        }
+    }
+    let after: Vec<String> = p.channels().iter().map(|c| c.id.clone()).collect();
+    assert_eq!(before, after);
+}
+
+#[test]
+fn clock_reason_flags() {
+    let cases = [(0x4 | 0x40, 1.0, 1.0, 0.0), (0x80, 1.0, 0.0, 0.0), (0, 0.0, 0.0, 0.0), (0x8, 0.0, 0.0, 1.0)];
+    for (bits, power, thermal, hw) in cases {
+        let b = FakeBackend::new(1).with(0, GpuMetric::GraphicsClock, 1.0).with(0, GpuMetric::ClockReasons, bits as f64);
+        let mut p = NvmlProvider::with_backend(b).unwrap();
+        let r = p.sample();
+        assert_eq!(get(&r, "nvml.gpu0_clock_reasons"), Some(bits as f64));
+        assert_eq!(get(&r, "nvml.gpu0_limit_power"), Some(power), "bits {bits:#x}");
+        assert_eq!(get(&r, "nvml.gpu0_limit_thermal"), Some(thermal), "bits {bits:#x}");
+        assert_eq!(get(&r, "nvml.gpu0_limit_hw"), Some(hw), "bits {bits:#x}");
+    }
+}
+
+#[test]
+fn values_pass_through() {
+    let mut p = NvmlProvider::with_backend(basic(0, FakeBackend::new(1))).unwrap();
+    let r = p.sample();
+    assert_eq!(get(&r, "nvml.gpu0_power"), Some(250.5));
+    assert_eq!(get(&r, "nvml.gpu0_graphics_clock"), Some(2700.0));
+}
+
+#[test]
+fn sample_time_errors_are_local() {
+    let mut p = NvmlProvider::with_backend(basic(1, basic(0, FakeBackend::new(2)))).unwrap();
+    // Inner error: only that reading disappears.
+    p.backend.values.insert((0, GpuMetric::Power), Err(ReadError::Failed("transient".into())));
+    let r = p.sample();
+    assert!(get(&r, "nvml.gpu0_power").is_none());
+    assert!(get(&r, "nvml.gpu0_temp").is_some());
+    assert!(get(&r, "nvml.gpu1_power").is_some());
+    // Outer error: the whole device disappears; other device and sample_ms stay.
+    p.backend.outer_fail.insert(0);
+    let r = p.sample();
+    assert!(r.iter().all(|x| !x.channel.starts_with("nvml.gpu0_")));
+    assert!(get(&r, "nvml.gpu1_temp").is_some());
+    assert!(get(&r, "nvml.sample_ms").is_some());
+}
+
+#[test]
+fn open_failures() {
+    assert!(matches!(NvmlProvider::with_backend(FakeBackend::new(0)), Err(NvmlOpenError::NoDevices)));
+    // Every metric unsupported on every device.
+    assert!(matches!(NvmlProvider::with_backend(FakeBackend::new(2)), Err(NvmlOpenError::NoDevices)));
+    let mut b = FakeBackend::new(1);
+    b.count = Err("driver gone".into());
+    assert!(matches!(NvmlProvider::with_backend(b), Err(NvmlOpenError::Call(m)) if m == "driver gone"));
+}
+
+#[test]
+fn bad_device_is_skipped_not_fatal() {
+    let mut b = basic(0, FakeBackend::new(2));
+    b.bad_devices.insert(1);
+    let p = NvmlProvider::with_backend(b).unwrap();
+    assert!(p.channels().iter().all(|c| !c.id.starts_with("nvml.gpu1_")));
+    assert_eq!(p.info().skipped_devices.len(), 1);
+    assert_eq!(p.info().skipped_devices[0].0, 1);
+    assert!(p.info().skipped_devices[0].1.contains("device 1 gone"));
+    assert_eq!(p.info().devices.len(), 1);
+
+    // Probe-time outer failure skips the device too.
+    let mut b = basic(0, FakeBackend::new(2));
+    b.outer_fail.insert(1);
+    let p = NvmlProvider::with_backend(b).unwrap();
+    assert_eq!(p.info().skipped_devices.len(), 1);
+    assert!(p.info().skipped_devices[0].1.contains("GPU lost"));
+}
+
+#[test]
+fn two_devices_keep_order_and_prefixes() {
+    let p = NvmlProvider::with_backend(basic(1, basic(0, FakeBackend::new(2)))).unwrap();
+    let ids: Vec<String> = p.channels().into_iter().map(|c| c.id).collect();
+    let first1 = ids.iter().position(|i| i.starts_with("nvml.gpu1_")).unwrap();
+    let last0 = ids.iter().rposition(|i| i.starts_with("nvml.gpu0_")).unwrap();
+    assert!(last0 < first1);
+    assert!(ids[..first1].iter().all(|i| i.starts_with("nvml.gpu0_")));
+    assert_eq!(p.info().devices.iter().map(|d| d.index).collect::<Vec<_>>(), vec![0, 1]);
+    assert_eq!(p.name(), "nvml");
+    assert!(p.info().summary().starts_with("2 GPU: Fake GPU 0, Fake GPU 1, "));
+}
+
+#[test]
+fn devices_report_prefix_name_and_pci() {
+    let b = basic(1, basic(0, FakeBackend::new(2)));
+    let p = NvmlProvider::with_backend(b).unwrap();
+    let d = p.devices();
+    assert_eq!(d.len(), 2);
+    assert_eq!(
+        d[1],
+        TelemetryDevice {
+            provider: "nvml".into(),
+            channel_prefix: "nvml.gpu1_".into(),
+            name: "Fake GPU 1".into(),
+            pci_bus_id: Some("0000:01:00.0".into()),
+        }
+    );
+    assert_eq!(d[0].channel_prefix, "nvml.gpu0_");
+    assert_eq!(d[0].pci_bus_id.as_deref(), Some("0000:00:00.0"));
+}

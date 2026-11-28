@@ -3,7 +3,7 @@ use crate::StoreError;
 use rusqlite::Connection;
 
 /// Highest schema version this build understands.
-pub const SCHEMA_VERSION: i64 = 3;
+pub const SCHEMA_VERSION: i64 = 4;
 
 const V1: &str = "
 CREATE TABLE runs(
@@ -78,6 +78,12 @@ pub fn migrate(conn: &mut Connection) -> Result<(), StoreError> {
         tx.pragma_update(None, "user_version", 3)?;
         tx.commit()?;
     }
+    if v < 4 {
+        let tx = conn.transaction()?;
+        tx.execute_batch("ALTER TABLE runs ADD COLUMN devices_json TEXT;")?;
+        tx.pragma_update(None, "user_version", 4)?;
+        tx.commit()?;
+    }
     Ok(())
 }
 
@@ -94,7 +100,7 @@ mod tests {
     }
 
     #[test]
-    fn migrates_v1_to_v3() {
+    fn migrates_v1_to_v4() {
         let mut conn = Connection::open_in_memory().unwrap();
         conn.execute_batch(V1).unwrap();
         conn.pragma_update(None, "user_version", 1).unwrap();
@@ -102,20 +108,20 @@ mod tests {
         let v: i64 = conn
             .query_row("PRAGMA user_version", [], |r| r.get(0))
             .unwrap();
-        assert_eq!(v, 3);
+        assert_eq!(v, 4);
         let cols = iter_columns(&conn);
         assert!(cols.contains(&"lp_group".to_string()));
         assert!(cols.contains(&"lp_number".to_string()));
     }
 
     #[test]
-    fn fresh_db_migrates_to_v3() {
+    fn fresh_db_migrates_to_v4() {
         let mut conn = Connection::open_in_memory().unwrap();
         migrate(&mut conn).unwrap();
         let v: i64 = conn
             .query_row("PRAGMA user_version", [], |r| r.get(0))
             .unwrap();
-        assert_eq!(v, 3);
+        assert_eq!(v, 4);
         assert!(iter_columns(&conn).contains(&"lp_number".to_string()));
     }
 }

@@ -311,6 +311,27 @@ mod tests {
     }
 
     #[test]
+    fn run_report_shows_stressed_gpu_only_with_devices_json() {
+        let store = seeded_store();
+        let mut r = gather_run(&store, 1).unwrap();
+        for fmt in [Format::Markdown, Format::Html] {
+            assert!(!render_run(&r, fmt, &meta()).contains("Stressed GPU"));
+        }
+        r.detail.devices_json = Some(
+            serde_json::json!({
+                "telemetry": [{"provider": "nvml", "channel_prefix": "nvml.gpu1_", "name": "RTX", "pci_bus_id": "00000000:0A:00.0"}],
+                "workload": {"kind": "gpu", "name": "RTX", "vulkan_index": 0, "pci_bus_id": "0000:0a:00.0", "luid": null}
+            })
+            .to_string(),
+        );
+        for fmt in [Format::Markdown, Format::Html] {
+            let out = render_run(&r, fmt, &meta());
+            assert!(out.contains("Stressed GPU"), "{out}");
+            assert!(out.contains("RTX · Vulkan device 0 · PCI 0000:0a:00.0 · telemetry nvml.gpu1 (matched by pci)"), "{out}");
+        }
+    }
+
+    #[test]
     fn run_report_without_system_info_and_unfinished() {
         let mut store = store::Store::open_in_memory().unwrap();
         let mut rec = store.recorder();

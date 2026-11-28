@@ -223,6 +223,17 @@ pub(crate) fn run_blocks(r: &RunReport, meta: &Meta) -> (String, Vec<Block>) {
         let mem = if s.hw_memory_errors > 0 { format!(" ({} memory)", s.hw_memory_errors) } else { String::new() };
         kv.push(("Hardware errors".into(), format!("{}{mem}{src}", s.hw_errors)));
     }
+    if let Some(g) = store::stressed_gpu_json(r.detail.devices_json.as_deref()) {
+        let idx = g.vulkan_index.map_or("?".to_string(), |i| i.to_string());
+        let tele = match (&g.telemetry_prefix, g.matched_by) {
+            (Some(p), Some(by)) => format!("{} (matched by {by})", p.trim_end_matches('_')),
+            _ => "not matched".to_string(),
+        };
+        kv.push((
+            "Stressed GPU".into(),
+            format!("{} · Vulkan device {idx} · PCI {} · telemetry {tele}", g.name, g.pci_bus_id.as_deref().unwrap_or("unknown")),
+        ));
+    }
     b.push(Block::KeyValues(kv));
     if let Some(f) = r.summary.as_ref().and_then(|s| s.failure.as_ref()) {
         b.push(Block::Warn(format!("Failure: {f}")));

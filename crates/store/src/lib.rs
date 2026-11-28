@@ -2,7 +2,9 @@
 #![forbid(unsafe_code)]
 
 pub mod compare;
+pub mod devices;
 mod regression;
+pub use devices::{StressedGpu, is_gpu_workload, stressed_gpu, stressed_gpu_json};
 pub use regression::*;
 mod schema;
 
@@ -97,6 +99,7 @@ impl Store {
             rows: 0,
             last_flush: Instant::now(),
             last_t_ns: 0,
+            devices: serde_json::Map::new(),
         }
     }
 
@@ -280,7 +283,7 @@ impl Store {
         let found = self
             .conn
             .query_row(
-                "SELECT id, uuid, workload_id, mode, label, started_at, status, summary_json, spec_json, resolved_params_json, system_json, affinity_json, channels_json FROM runs WHERE id = ?1",
+                "SELECT id, uuid, workload_id, mode, label, started_at, status, summary_json, spec_json, resolved_params_json, system_json, affinity_json, channels_json, devices_json FROM runs WHERE id = ?1",
                 params![id],
                 |r| {
                     Ok((
@@ -291,11 +294,12 @@ impl Store {
                         r.get::<_, Option<String>>(10)?,
                         r.get::<_, Option<String>>(11)?,
                         r.get::<_, String>(12)?,
+                        r.get::<_, Option<String>>(13)?,
                     ))
                 },
             )
             .optional()?;
-        let Some((row, spec_json, resolved_params_json, summary_json, system_json, affinity_json, channels_json)) = found else {
+        let Some((row, spec_json, resolved_params_json, summary_json, system_json, affinity_json, channels_json, devices_json)) = found else {
             return Err(StoreError::NotFound(id));
         };
         let count = |sql: &str| -> Result<i64, StoreError> { Ok(self.conn.query_row(sql, params![id], |r| r.get(0))?) };
@@ -307,6 +311,7 @@ impl Store {
             system_json,
             affinity_json,
             channels_json,
+            devices_json,
             iteration_count: count("SELECT COUNT(*) FROM iterations WHERE run_id = ?1")?,
             telemetry_count: count("SELECT COUNT(*) FROM telemetry WHERE run_id = ?1")?,
             event_count: count("SELECT COUNT(*) FROM events WHERE run_id = ?1")?,
@@ -447,6 +452,8 @@ pub struct RunDetail {
     pub affinity_json: Option<String>,
     /// Serialized telemetry channel descriptors.
     pub channels_json: String,
+    /// Devices the run used: {"telemetry": [TelemetryDevice..], "workload": {..}} (None for runs recorded before schema v4).
+    pub devices_json: Option<String>,
     /// Stored iteration rows.
     pub iteration_count: i64,
     /// Stored telemetry rows.
@@ -482,6 +489,7 @@ pub struct Recorder<'a> {
     rows: usize,
     last_flush: Instant,
     last_t_ns: u64,
+    devices: serde_json::Map<String, serde_json::Value>,
 }
 
 impl Recorder<'_> {
@@ -543,6 +551,17 @@ impl Recorder<'_> {
                 }
                 self.rows += readings.len();
             }
+            RunEvent::TelemetryDevices { devices, .. } => {
+                self.devices.insert("telemetry".into(), serde_json::to_value(devices)?);
+                self.write_devices(run_id)?;
+            }
+            RunEvent::WorkloadInfo { info, .. } => {
+                // Only the first worker's description is kept.
+                if !self.devices.contains_key("workload") {
+                    self.devices.insert("workload".into(), info.clone());
+                    self.write_devices(run_id)?;
+                }
+            }
             RunEvent::VerifyFailed { t_ns, .. } => self.push_event(*t_ns, "verify_failed", ev)?,
             RunEvent::WorkloadError { t_ns, .. } => self.push_event(*t_ns, "workload_error", ev)?,
             RunEvent::HardwareError { t_ns, .. } => self.push_event(*t_ns, "hardware_error", ev)?,
@@ -564,6 +583,14 @@ impl Recorder<'_> {
             self.flush()?;
         }
         Ok(None)
+    }
+
+    fn write_devices(&mut self, run_id: RunId) -> Result<(), StoreError> {
+        self.conn.execute(
+            "UPDATE runs SET devices_json = ?1 WHERE id = ?2",
+            params![serde_json::to_string(&self.devices)?, run_id],
+        )?;
+        Ok(())
     }
 
     fn push_event(&mut self, t_ns: u64, kind: &'static str, ev: &RunEvent) -> Result<(), StoreError> {

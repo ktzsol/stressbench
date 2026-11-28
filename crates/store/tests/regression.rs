@@ -65,7 +65,18 @@ fn ticks(to_ms: u64, chans: &[(&str, f64)]) -> Vec<RunEvent> {
 
 /// Records a finished run with the given system, events and per-repeat ops/s; returns its id.
 fn record(store: &mut Store, label: &str, system: engine::SystemInfo, events: Vec<RunEvent>, ops: &[f64]) -> i64 {
-    let mut spec = RunSpec::new("test.mock", Mode::Bench);
+    record_as(store, "test.mock", label, system, events, ops)
+}
+
+fn record_as(
+    store: &mut Store,
+    workload_id: &str,
+    label: &str,
+    system: engine::SystemInfo,
+    events: Vec<RunEvent>,
+    ops: &[f64],
+) -> i64 {
+    let mut spec = RunSpec::new(workload_id, Mode::Bench);
     spec.label = Some(label.into());
     let mut rec = store.recorder();
     let id = rec
@@ -73,7 +84,7 @@ fn record(store: &mut Store, label: &str, system: engine::SystemInfo, events: Ve
             run_id: uuid::Uuid::new_v4(),
             started_at: chrono::Utc::now(),
             spec,
-            descriptor: descriptor(),
+            descriptor: Descriptor { id: workload_id.into(), ..descriptor() },
             resolved_params: json!({}),
             threads: 2,
             channels: Vec::new(),
@@ -242,4 +253,58 @@ fn regression_orders_configs_by_labels_or_first_run() {
     // empty selection keeps compare's error
     let none = CompareRequest { workload_id: Some("nope".into()), ..Default::default() };
     assert!(store.regression(&none, &params).is_err());
+}
+
+fn gpu_devices_events(workload_pci: Option<&str>) -> Vec<RunEvent> {
+    let tele = |i: u32, pci: &str| telemetry::TelemetryDevice {
+        provider: "nvml".into(),
+        channel_prefix: format!("nvml.gpu{i}_"),
+        name: "RTX".into(),
+        pci_bus_id: Some(pci.into()),
+    };
+    vec![
+        RunEvent::TelemetryDevices { t_ns: 0, devices: vec![tele(0, "00000000:01:00.0"), tele(1, "00000000:0A:00.0")] },
+        RunEvent::WorkloadInfo {
+            repeat: 0,
+            worker: 0,
+            t_ns: 1,
+            info: json!({"kind": "gpu", "name": "RTX", "vulkan_index": 0, "pci_bus_id": workload_pci, "luid": null}),
+        },
+    ]
+}
+
+#[test]
+fn gpu_run_uses_mapped_nvml_graphics_clock() {
+    let mut store = Store::open_in_memory().unwrap();
+    let mut ev = gpu_devices_events(Some("00000000:0A:00.0"));
+    ev.extend(ticks(1000, &[("nvml.gpu0_graphics_clock", 1000.0), ("nvml.gpu1_graphics_clock", 2500.0)]));
+    ev.extend(its(0, 0, 100, 800, None));
+    let id = record_as(&mut store, "gpu.fp32", "g", engine::SystemInfo::default(), ev, &[5000.0]);
+    let c = points(&store, id).repeats[0].clone();
+    assert_eq!(c.clock.expect("clock").mean_mhz, 2500.0);
+    assert_eq!(c.ops_per_mhz, Some(5000.0 / 2500.0));
+    let detail = store.get_run(id).unwrap();
+    assert!(detail.devices_json.unwrap().contains("nvml.gpu1_"));
+}
+
+#[test]
+fn gpu_run_without_devices_is_unmapped() {
+    let mut store = Store::open_in_memory().unwrap();
+    let mut ev = ticks(1000, &[("nvml.gpu0_graphics_clock", 1000.0)]);
+    ev.extend(its(0, 0, 100, 400, None));
+    ev.extend(its(1, 0, 500, 800, None));
+    let id = record_as(&mut store, "gpu.fp32", "g", engine::SystemInfo::default(), ev, &[5000.0, 5000.0]);
+    let p = points(&store, id);
+    assert!(p.repeats.iter().all(|r| r.clock == Err(NoClockReason::GpuUnmapped) && r.ops_per_mhz.is_none()));
+    assert_eq!(NoClockReason::GpuUnmapped.key(), "gpu_unmapped");
+}
+
+#[test]
+fn only_first_workload_info_is_stored() {
+    let mut store = Store::open_in_memory().unwrap();
+    let mut ev = gpu_devices_events(Some("00000000:0A:00.0"));
+    ev.push(RunEvent::WorkloadInfo { repeat: 0, worker: 1, t_ns: 2, info: json!({"kind": "gpu", "name": "SECOND"}) });
+    let id = record_as(&mut store, "gpu.fp32", "g", engine::SystemInfo::default(), ev, &[1.0]);
+    let j = store.get_run(id).unwrap().devices_json.unwrap();
+    assert!(j.contains("\"RTX\"") && !j.contains("SECOND"), "{j}");
 }

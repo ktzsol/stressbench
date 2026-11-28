@@ -13,7 +13,8 @@ use std::time::{Duration, Instant};
 use telemetry::TelemetryProvider;
 use telemetry::hwerr::HwErrorSource;
 use workload_api::{
-    CancelToken, ErrorKind, Mode, VerifyLevel, VerifyOutcome, WlError, Workload, WorkloadFactory, WorkerCtx,
+    CancelToken, ErrorKind, Mode, VerifyLevel, VerifyOutcome, WlError, Workload, WorkloadClass, WorkloadFactory,
+    WorkerCtx,
 };
 
 /// Runs workloads from a registry.
@@ -164,6 +165,10 @@ impl Engine {
             spec.repeats = 1;
         }
         let requested = spec.threads;
+        let is_gpu = descriptor.class == WorkloadClass::Gpu;
+        if is_gpu && spec.pinning != Pinning::None {
+            return Err(EngineError::InvalidSpec("gpu workloads do not support pinning".into()));
+        }
         let default_threads = || thread::available_parallelism().map_or(1, |n| u32::try_from(n.get()).unwrap_or(1));
 
         let sys = platform::cached().clone();
@@ -179,7 +184,15 @@ impl Engine {
         let mut cycle: Vec<platform::LogicalProcessor> = Vec::new();
         match spec.pinning {
             Pinning::None => {
-                threads = if requested == 0 { default_threads() } else { requested };
+                // GPU workloads always run exactly one worker; a persisted non-zero thread count (the GUI saves one
+                // in its settings) is overridden rather than rejected so GPU runs keep working from there.
+                threads = if is_gpu {
+                    1
+                } else if requested == 0 {
+                    default_threads()
+                } else {
+                    requested
+                };
             }
             Pinning::PhysicalFirst => {
                 threads = if requested == 0 { default_threads() } else { requested };
@@ -235,6 +248,7 @@ impl Engine {
         let (tx, rx) = unbounded();
         let run_start = Instant::now();
         let channels: Vec<_> = telemetry.iter().flat_map(|p| p.channels()).collect();
+        let tele_devices: Vec<_> = telemetry.iter().flat_map(|p| p.devices()).collect();
 
         let st = Arc::new(RunState {
             run_start,
@@ -261,6 +275,9 @@ impl Engine {
             affinity,
             cycle,
         });
+        if !tele_devices.is_empty() {
+            st.send(RunEvent::TelemetryDevices { t_ns: st.now_ns(), devices: tele_devices });
+        }
 
         let spec = Arc::new(spec);
         let params = Arc::new(resolved);
@@ -403,7 +420,13 @@ fn worker_main(a: WorkerArgs) -> Totals {
     let mut workload: Option<Box<dyn Workload>> = None;
     match prep {
         None => {}
-        Some(Ok((w, Ok(())))) => workload = Some(w),
+        Some(Ok((w, Ok(())))) => {
+            // A panicking describe() is treated as "nothing to report".
+            if let Some(info) = catch_unwind(AssertUnwindSafe(|| w.describe())).ok().flatten() {
+                a.st.send(RunEvent::WorkloadInfo { repeat: a.repeat, worker: a.worker, t_ns: a.st.now_ns(), info });
+            }
+            workload = Some(w);
+        }
         Some(Ok((mut w, Err(e)))) => {
             a.st.workload_error(a.repeat, a.worker, cur_lp, e, true);
             guarded_teardown(&a, &mut *w, cur_lp);

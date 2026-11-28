@@ -208,6 +208,11 @@ pub trait Workload: Send {
     fn verify(&mut self, ctx: &WorkerCtx, level: VerifyLevel) -> VerifyOutcome;
     /// Release resources.
     fn teardown(&mut self) {}
+    /// Device/implementation facts discovered by `prepare` (called once per worker right after a successful prepare).
+    /// Must be a JSON object; it is stored with the run (`runs.devices_json`, key "workload"). Default: nothing.
+    fn describe(&self) -> Option<serde_json::Value> {
+        None
+    }
 }
 
 /// Creates workload instances.
