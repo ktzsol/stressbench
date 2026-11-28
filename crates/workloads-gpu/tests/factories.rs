@@ -7,7 +7,7 @@ fn all_descriptors_are_valid() {
     let mut ids = HashSet::new();
     let factories = workloads_gpu::factories();
     let order: Vec<String> = factories.iter().map(|f| f.descriptor().id).collect();
-    assert_eq!(order, ["gpu.fp32", "gpu.fp16", "gpu.int", "gpu.power"]);
+    assert_eq!(order, ["gpu.fp32", "gpu.fp16", "gpu.int", "gpu.power", "gpu.vram"]);
     for f in factories {
         let d = f.descriptor();
         assert!(d.id.starts_with("gpu."), "{}", d.id);
@@ -24,7 +24,7 @@ fn all_descriptors_are_valid() {
 #[test]
 fn embedded_spirv_looks_valid() {
     let all = workloads_gpu::all_spirv();
-    assert_eq!(all.len(), 6);
+    assert_eq!(all.len(), 7);
     for (name, spv) in all {
         assert_eq!(spv.len() % 4, 0, "{name}");
         assert_eq!(u32::from_le_bytes([spv[0], spv[1], spv[2], spv[3]]), 0x0723_0203, "{name}");
@@ -136,5 +136,30 @@ fn power_schema() {
     assert!(v.is_valid(&serde_json::json!({ "lanes": 16_384, "vram_mib": 16 })));
     assert!(!v.is_valid(&serde_json::json!({ "lanes": 1000 })));
     assert!(!v.is_valid(&serde_json::json!({ "vram_mib": 4096 })));
+    assert!(!v.is_valid(&serde_json::json!({ "threads": 4 })));
+}
+
+#[test]
+fn vram_schema() {
+    let d = descriptor("gpu.vram");
+    assert_eq!(d.version, "0.1.0");
+    assert_eq!(d.name, "GPU VRAM pattern test");
+    assert_eq!(d.ops_unit, "MiB");
+    let props = &d.params_schema["properties"];
+    for k in ["test", "vram_pct", "size_mib", "device"] {
+        assert!(props.get(k).is_some(), "missing {k}");
+        assert!(d.default_params.get(k).is_some(), "default_params missing {k}");
+    }
+    assert!(props["test"]["enum"].as_array().expect("enum").iter().any(|v| v == "cycle"));
+    assert_eq!(
+        d.default_params,
+        serde_json::json!({ "test": "cycle", "vram_pct": 80u64, "size_mib": 0u64, "device": -1 })
+    );
+    let v = jsonschema::validator_for(&d.params_schema).expect("schema");
+    assert!(v.is_valid(&d.default_params));
+    assert!(v.is_valid(&serde_json::json!({ "test": "walking", "size_mib": 64 })));
+    assert!(!v.is_valid(&serde_json::json!({ "test": "foo" })));
+    assert!(!v.is_valid(&serde_json::json!({ "vram_pct": 96 })));
+    assert!(!v.is_valid(&serde_json::json!({ "size_mib": 262_145 })));
     assert!(!v.is_valid(&serde_json::json!({ "threads": 4 })));
 }

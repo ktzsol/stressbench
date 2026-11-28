@@ -11,10 +11,12 @@ mod int;
 mod power;
 #[allow(unsafe_code)]
 mod vk;
+mod vram;
 
 use chain::ChainFactory;
 use power::PowerFactory;
 use std::sync::Arc;
+use vram::VramFactory;
 use workload_api::{WlError, WorkloadFactory};
 
 /// All GPU workload factories. They register without a GPU; only `prepare` touches Vulkan.
@@ -24,6 +26,7 @@ pub fn factories() -> Vec<Arc<dyn WorkloadFactory>> {
         Arc::new(ChainFactory(&fp16::FP16)),
         Arc::new(ChainFactory(&int::INT)),
         Arc::new(PowerFactory),
+        Arc::new(VramFactory),
     ]
 }
 
@@ -43,6 +46,7 @@ pub fn all_spirv() -> Vec<(&'static str, &'static [u8])> {
         ("check_eq_u32", check::CHECK_EQ_SPIRV),
         ("power_mix", power::SPIRV),
         ("fill_hash", power::FILL_SPIRV),
+        ("vram_pattern", vram::SPIRV),
     ]
 }
 

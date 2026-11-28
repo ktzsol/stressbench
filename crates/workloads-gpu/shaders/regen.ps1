@@ -14,7 +14,9 @@ $shaders = @(
     @{ name = 'int_hash'; extra = @(); required = @(); forbidden = @('OpCapability Int64', 'OpCapability Float64') },
     @{ name = 'power_mix'; extra = @(); required = @()
        forbidden = @('OpCapability Int64', 'OpCapability Float64', 'OpCapability Float16', 'OpCapability Int16') },
-    @{ name = 'fill_hash'; extra = @(); required = @(); forbidden = @('OpCapability Int64', 'OpCapability Float64') }
+    @{ name = 'fill_hash'; extra = @(); required = @(); forbidden = @('OpCapability Int64', 'OpCapability Float64') },
+    @{ name = 'vram_pattern'; extra = @(); required = @('OpAtomicIAdd')
+       forbidden = @('OpCapability Int64', 'OpCapability Float64', 'OpCapability Float16', 'OpCapability Int16') }
 )
 foreach ($s in $shaders) {
     $name = $s.name

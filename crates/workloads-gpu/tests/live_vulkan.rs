@@ -185,6 +185,53 @@ fn power_runs_and_verifies() {
     assert!(run_five_with("gpu.power", &params) > 0);
 }
 
+#[test]
+#[ignore = "needs a Vulkan GPU"]
+fn vram_runs_and_verifies() {
+    assert!(run_five_with("gpu.vram", &serde_json::json!({ "size_mib": 256 })) > 0);
+}
+
+/// Defaults (production prepare): iterates until a full cycle (10 passes) has completed.
+#[test]
+#[ignore = "needs a Vulkan GPU"]
+fn vram_defaults_cycle() {
+    println!("device: {}", workloads_gpu::spike_device_info().expect("device info"));
+    let f = workloads_gpu::factories().into_iter().find(|f| f.descriptor().id == "gpu.vram").expect("gpu.vram");
+    let d = f.descriptor();
+    let mut w = f.create();
+    let c = ctx();
+    let t0 = Instant::now();
+    w.prepare(&c, &d.default_params).expect("prepare");
+    println!("prepare: {:.0} ms", t0.elapsed().as_secs_f64() * 1e3);
+    let (mut last, mut passes, mut iters) = (None, 0u32, 0u32);
+    while passes < 10 && iters < 2000 {
+        let t = Instant::now();
+        let r = w.run_iteration(&c).expect("iteration");
+        let wall = t.elapsed().as_secs_f64();
+        let metric = |n: &str| r.extra.iter().find(|m| m.name == n).map(|m| m.value);
+        if iters == 0 {
+            println!("tested_mib {:?} chunks {:?} vram_free_mib {:?}", metric("tested_mib"), metric("chunks"), metric("vram_free_mib"));
+        }
+        let key = (metric("pattern_test").expect("pattern_test") as u32, metric("phase").expect("phase") as u32);
+        if last.is_some_and(|l| l != key) {
+            passes += 1;
+        }
+        last = Some(key);
+        println!(
+            "iter {iters}: test {} phase {} ms {:.2} chunks_swept {:?} GB/s {:.1}",
+            key.0,
+            key.1,
+            wall * 1e3,
+            metric("chunks_swept"),
+            r.bytes as f64 / wall / 1e9
+        );
+        assert_eq!(w.verify(&c, VerifyLevel::Full), VerifyOutcome::Pass, "iteration {iters}");
+        iters += 1;
+    }
+    assert!(passes >= 10, "cycle not completed in {iters} iterations");
+    w.teardown();
+}
+
 fn epoch_ms() -> u128 {
     SystemTime::now().duration_since(UNIX_EPOCH).expect("clock").as_millis()
 }

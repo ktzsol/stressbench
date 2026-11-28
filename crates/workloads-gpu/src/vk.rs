@@ -42,6 +42,20 @@ pub(crate) struct GpuInfo {
     pub max_group_count_x: u32,
     /// VkPhysicalDeviceVulkan12Features.shaderFloat16 (enabled on the device when true).
     pub shader_float16: bool,
+    /// VkPhysicalDeviceVulkan11Properties.maxMemoryAllocationSize.
+    pub max_memory_allocation_size: u64,
+    /// The device supports VK_EXT_memory_budget (live heap budget/usage via `Gpu::vram_budget`).
+    pub memory_budget: bool,
+}
+
+/// Live budget of the DEVICE_LOCAL heap that `Gpu::buffer(.., Device)` allocates from.
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct VramBudget {
+    pub heap_bytes: u64,
+    /// Driver estimate of how much this process may allocate from the heap.
+    pub budget_bytes: u64,
+    /// Bytes this process currently uses in the heap.
+    pub usage_bytes: u64,
 }
 
 /// Instance + device, shared by everything created from them. Field order matters only through `Drop` below.
@@ -175,6 +189,8 @@ pub(crate) struct Gpu {
     fence: vk::Fence,
     query: vk::QueryPool,
     mem: vk::PhysicalDeviceMemoryProperties,
+    /// Physical device (a Copy handle; the instance lives in `ctx`), kept for live memory-budget queries.
+    pd: vk::PhysicalDevice,
     info: GpuInfo,
     timestamps: bool,
     poisoned: Option<WlError>,
@@ -286,13 +302,17 @@ impl Gpu {
             }
         };
         let (pd, props, family) = chosen;
-        // SAFETY: valid physical device of this instance. An enumeration error is treated as "extension unsupported".
-        let has_pci = unsafe { instance.enumerate_device_extension_properties(pd) }.is_ok_and(|exts| {
-            exts.iter().any(|e| e.extension_name_as_c_str().is_ok_and(|n| n == vk::EXT_PCI_BUS_INFO_NAME))
-        });
+        // SAFETY: valid physical device of this instance. An enumeration error is treated as "extensions unsupported".
+        let exts = unsafe { instance.enumerate_device_extension_properties(pd) }.unwrap_or_default();
+        let has_ext = |name: &std::ffi::CStr| {
+            exts.iter().any(|e| e.extension_name_as_c_str().is_ok_and(|n| n == name))
+        };
+        let has_pci = has_ext(vk::EXT_PCI_BUS_INFO_NAME);
+        let memory_budget = has_ext(vk::EXT_MEMORY_BUDGET_NAME);
         let mut id_props = vk::PhysicalDeviceIDProperties::default();
+        let mut v11_props = vk::PhysicalDeviceVulkan11Properties::default();
         let mut pci_props = vk::PhysicalDevicePCIBusInfoPropertiesEXT::default();
-        let mut p2 = vk::PhysicalDeviceProperties2::default().push_next(&mut id_props);
+        let mut p2 = vk::PhysicalDeviceProperties2::default().push_next(&mut id_props).push_next(&mut v11_props);
         if has_pci {
             // Only chained when the device extension is supported; querying needs no device extension enabled.
             p2 = p2.push_next(&mut pci_props);
@@ -337,6 +357,8 @@ impl Gpu {
             max_storage_buffer_range: props.limits.max_storage_buffer_range,
             max_group_count_x: props.limits.max_compute_work_group_count[0],
             shader_float16,
+            max_memory_allocation_size: v11_props.max_memory_allocation_size,
+            memory_budget,
         };
 
         let prio = [1.0f32];
@@ -358,6 +380,7 @@ impl Gpu {
             fence: vk::Fence::null(),
             query: vk::QueryPool::null(),
             mem,
+            pd,
             info,
             timestamps,
             poisoned: None,
@@ -395,6 +418,25 @@ impl Gpu {
 
     pub(crate) fn has_timestamps(&self) -> bool {
         self.timestamps
+    }
+
+    /// Live budget and usage of the heap behind the first DEVICE_LOCAL memory type, which is the type `buffer(.., Device)`
+    /// picks on common drivers (a documented approximation: a buffer whose memory_type_bits exclude that type would
+    /// use another one). Queried at every call. `None` when there is no such type or VK_EXT_memory_budget is missing.
+    pub(crate) fn vram_budget(&self) -> Option<VramBudget> {
+        if !self.info.memory_budget {
+            return None;
+        }
+        let t = pick_type(&self.mem, u32::MAX, vk::MemoryPropertyFlags::DEVICE_LOCAL)?;
+        let h = self.mem.memory_types[t as usize].heap_index as usize;
+        let mut budget = vk::PhysicalDeviceMemoryBudgetPropertiesEXT::default();
+        let mut mp2 = vk::PhysicalDeviceMemoryProperties2::default().push_next(&mut budget);
+        // SAFETY: `pd` belongs to the instance in `ctx` (API 1.2, so the 1.1 entry point is valid); this is a
+        // physical-device-level query that needs no enabled device extension, VK_EXT_memory_budget is supported
+        // (`info.memory_budget`), and the chained struct has the right sType and outlives the call.
+        unsafe { self.ctx.instance.get_physical_device_memory_properties2(self.pd, &mut mp2) };
+        let heap_bytes = mp2.memory_properties.memory_heaps[h].size;
+        Some(VramBudget { heap_bytes, budget_bytes: budget.heap_budget[h], usage_bytes: budget.heap_usage[h] })
     }
 
     fn check(&self) -> Result<(), WlError> {
@@ -961,6 +1003,32 @@ mod tests {
         gpu.transfer(&[&dev], &[BufCopy { src: &dev, dst: &rb }], T).unwrap();
         gpu.read(&rb, &mut got).unwrap();
         assert!(got.iter().all(|&w| w == 0), "buffer not zeroed");
+    }
+
+    #[test]
+    #[ignore = "needs a Vulkan GPU"]
+    fn vram_budget_is_sane() {
+        let mut gpu = Gpu::open(None).unwrap();
+        let mib = |b: u64| b >> 20;
+        let before = gpu.vram_budget().expect("VK_EXT_memory_budget on this GPU");
+        assert!(before.usage_bytes <= before.heap_bytes, "{before:?}");
+        assert!(before.budget_bytes <= before.heap_bytes, "{before:?}");
+        assert!(before.budget_bytes > 0, "{before:?}");
+        // A touched 256 MiB Device buffer must show up as usage: proves the heap index is the one buffer(Device)
+        // allocates from, and that usage is tracked without enabling the extension on the device.
+        let big = gpu.buffer(256 << 20, BufKind::Device).unwrap();
+        gpu.transfer(&[&big], &[], T).unwrap();
+        let after = gpu.vram_budget().expect("budget");
+        println!(
+            "vram budget: heap {} MiB, budget {} MiB, usage {} -> {} MiB, max_memory_allocation_size {} MiB",
+            mib(before.heap_bytes),
+            mib(before.budget_bytes),
+            mib(before.usage_bytes),
+            mib(after.usage_bytes),
+            mib(gpu.info().max_memory_allocation_size)
+        );
+        assert!(after.usage_bytes >= before.usage_bytes + (128 << 20), "{before:?} -> {after:?}");
+        drop(big);
     }
 
     #[test]
