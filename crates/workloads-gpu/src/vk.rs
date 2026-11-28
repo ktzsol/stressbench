@@ -40,6 +40,8 @@ pub(crate) struct GpuInfo {
     pub timestamp_valid_bits: u32,
     pub max_storage_buffer_range: u32,
     pub max_group_count_x: u32,
+    /// VkPhysicalDeviceVulkan12Features.shaderFloat16 (enabled on the device when true).
+    pub shader_float16: bool,
 }
 
 /// Instance + device, shared by everything created from them. Field order matters only through `Drop` below.
@@ -309,6 +311,12 @@ impl Gpu {
                 instance.get_physical_device_memory_properties(pd),
             )
         };
+        let mut v12 = vk::PhysicalDeviceVulkan12Features::default();
+        let mut f2 = vk::PhysicalDeviceFeatures2::default().push_next(&mut v12);
+        // SAFETY: `pd` belongs to `instance` (API 1.2) and supports >= 1.2 (filtered by `usable`), so the 1.1 entry
+        // point is valid; the chained Vulkan12Features outlives the call and has the right sType.
+        unsafe { instance.get_physical_device_features2(pd, &mut f2) };
+        let shader_float16 = v12.shader_float16 != 0;
         let valid_bits = qprops[family as usize].timestamp_valid_bits;
         let timestamps = valid_bits > 0 && props.limits.timestamp_period > 0.0;
         let name = props
@@ -329,12 +337,15 @@ impl Gpu {
             timestamp_valid_bits: valid_bits,
             max_storage_buffer_range: props.limits.max_storage_buffer_range,
             max_group_count_x: props.limits.max_compute_work_group_count[0],
+            shader_float16,
         };
 
         let prio = [1.0f32];
         let qinfo = [vk::DeviceQueueCreateInfo::default().queue_family_index(family).queue_priorities(&prio)];
-        let dinfo = vk::DeviceCreateInfo::default().queue_create_infos(&qinfo);
-        // SAFETY: `pd` is a physical device of `instance`; create info and the arrays it points to outlive the call.
+        let mut en12 = vk::PhysicalDeviceVulkan12Features::default().shader_float16(shader_float16);
+        let dinfo = vk::DeviceCreateInfo::default().queue_create_infos(&qinfo).push_next(&mut en12);
+        // SAFETY: `pd` is a physical device of `instance`; create info, the chained Vulkan12Features (supported, as
+        // queried above) and the arrays it points to outlive the call.
         let device_h = unsafe { instance.create_device(pd, &dinfo, None) }.map_err(|e| vk_err("vkCreateDevice", e))?;
         let (entry, instance) = guard.0.take().ok_or_else(|| WlError::new(ErrorKind::Internal, "instance guard"))?;
         let ctx = Arc::new(Ctx { leak: AtomicBool::new(false), device: device_h, instance, _entry: entry });

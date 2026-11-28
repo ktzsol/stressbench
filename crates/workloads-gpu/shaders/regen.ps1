@@ -5,11 +5,20 @@ $here = Split-Path -Parent $MyInvocation.MyCommand.Path
 $repo = Resolve-Path (Join-Path $here '..\..\..')
 $dxc = if ($env:DXC) { $env:DXC } else { Join-Path $repo 'tools\dxc\bin\x64\dxc.exe' }
 if (-not (Test-Path $dxc)) { Write-Error "dxc not found at $dxc (set `$env:DXC or put dxc in tools/dxc/bin/x64)"; exit 1 }
-foreach ($name in @('fp32_logistic', 'check_eq_u32')) {
+# Per shader: extra dxc args, capabilities/ops that must / must not appear in the disassembly.
+$shaders = @(
+    @{ name = 'fp32_logistic'; extra = @(); required = @(); forbidden = @() },
+    @{ name = 'check_eq_u32'; extra = @(); required = @('OpAtomicIAdd'); forbidden = @() },
+    @{ name = 'fp16_logistic'; extra = @('-enable-16bit-types'); required = @('OpCapability Float16')
+       forbidden = @('OpCapability Int16', 'StorageBuffer16BitAccess', 'OpCapability Float64') },
+    @{ name = 'int_hash'; extra = @(); required = @(); forbidden = @('OpCapability Int64', 'OpCapability Float64') }
+)
+foreach ($s in $shaders) {
+    $name = $s.name
     $src = Join-Path $here "$name.hlsl"
     $out = Join-Path $here "$name.spv"
     $dis = Join-Path $env:TEMP "$name.spvasm"
-    & $dxc -spirv -T cs_6_6 -E main "-fspv-target-env=vulkan1.2" -O3 -Fo $out -Fc $dis $src
+    & $dxc -spirv -T cs_6_6 -E main "-fspv-target-env=vulkan1.2" -O3 @($s.extra) -Fo $out -Fc $dis $src
     if ($LASTEXITCODE -ne 0) { Write-Error "dxc failed for $name ($LASTEXITCODE)"; exit 1 }
     $text = Get-Content $dis -Raw
     $ver = [regex]::Match($text, '(?m)^\s*;\s*Version:\s*(\S+)')
@@ -19,9 +28,13 @@ foreach ($name in @('fp32_logistic', 'check_eq_u32')) {
         Write-Host "contains Fma: $($text -match 'Fma')"
         Write-Host "contains NoContraction: $($text -match 'NoContraction')"
     }
-    if ($name -eq 'check_eq_u32') {
-        if ($text -notmatch 'OpAtomicIAdd') { Write-Error "OpAtomicIAdd missing from $name disassembly"; exit 1 }
-        Write-Host "contains OpAtomicIAdd: True"
+    foreach ($r in $s.required) {
+        if (-not $text.Contains($r)) { Write-Error "$r missing from $name disassembly"; exit 1 }
+        Write-Host "contains ${r}: True"
+    }
+    foreach ($f in $s.forbidden) {
+        if ($text.Contains($f)) { Write-Error "$f must not appear in $name disassembly"; exit 1 }
+        Write-Host "forbidden $f absent: True"
     }
     Write-Host "wrote $out; disassembly at $dis"
 }
