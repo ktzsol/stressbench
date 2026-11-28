@@ -11,6 +11,7 @@ use telemetry::amd_zen::{AmdZenProvider, resolve_module_dir};
 use telemetry::hwerr::HwErrorSource;
 use telemetry::hwerr::mca::McaPoller;
 use telemetry::hwerr::whea::WheaSource;
+use telemetry::nvml::{NvmlOpenError, NvmlProvider};
 use telemetry::synthetic::SyntheticProvider;
 use workload_api::Descriptor;
 
@@ -18,10 +19,12 @@ use workload_api::Descriptor;
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default, serde::Serialize, serde::Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum TelemetryChoice {
-    /// PawnIO if available, else none.
+    /// PawnIO and NVML, each if available, else none.
     Auto,
     /// PawnIO; start fails if unavailable.
     Pawnio,
+    /// NVIDIA GPU via NVML; start fails if unavailable.
+    Nvml,
     /// Fake data.
     #[default]
     Synthetic,
@@ -156,24 +159,40 @@ impl RunController {
                 notes.push("telemetry: synthetic (fake data)".into());
                 providers.push(Box::new(SyntheticProvider::new(spec.seed, threads)));
             }
-            TelemetryChoice::Pawnio | TelemetryChoice::Auto => {
-                match AmdZenProvider::open(&module_dir) {
-                    Ok(p) => {
-                        let i = p.info();
-                        notes.push(format!(
-                            "telemetry: amd via PawnIO ({} cores, P0 {} MHz, tctl {})",
-                            i.cores,
-                            i.p0_mhz.map_or("n/a".to_string(), |v| format!("{v:.0}")),
-                            if i.tctl { "on" } else { "off" }
-                        ));
-                        providers.push(Box::new(p));
+            TelemetryChoice::Pawnio | TelemetryChoice::Nvml | TelemetryChoice::Auto => {
+                let auto = opts.telemetry == TelemetryChoice::Auto;
+                if auto || opts.telemetry == TelemetryChoice::Pawnio {
+                    match AmdZenProvider::open(&module_dir) {
+                        Ok(p) => {
+                            let i = p.info();
+                            notes.push(format!(
+                                "telemetry: amd via PawnIO ({} cores, P0 {} MHz, tctl {})",
+                                i.cores,
+                                i.p0_mhz.map_or("n/a".to_string(), |v| format!("{v:.0}")),
+                                if i.tctl { "on" } else { "off" }
+                            ));
+                            providers.push(Box::new(p));
+                        }
+                        Err(e) if !auto => return Err(format!("telemetry: PawnIO unavailable: {e}")),
+                        Err(e) => notes.push(format!("telemetry: PawnIO unavailable ({e})")),
                     }
-                    Err(e) if opts.telemetry == TelemetryChoice::Pawnio => {
-                        return Err(format!("telemetry: PawnIO unavailable: {e}"));
+                }
+                if auto || opts.telemetry == TelemetryChoice::Nvml {
+                    match NvmlProvider::open() {
+                        Ok(p) => {
+                            notes.push(format!("telemetry: nvml ({})", p.info().summary()));
+                            if let Some(s) = p.info().skipped_summary() {
+                                notes.push(format!("telemetry: nvml skipped: {s}"));
+                            }
+                            providers.push(Box::new(p));
+                        }
+                        Err(e) if !auto => return Err(format!("telemetry: NVML unavailable: {e}")),
+                        Err(NvmlOpenError::NotInstalled) => {}
+                        Err(e) => notes.push(format!("telemetry: NVML unavailable ({e})")),
                     }
-                    Err(e) => notes.push(format!(
-                        "telemetry: PawnIO unavailable ({e}); running without telemetry"
-                    )),
+                }
+                if providers.is_empty() {
+                    notes.push("telemetry: running without telemetry".into());
                 }
             }
         }

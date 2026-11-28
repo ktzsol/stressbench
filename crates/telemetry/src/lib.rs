@@ -3,6 +3,7 @@
 
 pub mod amd_zen;
 pub mod hwerr;
+pub mod nvml;
 pub mod spd;
 pub mod synthetic;
 

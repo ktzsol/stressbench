@@ -19,6 +19,7 @@ use telemetry::amd_zen::{AmdZenProvider, resolve_module_dir};
 use telemetry::hwerr::HwErrorSource;
 use telemetry::hwerr::mca::{McaBankKind, McaPoller};
 use telemetry::hwerr::whea::{WheaSource, recent_events};
+use telemetry::nvml::{NvmlOpenError, NvmlProvider};
 use telemetry::synthetic::SyntheticProvider;
 use workload_api::{Mode, WorkloadClass};
 
@@ -78,7 +79,7 @@ enum Cmd {
         /// Run id.
         run_id: i64,
     },
-    /// Sample the hardware sensors a few times and print them.
+    /// Sample the hardware sensors (AMD via PawnIO, NVIDIA via NVML) a few times and print them.
     Sensors {
         /// Directory holding the PawnIO module blobs.
         #[arg(long)]
@@ -139,6 +140,7 @@ enum HwErrorsArg {
 enum TelemetryArg {
     Auto,
     Pawnio,
+    Nvml,
     Synthetic,
     None,
 }
@@ -217,7 +219,8 @@ struct RunArgs {
     /// Do not store the run.
     #[arg(long)]
     no_store: bool,
-    /// Telemetry source: auto (PawnIO, else none), pawnio, synthetic (fake data), none.
+    /// Telemetry source: auto (PawnIO and NVML, each best-effort), pawnio (AMD only), nvml (NVIDIA only), synthetic (fake
+    /// data), none.
     #[arg(long, value_enum, default_value = "auto")]
     telemetry: TelemetryArg,
     /// Directory holding the PawnIO module blobs.
@@ -376,15 +379,60 @@ fn cmd_show(db: &std::path::Path, id: i64) -> Result<u8, String> {
     Ok(0)
 }
 
+/// Open the AMD provider and print its success line.
+fn open_amd(modules: Option<&Path>) -> Result<Box<dyn TelemetryProvider>, String> {
+    let p = AmdZenProvider::open(&resolve_module_dir(modules)).map_err(|e| e.to_string())?;
+    let i = p.info();
+    eprintln!(
+        "telemetry: amd via PawnIO ({} cores, P0 {} MHz, tctl {})",
+        i.cores,
+        i.p0_mhz.map_or("n/a".to_string(), |v| format!("{v:.0}")),
+        if i.tctl { "on" } else { "off" }
+    );
+    Ok(Box::new(p))
+}
+
+/// Open the NVML provider and print its success line (plus a skipped line when metrics or devices were omitted).
+fn open_nvml() -> Result<Box<dyn TelemetryProvider>, NvmlOpenError> {
+    let p = NvmlProvider::open()?;
+    eprintln!("telemetry: nvml ({})", p.info().summary());
+    if let Some(s) = p.info().skipped_summary() {
+        eprintln!("telemetry: nvml skipped: {s}");
+    }
+    Ok(Box::new(p))
+}
+
 fn cmd_sensors(modules: Option<&std::path::Path>, interval: Duration, count: u32) -> Result<u8, String> {
-    let mut p = AmdZenProvider::open(&resolve_module_dir(modules)).map_err(|e| e.to_string())?;
-    let units: HashMap<String, String> = p.channels().into_iter().map(|c| (c.id, c.unit)).collect();
-    p.sample();
+    let mut providers: Vec<Box<dyn TelemetryProvider>> = Vec::new();
+    let mut errors = Vec::new();
+    match open_amd(modules) {
+        Ok(p) => providers.push(p),
+        Err(e) => {
+            eprintln!("note: amd unavailable: {e}");
+            errors.push(format!("amd: {e}"));
+        }
+    }
+    match open_nvml() {
+        Ok(p) => providers.push(p),
+        Err(e) => {
+            eprintln!("note: nvml unavailable: {e}");
+            errors.push(format!("nvml: {e}"));
+        }
+    }
+    if providers.is_empty() {
+        return Err(errors.join("; "));
+    }
+    let units: HashMap<String, String> = providers.iter().flat_map(|p| p.channels()).map(|c| (c.id, c.unit)).collect();
+    for p in &mut providers {
+        p.sample();
+    }
     for k in 1..=count {
         std::thread::sleep(interval);
         println!("--- sample {k} ---");
-        for r in p.sample() {
-            println!("{:<28} {:>10.1} {}", r.channel, r.value, units.get(&r.channel).map_or("", String::as_str));
+        for p in &mut providers {
+            for r in p.sample() {
+                println!("{:<28} {:>10.1} {}", r.channel, r.value, units.get(&r.channel).map_or("", String::as_str));
+            }
         }
     }
     Ok(0)
@@ -720,20 +768,22 @@ fn cmd_run(a: RunArgs, db: &std::path::Path) -> Result<u8, String> {
             eprintln!("telemetry: synthetic (fake data)");
             providers.push(Box::new(SyntheticProvider::new(a.seed, threads)));
         }
-        TelemetryArg::Pawnio | TelemetryArg::Auto => match AmdZenProvider::open(&resolve_module_dir(a.pawnio_modules.as_deref())) {
-            Ok(p) => {
-                let i = p.info();
-                eprintln!(
-                    "telemetry: amd via PawnIO ({} cores, P0 {} MHz, tctl {})",
-                    i.cores,
-                    i.p0_mhz.map_or("n/a".to_string(), |v| format!("{v:.0}")),
-                    if i.tctl { "on" } else { "off" }
-                );
-                providers.push(Box::new(p));
+        TelemetryArg::Pawnio => providers.push(open_amd(a.pawnio_modules.as_deref())?),
+        TelemetryArg::Nvml => providers.push(open_nvml().map_err(|e| e.to_string())?),
+        TelemetryArg::Auto => {
+            match open_amd(a.pawnio_modules.as_deref()) {
+                Ok(p) => providers.push(p),
+                Err(e) => eprintln!("telemetry: PawnIO unavailable ({e})"),
             }
-            Err(e) if matches!(sel, TelemetryArg::Pawnio) => return Err(e.to_string()),
-            Err(e) => eprintln!("telemetry: PawnIO unavailable ({e}); running without telemetry (--telemetry synthetic for fake data)"),
-        },
+            match open_nvml() {
+                Ok(p) => providers.push(p),
+                Err(NvmlOpenError::NotInstalled) => {}
+                Err(e) => eprintln!("telemetry: NVML unavailable ({e})"),
+            }
+            if providers.is_empty() {
+                eprintln!("telemetry: running without telemetry (--telemetry synthetic for fake data)");
+            }
+        }
     }
 
     let mut hw: Vec<Box<dyn HwErrorSource>> = Vec::new();
