@@ -1,5 +1,5 @@
 //! `gpu.fp32`: logistic-map FMA chains on the GPU, verified against a golden captured in prepare.
-use crate::vk::{BufKind, Buffer, Gpu, Job, Kernel};
+use crate::vk::{BufCopy, BufKind, Buffer, Gpu, Job, Kernel, Pass};
 use serde_json::{Value, json};
 use std::time::{Duration, Instant};
 use workload_api::{
@@ -19,7 +19,7 @@ const DEFAULT_TARGET_MS: u64 = 50;
 const R: f32 = 3.99;
 /// No calibration submit may be estimated to run longer than this.
 const MAX_SUBMIT_MS: f64 = 250.0;
-const PUSH_BYTES: u32 = 16;
+pub(crate) const PUSH_BYTES: u32 = 16;
 
 pub(crate) struct Fp32Factory;
 
@@ -117,7 +117,7 @@ fn seed_floats(seed: u64, n: usize) -> Vec<f32> {
         .collect()
 }
 
-fn push_bytes(elements: u32, iters: u32) -> [u8; 16] {
+pub(crate) fn push_bytes(elements: u32, iters: u32) -> [u8; 16] {
     let mut p = [0u8; 16];
     p[0..4].copy_from_slice(&elements.to_le_bytes());
     p[4..8].copy_from_slice(&iters.to_le_bytes());
@@ -171,14 +171,21 @@ impl Prepared {
     /// One submit; returns (GPU ns if timestamps exist, wall ms).
     fn submit(&mut self, iters: u32, dispatches: u32, copy_out: bool) -> Result<(Option<f64>, f64), WlError> {
         let push = push_bytes(self.elements, iters);
+        let bufs = [&self.work];
+        let copies_in = [BufCopy { src: &self.init, dst: &self.work }];
+        let out = [BufCopy { src: &self.work, dst: &self.out }];
         let job = Job {
-            kernel: &self.kernel,
-            work: &self.work,
-            copy_in: Some(&self.init),
-            copy_out: copy_out.then_some(&self.out),
-            push: &push,
-            groups_x: self.elements / 1024,
-            dispatches,
+            zero: &[],
+            copies_in: &copies_in,
+            stress: Pass {
+                kernel: &self.kernel,
+                buffers: &bufs,
+                push: &push,
+                groups_x: self.elements / 1024,
+                dispatches,
+            },
+            check: None,
+            copies_out: if copy_out { &out } else { &[] },
         };
         let t0 = Instant::now();
         let ns = self.gpu.run(&job, self.timeout)?;
@@ -213,7 +220,7 @@ fn setup(gpu: &Gpu, elements: u32, seed: u64) -> Result<Setup, WlError> {
             format!("{groups} workgroups exceed the device maxComputeWorkGroupCount[0] ({})", info.max_group_count_x),
         ));
     }
-    let kernel = gpu.kernel(SPIRV, PUSH_BYTES)?;
+    let kernel = gpu.kernel(SPIRV, 1, PUSH_BYTES)?;
     let init = gpu.buffer(bytes, BufKind::Upload)?;
     let work = gpu.buffer(bytes, BufKind::Device)?;
     let out = gpu.buffer(bytes, BufKind::Readback)?;

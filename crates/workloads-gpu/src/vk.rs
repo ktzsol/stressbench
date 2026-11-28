@@ -82,6 +82,14 @@ pub(crate) struct Buffer {
     kind: BufKind,
 }
 
+impl Buffer {
+    /// Size the buffer was created with.
+    #[cfg_attr(not(test), allow(dead_code))]
+    pub(crate) fn bytes(&self) -> u64 {
+        self.bytes
+    }
+}
+
 impl Drop for Buffer {
     fn drop(&mut self) {
         if self.ctx.leak.load(Ordering::SeqCst) {
@@ -105,6 +113,7 @@ pub(crate) struct Kernel {
     pipeline: vk::Pipeline,
     pool: vk::DescriptorPool,
     set: vk::DescriptorSet,
+    bindings: u32,
     push_bytes: u32,
 }
 
@@ -125,15 +134,36 @@ impl Drop for Kernel {
     }
 }
 
-/// One submit: optional copy, `dispatches` dispatches, optional copy back.
-pub(crate) struct Job<'a> {
+/// Most storage-buffer bindings a kernel may declare.
+pub(crate) const MAX_BINDINGS: u32 = 4;
+
+/// Buffer-to-buffer copy of min(src.bytes, dst.bytes) bytes at offset 0.
+#[derive(Clone, Copy)]
+pub(crate) struct BufCopy<'a> {
+    pub src: &'a Buffer,
+    pub dst: &'a Buffer,
+}
+
+/// One kernel bound to `buffers` (buffers[i] -> binding i), dispatched `dispatches` times with a
+/// COMPUTE->COMPUTE (SHADER_WRITE -> SHADER_READ|SHADER_WRITE) barrier between consecutive dispatches.
+pub(crate) struct Pass<'a> {
     pub kernel: &'a Kernel,
-    pub work: &'a Buffer,
-    pub copy_in: Option<&'a Buffer>,
-    pub copy_out: Option<&'a Buffer>,
+    pub buffers: &'a [&'a Buffer],
     pub push: &'a [u8],
     pub groups_x: u32,
     pub dispatches: u32,
+}
+
+/// One submit: zero fills, copies in, a timed stress pass, an optional untimed check pass, copies out.
+pub(crate) struct Job<'a> {
+    /// vkCmdFillBuffer(WHOLE_SIZE, 0) on each, before `copies_in`.
+    pub zero: &'a [&'a Buffer],
+    pub copies_in: &'a [BufCopy<'a>],
+    /// Timed: the timestamps bracket exactly this pass.
+    pub stress: Pass<'a>,
+    /// Untimed, after the stress pass.
+    pub check: Option<Pass<'a>>,
+    pub copies_out: &'a [BufCopy<'a>],
 }
 
 pub(crate) struct Gpu {
@@ -404,8 +434,15 @@ impl Gpu {
         Ok(buf)
     }
 
-    pub(crate) fn kernel(&self, spv: &[u8], push_bytes: u32) -> Result<Kernel, WlError> {
+    /// `bindings` storage-buffer bindings at set 0, bindings 0..bindings, COMPUTE stage (1..=MAX_BINDINGS).
+    pub(crate) fn kernel(&self, spv: &[u8], bindings: u32, push_bytes: u32) -> Result<Kernel, WlError> {
         self.check()?;
+        if bindings == 0 || bindings > MAX_BINDINGS {
+            return Err(WlError::new(
+                ErrorKind::Internal,
+                format!("kernel: {bindings} bindings, must be 1..={MAX_BINDINGS}"),
+            ));
+        }
         let words = ash::util::read_spv(&mut Cursor::new(spv))
             .map_err(|e| WlError::new(ErrorKind::Internal, format!("invalid SPIR-V: {e}")))?;
         let d = &self.ctx.device;
@@ -416,14 +453,19 @@ impl Gpu {
             pipeline: vk::Pipeline::null(),
             pool: vk::DescriptorPool::null(),
             set: vk::DescriptorSet::null(),
+            bindings,
             push_bytes,
         };
-        let bindings = [vk::DescriptorSetLayoutBinding::default()
-            .binding(0)
-            .descriptor_type(vk::DescriptorType::STORAGE_BUFFER)
-            .descriptor_count(1)
-            .stage_flags(vk::ShaderStageFlags::COMPUTE)];
-        let li = vk::DescriptorSetLayoutCreateInfo::default().bindings(&bindings);
+        let layout_bindings: Vec<vk::DescriptorSetLayoutBinding> = (0..bindings)
+            .map(|i| {
+                vk::DescriptorSetLayoutBinding::default()
+                    .binding(i)
+                    .descriptor_type(vk::DescriptorType::STORAGE_BUFFER)
+                    .descriptor_count(1)
+                    .stage_flags(vk::ShaderStageFlags::COMPUTE)
+            })
+            .collect();
+        let li = vk::DescriptorSetLayoutCreateInfo::default().bindings(&layout_bindings);
         // SAFETY: valid device; create infos and the arrays they point to outlive the calls. Each handle is stored in
         // `k` immediately so its Drop destroys it on any later error.
         k.set_layout = unsafe { d.create_descriptor_set_layout(&li, None) }
@@ -450,7 +492,8 @@ impl Gpu {
             Ok(p) => k.pipeline = p[0],
             Err((_, e)) => return Err(vk_err("vkCreateComputePipelines", e)),
         }
-        let sizes = [vk::DescriptorPoolSize::default().ty(vk::DescriptorType::STORAGE_BUFFER).descriptor_count(1)];
+        let sizes =
+            [vk::DescriptorPoolSize::default().ty(vk::DescriptorType::STORAGE_BUFFER).descriptor_count(bindings)];
         let dpi = vk::DescriptorPoolCreateInfo::default().max_sets(1).pool_sizes(&sizes);
         // SAFETY: as above.
         k.pool = unsafe { d.create_descriptor_pool(&dpi, None) }.map_err(|e| vk_err("vkCreateDescriptorPool", e))?;
@@ -501,90 +544,194 @@ impl Gpu {
         Ok(())
     }
 
-    /// Records and submits one command buffer; returns GPU nanoseconds of the dispatch section if timestamps work.
+    /// Pass-level validation; never poisons. Descriptors use WHOLE_SIZE, hence the range check.
+    fn validate_pass(&self, p: &Pass<'_>) -> Result<(), WlError> {
+        if p.push.len() != p.kernel.push_bytes as usize {
+            return Err(internal(format!("push is {} bytes, kernel expects {}", p.push.len(), p.kernel.push_bytes)));
+        }
+        if p.dispatches == 0 || p.groups_x == 0 {
+            return Err(internal("pass with zero dispatches or zero groups"));
+        }
+        if p.buffers.len() != p.kernel.bindings as usize {
+            return Err(internal(format!(
+                "{} buffers bound to a kernel with {} bindings",
+                p.buffers.len(),
+                p.kernel.bindings
+            )));
+        }
+        for b in p.buffers {
+            if b.kind != BufKind::Device {
+                return Err(internal("storage bindings must be Device buffers"));
+            }
+            if b.bytes > u64::from(self.info.max_storage_buffer_range) {
+                return Err(internal(format!(
+                    "bound buffer of {} bytes exceeds maxStorageBufferRange ({})",
+                    b.bytes, self.info.max_storage_buffer_range
+                )));
+            }
+        }
+        Ok(())
+    }
+
+    fn validate_transfers(zero: &[&Buffer], copies: &[BufCopy<'_>]) -> Result<(), WlError> {
+        if zero.iter().any(|b| b.kind != BufKind::Device) {
+            return Err(internal("zero targets must be Device buffers"));
+        }
+        for c in copies {
+            if c.src.kind == BufKind::Readback || c.dst.kind == BufKind::Upload || std::ptr::eq(c.src, c.dst) {
+                return Err(internal("invalid buffer copy (Readback source, Upload destination, or src == dst)"));
+            }
+        }
+        Ok(())
+    }
+
+    /// Records and submits one command buffer; returns GPU nanoseconds of the stress pass only, if timestamps work.
     pub(crate) fn run(&mut self, job: &Job<'_>, timeout: Duration) -> Result<Option<f64>, WlError> {
         self.check()?;
-        if job.push.len() != job.kernel.push_bytes as usize || job.dispatches == 0 {
-            return Err(WlError::new(ErrorKind::Internal, "run: bad push size or zero dispatches"));
+        self.validate_pass(&job.stress)?;
+        if let Some(c) = &job.check {
+            self.validate_pass(c)?;
+            if std::ptr::eq(c.kernel, job.stress.kernel) {
+                return Err(internal("check pass must use a different kernel than the stress pass"));
+            }
         }
+        Self::validate_transfers(job.zero, job.copies_in)?;
+        Self::validate_transfers(&[], job.copies_out)?;
+
         let ctx = self.ctx.clone();
         let d = &ctx.device;
         let cmd = self.cmd;
         let use_ts = self.timestamps;
-        let barrier = |src: vk::PipelineStageFlags,
-                       dst: vk::PipelineStageFlags,
-                       sa: vk::AccessFlags,
-                       da: vk::AccessFlags| {
-            let mb = [vk::MemoryBarrier::default().src_access_mask(sa).dst_access_mask(da)];
-            // SAFETY: `cmd` is in the recording state for the whole closure's lifetime (see below).
-            unsafe { d.cmd_pipeline_barrier(cmd, src, dst, vk::DependencyFlags::empty(), &mb, &[], &[]) };
-        };
         let cs = vk::PipelineStageFlags::COMPUTE_SHADER;
         let tr = vk::PipelineStageFlags::TRANSFER;
         let (sw, sr) = (vk::AccessFlags::SHADER_WRITE, vk::AccessFlags::SHADER_READ);
         let (tw, trd) = (vk::AccessFlags::TRANSFER_WRITE, vk::AccessFlags::TRANSFER_READ);
 
-        let binfo = [vk::DescriptorBufferInfo::default().buffer(job.work.buffer).offset(0).range(vk::WHOLE_SIZE)];
-        let write = [vk::WriteDescriptorSet::default()
-            .dst_set(job.kernel.set)
-            .dst_binding(0)
-            .descriptor_type(vk::DescriptorType::STORAGE_BUFFER)
-            .buffer_info(&binfo)];
-        // SAFETY: the previous submit on this command buffer / descriptor set has completed (every run waits on its
-        // fence, and a timed-out Gpu is poisoned and never gets here); all handles belong to this device.
+        let stress_info = buffer_infos(&job.stress);
+        let check_info = job.check.as_ref().map(buffer_infos);
+        let mut writes: Vec<vk::WriteDescriptorSet> = Vec::new();
+        push_writes(&mut writes, job.stress.kernel.set, &stress_info);
+        if let (Some(c), Some(ci)) = (&job.check, &check_info) {
+            push_writes(&mut writes, c.kernel.set, ci);
+        }
+        // SAFETY: the previous submit on this command buffer / descriptor sets has completed (every submit waits on its
+        // fence, and a timed-out Gpu is poisoned and never gets here); all handles belong to this device; `writes`
+        // points into `stress_info`/`check_info`, which outlive the call.
         let rec = unsafe {
-            d.update_descriptor_sets(&write, &[]);
+            d.update_descriptor_sets(&writes, &[]);
             d.begin_command_buffer(
                 cmd,
                 &vk::CommandBufferBeginInfo::default().flags(vk::CommandBufferUsageFlags::ONE_TIME_SUBMIT),
             )
         };
         rec.map_err(|e| vk_err("vkBeginCommandBuffer", e))?;
-        // SAFETY: `cmd` is recording; the buffers, kernel and query pool belong to this device and outlive the
-        // submit (the caller holds them and the fence wait below completes before returning); copy regions are within
-        // the buffers whose sizes the caller chose (copies use the work buffer size, which every buffer matches).
+        // SAFETY: `cmd` is recording; the buffers, kernels and query pool belong to this device and outlive the
+        // submit (the caller holds them and the fence wait below completes before returning).
         let end = unsafe {
             if use_ts {
                 d.cmd_reset_query_pool(cmd, self.query, 0, 2);
             }
-            if let Some(src) = job.copy_in {
-                let region = [vk::BufferCopy::default().size(job.work.bytes.min(src.bytes))];
-                d.cmd_copy_buffer(cmd, src.buffer, job.work.buffer, &region);
-                barrier(tr, cs, tw, sr | sw);
+            record_fills(d, cmd, job.zero);
+            if !job.zero.is_empty() && !job.copies_in.is_empty() {
+                cmd_barrier(d, cmd, tr, tr, tw, tw | trd);
             }
-            d.cmd_bind_pipeline(cmd, vk::PipelineBindPoint::COMPUTE, job.kernel.pipeline);
-            d.cmd_bind_descriptor_sets(
-                cmd,
-                vk::PipelineBindPoint::COMPUTE,
-                job.kernel.pipeline_layout,
-                0,
-                &[job.kernel.set],
-                &[],
-            );
-            d.cmd_push_constants(cmd, job.kernel.pipeline_layout, vk::ShaderStageFlags::COMPUTE, 0, job.push);
+            record_copies(d, cmd, job.copies_in);
+            if !job.zero.is_empty() || !job.copies_in.is_empty() {
+                cmd_barrier(d, cmd, tr, cs, tw, sr | sw);
+            }
+            record_bind(d, cmd, &job.stress);
             if use_ts {
                 d.cmd_write_timestamp(cmd, cs, self.query, 0);
             }
-            for i in 0..job.dispatches {
-                d.cmd_dispatch(cmd, job.groups_x, 1, 1);
-                if i + 1 < job.dispatches {
-                    barrier(cs, cs, sw, sr | sw);
-                }
-            }
+            record_dispatches(d, cmd, &job.stress);
             if use_ts {
                 d.cmd_write_timestamp(cmd, vk::PipelineStageFlags::BOTTOM_OF_PIPE, self.query, 1);
             }
-            if let Some(dst) = job.copy_out {
-                barrier(cs, tr, sw, trd);
-                let region = [vk::BufferCopy::default().size(job.work.bytes.min(dst.bytes))];
-                d.cmd_copy_buffer(cmd, job.work.buffer, dst.buffer, &region);
-                barrier(tr, vk::PipelineStageFlags::HOST, tw, vk::AccessFlags::HOST_READ);
+            if let Some(c) = &job.check {
+                cmd_barrier(d, cmd, cs, cs, sw, sr | sw);
+                record_bind(d, cmd, c);
+                record_dispatches(d, cmd, c);
+            }
+            if !job.copies_out.is_empty() {
+                cmd_barrier(d, cmd, cs, tr, sw, trd);
+                record_copies(d, cmd, job.copies_out);
+                cmd_barrier(d, cmd, tr, vk::PipelineStageFlags::HOST, tw, vk::AccessFlags::HOST_READ);
             }
             d.end_command_buffer(cmd)
         };
         end.map_err(|e| vk_err("vkEndCommandBuffer", e))?;
+        self.submit_wait(timeout)?;
+        if !use_ts {
+            return Ok(None);
+        }
+        let mut ts = [0u64; 2];
+        // SAFETY: the query pool has two timestamp queries that the finished submit wrote.
+        unsafe {
+            d.get_query_pool_results(
+                self.query,
+                0,
+                &mut ts,
+                vk::QueryResultFlags::TYPE_64 | vk::QueryResultFlags::WAIT,
+            )
+        }
+        .map_err(|e| {
+            let e = vk_err("vkGetQueryPoolResults", e);
+            self.poison(e)
+        })?;
+        let bits = self.info.timestamp_valid_bits;
+        let mask = if bits >= 64 { u64::MAX } else { (1u64 << bits) - 1 };
+        let delta = ts[1].wrapping_sub(ts[0]) & mask;
+        Ok(Some(delta as f64 * f64::from(self.info.timestamp_period_ns)))
+    }
 
-        let cmds = [cmd];
+    /// Copy/zero-only submit (no dispatch, no timestamps): zero fills, then copies, then a TRANSFER->HOST barrier.
+    /// Same poisoning/timeout semantics as `run`. A copy into a Device buffer here is visible to the next `run`
+    /// because that submit begins after this fence wait (queue submission order plus the host-side fence wait).
+    #[cfg_attr(not(test), allow(dead_code))]
+    pub(crate) fn transfer(
+        &mut self,
+        zero: &[&Buffer],
+        copies: &[BufCopy<'_>],
+        timeout: Duration,
+    ) -> Result<(), WlError> {
+        self.check()?;
+        if zero.is_empty() && copies.is_empty() {
+            return Err(internal("transfer with nothing to do"));
+        }
+        Self::validate_transfers(zero, copies)?;
+        let ctx = self.ctx.clone();
+        let d = &ctx.device;
+        let cmd = self.cmd;
+        let tr = vk::PipelineStageFlags::TRANSFER;
+        let tw = vk::AccessFlags::TRANSFER_WRITE;
+        // SAFETY: the previous submit has completed (every submit waits on its fence; a poisoned Gpu never gets here).
+        let rec = unsafe {
+            d.begin_command_buffer(
+                cmd,
+                &vk::CommandBufferBeginInfo::default().flags(vk::CommandBufferUsageFlags::ONE_TIME_SUBMIT),
+            )
+        };
+        rec.map_err(|e| vk_err("vkBeginCommandBuffer", e))?;
+        // SAFETY: `cmd` is recording; the buffers belong to this device and outlive the submit (the fence wait below
+        // completes before returning); usage flags were validated above.
+        let end = unsafe {
+            record_fills(d, cmd, zero);
+            if !zero.is_empty() && !copies.is_empty() {
+                cmd_barrier(d, cmd, tr, tr, tw, tw | vk::AccessFlags::TRANSFER_READ);
+            }
+            record_copies(d, cmd, copies);
+            cmd_barrier(d, cmd, tr, vk::PipelineStageFlags::HOST, tw, vk::AccessFlags::HOST_READ);
+            d.end_command_buffer(cmd)
+        };
+        end.map_err(|e| vk_err("vkEndCommandBuffer", e))?;
+        self.submit_wait(timeout)
+    }
+
+    /// Submits the recorded command buffer and waits for its fence; a timeout or device error poisons the Gpu.
+    fn submit_wait(&mut self, timeout: Duration) -> Result<(), WlError> {
+        let ctx = self.ctx.clone();
+        let d = &ctx.device;
+        let cmds = [self.cmd];
         let submit = [vk::SubmitInfo::default().command_buffers(&cmds)];
         // SAFETY: queue, fence and command buffer belong to this device; the fence is unsignaled and unused.
         unsafe { d.queue_submit(self.queue, &submit, self.fence) }.map_err(|e| {
@@ -614,27 +761,7 @@ impl Gpu {
             let e = vk_err("vkResetFences", e);
             self.poison(e)
         })?;
-        if !use_ts {
-            return Ok(None);
-        }
-        let mut ts = [0u64; 2];
-        // SAFETY: the query pool has two timestamp queries that the finished submit wrote.
-        unsafe {
-            d.get_query_pool_results(
-                self.query,
-                0,
-                &mut ts,
-                vk::QueryResultFlags::TYPE_64 | vk::QueryResultFlags::WAIT,
-            )
-        }
-        .map_err(|e| {
-            let e = vk_err("vkGetQueryPoolResults", e);
-            self.poison(e)
-        })?;
-        let bits = self.info.timestamp_valid_bits;
-        let mask = if bits >= 64 { u64::MAX } else { (1u64 << bits) - 1 };
-        let delta = ts[1].wrapping_sub(ts[0]) & mask;
-        Ok(Some(delta as f64 * f64::from(self.info.timestamp_period_ns)))
+        Ok(())
     }
 }
 
@@ -665,6 +792,102 @@ impl Drop for Gpu {
             d.destroy_query_pool(self.query, None);
             d.destroy_fence(self.fence, None);
             d.destroy_command_pool(self.pool, None);
+        }
+    }
+}
+
+fn internal(msg: impl Into<String>) -> WlError {
+    WlError::new(ErrorKind::Internal, msg.into())
+}
+
+fn buffer_infos(p: &Pass<'_>) -> Vec<vk::DescriptorBufferInfo> {
+    p.buffers
+        .iter()
+        .map(|b| vk::DescriptorBufferInfo::default().buffer(b.buffer).offset(0).range(vk::WHOLE_SIZE))
+        .collect()
+}
+
+fn push_writes<'a>(
+    out: &mut Vec<vk::WriteDescriptorSet<'a>>,
+    set: vk::DescriptorSet,
+    infos: &'a [vk::DescriptorBufferInfo],
+) {
+    for (i, info) in infos.iter().enumerate() {
+        out.push(
+            vk::WriteDescriptorSet::default()
+                .dst_set(set)
+                .dst_binding(u32::try_from(i).unwrap_or(u32::MAX))
+                .descriptor_type(vk::DescriptorType::STORAGE_BUFFER)
+                .buffer_info(std::slice::from_ref(info)),
+        );
+    }
+}
+
+/// Records a global memory barrier. `cmd` must be in the recording state.
+fn cmd_barrier(
+    d: &Device,
+    cmd: vk::CommandBuffer,
+    src: vk::PipelineStageFlags,
+    dst: vk::PipelineStageFlags,
+    sa: vk::AccessFlags,
+    da: vk::AccessFlags,
+) {
+    let mb = [vk::MemoryBarrier::default().src_access_mask(sa).dst_access_mask(da)];
+    // SAFETY: callers only pass a command buffer of `d` that is in the recording state.
+    unsafe { d.cmd_pipeline_barrier(cmd, src, dst, vk::DependencyFlags::empty(), &mb, &[], &[]) };
+}
+
+/// Records a zero fill of each buffer. `cmd` must be recording; buffers were validated as Device buffers.
+fn record_fills(d: &Device, cmd: vk::CommandBuffer, zero: &[&Buffer]) {
+    for b in zero {
+        // SAFETY: `cmd` is recording and `b` is a TRANSFER_DST buffer of this device.
+        unsafe { d.cmd_fill_buffer(cmd, b.buffer, 0, vk::WHOLE_SIZE, 0) };
+    }
+}
+
+/// Records buffer copies of min(src, dst) bytes. `cmd` must be recording; usage flags were validated.
+fn record_copies(d: &Device, cmd: vk::CommandBuffer, copies: &[BufCopy<'_>]) {
+    for c in copies {
+        let region = [vk::BufferCopy::default().size(c.src.bytes.min(c.dst.bytes))];
+        // SAFETY: `cmd` is recording; src is a TRANSFER_SRC and dst a TRANSFER_DST buffer of this device and the
+        // region is within both.
+        unsafe { d.cmd_copy_buffer(cmd, c.src.buffer, c.dst.buffer, &region) };
+    }
+}
+
+/// Binds the pipeline, descriptor set and push constants of a pass. `cmd` must be recording.
+fn record_bind(d: &Device, cmd: vk::CommandBuffer, p: &Pass<'_>) {
+    // SAFETY: `cmd` is recording; the kernel's handles belong to `d`; the push size equals the layout's range
+    // (validated by `validate_pass`).
+    unsafe {
+        d.cmd_bind_pipeline(cmd, vk::PipelineBindPoint::COMPUTE, p.kernel.pipeline);
+        d.cmd_bind_descriptor_sets(
+            cmd,
+            vk::PipelineBindPoint::COMPUTE,
+            p.kernel.pipeline_layout,
+            0,
+            &[p.kernel.set],
+            &[],
+        );
+        d.cmd_push_constants(cmd, p.kernel.pipeline_layout, vk::ShaderStageFlags::COMPUTE, 0, p.push);
+    }
+}
+
+/// Records the dispatches of a pass with a compute barrier between consecutive ones. `cmd` must be recording.
+fn record_dispatches(d: &Device, cmd: vk::CommandBuffer, p: &Pass<'_>) {
+    let cs = vk::PipelineStageFlags::COMPUTE_SHADER;
+    for i in 0..p.dispatches {
+        // SAFETY: `cmd` is recording with this pass's pipeline bound.
+        unsafe { d.cmd_dispatch(cmd, p.groups_x, 1, 1) };
+        if i + 1 < p.dispatches {
+            cmd_barrier(
+                d,
+                cmd,
+                cs,
+                cs,
+                vk::AccessFlags::SHADER_WRITE,
+                vk::AccessFlags::SHADER_READ | vk::AccessFlags::SHADER_WRITE,
+            );
         }
     }
 }

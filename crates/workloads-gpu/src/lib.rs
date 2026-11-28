@@ -3,6 +3,7 @@
 #![deny(unsafe_op_in_unsafe_fn)]
 #![warn(clippy::undocumented_unsafe_blocks)]
 
+mod check;
 mod fp32;
 #[allow(unsafe_code)]
 mod vk;
