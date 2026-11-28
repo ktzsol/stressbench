@@ -1,6 +1,6 @@
 //! Generic chain-kernel harness shared by `gpu.fp32`, `gpu.fp16` and `gpu.int`: one storage buffer of state words, a
 //! timed stress pass, and a bit-for-bit comparison of every iteration's result against a golden captured in prepare.
-use crate::vk::{BufCopy, BufKind, Buffer, Gpu, Job, Kernel, Pass};
+use crate::vk::{BufCopy, BufKind, Buffer, Gpu, GpuInfo, Job, Kernel, Pass};
 use serde_json::{Value, json};
 use std::time::{Duration, Instant};
 use workload_api::{
@@ -93,7 +93,7 @@ impl WorkloadFactory for ChainFactory {
     }
 }
 
-fn param_u64(params: &Value, key: &str, default: u64, min: u64, max: u64) -> Result<u64, WlError> {
+pub(crate) fn param_u64(params: &Value, key: &str, default: u64, min: u64, max: u64) -> Result<u64, WlError> {
     match params.get(key) {
         None => Ok(default),
         Some(v) => {
@@ -108,7 +108,7 @@ fn param_u64(params: &Value, key: &str, default: u64, min: u64, max: u64) -> Res
     }
 }
 
-fn param_i64(params: &Value, key: &str, default: i64, min: i64, max: i64) -> Result<i64, WlError> {
+pub(crate) fn param_i64(params: &Value, key: &str, default: i64, min: i64, max: i64) -> Result<i64, WlError> {
     match params.get(key) {
         None => Ok(default),
         Some(v) => {
@@ -348,6 +348,57 @@ pub(crate) fn run_once(
     Ok((input, out))
 }
 
+/// Calibration: starts at inner.min(16) iterations, x8 up to `inner`; a Config error if a submit is estimated to run
+/// longer than MAX_SUBMIT_MS. Returns the dispatches per submit: (target_ms / ms).round().clamp(1, 4096).
+/// `measure(iters)` returns the milliseconds of a 1-dispatch submit of `iters` iterations.
+pub(crate) fn calibrate(
+    inner: u32,
+    target_ms: u64,
+    mut measure: impl FnMut(u32) -> Result<f64, WlError>,
+) -> Result<u32, WlError> {
+    let mut iters = inner.min(16);
+    let mut ms = measure(iters)?;
+    while iters < inner {
+        let next = inner.min(iters.saturating_mul(8));
+        let est = ms * f64::from(next) / f64::from(iters);
+        if est > MAX_SUBMIT_MS {
+            return Err(WlError::new(
+                ErrorKind::Config,
+                format!(
+                    "estimated {est:.0} ms per dispatch at inner_iters={next} exceeds {MAX_SUBMIT_MS} ms; \
+                     lower inner_iters or elements"
+                ),
+            ));
+        }
+        ms = measure(next)?;
+        iters = next;
+    }
+    Ok((target_ms as f64 / ms.max(1e-6)).round().clamp(1.0, 4096.0) as u32)
+}
+
+/// The JSON `Workload::describe` returns for a GPU workload.
+pub(crate) fn describe_gpu(i: &GpuInfo) -> Value {
+    let pci = i.pci.map(|(d, b, dev, f)| format!("{d:08X}:{b:02X}:{dev:02X}.{f:X}"));
+    let luid = i.luid.map(|l| l.iter().map(|b| format!("{b:02x}")).collect::<String>());
+    json!({
+        "kind": "gpu",
+        "api": "vulkan",
+        "name": i.name,
+        "vendor_id": i.vendor_id,
+        "device_id": i.device_id,
+        "driver_version": i.driver_version,
+        "api_version": format!(
+            "{}.{}.{}",
+            i.api_version >> 22,
+            (i.api_version >> 12) & 0x3ff,
+            i.api_version & 0xfff
+        ),
+        "vulkan_index": i.index,
+        "pci_bus_id": pci,
+        "luid": luid,
+    })
+}
+
 impl Workload for ChainWorkload {
     fn prepare(&mut self, ctx: &WorkerCtx, params: &Value) -> Result<(), WlError> {
         let kind = self.kind;
@@ -374,25 +425,7 @@ impl Workload for ChainWorkload {
             first: None,
         };
 
-        // Calibration: no submit is ever estimated to run longer than MAX_SUBMIT_MS.
-        let mut iters = inner.min(16);
-        let mut ms = p.calibrate_ms(iters)?;
-        while iters < inner {
-            let next = inner.min(iters.saturating_mul(8));
-            let est = ms * f64::from(next) / f64::from(iters);
-            if est > MAX_SUBMIT_MS {
-                return Err(WlError::new(
-                    ErrorKind::Config,
-                    format!(
-                        "estimated {est:.0} ms per dispatch at inner_iters={next} exceeds {MAX_SUBMIT_MS} ms; \
-                         lower inner_iters or elements"
-                    ),
-                ));
-            }
-            ms = p.calibrate_ms(next)?;
-            iters = next;
-        }
-        p.dispatches = (target_ms as f64 / ms.max(1e-6)).round().clamp(1.0, 4096.0) as u32;
+        p.dispatches = calibrate(inner, target_ms, |iters| p.calibrate_ms(iters))?;
 
         // Golden: two identical full runs must agree bit-for-bit.
         let mut runs: Vec<Vec<u32>> = Vec::new();
@@ -451,26 +484,7 @@ impl Workload for ChainWorkload {
     }
 
     fn describe(&self) -> Option<Value> {
-        let i = self.state.as_ref()?.gpu.info();
-        let pci = i.pci.map(|(d, b, dev, f)| format!("{d:08X}:{b:02X}:{dev:02X}.{f:X}"));
-        let luid = i.luid.map(|l| l.iter().map(|b| format!("{b:02x}")).collect::<String>());
-        Some(json!({
-            "kind": "gpu",
-            "api": "vulkan",
-            "name": i.name,
-            "vendor_id": i.vendor_id,
-            "device_id": i.device_id,
-            "driver_version": i.driver_version,
-            "api_version": format!(
-                "{}.{}.{}",
-                i.api_version >> 22,
-                (i.api_version >> 12) & 0x3ff,
-                i.api_version & 0xfff
-            ),
-            "vulkan_index": i.index,
-            "pci_bus_id": pci,
-            "luid": luid,
-        }))
+        Some(describe_gpu(self.state.as_ref()?.gpu.info()))
     }
 }
 

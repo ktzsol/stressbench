@@ -7,7 +7,7 @@ fn all_descriptors_are_valid() {
     let mut ids = HashSet::new();
     let factories = workloads_gpu::factories();
     let order: Vec<String> = factories.iter().map(|f| f.descriptor().id).collect();
-    assert_eq!(order, ["gpu.fp32", "gpu.fp16", "gpu.int"]);
+    assert_eq!(order, ["gpu.fp32", "gpu.fp16", "gpu.int", "gpu.power"]);
     for f in factories {
         let d = f.descriptor();
         assert!(d.id.starts_with("gpu."), "{}", d.id);
@@ -24,7 +24,7 @@ fn all_descriptors_are_valid() {
 #[test]
 fn embedded_spirv_looks_valid() {
     let all = workloads_gpu::all_spirv();
-    assert_eq!(all.len(), 4);
+    assert_eq!(all.len(), 6);
     for (name, spv) in all {
         assert_eq!(spv.len() % 4, 0, "{name}");
         assert_eq!(u32::from_le_bytes([spv[0], spv[1], spv[2], spv[3]]), 0x0723_0203, "{name}");
@@ -106,4 +106,35 @@ fn fp32_device_param_schema() {
     assert!(v.is_valid(&serde_json::json!({"device": 3})));
     assert!(!v.is_valid(&serde_json::json!({"device": -2})));
     assert!(!v.is_valid(&serde_json::json!({"device": 16})));
+}
+
+#[test]
+fn power_schema() {
+    let d = descriptor("gpu.power");
+    assert_eq!(d.version, "0.1.0");
+    assert_eq!(d.name, "GPU power virus");
+    assert_eq!(d.ops_unit, "FLOP");
+    let props = &d.params_schema["properties"];
+    let bounds = |k: &str| (props[k]["minimum"].clone(), props[k]["maximum"].clone(), props[k]["default"].clone());
+    let j = |a: u64, b: u64, c: u64| (serde_json::json!(a), serde_json::json!(b), serde_json::json!(c));
+    assert_eq!(bounds("lanes"), j(16_384, 16_777_216, 1_048_576));
+    assert_eq!(bounds("inner_iters"), j(1, 65_536, 8));
+    assert_eq!(bounds("alu_steps"), j(1, 4096, 1536));
+    assert_eq!(bounds("vram_mib"), j(16, 2048, 512));
+    assert_eq!(bounds("target_ms"), j(10, 250, 100));
+    assert_eq!(props["device"]["default"], -1);
+    assert!(props.get("threads").is_none(), "must not clash with the engine run-level threads");
+    assert_eq!(props["lanes"]["description"], "GPU invocations (a multiple of 256); each owns 8 state words");
+    assert_eq!(
+        d.default_params,
+        serde_json::json!({
+            "lanes": 1_048_576u64, "inner_iters": 8u64, "alu_steps": 1536u64, "vram_mib": 512u64,
+            "target_ms": 100u64, "device": -1
+        })
+    );
+    let v = jsonschema::validator_for(&d.params_schema).expect("schema");
+    assert!(v.is_valid(&serde_json::json!({ "lanes": 16_384, "vram_mib": 16 })));
+    assert!(!v.is_valid(&serde_json::json!({ "lanes": 1000 })));
+    assert!(!v.is_valid(&serde_json::json!({ "vram_mib": 4096 })));
+    assert!(!v.is_valid(&serde_json::json!({ "threads": 4 })));
 }

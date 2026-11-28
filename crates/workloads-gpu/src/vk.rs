@@ -86,7 +86,6 @@ pub(crate) struct Buffer {
 
 impl Buffer {
     /// Size the buffer was created with.
-    #[cfg_attr(not(test), allow(dead_code))]
     pub(crate) fn bytes(&self) -> u64 {
         self.bytes
     }
@@ -637,7 +636,9 @@ impl Gpu {
         };
         rec.map_err(|e| vk_err("vkBeginCommandBuffer", e))?;
         // SAFETY: `cmd` is recording; the buffers, kernels and query pool belong to this device and outlive the
-        // submit (the caller holds them and the fence wait below completes before returning).
+        // submit (the caller holds them and the fence wait below completes before returning). This meets the
+        // contracts of the record helpers: the passes and transfers were validated above (validate_pass /
+        // validate_transfers) and each pass's pipeline is bound by record_bind before record_dispatches.
         let end = unsafe {
             if use_ts {
                 d.cmd_reset_query_pool(cmd, self.query, 0, 2);
@@ -698,7 +699,6 @@ impl Gpu {
     /// Copy/zero-only submit (no dispatch, no timestamps): zero fills, then copies, then a TRANSFER->HOST barrier.
     /// Same poisoning/timeout semantics as `run`. A copy into a Device buffer here is visible to the next `run`
     /// because that submit begins after this fence wait (queue submission order plus the host-side fence wait).
-    #[cfg_attr(not(test), allow(dead_code))]
     pub(crate) fn transfer(
         &mut self,
         zero: &[&Buffer],
@@ -724,7 +724,8 @@ impl Gpu {
         };
         rec.map_err(|e| vk_err("vkBeginCommandBuffer", e))?;
         // SAFETY: `cmd` is recording; the buffers belong to this device and outlive the submit (the fence wait below
-        // completes before returning); usage flags were validated above.
+        // completes before returning); usage flags were validated above (validate_transfers), which is the contract
+        // of record_fills / record_copies / cmd_barrier.
         let end = unsafe {
             record_fills(d, cmd, zero);
             if !zero.is_empty() && !copies.is_empty() {
@@ -834,8 +835,11 @@ fn push_writes<'a>(
     }
 }
 
-/// Records a global memory barrier. `cmd` must be in the recording state.
-fn cmd_barrier(
+/// Records a global memory barrier.
+///
+/// # Safety
+/// `cmd` must be a command buffer of `d` in the recording state.
+unsafe fn cmd_barrier(
     d: &Device,
     cmd: vk::CommandBuffer,
     src: vk::PipelineStageFlags,
@@ -844,32 +848,44 @@ fn cmd_barrier(
     da: vk::AccessFlags,
 ) {
     let mb = [vk::MemoryBarrier::default().src_access_mask(sa).dst_access_mask(da)];
-    // SAFETY: callers only pass a command buffer of `d` that is in the recording state.
+    // SAFETY: the caller guarantees `cmd` is a recording command buffer of `d`.
     unsafe { d.cmd_pipeline_barrier(cmd, src, dst, vk::DependencyFlags::empty(), &mb, &[], &[]) };
 }
 
-/// Records a zero fill of each buffer. `cmd` must be recording; buffers were validated as Device buffers.
-fn record_fills(d: &Device, cmd: vk::CommandBuffer, zero: &[&Buffer]) {
+/// Records a zero fill of each buffer.
+///
+/// # Safety
+/// `cmd` must be a command buffer of `d` in the recording state; every buffer belongs to `d`, outlives the submit and
+/// was validated as a Device buffer (TRANSFER_DST) by `validate_transfers`.
+unsafe fn record_fills(d: &Device, cmd: vk::CommandBuffer, zero: &[&Buffer]) {
     for b in zero {
-        // SAFETY: `cmd` is recording and `b` is a TRANSFER_DST buffer of this device.
+        // SAFETY: per the contract `cmd` is recording and `b` is a TRANSFER_DST buffer of this device.
         unsafe { d.cmd_fill_buffer(cmd, b.buffer, 0, vk::WHOLE_SIZE, 0) };
     }
 }
 
-/// Records buffer copies of min(src, dst) bytes. `cmd` must be recording; usage flags were validated.
-fn record_copies(d: &Device, cmd: vk::CommandBuffer, copies: &[BufCopy<'_>]) {
+/// Records buffer copies of min(src, dst) bytes.
+///
+/// # Safety
+/// `cmd` must be a command buffer of `d` in the recording state; the buffers belong to `d`, outlive the submit and
+/// were validated by `validate_transfers` (src has TRANSFER_SRC, dst TRANSFER_DST usage, src != dst).
+unsafe fn record_copies(d: &Device, cmd: vk::CommandBuffer, copies: &[BufCopy<'_>]) {
     for c in copies {
         let region = [vk::BufferCopy::default().size(c.src.bytes.min(c.dst.bytes))];
-        // SAFETY: `cmd` is recording; src is a TRANSFER_SRC and dst a TRANSFER_DST buffer of this device and the
-        // region is within both.
+        // SAFETY: per the contract `cmd` is recording; src is a TRANSFER_SRC and dst a TRANSFER_DST buffer of this
+        // device and the region is within both.
         unsafe { d.cmd_copy_buffer(cmd, c.src.buffer, c.dst.buffer, &region) };
     }
 }
 
-/// Binds the pipeline, descriptor set and push constants of a pass. `cmd` must be recording.
-fn record_bind(d: &Device, cmd: vk::CommandBuffer, p: &Pass<'_>) {
-    // SAFETY: `cmd` is recording; the kernel's handles belong to `d`; the push size equals the layout's range
-    // (validated by `validate_pass`).
+/// Binds the pipeline, descriptor set and push constants of a pass.
+///
+/// # Safety
+/// `cmd` must be a command buffer of `d` in the recording state; the pass's kernel belongs to `d` and the pass was
+/// validated by `validate_pass` (push size equals the layout's push range).
+unsafe fn record_bind(d: &Device, cmd: vk::CommandBuffer, p: &Pass<'_>) {
+    // SAFETY: per the contract `cmd` is recording and the kernel's handles belong to `d`; the push size equals the
+    // layout's range (validate_pass).
     unsafe {
         d.cmd_bind_pipeline(cmd, vk::PipelineBindPoint::COMPUTE, p.kernel.pipeline);
         d.cmd_bind_descriptor_sets(
@@ -884,21 +900,92 @@ fn record_bind(d: &Device, cmd: vk::CommandBuffer, p: &Pass<'_>) {
     }
 }
 
-/// Records the dispatches of a pass with a compute barrier between consecutive ones. `cmd` must be recording.
-fn record_dispatches(d: &Device, cmd: vk::CommandBuffer, p: &Pass<'_>) {
+/// Records the dispatches of a pass with a compute barrier between consecutive ones.
+///
+/// # Safety
+/// `cmd` must be a command buffer of `d` in the recording state with this pass's pipeline bound (`record_bind`).
+unsafe fn record_dispatches(d: &Device, cmd: vk::CommandBuffer, p: &Pass<'_>) {
     let cs = vk::PipelineStageFlags::COMPUTE_SHADER;
     for i in 0..p.dispatches {
-        // SAFETY: `cmd` is recording with this pass's pipeline bound.
+        // SAFETY: per the contract `cmd` is recording with this pass's pipeline bound.
         unsafe { d.cmd_dispatch(cmd, p.groups_x, 1, 1) };
         if i + 1 < p.dispatches {
-            cmd_barrier(
-                d,
-                cmd,
-                cs,
-                cs,
-                vk::AccessFlags::SHADER_WRITE,
-                vk::AccessFlags::SHADER_READ | vk::AccessFlags::SHADER_WRITE,
-            );
+            // SAFETY: same contract: `cmd` is a recording command buffer of `d`.
+            unsafe {
+                cmd_barrier(
+                    d,
+                    cmd,
+                    cs,
+                    cs,
+                    vk::AccessFlags::SHADER_WRITE,
+                    vk::AccessFlags::SHADER_READ | vk::AccessFlags::SHADER_WRITE,
+                );
+            }
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    const T: Duration = Duration::from_secs(10);
+    const WORDS: usize = 1024;
+
+    fn pattern() -> Vec<u32> {
+        (0..WORDS as u32).map(|i| i.wrapping_mul(2_654_435_761) | 1).collect()
+    }
+
+    /// Fills a new Device buffer with `data` via an Upload buffer.
+    fn device_with(gpu: &mut Gpu, data: &[u32]) -> Buffer {
+        let up = gpu.buffer(data.len() as u64 * 4, BufKind::Upload).unwrap();
+        gpu.write(&up, data).unwrap();
+        let dev = gpu.buffer(data.len() as u64 * 4, BufKind::Device).unwrap();
+        gpu.transfer(&[], &[BufCopy { src: &up, dst: &dev }], T).unwrap();
+        dev
+    }
+
+    #[test]
+    #[ignore = "needs a Vulkan GPU"]
+    fn transfer_zero_fills() {
+        let mut gpu = Gpu::open(None).unwrap();
+        let data = pattern();
+        let dev = device_with(&mut gpu, &data);
+        let rb = gpu.buffer(WORDS as u64 * 4, BufKind::Readback).unwrap();
+        // The pattern really arrived.
+        gpu.transfer(&[], &[BufCopy { src: &dev, dst: &rb }], T).unwrap();
+        let mut got = vec![0u32; WORDS];
+        gpu.read(&rb, &mut got).unwrap();
+        assert_eq!(got, data);
+        // Zero fill followed by a copy in the same submit yields zeros.
+        gpu.transfer(&[&dev], &[BufCopy { src: &dev, dst: &rb }], T).unwrap();
+        gpu.read(&rb, &mut got).unwrap();
+        assert!(got.iter().all(|&w| w == 0), "buffer not zeroed");
+    }
+
+    #[test]
+    #[ignore = "needs a Vulkan GPU"]
+    fn transfer_rejections_do_not_poison() {
+        let mut gpu = Gpu::open(None).unwrap();
+        let data = pattern();
+        let dev = device_with(&mut gpu, &data);
+        let other = gpu.buffer(WORDS as u64 * 4, BufKind::Device).unwrap();
+        let up = gpu.buffer(WORDS as u64 * 4, BufKind::Upload).unwrap();
+        let rb = gpu.buffer(WORDS as u64 * 4, BufKind::Readback).unwrap();
+        let internal = |r: Result<(), WlError>, what: &str| {
+            let e = r.expect_err(what);
+            assert_eq!(e.kind, ErrorKind::Internal, "{what}: {e}");
+        };
+        internal(gpu.transfer(&[], &[], T), "nothing to do");
+        internal(gpu.transfer(&[&up], &[], T), "zero on an Upload buffer");
+        internal(gpu.transfer(&[], &[BufCopy { src: &rb, dst: &dev }], T), "copy from a Readback buffer");
+        internal(gpu.transfer(&[], &[BufCopy { src: &dev, dst: &up }], T), "copy to an Upload buffer");
+        internal(gpu.transfer(&[], &[BufCopy { src: &dev, dst: &dev }], T), "copy src == dst");
+        // The same Gpu still works.
+        gpu.transfer(&[], &[BufCopy { src: &dev, dst: &other }], T).unwrap();
+        gpu.transfer(&[], &[BufCopy { src: &other, dst: &rb }], T).unwrap();
+        let mut got = vec![0u32; WORDS];
+        gpu.read(&rb, &mut got).unwrap();
+        assert_eq!(got, data);
     }
 }

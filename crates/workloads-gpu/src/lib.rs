@@ -8,10 +8,12 @@ mod check;
 mod fp16;
 mod fp32;
 mod int;
+mod power;
 #[allow(unsafe_code)]
 mod vk;
 
 use chain::ChainFactory;
+use power::PowerFactory;
 use std::sync::Arc;
 use workload_api::{WlError, WorkloadFactory};
 
@@ -21,6 +23,7 @@ pub fn factories() -> Vec<Arc<dyn WorkloadFactory>> {
         Arc::new(ChainFactory(&fp32::FP32)),
         Arc::new(ChainFactory(&fp16::FP16)),
         Arc::new(ChainFactory(&int::INT)),
+        Arc::new(PowerFactory),
     ]
 }
 
@@ -33,7 +36,14 @@ pub fn fp32_spirv() -> &'static [u8] {
 /// Every embedded kernel as (name, SPIR-V), for sanity tests.
 #[doc(hidden)]
 pub fn all_spirv() -> Vec<(&'static str, &'static [u8])> {
-    vec![("fp32", fp32::SPIRV), ("fp16", fp16::SPIRV), ("int", int::SPIRV), ("check_eq_u32", check::CHECK_EQ_SPIRV)]
+    vec![
+        ("fp32", fp32::SPIRV),
+        ("fp16", fp16::SPIRV),
+        ("int", int::SPIRV),
+        ("check_eq_u32", check::CHECK_EQ_SPIRV),
+        ("power_mix", power::SPIRV),
+        ("fill_hash", power::FILL_SPIRV),
+    ]
 }
 
 /// Spike helper: one GPU pass of the INT kernel with one dispatch. Returns (input words, output words).

@@ -11,7 +11,10 @@ $shaders = @(
     @{ name = 'check_eq_u32'; extra = @(); required = @('OpAtomicIAdd'); forbidden = @() },
     @{ name = 'fp16_logistic'; extra = @('-enable-16bit-types'); required = @('OpCapability Float16')
        forbidden = @('OpCapability Int16', 'StorageBuffer16BitAccess', 'OpCapability Float64') },
-    @{ name = 'int_hash'; extra = @(); required = @(); forbidden = @('OpCapability Int64', 'OpCapability Float64') }
+    @{ name = 'int_hash'; extra = @(); required = @(); forbidden = @('OpCapability Int64', 'OpCapability Float64') },
+    @{ name = 'power_mix'; extra = @(); required = @()
+       forbidden = @('OpCapability Int64', 'OpCapability Float64', 'OpCapability Float16', 'OpCapability Int16') },
+    @{ name = 'fill_hash'; extra = @(); required = @(); forbidden = @('OpCapability Int64', 'OpCapability Float64') }
 )
 foreach ($s in $shaders) {
     $name = $s.name

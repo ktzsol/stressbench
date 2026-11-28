@@ -1,27 +1,18 @@
 //! GPU-side check pass: a generic "got == expected" u32 compare kernel with an error-report buffer. Safe code only;
-//! the Vulkan plumbing lives in `vk`. No workload uses it yet (the VRAM test and power-virus will), hence the
-//! per-item dead-code allowances outside tests.
+//! the Vulkan plumbing lives in `vk`. First production user: `gpu.power`.
 use crate::vk::{BufCopy, BufKind, Buffer, Gpu, Kernel, Pass};
 use workload_api::{ErrorKind, WlError};
 
-#[cfg_attr(not(test), allow(dead_code))]
 pub(crate) const CHECK_EQ_SPIRV: &[u8] = include_bytes!("../shaders/check_eq_u32.spv");
 /// Report header: [0] = mismatch count, [1..4] reserved (written 0 by the zero fill).
-#[cfg_attr(not(test), allow(dead_code))]
 pub(crate) const HEADER_WORDS: u32 = 4;
 /// One record: {index, got, expected}.
-#[cfg_attr(not(test), allow(dead_code))]
 pub(crate) const RECORD_WORDS: u32 = 3;
-#[cfg_attr(not(test), allow(dead_code))]
 pub(crate) const CHECK_PUSH_BYTES: u32 = 16;
-#[cfg_attr(not(test), allow(dead_code))]
 pub(crate) const MAX_CHECK_WORDS: u32 = 1 << 30;
-#[cfg_attr(not(test), allow(dead_code))]
 const LOCAL_SIZE: u32 = 256;
-#[cfg_attr(not(test), allow(dead_code))]
 const MAX_RECORDS: u32 = 4096;
 
-#[cfg_attr(not(test), allow(dead_code))]
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) struct Mismatch {
     pub index: u32,
@@ -29,7 +20,6 @@ pub(crate) struct Mismatch {
     pub expected: u32,
 }
 
-#[cfg_attr(not(test), allow(dead_code))]
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct Report {
     /// Total mismatches (exact, not capped).
@@ -39,7 +29,6 @@ pub(crate) struct Report {
 }
 
 /// Words in a report buffer holding up to `max_records` records.
-#[cfg_attr(not(test), allow(dead_code))]
 pub(crate) fn report_words(max_records: u32) -> u32 {
     HEADER_WORDS + RECORD_WORDS * max_records
 }
@@ -49,7 +38,6 @@ fn inconsistent(what: String) -> WlError {
 }
 
 /// Parses and validates a report read back from the GPU (a faulty GPU can corrupt its own report).
-#[cfg_attr(not(test), allow(dead_code))]
 pub(crate) fn parse_report(words: &[u32], n: u32, max_records: u32) -> Result<Report, WlError> {
     let need = report_words(max_records) as usize;
     if words.len() < need {
@@ -84,7 +72,6 @@ pub(crate) fn parse_report(words: &[u32], n: u32, max_records: u32) -> Result<Re
 
 /// Detail text for a `VerifyOutcome::Fail`. Records arrive in atomic order, so this is the lowest of the recorded ones,
 /// not necessarily the first mismatch overall.
-#[cfg_attr(not(test), allow(dead_code))]
 pub(crate) fn describe_report(r: &Report) -> String {
     match r.records.first() {
         Some(m) => format!(
@@ -95,8 +82,11 @@ pub(crate) fn describe_report(r: &Report) -> String {
     }
 }
 
+/// The buffers of one check pass in shader order [got, expected, report]; only `EqCheck::bindings` builds it, so
+/// `pass` can never be handed an unchecked slice.
+pub(crate) struct EqBindings<'a>([&'a Buffer; 3]);
+
 /// Generic "got == expected" word compare over n u32 words, result in a device-local report buffer.
-#[cfg_attr(not(test), allow(dead_code))]
 pub(crate) struct EqCheck {
     kernel: Kernel,
     report: Buffer,
@@ -108,7 +98,6 @@ pub(crate) struct EqCheck {
     scratch: Vec<u32>,
 }
 
-#[cfg_attr(not(test), allow(dead_code))]
 impl EqCheck {
     /// 1 <= n <= MAX_CHECK_WORDS, n*4 <= max_storage_buffer_range, 1 <= max_records <= 4096, else Config.
     pub(crate) fn new(gpu: &Gpu, n: u32, max_records: u32) -> Result<EqCheck, WlError> {
@@ -163,8 +152,8 @@ impl EqCheck {
         })
     }
 
-    /// The three bindings in shader order: [got, expected, report]. Caller keeps the array alive for the Job.
-    pub(crate) fn bindings<'a>(&'a self, got: &'a Buffer, expected: &'a Buffer) -> Result<[&'a Buffer; 3], WlError> {
+    /// The three bindings in shader order: [got, expected, report]. Caller keeps the value alive for the Job.
+    pub(crate) fn bindings<'a>(&'a self, got: &'a Buffer, expected: &'a Buffer) -> Result<EqBindings<'a>, WlError> {
         let need = u64::from(self.n) * 4;
         if got.bytes() < need || expected.bytes() < need {
             return Err(WlError::new(
@@ -172,14 +161,14 @@ impl EqCheck {
                 format!("check buffers ({}, {} bytes) smaller than {need} bytes", got.bytes(), expected.bytes()),
             ));
         }
-        Ok([got, expected, &self.report])
+        Ok(EqBindings([got, expected, &self.report]))
     }
 
     /// A single-dispatch Pass over `bindings` (from `bindings()`). MUST stay single-dispatch: with stride
     /// groups_x*256 each index is visited by exactly one thread, which is what makes parse_report's distinct-index
     /// check meaningful.
-    pub(crate) fn pass<'a>(&'a self, bindings: &'a [&'a Buffer]) -> Pass<'a> {
-        Pass { kernel: &self.kernel, buffers: bindings, push: &self.push, groups_x: self.groups_x, dispatches: 1 }
+    pub(crate) fn pass<'a>(&'a self, b: &'a EqBindings<'a>) -> Pass<'a> {
+        Pass { kernel: &self.kernel, buffers: &b.0, push: &self.push, groups_x: self.groups_x, dispatches: 1 }
     }
 
     /// Buffer the caller must put in Job.zero (every submit that runs this check).
@@ -513,10 +502,11 @@ mod tests {
         // Wrong buffer count for the eq kernel (2 instead of 3).
         {
             let two = [&a, &b];
+            let bad = Pass { kernel: &eq.kernel, buffers: &two, push: &eq.push, groups_x: eq.groups_x, dispatches: 1 };
             let job = Job {
                 zero: &[],
                 copies_in: &[],
-                stress: eq.pass(&two),
+                stress: bad,
                 check: None,
                 copies_out: &[],
             };

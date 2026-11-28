@@ -1,6 +1,6 @@
 //! Live GPU tests for the gpu.* workloads. All are ignored; run with `-- --ignored --nocapture --test-threads=1`
 //! (parallel live tests share one GPU, so printed throughput is meaningless: fp32 showed 16 vs 42 TFLOPS serial).
-use std::time::Instant;
+use std::time::{Instant, SystemTime, UNIX_EPOCH};
 use workload_api::{CancelToken, VerifyLevel, VerifyOutcome, WorkerCtx};
 
 fn ctx() -> WorkerCtx {
@@ -91,12 +91,21 @@ fn fp32_describe_and_device_param() {
 }
 
 fn run_five(id: &str) -> u64 {
+    run_five_with(id, &serde_json::json!({}))
+}
+
+/// Like run_five, with `overrides` (a JSON object) merged over the default params.
+fn run_five_with(id: &str, overrides: &serde_json::Value) -> u64 {
     println!("device: {}", workloads_gpu::spike_device_info().expect("device info"));
     let f = workloads_gpu::factories().into_iter().find(|f| f.descriptor().id == id).expect(id);
     let d = f.descriptor();
+    let mut params = d.default_params.clone();
+    for (k, v) in overrides.as_object().expect("object") {
+        params[k] = v.clone();
+    }
     let mut w = f.create();
     let c = ctx();
-    w.prepare(&c, &d.default_params).expect("prepare");
+    w.prepare(&c, &params).expect("prepare");
     let mut last_ops = 0;
     for i in 0..5 {
         let r = w.run_iteration(&c).expect("iteration");
@@ -167,4 +176,78 @@ fn fp16_coupling_spreads_errors() {
         assert_ne!(a[i], b[i], "thread 0 word {i} should differ");
     }
     assert!(a[4..] == b[4..], "other threads must be unaffected");
+}
+
+#[test]
+#[ignore = "needs a Vulkan GPU"]
+fn power_runs_and_verifies() {
+    let params = serde_json::json!({ "lanes": 262_144, "vram_mib": 64, "target_ms": 50 });
+    assert!(run_five_with("gpu.power", &params) > 0);
+}
+
+fn epoch_ms() -> u128 {
+    SystemTime::now().duration_since(UNIX_EPOCH).expect("clock").as_millis()
+}
+
+/// Runs `id` with `overrides` for about `secs` seconds and prints one summary line (dispatches, ms per dispatch,
+/// TFLOPS, load GB/s, epoch-ms window); returns false if prepare failed with a Config error (the point is skipped).
+fn sweep_point(label: &str, id: &str, overrides: &serde_json::Value, secs: f64) -> bool {
+    let f = workloads_gpu::factories().into_iter().find(|f| f.descriptor().id == id).expect(id);
+    let d = f.descriptor();
+    let mut params = d.default_params.clone();
+    for (k, v) in overrides.as_object().expect("object") {
+        params[k] = v.clone();
+    }
+    let mut w = f.create();
+    let c = ctx();
+    if let Err(e) = w.prepare(&c, &params) {
+        assert_eq!(e.kind, workload_api::ErrorKind::Config, "{label}: {e}");
+        println!("{label}: skipped: {e}");
+        return false;
+    }
+    let (start_ms, t0) = (epoch_ms(), Instant::now());
+    let (mut ops, mut bytes, mut gpu_ms, mut disp, mut iters) = (0u128, 0u128, 0f64, 0u128, 0u128);
+    while t0.elapsed().as_secs_f64() < secs {
+        let r = w.run_iteration(&c).expect("iteration");
+        ops += u128::from(r.ops);
+        bytes += u128::from(r.bytes);
+        gpu_ms += r.extra.iter().find(|m| m.name == "gpu_ms").map_or(0.0, |m| m.value);
+        disp = r.extra.iter().find(|m| m.name == "dispatches").map_or(0, |m| m.value as u128);
+        iters += 1;
+    }
+    let end_ms = epoch_ms();
+    assert_eq!(w.verify(&c, VerifyLevel::Full), VerifyOutcome::Pass, "{label}");
+    w.teardown();
+    let s = gpu_ms / 1e3;
+    println!(
+        "{label}: dispatches {disp} ms/dispatch {:.3} start_ms {start_ms} end_ms {end_ms} TFLOPS {:.2} load GB/s {:.1}",
+        gpu_ms / (iters.max(1) * disp.max(1)) as f64,
+        ops as f64 / s / 1e12,
+        bytes as f64 / s / 1e9
+    );
+    true
+}
+
+/// Informational sweep for choosing the default alu_steps; log GPU power externally while it runs.
+#[test]
+#[ignore = "needs a Vulkan GPU"]
+fn power_sweep() {
+    println!("device: {}", workloads_gpu::spike_device_info().expect("device info"));
+    for alu in [256u64, 512, 768, 1024, 1536, 2048, 4096] {
+        let inner = (16_384 / alu).max(1);
+        sweep_point(
+            &format!("alu {alu} inner {inner}"),
+            "gpu.power",
+            &serde_json::json!({ "alu_steps": alu, "inner_iters": inner }),
+            8.0,
+        );
+    }
+    // Control: rev1's exact configuration (alu 256, inner 256), to show the effect of hoisting the loads.
+    sweep_point(
+        "control alu 256 inner 256",
+        "gpu.power",
+        &serde_json::json!({ "alu_steps": 256, "inner_iters": 256 }),
+        8.0,
+    );
+    sweep_point("fp32 baseline", "gpu.fp32", &serde_json::json!({}), 8.0);
 }
