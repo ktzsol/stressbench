@@ -46,6 +46,24 @@ pub(crate) struct GpuInfo {
     pub max_memory_allocation_size: u64,
     /// The device supports VK_EXT_memory_budget (live heap budget/usage via `Gpu::vram_budget`).
     pub memory_budget: bool,
+    /// The chosen queue family has GRAPHICS.
+    pub graphics_queue: bool,
+    /// Vulkan13Features.dynamicRendering is supported and both the device and the instance are API >= 1.3.
+    #[allow(dead_code)] // reported for diagnostics; the Graphics open already requires it
+    pub dynamic_rendering: bool,
+    /// limits.maxImageDimension2D.
+    pub max_image_dimension_2d: u32,
+    pub max_framebuffer_width: u32,
+    pub max_framebuffer_height: u32,
+}
+
+/// What the opened device must offer.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub(crate) enum QueueNeed {
+    /// A compute queue on Vulkan >= 1.2 (the original behaviour).
+    Compute,
+    /// A graphics+compute queue, Vulkan >= 1.3, dynamicRendering and logicOp.
+    Graphics,
 }
 
 /// Live budget of the DEVICE_LOCAL heap that `Gpu::buffer(.., Device)` allocates from.
@@ -149,6 +167,93 @@ impl Drop for Kernel {
     }
 }
 
+/// Which attachment image to create.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub(crate) enum ImageKind {
+    /// R8G8B8A8_UNORM, COLOR_ATTACHMENT | TRANSFER_SRC.
+    Color,
+    /// D32_SFLOAT, DEPTH_STENCIL_ATTACHMENT.
+    Depth,
+}
+
+/// A device-local 2D attachment image (1 mip, 1 layer, 1 sample) with its view.
+pub(crate) struct Image {
+    ctx: Arc<Ctx>,
+    image: vk::Image,
+    view: vk::ImageView,
+    memory: vk::DeviceMemory,
+    kind: ImageKind,
+    w: u32,
+    h: u32,
+}
+
+impl Drop for Image {
+    fn drop(&mut self) {
+        if self.ctx.leak.load(Ordering::SeqCst) {
+            // Hung device: leak the handles (see Gpu::drop).
+            return;
+        }
+        // SAFETY: the handles belong to this device (kept alive by `ctx`); null handles are valid no-ops. Gpu::drop has
+        // already idled the device or set the leak flag (see Buffer).
+        unsafe {
+            self.ctx.device.destroy_image_view(self.view, None);
+            self.ctx.device.destroy_image(self.image, None);
+            self.ctx.device.free_memory(self.memory, None);
+        }
+    }
+}
+
+/// A graphics pipeline (vertex + fragment, dynamic rendering, no descriptor sets, push constants only).
+pub(crate) struct GfxKernel {
+    ctx: Arc<Ctx>,
+    pipeline_layout: vk::PipelineLayout,
+    pipeline: vk::Pipeline,
+    push_bytes: u32,
+    w: u32,
+    h: u32,
+}
+
+impl Drop for GfxKernel {
+    fn drop(&mut self) {
+        if self.ctx.leak.load(Ordering::SeqCst) {
+            // Hung device: leak the handles (see Gpu::drop).
+            return;
+        }
+        // SAFETY: the handles belong to this device (kept alive by `ctx`); null handles are valid no-ops. Gpu::drop has
+        // already idled the device or set the leak flag (see Buffer).
+        unsafe {
+            self.ctx.device.destroy_pipeline(self.pipeline, None);
+            self.ctx.device.destroy_pipeline_layout(self.pipeline_layout, None);
+        }
+    }
+}
+
+/// `frames` frames rendered back to back into `color`/`depth`. Push-constant word 0 is the frame index: run_gfx pushes
+/// `push` (len == kernel.push_bytes) once, then before frame k pushes the 4 bytes `k as u32` at offset 0.
+pub(crate) struct GfxPass<'a> {
+    pub kernel: &'a GfxKernel,
+    pub color: &'a Image,
+    pub depth: &'a Image,
+    pub push: &'a [u8],
+    pub vertex_count: u32,
+    pub instance_count: u32,
+    pub frames: u32,
+}
+
+/// One graphics submit: zero fills, the timed frames, the final color frame copied into a buffer, an optional untimed
+/// compute check pass over that buffer, copies out.
+pub(crate) struct GfxJob<'a> {
+    /// vkCmdFillBuffer(WHOLE_SIZE, 0) on each, before rendering (e.g. the EqCheck report buffer).
+    pub zero: &'a [&'a Buffer],
+    /// Timed.
+    pub stress: GfxPass<'a>,
+    /// Device buffer >= w*h*4 bytes; receives the final color frame (tight rows, RGBA8 = one u32 per pixel).
+    pub readback: &'a Buffer,
+    /// Untimed compute pass after the image copy (EqCheck over `readback`).
+    pub check: Option<Pass<'a>>,
+    pub copies_out: &'a [BufCopy<'a>],
+}
+
 /// Most storage-buffer bindings a kernel may declare.
 pub(crate) const MAX_BINDINGS: u32 = 4;
 
@@ -192,6 +297,8 @@ pub(crate) struct Gpu {
     /// Physical device (a Copy handle; the instance lives in `ctx`), kept for live memory-budget queries.
     pd: vk::PhysicalDevice,
     info: GpuInfo,
+    /// The requirement this device was opened with (graphics features are enabled only for `Graphics`).
+    need: QueueNeed,
     timestamps: bool,
     poisoned: Option<WlError>,
     /// True between a successful vkQueueSubmit and a successful fence wait.
@@ -210,6 +317,10 @@ unsafe impl Send for Gpu {}
 unsafe impl Send for Buffer {}
 // SAFETY: see Gpu.
 unsafe impl Send for Kernel {}
+// SAFETY: see Gpu; Image only holds handles plus an Arc<Ctx> and is never used concurrently by the workload.
+unsafe impl Send for Image {}
+// SAFETY: see Gpu.
+unsafe impl Send for GfxKernel {}
 
 fn load_entry() -> Result<Entry, WlError> {
     // SAFETY: Entry::load dlopens the system Vulkan loader; the loader is a trusted system component.
@@ -228,6 +339,17 @@ fn compute_family(props: &[vk::QueueFamilyProperties]) -> Option<u32> {
     find(true).or_else(|| find(false)).and_then(|i| u32::try_from(i).ok())
 }
 
+fn graphics_family(props: &[vk::QueueFamilyProperties]) -> Option<u32> {
+    props
+        .iter()
+        .position(|p| {
+            p.queue_count > 0
+                && p.queue_flags.contains(vk::QueueFlags::GRAPHICS)
+                && p.queue_flags.contains(vk::QueueFlags::COMPUTE)
+        })
+        .and_then(|i| u32::try_from(i).ok())
+}
+
 fn pick_type(mem: &vk::PhysicalDeviceMemoryProperties, bits: u32, want: vk::MemoryPropertyFlags) -> Option<u32> {
     (0..mem.memory_type_count).find(|&i| {
         bits & (1 << i) != 0 && mem.memory_types[i as usize].property_flags.contains(want)
@@ -237,10 +359,31 @@ fn pick_type(mem: &vk::PhysicalDeviceMemoryProperties, bits: u32, want: vk::Memo
 impl Gpu {
     /// `None` picks the first discrete GPU with a compute queue, else the first device with one.
     pub(crate) fn open(device: Option<u32>) -> Result<Gpu, WlError> {
+        Self::open_with(device, QueueNeed::Compute)
+    }
+
+    /// Like `open`, with the queue/feature requirement of the workload (see `QueueNeed`).
+    pub(crate) fn open_with(device: Option<u32>, need: QueueNeed) -> Result<Gpu, WlError> {
         let entry = load_entry()?;
-        let app = vk::ApplicationInfo::default().api_version(vk::make_api_version(0, 1, 2, 0));
-        let create = vk::InstanceCreateInfo::default().application_info(&app);
-        // SAFETY: `create` and everything it points to outlive the call; no layers or extensions are requested.
+        let v12 = vk::make_api_version(0, 1, 2, 0);
+        let v13 = vk::make_api_version(0, 1, 3, 0);
+        // SAFETY: plain query on a loaded entry; an old loader without vkEnumerateInstanceVersion reports Ok(None).
+        let loader_version = unsafe { entry.try_enumerate_instance_version() }.ok().flatten().unwrap_or(v12);
+        let inst_version = if loader_version >= v13 { v13 } else { v12 };
+        let app = vk::ApplicationInfo::default().api_version(inst_version);
+        // Dev-only opt-in: STRESSBENCH_VK_VALIDATION=1 enables the Khronos validation layer if it is installed.
+        let want_layer = std::env::var("STRESSBENCH_VK_VALIDATION").is_ok_and(|v| v == "1") && {
+            // SAFETY: plain query on a loaded entry; an error is treated as "no layers".
+            let layers = unsafe { entry.enumerate_instance_layer_properties() }.unwrap_or_default();
+            layers.iter().any(|l| l.layer_name_as_c_str().is_ok_and(|n| n == c"VK_LAYER_KHRONOS_validation"))
+        };
+        let layer_names = [c"VK_LAYER_KHRONOS_validation".as_ptr()];
+        let mut create = vk::InstanceCreateInfo::default().application_info(&app);
+        if want_layer {
+            create = create.enabled_layer_names(&layer_names);
+        }
+        // SAFETY: `create` and everything it points to outlive the call; the only layer requested (when any) is the
+        // validation layer, which was listed as installed, and no extensions are requested.
         let instance = unsafe { entry.create_instance(&create, None) }.map_err(|e| match e {
             vk::Result::ERROR_INCOMPATIBLE_DRIVER => {
                 WlError::new(ErrorKind::Unsupported, "no Vulkan 1.2 driver available (VK_ERROR_INCOMPATIBLE_DRIVER)")
@@ -272,10 +415,15 @@ impl Gpu {
             let (props, qprops) = unsafe {
                 (instance.get_physical_device_properties(pd), instance.get_physical_device_queue_family_properties(pd))
             };
-            candidates.push((pd, props, compute_family(&qprops).unwrap_or(u32::MAX)));
+            let family = match need {
+                QueueNeed::Compute => compute_family(&qprops),
+                QueueNeed::Graphics => graphics_family(&qprops),
+            };
+            candidates.push((pd, props, family.unwrap_or(u32::MAX)));
         }
-        let usable = |c: &(vk::PhysicalDevice, vk::PhysicalDeviceProperties, u32)| {
-            c.2 != u32::MAX && c.1.api_version >= vk::make_api_version(0, 1, 2, 0)
+        let usable = |c: &(vk::PhysicalDevice, vk::PhysicalDeviceProperties, u32)| match need {
+            QueueNeed::Compute => c.2 != u32::MAX && c.1.api_version >= v12,
+            QueueNeed::Graphics => c.2 != u32::MAX && c.1.api_version >= v13 && inst_version >= v13,
         };
         let (index, chosen) = match device {
             Some(i) => {
@@ -283,10 +431,13 @@ impl Gpu {
                     WlError::new(ErrorKind::Config, format!("device {i} out of range ({} Vulkan devices)", devices.len()))
                 })?;
                 if !usable(c) {
-                    return Err(WlError::new(
-                        ErrorKind::Config,
-                        format!("device {i} has no compute queue or does not support Vulkan 1.2"),
-                    ));
+                    let msg = match need {
+                        QueueNeed::Compute => format!("device {i} has no compute queue or does not support Vulkan 1.2"),
+                        QueueNeed::Graphics => {
+                            format!("device {i} has no graphics queue or does not support Vulkan 1.3")
+                        }
+                    };
+                    return Err(WlError::new(ErrorKind::Config, msg));
                 }
                 (i as usize, *c)
             }
@@ -296,7 +447,13 @@ impl Gpu {
                     .position(|c| usable(c) && c.1.device_type == vk::PhysicalDeviceType::DISCRETE_GPU)
                     .or_else(|| candidates.iter().position(usable))
                     .ok_or_else(|| {
-                        WlError::new(ErrorKind::Unsupported, "no Vulkan 1.2 device with a compute queue found")
+                        WlError::new(
+                            ErrorKind::Unsupported,
+                            match need {
+                                QueueNeed::Compute => "no Vulkan 1.2 device with a compute queue found",
+                                QueueNeed::Graphics => "no Vulkan 1.3 device with a graphics queue found",
+                            },
+                        )
                     })?;
                 (i, candidates[i])
             }
@@ -317,7 +474,7 @@ impl Gpu {
             // Only chained when the device extension is supported; querying needs no device extension enabled.
             p2 = p2.push_next(&mut pci_props);
         }
-        // SAFETY: `pd` belongs to `instance`, which was created with API 1.2 and `pd` supports >= 1.2 (filtered by
+        // SAFETY: `pd` belongs to `instance`, which was created with API >= 1.2 and `pd` supports >= 1.2 (filtered by
         // `usable`), so the 1.1 entry point is valid; the chained structs outlive the call and have the right sTypes.
         unsafe { instance.get_physical_device_properties2(pd, &mut p2) };
         let pci = has_pci
@@ -330,12 +487,29 @@ impl Gpu {
                 instance.get_physical_device_memory_properties(pd),
             )
         };
-        let mut v12 = vk::PhysicalDeviceVulkan12Features::default();
-        let mut f2 = vk::PhysicalDeviceFeatures2::default().push_next(&mut v12);
-        // SAFETY: `pd` belongs to `instance` (API 1.2) and supports >= 1.2 (filtered by `usable`), so the 1.1 entry
-        // point is valid; the chained Vulkan12Features outlives the call and has the right sType.
+        let has13 = props.api_version >= v13 && inst_version >= v13;
+        let mut f12 = vk::PhysicalDeviceVulkan12Features::default();
+        let mut f13 = vk::PhysicalDeviceVulkan13Features::default();
+        let mut f2 = vk::PhysicalDeviceFeatures2::default().push_next(&mut f12);
+        if has13 {
+            // Only chained when both the instance and the device are 1.3 (the struct is a 1.3 core type).
+            f2 = f2.push_next(&mut f13);
+        }
+        // SAFETY: `pd` belongs to `instance` (API >= 1.2) and supports >= 1.2 (filtered by `usable`), so the 1.1 entry
+        // point is valid; the chained Vulkan12Features (and Vulkan13Features, only when instance and device are both
+        // 1.3) outlive the call and have the right sTypes.
         unsafe { instance.get_physical_device_features2(pd, &mut f2) };
-        let shader_float16 = v12.shader_float16 != 0;
+        let logic_op = f2.features.logic_op != 0;
+        let shader_float16 = f12.shader_float16 != 0;
+        let dynamic_rendering = has13 && f13.dynamic_rendering != 0;
+        if need == QueueNeed::Graphics {
+            if !dynamic_rendering {
+                return Err(WlError::new(ErrorKind::Unsupported, "device lacks dynamicRendering"));
+            }
+            if !logic_op {
+                return Err(WlError::new(ErrorKind::Unsupported, "device lacks logicOp"));
+            }
+        }
         let valid_bits = qprops[family as usize].timestamp_valid_bits;
         let timestamps = valid_bits > 0 && props.limits.timestamp_period > 0.0;
         let name = props
@@ -359,14 +533,26 @@ impl Gpu {
             shader_float16,
             max_memory_allocation_size: v11_props.max_memory_allocation_size,
             memory_budget,
+            graphics_queue: qprops[family as usize].queue_flags.contains(vk::QueueFlags::GRAPHICS),
+            dynamic_rendering,
+            max_image_dimension_2d: props.limits.max_image_dimension2_d,
+            max_framebuffer_width: props.limits.max_framebuffer_width,
+            max_framebuffer_height: props.limits.max_framebuffer_height,
         };
 
         let prio = [1.0f32];
         let qinfo = [vk::DeviceQueueCreateInfo::default().queue_family_index(family).queue_priorities(&prio)];
         let mut en12 = vk::PhysicalDeviceVulkan12Features::default().shader_float16(shader_float16);
-        let dinfo = vk::DeviceCreateInfo::default().queue_create_infos(&qinfo).push_next(&mut en12);
-        // SAFETY: `pd` is a physical device of `instance`; create info, the chained Vulkan12Features (supported, as
-        // queried above) and the arrays it points to outlive the call.
+        let mut en13 = vk::PhysicalDeviceVulkan13Features::default().dynamic_rendering(true);
+        let enabled = vk::PhysicalDeviceFeatures::default().logic_op(true);
+        let mut dinfo = vk::DeviceCreateInfo::default().queue_create_infos(&qinfo).push_next(&mut en12);
+        if need == QueueNeed::Graphics {
+            // pEnabledFeatures is valid here because no PhysicalDeviceFeatures2 is chained.
+            dinfo = dinfo.push_next(&mut en13).enabled_features(&enabled);
+        }
+        // SAFETY: `pd` is a physical device of `instance`; create info, the chained Vulkan12Features and (Graphics
+        // only) Vulkan13Features (dynamicRendering) and logicOp (all supported, as queried above) and the arrays they
+        // point to outlive the call.
         let device_h = unsafe { instance.create_device(pd, &dinfo, None) }.map_err(|e| vk_err("vkCreateDevice", e))?;
         let (entry, instance) = guard.0.take().ok_or_else(|| WlError::new(ErrorKind::Internal, "instance guard"))?;
         let ctx = Arc::new(Ctx { leak: AtomicBool::new(false), device: device_h, instance, _entry: entry });
@@ -382,6 +568,7 @@ impl Gpu {
             mem,
             pd,
             info,
+            need,
             timestamps,
             poisoned: None,
             in_flight: false,
@@ -431,7 +618,7 @@ impl Gpu {
         let h = self.mem.memory_types[t as usize].heap_index as usize;
         let mut budget = vk::PhysicalDeviceMemoryBudgetPropertiesEXT::default();
         let mut mp2 = vk::PhysicalDeviceMemoryProperties2::default().push_next(&mut budget);
-        // SAFETY: `pd` belongs to the instance in `ctx` (API 1.2, so the 1.1 entry point is valid); this is a
+        // SAFETY: `pd` belongs to the instance in `ctx` (API >= 1.2, so the 1.1 entry point is valid); this is a
         // physical-device-level query that needs no enabled device extension, VK_EXT_memory_budget is supported
         // (`info.memory_budget`), and the chained struct has the right sType and outlives the call.
         unsafe { self.ctx.instance.get_physical_device_memory_properties2(self.pd, &mut mp2) };
@@ -553,6 +740,222 @@ impl Gpu {
         // SAFETY: the pool has room for exactly this one set.
         let sets = unsafe { d.allocate_descriptor_sets(&dai) }.map_err(|e| vk_err("vkAllocateDescriptorSets", e))?;
         k.set = sets[0];
+        Ok(k)
+    }
+
+    /// Config error unless 1 <= w, h and both fit the image and framebuffer limits.
+    fn check_extent(&self, w: u32, h: u32) -> Result<(), WlError> {
+        let i = &self.info;
+        if w == 0 || h == 0 || w > i.max_image_dimension_2d || h > i.max_image_dimension_2d {
+            return Err(WlError::new(
+                ErrorKind::Config,
+                format!("{w}x{h} is outside the device maxImageDimension2D ({})", i.max_image_dimension_2d),
+            ));
+        }
+        if w > i.max_framebuffer_width || h > i.max_framebuffer_height {
+            return Err(WlError::new(
+                ErrorKind::Config,
+                format!(
+                    "{w}x{h} exceeds the device maxFramebufferWidth/Height ({}x{})",
+                    i.max_framebuffer_width, i.max_framebuffer_height
+                ),
+            ));
+        }
+        Ok(())
+    }
+
+    /// A device-local 2D attachment image of `kind` with a view.
+    pub(crate) fn image(&self, w: u32, h: u32, kind: ImageKind) -> Result<Image, WlError> {
+        self.check()?;
+        self.check_extent(w, h)?;
+        let (format, usage, feature, aspect) = match kind {
+            ImageKind::Color => (
+                vk::Format::R8G8B8A8_UNORM,
+                vk::ImageUsageFlags::COLOR_ATTACHMENT | vk::ImageUsageFlags::TRANSFER_SRC,
+                vk::FormatFeatureFlags::COLOR_ATTACHMENT,
+                vk::ImageAspectFlags::COLOR,
+            ),
+            ImageKind::Depth => (
+                vk::Format::D32_SFLOAT,
+                vk::ImageUsageFlags::DEPTH_STENCIL_ATTACHMENT,
+                vk::FormatFeatureFlags::DEPTH_STENCIL_ATTACHMENT,
+                vk::ImageAspectFlags::DEPTH,
+            ),
+        };
+        // SAFETY: `pd` belongs to the instance in `ctx`; a plain physical-device query.
+        let fp = unsafe { self.ctx.instance.get_physical_device_format_properties(self.pd, format) };
+        if !fp.optimal_tiling_features.contains(feature) {
+            return Err(WlError::new(
+                ErrorKind::Unsupported,
+                format!("device cannot use the {kind:?} image format as an attachment with optimal tiling"),
+            ));
+        }
+        let d = &self.ctx.device;
+        let ii = vk::ImageCreateInfo::default()
+            .image_type(vk::ImageType::TYPE_2D)
+            .format(format)
+            .extent(vk::Extent3D { width: w, height: h, depth: 1 })
+            .mip_levels(1)
+            .array_layers(1)
+            .samples(vk::SampleCountFlags::TYPE_1)
+            .tiling(vk::ImageTiling::OPTIMAL)
+            .usage(usage)
+            .sharing_mode(vk::SharingMode::EXCLUSIVE)
+            .initial_layout(vk::ImageLayout::UNDEFINED);
+        // SAFETY: valid device and create info.
+        let handle = unsafe { d.create_image(&ii, None) }.map_err(|e| vk_err("vkCreateImage", e))?;
+        // Owned by `img` from here so every error path below destroys what exists (null handles are no-ops).
+        let mut img = Image {
+            ctx: self.ctx.clone(),
+            image: handle,
+            view: vk::ImageView::null(),
+            memory: vk::DeviceMemory::null(),
+            kind,
+            w,
+            h,
+        };
+        // SAFETY: `handle` was just created on this device.
+        let req = unsafe { d.get_image_memory_requirements(handle) };
+        let ty = pick_type(&self.mem, req.memory_type_bits, vk::MemoryPropertyFlags::DEVICE_LOCAL).ok_or_else(|| {
+            WlError::new(ErrorKind::Resource, format!("no suitable Vulkan memory type for a {kind:?} image"))
+        })?;
+        let ai = vk::MemoryAllocateInfo::default().allocation_size(req.size).memory_type_index(ty);
+        // SAFETY: valid device; size and type index come from the image's requirements.
+        img.memory = unsafe { d.allocate_memory(&ai, None) }.map_err(|e| vk_err("vkAllocateMemory", e))?;
+        // SAFETY: image and memory belong to this device, memory is large enough, offset 0, not yet bound.
+        unsafe { d.bind_image_memory(handle, img.memory, 0) }.map_err(|e| vk_err("vkBindImageMemory", e))?;
+        let vi = vk::ImageViewCreateInfo::default()
+            .image(handle)
+            .view_type(vk::ImageViewType::TYPE_2D)
+            .format(format)
+            .subresource_range(
+                vk::ImageSubresourceRange::default().aspect_mask(aspect).level_count(1).layer_count(1),
+            );
+        // SAFETY: the image is bound to memory and was created with a usage compatible with this view.
+        img.view = unsafe { d.create_image_view(&vi, None) }.map_err(|e| vk_err("vkCreateImageView", e))?;
+        Ok(img)
+    }
+
+    /// A graphics pipeline over `vs_spv`/`ps_spv` (entry `main`): no vertex input, triangle list, static `w` x `h`
+    /// viewport, depth test LESS + write, one RGBA8 color attachment with logic op XOR (see `GfxPass` / `run_gfx`),
+    /// D32 depth, dynamic rendering, `push_bytes` push constants (VERTEX | FRAGMENT) and no descriptor sets.
+    pub(crate) fn gfx_kernel(
+        &self,
+        vs_spv: &[u8],
+        ps_spv: &[u8],
+        push_bytes: u32,
+        w: u32,
+        h: u32,
+    ) -> Result<GfxKernel, WlError> {
+        self.check()?;
+        if self.need != QueueNeed::Graphics {
+            return Err(internal("gfx_kernel requires a Gpu opened with QueueNeed::Graphics"));
+        }
+        if push_bytes == 0 || !push_bytes.is_multiple_of(4) || push_bytes > 128 {
+            return Err(internal(format!("gfx_kernel: push_bytes {push_bytes} must be a multiple of 4 in 4..=128")));
+        }
+        self.check_extent(w, h)?;
+        let read = |spv: &[u8]| {
+            ash::util::read_spv(&mut Cursor::new(spv))
+                .map_err(|e| WlError::new(ErrorKind::Internal, format!("invalid SPIR-V: {e}")))
+        };
+        let vs_words = read(vs_spv)?;
+        let ps_words = read(ps_spv)?;
+        let d = &self.ctx.device;
+        let mut k = GfxKernel {
+            ctx: self.ctx.clone(),
+            pipeline_layout: vk::PipelineLayout::null(),
+            pipeline: vk::Pipeline::null(),
+            push_bytes,
+            w,
+            h,
+        };
+        let ranges = [vk::PushConstantRange::default()
+            .stage_flags(vk::ShaderStageFlags::VERTEX | vk::ShaderStageFlags::FRAGMENT)
+            .offset(0)
+            .size(push_bytes)];
+        let pli = vk::PipelineLayoutCreateInfo::default().push_constant_ranges(&ranges);
+        // SAFETY: valid device; the create info and the array it points to outlive the call. The handle is stored in
+        // `k` immediately so its Drop destroys it on any later error.
+        k.pipeline_layout =
+            unsafe { d.create_pipeline_layout(&pli, None) }.map_err(|e| vk_err("vkCreatePipelineLayout", e))?;
+        let vsi = vk::ShaderModuleCreateInfo::default().code(&vs_words);
+        // SAFETY: `vs_words` is validated SPIR-V words (read_spv) that outlive the call.
+        let vm = unsafe { d.create_shader_module(&vsi, None) }.map_err(|e| vk_err("vkCreateShaderModule", e))?;
+        let psi = vk::ShaderModuleCreateInfo::default().code(&ps_words);
+        // SAFETY: `ps_words` is validated SPIR-V words (read_spv) that outlive the call.
+        let pm = match unsafe { d.create_shader_module(&psi, None) } {
+            Ok(m) => m,
+            Err(e) => {
+                // SAFETY: `vm` was created above and is not used by anything.
+                unsafe { d.destroy_shader_module(vm, None) };
+                return Err(vk_err("vkCreateShaderModule", e));
+            }
+        };
+        let stages = [
+            vk::PipelineShaderStageCreateInfo::default().stage(vk::ShaderStageFlags::VERTEX).module(vm).name(c"main"),
+            vk::PipelineShaderStageCreateInfo::default().stage(vk::ShaderStageFlags::FRAGMENT).module(pm).name(c"main"),
+        ];
+        let vertex_input = vk::PipelineVertexInputStateCreateInfo::default();
+        let input_assembly = vk::PipelineInputAssemblyStateCreateInfo::default()
+            .topology(vk::PrimitiveTopology::TRIANGLE_LIST);
+        let viewports = [vk::Viewport {
+            x: 0.0,
+            y: 0.0,
+            width: w as f32,
+            height: h as f32,
+            min_depth: 0.0,
+            max_depth: 1.0,
+        }];
+        let scissors = [vk::Rect2D { offset: vk::Offset2D { x: 0, y: 0 }, extent: vk::Extent2D { width: w, height: h } }];
+        let viewport = vk::PipelineViewportStateCreateInfo::default().viewports(&viewports).scissors(&scissors);
+        let raster = vk::PipelineRasterizationStateCreateInfo::default()
+            .polygon_mode(vk::PolygonMode::FILL)
+            .cull_mode(vk::CullModeFlags::NONE)
+            .front_face(vk::FrontFace::COUNTER_CLOCKWISE)
+            .line_width(1.0);
+        let multisample = vk::PipelineMultisampleStateCreateInfo::default()
+            .rasterization_samples(vk::SampleCountFlags::TYPE_1);
+        let depth_stencil = vk::PipelineDepthStencilStateCreateInfo::default()
+            .depth_test_enable(true)
+            .depth_write_enable(true)
+            .depth_compare_op(vk::CompareOp::LESS);
+        let attachments = [vk::PipelineColorBlendAttachmentState::default()
+            .blend_enable(false)
+            .color_write_mask(vk::ColorComponentFlags::RGBA)];
+        // The XOR logic op makes the final image the XOR accumulation of every fragment of every frame, so an error in
+        // any frame changes the verified image.
+        let blend = vk::PipelineColorBlendStateCreateInfo::default()
+            .logic_op_enable(true)
+            .logic_op(vk::LogicOp::XOR)
+            .attachments(&attachments);
+        let color_formats = [vk::Format::R8G8B8A8_UNORM];
+        let mut rendering = vk::PipelineRenderingCreateInfo::default()
+            .color_attachment_formats(&color_formats)
+            .depth_attachment_format(vk::Format::D32_SFLOAT);
+        let gi = [vk::GraphicsPipelineCreateInfo::default()
+            .stages(&stages)
+            .vertex_input_state(&vertex_input)
+            .input_assembly_state(&input_assembly)
+            .viewport_state(&viewport)
+            .rasterization_state(&raster)
+            .multisample_state(&multisample)
+            .depth_stencil_state(&depth_stencil)
+            .color_blend_state(&blend)
+            .layout(k.pipeline_layout)
+            .push_next(&mut rendering)];
+        // SAFETY: valid device, layout and modules; the create info and every state struct it points to outlive the
+        // call. The device has dynamicRendering and logicOp enabled (QueueNeed::Graphics), which this pipeline needs.
+        let made = unsafe { d.create_graphics_pipelines(vk::PipelineCache::null(), &gi, None) };
+        // SAFETY: the modules are no longer needed once pipeline creation has returned.
+        unsafe {
+            d.destroy_shader_module(vm, None);
+            d.destroy_shader_module(pm, None);
+        }
+        match made {
+            Ok(p) => k.pipeline = p[0],
+            Err((_, e)) => return Err(vk_err("vkCreateGraphicsPipelines", e)),
+        }
         Ok(k)
     }
 
@@ -714,10 +1117,17 @@ impl Gpu {
             d.end_command_buffer(cmd)
         };
         end.map_err(|e| vk_err("vkEndCommandBuffer", e))?;
+        self.submit_and_time(timeout)
+    }
+
+    /// Submits the ended command buffer, waits, and returns the GPU ns between timestamps 0 and 1 (if timestamps work).
+    fn submit_and_time(&mut self, timeout: Duration) -> Result<Option<f64>, WlError> {
         self.submit_wait(timeout)?;
-        if !use_ts {
+        if !self.timestamps {
             return Ok(None);
         }
+        let ctx = self.ctx.clone();
+        let d = &ctx.device;
         let mut ts = [0u64; 2];
         // SAFETY: the query pool has two timestamp queries that the finished submit wrote.
         unsafe {
@@ -736,6 +1146,201 @@ impl Gpu {
         let mask = if bits >= 64 { u64::MAX } else { (1u64 << bits) - 1 };
         let delta = ts[1].wrapping_sub(ts[0]) & mask;
         Ok(Some(delta as f64 * f64::from(self.info.timestamp_period_ns)))
+    }
+
+    /// Pass-level validation of a graphics job; never poisons.
+    fn validate_gfx(&self, job: &GfxJob<'_>) -> Result<(), WlError> {
+        if self.need != QueueNeed::Graphics {
+            return Err(internal("run_gfx requires a Gpu opened with QueueNeed::Graphics"));
+        }
+        if !self.info.graphics_queue {
+            return Err(internal("gpu opened without a graphics queue"));
+        }
+        let p = &job.stress;
+        if p.color.kind != ImageKind::Color || p.depth.kind != ImageKind::Depth {
+            return Err(internal("gfx pass needs a Color image and a Depth image"));
+        }
+        let (w, h) = (p.kernel.w, p.kernel.h);
+        if (p.color.w, p.color.h) != (w, h) || (p.depth.w, p.depth.h) != (w, h) {
+            return Err(internal("gfx pass images must match the kernel's width and height"));
+        }
+        if p.push.len() != p.kernel.push_bytes as usize {
+            return Err(internal(format!("push is {} bytes, kernel expects {}", p.push.len(), p.kernel.push_bytes)));
+        }
+        if p.frames == 0 || p.vertex_count == 0 || p.instance_count == 0 {
+            return Err(internal("gfx pass with zero frames, vertices or instances"));
+        }
+        if job.readback.kind != BufKind::Device || job.readback.bytes < u64::from(w) * u64::from(h) * 4 {
+            return Err(internal("gfx readback must be a Device buffer of at least width*height*4 bytes"));
+        }
+        if let Some(c) = &job.check {
+            self.validate_pass(c)?;
+        }
+        Self::validate_transfers(job.zero, &[])?;
+        Self::validate_transfers(&[], job.copies_out)?;
+        Ok(())
+    }
+
+    /// Records and submits one graphics job; returns GPU nanoseconds of the rendered frames only (timestamps), like
+    /// `run`. Frame k of the stress pass gets `k` as push-constant word 0.
+    pub(crate) fn run_gfx(&mut self, job: &GfxJob<'_>, timeout: Duration) -> Result<Option<f64>, WlError> {
+        self.check()?;
+        self.validate_gfx(job)?;
+
+        let ctx = self.ctx.clone();
+        let d = &ctx.device;
+        let cmd = self.cmd;
+        let use_ts = self.timestamps;
+        let cs = vk::PipelineStageFlags::COMPUTE_SHADER;
+        let tr = vk::PipelineStageFlags::TRANSFER;
+        let (sw, sr) = (vk::AccessFlags::SHADER_WRITE, vk::AccessFlags::SHADER_READ);
+        let (tw, trd) = (vk::AccessFlags::TRANSFER_WRITE, vk::AccessFlags::TRANSFER_READ);
+        let p = &job.stress;
+        let (w, h) = (p.kernel.w, p.kernel.h);
+        let area = vk::Rect2D { offset: vk::Offset2D { x: 0, y: 0 }, extent: vk::Extent2D { width: w, height: h } };
+
+        let check_info = job.check.as_ref().map(buffer_infos);
+        let mut writes: Vec<vk::WriteDescriptorSet> = Vec::new();
+        if let (Some(c), Some(ci)) = (&job.check, &check_info) {
+            push_writes(&mut writes, c.kernel.set, ci);
+        }
+        // SAFETY: the previous submit on this command buffer / descriptor sets has completed (every submit waits on its
+        // fence, and a timed-out Gpu is poisoned and never gets here); all handles belong to this device; `writes`
+        // points into `check_info`, which outlives the call.
+        let rec = unsafe {
+            d.update_descriptor_sets(&writes, &[]);
+            d.begin_command_buffer(
+                cmd,
+                &vk::CommandBufferBeginInfo::default().flags(vk::CommandBufferUsageFlags::ONE_TIME_SUBMIT),
+            )
+        };
+        rec.map_err(|e| vk_err("vkBeginCommandBuffer", e))?;
+        // SAFETY: `cmd` is recording; the buffers, images, kernels and query pool belong to this device and outlive
+        // the submit (the caller holds them and the fence wait below completes before returning). This meets the
+        // contracts of the record helpers: the job was validated above (validate_gfx: image kinds/extents match the
+        // pipeline, push size equals the layout's range, readback is a TRANSFER_DST Device buffer; the check pass and
+        // transfers via validate_pass / validate_transfers), the images are transitioned to the layouts the rendering
+        // and copy commands use, the graphics pipeline is bound before any draw, and the check pass's pipeline is
+        // bound by record_bind before record_dispatches. The pipeline's dynamic rendering formats match the images
+        // (R8G8B8A8_UNORM color, D32_SFLOAT depth).
+        let end = unsafe {
+            if use_ts {
+                d.cmd_reset_query_pool(cmd, self.query, 0, 2);
+            }
+            record_fills(d, cmd, job.zero);
+            if !job.zero.is_empty() {
+                cmd_barrier(d, cmd, tr, cs, tw, sr | sw);
+            }
+            cmd_image_barrier(
+                d,
+                cmd,
+                p.color.image,
+                vk::ImageAspectFlags::COLOR,
+                vk::ImageLayout::UNDEFINED,
+                vk::ImageLayout::COLOR_ATTACHMENT_OPTIMAL,
+                (vk::PipelineStageFlags::TOP_OF_PIPE, vk::AccessFlags::empty()),
+                (vk::PipelineStageFlags::COLOR_ATTACHMENT_OUTPUT, vk::AccessFlags::COLOR_ATTACHMENT_WRITE),
+            );
+            cmd_image_barrier(
+                d,
+                cmd,
+                p.depth.image,
+                vk::ImageAspectFlags::DEPTH,
+                vk::ImageLayout::UNDEFINED,
+                vk::ImageLayout::DEPTH_STENCIL_ATTACHMENT_OPTIMAL,
+                (vk::PipelineStageFlags::TOP_OF_PIPE, vk::AccessFlags::empty()),
+                (
+                    vk::PipelineStageFlags::EARLY_FRAGMENT_TESTS | vk::PipelineStageFlags::LATE_FRAGMENT_TESTS,
+                    vk::AccessFlags::DEPTH_STENCIL_ATTACHMENT_READ | vk::AccessFlags::DEPTH_STENCIL_ATTACHMENT_WRITE,
+                ),
+            );
+            d.cmd_bind_pipeline(cmd, vk::PipelineBindPoint::GRAPHICS, p.kernel.pipeline);
+            let stages = vk::ShaderStageFlags::VERTEX | vk::ShaderStageFlags::FRAGMENT;
+            d.cmd_push_constants(cmd, p.kernel.pipeline_layout, stages, 0, p.push);
+            if use_ts {
+                d.cmd_write_timestamp(cmd, vk::PipelineStageFlags::TOP_OF_PIPE, self.query, 0);
+            }
+            for k in 0..p.frames {
+                d.cmd_push_constants(cmd, p.kernel.pipeline_layout, stages, 0, &k.to_le_bytes());
+                let color_att = [vk::RenderingAttachmentInfo::default()
+                    .image_view(p.color.view)
+                    .image_layout(vk::ImageLayout::COLOR_ATTACHMENT_OPTIMAL)
+                    .load_op(if k == 0 { vk::AttachmentLoadOp::CLEAR } else { vk::AttachmentLoadOp::LOAD })
+                    .store_op(vk::AttachmentStoreOp::STORE)
+                    .clear_value(vk::ClearValue { color: vk::ClearColorValue { float32: [0.0, 0.0, 0.0, 1.0] } })];
+                let depth_att = vk::RenderingAttachmentInfo::default()
+                    .image_view(p.depth.view)
+                    .image_layout(vk::ImageLayout::DEPTH_STENCIL_ATTACHMENT_OPTIMAL)
+                    .load_op(vk::AttachmentLoadOp::CLEAR)
+                    .store_op(vk::AttachmentStoreOp::DONT_CARE)
+                    .clear_value(vk::ClearValue {
+                        depth_stencil: vk::ClearDepthStencilValue { depth: 1.0, stencil: 0 },
+                    });
+                let ri = vk::RenderingInfo::default()
+                    .render_area(area)
+                    .layer_count(1)
+                    .color_attachments(&color_att)
+                    .depth_attachment(&depth_att);
+                d.cmd_begin_rendering(cmd, &ri);
+                d.cmd_draw(cmd, p.vertex_count, p.instance_count, 0, 0);
+                d.cmd_end_rendering(cmd);
+                if k + 1 < p.frames {
+                    cmd_barrier(
+                        d,
+                        cmd,
+                        vk::PipelineStageFlags::COLOR_ATTACHMENT_OUTPUT | vk::PipelineStageFlags::LATE_FRAGMENT_TESTS,
+                        vk::PipelineStageFlags::COLOR_ATTACHMENT_OUTPUT | vk::PipelineStageFlags::EARLY_FRAGMENT_TESTS,
+                        vk::AccessFlags::COLOR_ATTACHMENT_WRITE | vk::AccessFlags::DEPTH_STENCIL_ATTACHMENT_WRITE,
+                        vk::AccessFlags::COLOR_ATTACHMENT_READ
+                            | vk::AccessFlags::COLOR_ATTACHMENT_WRITE
+                            | vk::AccessFlags::DEPTH_STENCIL_ATTACHMENT_READ
+                            | vk::AccessFlags::DEPTH_STENCIL_ATTACHMENT_WRITE,
+                    );
+                }
+            }
+            if use_ts {
+                d.cmd_write_timestamp(cmd, vk::PipelineStageFlags::BOTTOM_OF_PIPE, self.query, 1);
+            }
+            cmd_image_barrier(
+                d,
+                cmd,
+                p.color.image,
+                vk::ImageAspectFlags::COLOR,
+                vk::ImageLayout::COLOR_ATTACHMENT_OPTIMAL,
+                vk::ImageLayout::TRANSFER_SRC_OPTIMAL,
+                (vk::PipelineStageFlags::COLOR_ATTACHMENT_OUTPUT, vk::AccessFlags::COLOR_ATTACHMENT_WRITE),
+                (tr, trd),
+            );
+            let region = [vk::BufferImageCopy::default()
+                .image_subresource(
+                    vk::ImageSubresourceLayers::default().aspect_mask(vk::ImageAspectFlags::COLOR).layer_count(1),
+                )
+                .image_extent(vk::Extent3D { width: w, height: h, depth: 1 })];
+            d.cmd_copy_image_to_buffer(
+                cmd,
+                p.color.image,
+                vk::ImageLayout::TRANSFER_SRC_OPTIMAL,
+                job.readback.buffer,
+                &region,
+            );
+            if let Some(c) = &job.check {
+                cmd_barrier(d, cmd, tr, cs, tw, sr);
+                record_bind(d, cmd, c);
+                record_dispatches(d, cmd, c);
+            }
+            if !job.copies_out.is_empty() {
+                if job.check.is_some() {
+                    cmd_barrier(d, cmd, cs, tr, sw, trd);
+                } else {
+                    cmd_barrier(d, cmd, tr, tr, tw, trd);
+                }
+                record_copies(d, cmd, job.copies_out);
+                cmd_barrier(d, cmd, tr, vk::PipelineStageFlags::HOST, tw, vk::AccessFlags::HOST_READ);
+            }
+            d.end_command_buffer(cmd)
+        };
+        end.map_err(|e| vk_err("vkEndCommandBuffer", e))?;
+        self.submit_and_time(timeout)
     }
 
     /// Copy/zero-only submit (no dispatch, no timestamps): zero fills, then copies, then a TRANSFER->HOST barrier.
@@ -894,6 +1499,36 @@ unsafe fn cmd_barrier(
     unsafe { d.cmd_pipeline_barrier(cmd, src, dst, vk::DependencyFlags::empty(), &mb, &[], &[]) };
 }
 
+/// Records an image layout transition with the given (stage, access) pairs for the source and destination scopes.
+///
+/// # Safety
+/// `cmd` must be a command buffer of `d` in the recording state outside a render pass; `image` belongs to `d` and has
+/// one mip level and one array layer of the given `aspect`; `old` must match its current layout (or be UNDEFINED).
+#[allow(clippy::too_many_arguments)]
+unsafe fn cmd_image_barrier(
+    d: &Device,
+    cmd: vk::CommandBuffer,
+    image: vk::Image,
+    aspect: vk::ImageAspectFlags,
+    old: vk::ImageLayout,
+    new: vk::ImageLayout,
+    src: (vk::PipelineStageFlags, vk::AccessFlags),
+    dst: (vk::PipelineStageFlags, vk::AccessFlags),
+) {
+    let ib = [vk::ImageMemoryBarrier::default()
+        .src_access_mask(src.1)
+        .dst_access_mask(dst.1)
+        .old_layout(old)
+        .new_layout(new)
+        .src_queue_family_index(vk::QUEUE_FAMILY_IGNORED)
+        .dst_queue_family_index(vk::QUEUE_FAMILY_IGNORED)
+        .image(image)
+        .subresource_range(vk::ImageSubresourceRange::default().aspect_mask(aspect).level_count(1).layer_count(1))];
+    // SAFETY: the caller guarantees `cmd` is a recording command buffer of `d` outside a render pass and that `image`
+    // is a single-mip, single-layer image of `d` whose current layout is `old`.
+    unsafe { d.cmd_pipeline_barrier(cmd, src.0, dst.0, vk::DependencyFlags::empty(), &[], &[], &ib) };
+}
+
 /// Records a zero fill of each buffer.
 ///
 /// # Safety
@@ -985,6 +1620,19 @@ mod tests {
         let dev = gpu.buffer(data.len() as u64 * 4, BufKind::Device).unwrap();
         gpu.transfer(&[], &[BufCopy { src: &up, dst: &dev }], T).unwrap();
         dev
+    }
+
+    #[test]
+    #[ignore = "needs a Vulkan GPU"]
+    fn gfx_kernel_requires_graphics_open() {
+        let mut gpu = Gpu::open(None).unwrap();
+        let e = gpu
+            .gfx_kernel(crate::raster::VS_SPIRV, crate::raster::PS_SPIRV, 32, 64, 64)
+            .err()
+            .expect("compute-opened gpu must refuse gfx_kernel");
+        assert_eq!(e.kind, ErrorKind::Internal);
+        // Not poisoned.
+        gpu.buffer(4, BufKind::Device).unwrap();
     }
 
     #[test]

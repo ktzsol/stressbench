@@ -619,6 +619,11 @@ mod tests {
             shader_float16: false,
             max_memory_allocation_size: max_alloc,
             memory_budget: true,
+            graphics_queue: false,
+            dynamic_rendering: false,
+            max_image_dimension_2d: 16_384,
+            max_framebuffer_width: 16_384,
+            max_framebuffer_height: 16_384,
         }
     }
 

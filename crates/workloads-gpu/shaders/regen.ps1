@@ -5,7 +5,7 @@ $here = Split-Path -Parent $MyInvocation.MyCommand.Path
 $repo = Resolve-Path (Join-Path $here '..\..\..')
 $dxc = if ($env:DXC) { $env:DXC } else { Join-Path $repo 'tools\dxc\bin\x64\dxc.exe' }
 if (-not (Test-Path $dxc)) { Write-Error "dxc not found at $dxc (set `$env:DXC or put dxc in tools/dxc/bin/x64)"; exit 1 }
-# Per shader: extra dxc args, capabilities/ops that must / must not appear in the disassembly.
+# Per shader: optional dxc profile (default cs_6_6), extra dxc args, capabilities/ops that must / must not appear in the disassembly.
 $shaders = @(
     @{ name = 'fp32_logistic'; extra = @(); required = @(); forbidden = @() },
     @{ name = 'check_eq_u32'; extra = @(); required = @('OpAtomicIAdd'); forbidden = @() },
@@ -16,6 +16,10 @@ $shaders = @(
        forbidden = @('OpCapability Int64', 'OpCapability Float64', 'OpCapability Float16', 'OpCapability Int16') },
     @{ name = 'fill_hash'; extra = @(); required = @(); forbidden = @('OpCapability Int64', 'OpCapability Float64') },
     @{ name = 'vram_pattern'; extra = @(); required = @('OpAtomicIAdd')
+       forbidden = @('OpCapability Int64', 'OpCapability Float64', 'OpCapability Float16', 'OpCapability Int16') },
+    @{ name = 'raster_vs'; profile = 'vs_6_6'; extra = @(); required = @()
+       forbidden = @('OpCapability Int64', 'OpCapability Float64', 'OpCapability Float16', 'OpCapability Int16') },
+    @{ name = 'raster_ps'; profile = 'ps_6_6'; extra = @(); required = @()
        forbidden = @('OpCapability Int64', 'OpCapability Float64', 'OpCapability Float16', 'OpCapability Int16') }
 )
 foreach ($s in $shaders) {
@@ -23,7 +27,8 @@ foreach ($s in $shaders) {
     $src = Join-Path $here "$name.hlsl"
     $out = Join-Path $here "$name.spv"
     $dis = Join-Path $env:TEMP "$name.spvasm"
-    & $dxc -spirv -T cs_6_6 -E main "-fspv-target-env=vulkan1.2" -O3 @($s.extra) -Fo $out -Fc $dis $src
+    $prof = if ($s.profile) { $s.profile } else { 'cs_6_6' }
+    & $dxc -spirv -T $prof -E main "-fspv-target-env=vulkan1.2" -O3 @($s.extra) -Fo $out -Fc $dis $src
     if ($LASTEXITCODE -ne 0) { Write-Error "dxc failed for $name ($LASTEXITCODE)"; exit 1 }
     $text = Get-Content $dis -Raw
     $ver = [regex]::Match($text, '(?m)^\s*;\s*Version:\s*(\S+)')

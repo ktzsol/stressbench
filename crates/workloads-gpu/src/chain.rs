@@ -12,7 +12,7 @@ const MAX_ITERS: u64 = 65_536;
 const DEFAULT_ITERS: u64 = 1024;
 const DEFAULT_TARGET_MS: u64 = 50;
 /// No calibration submit may be estimated to run longer than this.
-const MAX_SUBMIT_MS: f64 = 250.0;
+pub(crate) const MAX_SUBMIT_MS: f64 = 250.0;
 pub(crate) const PUSH_BYTES: u32 = 16;
 
 /// Static description of one chain-kernel workload. Every kernel: numthreads(256,1,1), one storage binding

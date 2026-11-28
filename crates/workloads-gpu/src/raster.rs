@@ -1,0 +1,596 @@
+//! `gpu.raster`: an offscreen, procedurally generated, animated 3D scene drawn with a Vulkan 1.3 dynamic-rendering
+//! graphics pipeline (no window, no swapchain, no assets). The GPU time of the rendered frames is measured with
+//! timestamps. The color logic op is XOR, so the final image is the XOR accumulation of every fragment of every frame;
+//! after each iteration a GPU check pass (`check::EqCheck`) compares that image with a golden frame that lives in GPU
+//! memory, and only the small error report is read back.
+use crate::chain::{self, MAX_SUBMIT_MS, param_i64, param_u64};
+use crate::check::{EqCheck, describe_report};
+use crate::vk::{BufCopy, BufKind, Buffer, GfxJob, GfxKernel, GfxPass, Gpu, Image, ImageKind, QueueNeed};
+use serde_json::{Value, json};
+use std::time::{Duration, Instant};
+use workload_api::{
+    CONTRACT_VERSION, Descriptor, ErrorKind, IterationResult, Metric, Requirements, VerifyLevel, VerifyOutcome,
+    WlError, WorkerCtx, Workload, WorkloadClass, WorkloadFactory,
+};
+
+pub(crate) const VS_SPIRV: &[u8] = include_bytes!("../shaders/raster_vs.spv");
+pub(crate) const PS_SPIRV: &[u8] = include_bytes!("../shaders/raster_ps.spv");
+
+/// Push constants: 8 u32 words, the same layout as `Push` in raster_common.hlsli.
+const PUSH_BYTES: u32 = 32;
+/// Slots in the GPU check report (same as gpu.power).
+const MAX_RECORDS: u32 = 64;
+const DEFAULT_TARGET_MS: u64 = 100;
+const MIN_WIDTH: u64 = 64;
+const MAX_WIDTH: u64 = 7680;
+const DEFAULT_WIDTH: u64 = 1920;
+const MIN_HEIGHT: u64 = 64;
+const MAX_HEIGHT: u64 = 4320;
+const DEFAULT_HEIGHT: u64 = 1080;
+const MAX_OBJECTS: u64 = 65_536;
+const DEFAULT_OBJECTS: u64 = 1024;
+const MIN_DETAIL: u64 = 3;
+const MAX_DETAIL: u64 = 256;
+const DEFAULT_DETAIL: u64 = 48;
+const MAX_SHADE: u64 = 256;
+const DEFAULT_SHADE: u64 = 16;
+const MAX_FRAMES: f64 = 4096.0;
+
+pub(crate) struct RasterFactory;
+
+impl WorkloadFactory for RasterFactory {
+    fn descriptor(&self) -> Descriptor {
+        Descriptor {
+            id: "gpu.raster".into(),
+            version: "0.1.0".into(),
+            class: WorkloadClass::Gpu,
+            name: "GPU raster scene".into(),
+            description: "Offscreen rasterization load (Vulkan 1.3 dynamic rendering): an animated grid of procedurally generated tori with depth testing and a Blinn-Phong pixel shader with extra procedural ALU work, rendered frame after frame without a window. The color logic op is XOR, so the final image accumulates every fragment of every frame; it is compared with a golden held in GPU memory by a check pass after every iteration and only a small error report is read back. GPU workloads always run one worker.".into(),
+            params_schema: json!({
+                "$schema": "https://json-schema.org/draft/2020-12/schema",
+                "type": "object",
+                "additionalProperties": false,
+                "properties": {
+                    "width": {
+                        "type": "integer", "minimum": MIN_WIDTH, "maximum": MAX_WIDTH, "default": DEFAULT_WIDTH,
+                        "description": "Render target width in pixels"
+                    },
+                    "height": {
+                        "type": "integer", "minimum": MIN_HEIGHT, "maximum": MAX_HEIGHT, "default": DEFAULT_HEIGHT,
+                        "description": "Render target height in pixels"
+                    },
+                    "objects": {
+                        "type": "integer", "minimum": 1, "maximum": MAX_OBJECTS, "default": DEFAULT_OBJECTS,
+                        "description": "Torus instances on a cube grid"
+                    },
+                    "detail": {
+                        "type": "integer", "minimum": MIN_DETAIL, "maximum": MAX_DETAIL, "default": DEFAULT_DETAIL,
+                        "description": "Torus tessellation: detail x detail quads (2 * detail^2 triangles per object)"
+                    },
+                    "shade_iters": {
+                        "type": "integer", "minimum": 0, "maximum": MAX_SHADE, "default": DEFAULT_SHADE,
+                        "description": "Procedural ALU rounds per fragment"
+                    },
+                    "target_ms": {
+                        "type": "integer", "minimum": 10, "maximum": 250, "default": DEFAULT_TARGET_MS,
+                        "description": "GPU time per submit, set by calibration"
+                    },
+                    "device": {
+                        "type": "integer", "minimum": -1, "maximum": 15, "default": -1,
+                        "description": "Vulkan device index in enumeration order (-1 = auto: first discrete GPU, else the first usable device)"
+                    }
+                }
+            }),
+            default_params: json!({
+                "width": DEFAULT_WIDTH, "height": DEFAULT_HEIGHT, "objects": DEFAULT_OBJECTS,
+                "detail": DEFAULT_DETAIL, "shade_iters": DEFAULT_SHADE, "target_ms": DEFAULT_TARGET_MS,
+                "device": -1
+            }),
+            ops_unit: "pixel".into(),
+            requirements: Requirements::default(),
+            contract_version: CONTRACT_VERSION,
+        }
+    }
+
+    fn create(&self) -> Box<dyn Workload> {
+        Box::new(Raster { state: None })
+    }
+}
+
+/// Validated workload parameters.
+#[derive(Debug, PartialEq, Eq)]
+struct Params {
+    width: u32,
+    height: u32,
+    objects: u32,
+    detail: u32,
+    shade: u32,
+    target_ms: u64,
+    device: i64,
+}
+
+fn parse(params: &Value) -> Result<Params, WlError> {
+    let width = param_u64(params, "width", DEFAULT_WIDTH, MIN_WIDTH, MAX_WIDTH)?;
+    let height = param_u64(params, "height", DEFAULT_HEIGHT, MIN_HEIGHT, MAX_HEIGHT)?;
+    let objects = param_u64(params, "objects", DEFAULT_OBJECTS, 1, MAX_OBJECTS)?;
+    let detail = param_u64(params, "detail", DEFAULT_DETAIL, MIN_DETAIL, MAX_DETAIL)?;
+    let shade = param_u64(params, "shade_iters", DEFAULT_SHADE, 0, MAX_SHADE)?;
+    let target_ms = param_u64(params, "target_ms", DEFAULT_TARGET_MS, 10, 250)?;
+    let device = param_i64(params, "device", -1, -1, 15)?;
+    // Every value is bounded by the limits above.
+    Ok(Params {
+        width: width as u32,
+        height: height as u32,
+        objects: objects as u32,
+        detail: detail as u32,
+        shade: shade as u32,
+        target_ms,
+        device,
+    })
+}
+
+/// The 32-byte push block; word 0 (the frame index) is overwritten per frame by `Gpu::run_gfx`.
+fn push_block(p: &Params, seed: u32) -> [u8; PUSH_BYTES as usize] {
+    let words = [0, p.objects, p.detail, p.shade, p.width, p.height, seed, 0u32];
+    let mut b = [0u8; PUSH_BYTES as usize];
+    for (i, w) in words.iter().enumerate() {
+        b[i * 4..i * 4 + 4].copy_from_slice(&w.to_le_bytes());
+    }
+    b
+}
+
+/// Number of differing words.
+fn count_diff(a: &[u32], b: &[u32]) -> usize {
+    a.iter().zip(b).filter(|(x, y)| x != y).count()
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Mode {
+    /// Render only (the final frame is still copied into `readback`).
+    Calibrate,
+    /// Render, then the final frame copied to `out`.
+    CopyOut,
+    /// Render, then the GPU check pass against the golden; the report is copied to its readback buffer.
+    Check,
+}
+
+/// Everything prepare creates. `gpu` is declared first so it drops (and idles the device) before the rest.
+struct Prepared {
+    gpu: Gpu,
+    kernel: GfxKernel,
+    eq: EqCheck,
+    color: Image,
+    depth: Image,
+    /// Device buffer receiving the final color frame (the check pass compares it with `golden`).
+    readback: Buffer,
+    golden: Buffer,
+    out: Buffer,
+    push: [u8; PUSH_BYTES as usize],
+    width: u32,
+    height: u32,
+    vertex_count: u32,
+    objects: u32,
+    detail: u32,
+    frames: u32,
+    timeout: Duration,
+    pending_errors: u64,
+    first: Option<String>,
+    /// Percentage of pixels the first frame of the scene covers (prepare's empty-scene guard).
+    coverage_pct: f64,
+}
+
+impl Prepared {
+    /// One submit of `frames` frames drawing `instances` instances; returns the GPU ns of the frames if timestamps
+    /// exist.
+    fn submit(&mut self, frames: u32, instances: u32, mode: Mode) -> Result<Option<f64>, WlError> {
+        let stress = GfxPass {
+            kernel: &self.kernel,
+            color: &self.color,
+            depth: &self.depth,
+            push: &self.push,
+            vertex_count: self.vertex_count,
+            instance_count: instances,
+            frames,
+        };
+        match mode {
+            Mode::Calibrate => {
+                let job = GfxJob { zero: &[], stress, readback: &self.readback, check: None, copies_out: &[] };
+                self.gpu.run_gfx(&job, self.timeout)
+            }
+            Mode::CopyOut => {
+                let outs = [BufCopy { src: &self.readback, dst: &self.out }];
+                let job = GfxJob { zero: &[], stress, readback: &self.readback, check: None, copies_out: &outs };
+                self.gpu.run_gfx(&job, self.timeout)
+            }
+            Mode::Check => {
+                let eqb = self.eq.bindings(&self.readback, &self.golden)?;
+                let zero = [self.eq.report_buffer()];
+                let outs = [self.eq.readback_copy()];
+                let job = GfxJob {
+                    zero: &zero,
+                    stress,
+                    readback: &self.readback,
+                    check: Some(self.eq.pass(&eqb)),
+                    copies_out: &outs,
+                };
+                self.gpu.run_gfx(&job, self.timeout)
+            }
+        }
+    }
+
+    /// Milliseconds for a calibration submit: GPU time when available, else wall clock.
+    fn ms(&mut self, frames: u32, instances: u32) -> Result<f64, WlError> {
+        let t0 = Instant::now();
+        let ns = self.submit(frames, instances, Mode::Calibrate)?;
+        Ok(ns.map_or(t0.elapsed().as_secs_f64() * 1e3, |n| n / 1e6))
+    }
+
+    /// Frames per submit. Ramps the instance count x8 so legal-but-huge parameters give a Config error, never a GPU
+    /// hang: no submit is run when its estimate (or a measurement) exceeds MAX_SUBMIT_MS per frame.
+    fn calibrate_frames(&mut self, target_ms: u64) -> Result<u32, WlError> {
+        let too_slow = |est: f64, objects: u32| {
+            WlError::new(
+                ErrorKind::Config,
+                format!(
+                    "estimated {est:.0} ms per frame at {objects} objects; \
+                     lower width/height/objects/detail/shade_iters"
+                ),
+            )
+        };
+        let objects = self.objects;
+        // Cold first submits are slow on some drivers: a discarded warm-up.
+        self.submit(1, 1, Mode::Calibrate)?;
+        let mut inst = 1u32;
+        let mut m = self.ms(1, 1)?;
+        while inst < objects {
+            let next = objects.min(inst.saturating_mul(8));
+            let est = m * f64::from(next) / f64::from(inst);
+            if est > MAX_SUBMIT_MS {
+                return Err(too_slow(est, next));
+            }
+            m = self.ms(1, next)?;
+            inst = next;
+        }
+        // The estimate assumes a uniform per-instance cost, which is not true: check what was measured.
+        if m > MAX_SUBMIT_MS {
+            return Err(too_slow(m, objects));
+        }
+        let ms4 = self.ms(4, objects)? / 4.0;
+        if ms4 > MAX_SUBMIT_MS {
+            return Err(too_slow(ms4, objects));
+        }
+        Ok((target_ms as f64 / ms4.max(1e-6)).round().clamp(1.0, MAX_FRAMES) as u32)
+    }
+
+    /// Replaces the device-resident golden with `words` (via a temporary Upload buffer).
+    /// Test-only: used by the fault-injection test; production copies Device->Device.
+    #[cfg(test)]
+    fn set_golden(&mut self, words: &[u32]) -> Result<(), WlError> {
+        let tmp = self.gpu.buffer(std::mem::size_of_val(words) as u64, BufKind::Upload)?;
+        self.gpu.write(&tmp, words)?;
+        self.gpu.transfer(&[], &[BufCopy { src: &tmp, dst: &self.golden }], self.timeout)
+    }
+}
+
+struct Raster {
+    state: Option<Prepared>,
+}
+
+impl Workload for Raster {
+    fn prepare(&mut self, ctx: &WorkerCtx, params: &Value) -> Result<(), WlError> {
+        let pr = parse(params)?;
+        let timeout = Duration::from_millis((20 * pr.target_ms).max(2000));
+        let gpu = Gpu::open_with(u32::try_from(pr.device).ok(), QueueNeed::Graphics)?;
+        let (w, h) = (pr.width, pr.height);
+        let info = gpu.info();
+        let cfg = |m: String| WlError::new(ErrorKind::Config, m);
+        if w > info.max_image_dimension_2d
+            || h > info.max_image_dimension_2d
+            || w > info.max_framebuffer_width
+            || h > info.max_framebuffer_height
+        {
+            return Err(cfg(format!(
+                "{w}x{h} exceeds the device limits (maxImageDimension2D {}, maxFramebuffer {}x{})",
+                info.max_image_dimension_2d, info.max_framebuffer_width, info.max_framebuffer_height
+            )));
+        }
+
+        let color = gpu.image(w, h, ImageKind::Color)?;
+        let depth = gpu.image(w, h, ImageKind::Depth)?;
+        let kernel = gpu.gfx_kernel(VS_SPIRV, PS_SPIRV, PUSH_BYTES, w, h)?;
+        let words = w * h;
+        let bytes = u64::from(words) * 4;
+        let readback = gpu.buffer(bytes, BufKind::Device)?;
+        let golden = gpu.buffer(bytes, BufKind::Device)?;
+        let out = gpu.buffer(bytes, BufKind::Readback)?;
+        let eq = EqCheck::new(&gpu, words, MAX_RECORDS)?;
+        let seed = (ctx.seed ^ (ctx.seed >> 32)) as u32;
+
+        let mut p = Prepared {
+            gpu,
+            kernel,
+            eq,
+            color,
+            depth,
+            readback,
+            golden,
+            out,
+            push: push_block(&pr, seed),
+            width: w,
+            height: h,
+            vertex_count: 6 * pr.detail * pr.detail,
+            objects: pr.objects,
+            detail: pr.detail,
+            frames: 1,
+            timeout,
+            pending_errors: 0,
+            first: None,
+            coverage_pct: 0.0,
+        };
+        p.frames = p.calibrate_frames(pr.target_ms)?;
+
+        let n = words as usize;
+        let mut a = vec![0u32; n];
+        let mut b = vec![0u32; n];
+
+        // Empty-scene guard: frame 0 only (no XOR accumulation); the clear is (0,0,0,1) = 0xFF000000 in RGBA8.
+        p.submit(1, p.objects, Mode::CopyOut)?;
+        p.gpu.read(&p.out, &mut a)?;
+        let covered = a.iter().filter(|&&px| px != 0xFF00_0000).count();
+        if covered == 0 {
+            return Err(WlError::new(ErrorKind::Internal, "raster scene rendered empty"));
+        }
+        p.coverage_pct = covered as f64 * 100.0 / n as f64;
+
+        // Golden: two identical full runs must agree bit-for-bit; it then lives only in GPU memory.
+        p.submit(p.frames, p.objects, Mode::CopyOut)?;
+        p.gpu.read(&p.out, &mut a)?;
+        p.submit(p.frames, p.objects, Mode::CopyOut)?;
+        p.gpu.read(&p.out, &mut b)?;
+        let k = count_diff(&a, &b);
+        if k > 0 {
+            return Err(WlError::new(
+                ErrorKind::HardwareFault,
+                format!("GPU frame not deterministic in prepare: {k} of {n} pixels differ"),
+            ));
+        }
+        // Device->Device copy of the second run's frame (`readback` == `a`): no CPU copy of the golden.
+        p.gpu.transfer(&[], &[BufCopy { src: &p.readback, dst: &p.golden }], p.timeout)?;
+        drop((a, b));
+
+        // Self-test: the check pass must find no mismatch against the fresh golden.
+        p.submit(p.frames, p.objects, Mode::Check)?;
+        let r = p.eq.read(&p.gpu)?;
+        if r.count != 0 {
+            return Err(WlError::new(
+                ErrorKind::HardwareFault,
+                format!("raster check self-test failed: {}", describe_report(&r)),
+            ));
+        }
+        self.state = Some(p);
+        Ok(())
+    }
+
+    fn run_iteration(&mut self, _ctx: &WorkerCtx) -> Result<IterationResult, WlError> {
+        let p = self.state.as_mut().ok_or_else(|| WlError::new(ErrorKind::Internal, "run_iteration before prepare"))?;
+        let ns = p.submit(p.frames, p.objects, Mode::Check)?;
+        let report = p.eq.read(&p.gpu)?;
+        if report.count > 0 {
+            p.pending_errors = p.pending_errors.saturating_add(u64::from(report.count));
+            if p.first.is_none() {
+                p.first = Some(describe_report(&report));
+            }
+        }
+        let ops = u64::from(p.frames).saturating_mul(u64::from(p.width)).saturating_mul(u64::from(p.height));
+        let triangles = f64::from(p.objects) * 2.0 * f64::from(p.detail) * f64::from(p.detail);
+        let mut extra = Vec::new();
+        if let Some(ns) = ns {
+            extra.push(Metric { name: "gpu_ms".into(), unit: "ms".into(), value: ns / 1e6 });
+        }
+        extra.push(Metric { name: "frames".into(), unit: "count".into(), value: f64::from(p.frames) });
+        extra.push(Metric { name: "triangles".into(), unit: "count".into(), value: triangles });
+        Ok(IterationResult { ops, bytes: 0, extra })
+    }
+
+    fn verify(&mut self, _ctx: &WorkerCtx, _level: VerifyLevel) -> VerifyOutcome {
+        let Some(p) = self.state.as_mut() else { return VerifyOutcome::Pass };
+        if p.pending_errors == 0 {
+            return VerifyOutcome::Pass;
+        }
+        let errors = std::mem::take(&mut p.pending_errors);
+        let first = p.first.take().unwrap_or_default();
+        VerifyOutcome::Fail {
+            errors,
+            detail: format!("{errors} mismatching pixels vs GPU-resident golden frame; {first}"),
+        }
+    }
+
+    fn teardown(&mut self) {
+        self.state = None;
+    }
+
+    fn describe(&self) -> Option<Value> {
+        Some(chain::describe_gpu(self.state.as_ref()?.gpu.info()))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use workload_api::CancelToken;
+
+    const T: Duration = Duration::from_secs(10);
+
+    fn ctx() -> WorkerCtx {
+        WorkerCtx { worker_index: 0, worker_count: 1, seed: 0x5EED_1234_ABCD_0001, cancel: CancelToken::new() }
+    }
+
+    fn prepared(w: &mut Raster) -> &mut Prepared {
+        w.state.as_mut().expect("prepared")
+    }
+
+    #[test]
+    fn parse_defaults() {
+        let p = parse(&json!({})).unwrap();
+        assert_eq!(
+            p,
+            Params { width: 1920, height: 1080, objects: 1024, detail: 48, shade: 16, target_ms: 100, device: -1 }
+        );
+        let d = RasterFactory.descriptor();
+        assert_eq!(parse(&d.default_params).unwrap(), p);
+    }
+
+    #[test]
+    fn parse_rejects_bad_values() {
+        for bad in [
+            json!({ "width": 63 }),
+            json!({ "width": 7681 }),
+            json!({ "height": 63 }),
+            json!({ "height": 4321 }),
+            json!({ "objects": 0 }),
+            json!({ "objects": 65_537 }),
+            json!({ "detail": 2 }),
+            json!({ "detail": 257 }),
+            json!({ "shade_iters": 257 }),
+            json!({ "target_ms": 5 }),
+            json!({ "device": 16 }),
+        ] {
+            assert_eq!(parse(&bad).expect_err(&bad.to_string()).kind, ErrorKind::Config, "{bad}");
+        }
+        assert!(parse(&json!({ "width": 7680, "height": 4320, "objects": 65_536, "detail": 256 })).is_ok());
+        assert!(parse(&json!({ "shade_iters": 0, "detail": 3, "objects": 1 })).is_ok());
+    }
+
+    #[test]
+    fn push_block_layout() {
+        let p = parse(&json!({ "width": 640, "height": 360, "objects": 7, "detail": 5, "shade_iters": 3 })).unwrap();
+        let b = push_block(&p, 0xDEAD_BEEF);
+        let word = |i: usize| u32::from_le_bytes([b[i * 4], b[i * 4 + 1], b[i * 4 + 2], b[i * 4 + 3]]);
+        assert_eq!([word(0), word(1), word(2), word(3), word(4), word(5), word(6), word(7)], [0, 7, 5, 3, 640, 360, 0xDEAD_BEEF, 0]);
+    }
+
+    #[test]
+    #[ignore = "needs a Vulkan GPU"]
+    fn runs_and_verifies_small() {
+        let c = ctx();
+        let mut w = Raster { state: None };
+        w.prepare(&c, &json!({ "width": 640, "height": 360, "target_ms": 20 })).expect("prepare");
+        let frames = u64::from(prepared(&mut w).frames);
+        for _ in 0..3 {
+            let r = w.run_iteration(&c).expect("iteration");
+            assert_eq!(r.ops, frames * 640 * 360);
+            assert_eq!(r.bytes, 0);
+        }
+        assert_eq!(w.verify(&c, VerifyLevel::Full), VerifyOutcome::Pass);
+        w.teardown();
+    }
+
+    #[test]
+    #[ignore = "needs a Vulkan GPU"]
+    fn default_coverage_is_sane() {
+        let c = ctx();
+        let mut w = Raster { state: None };
+        w.prepare(&c, &RasterFactory.descriptor().default_params).expect("prepare");
+        let pct = prepared(&mut w).coverage_pct;
+        println!("coverage {pct:.1}%");
+        assert!(pct >= 5.0, "coverage {pct}%");
+        w.teardown();
+    }
+
+    #[test]
+    #[ignore = "needs a Vulkan GPU"]
+    fn single_object_prepares() {
+        let c = ctx();
+        let mut w = Raster { state: None };
+        w.prepare(&c, &json!({ "width": 640, "height": 360, "objects": 1, "target_ms": 20 })).expect("prepare");
+        assert!(prepared(&mut w).coverage_pct > 0.0);
+        w.teardown();
+    }
+
+    #[test]
+    #[ignore = "needs a Vulkan GPU"]
+    fn fault_injection_detected_on_gpu() {
+        let c = ctx();
+        let mut w = Raster { state: None };
+        w.prepare(&c, &json!({ "width": 640, "height": 360, "target_ms": 20 })).expect("prepare");
+        w.run_iteration(&c).expect("iteration");
+        assert_eq!(w.verify(&c, VerifyLevel::Full), VerifyOutcome::Pass);
+
+        // Read the true golden back (there is no CPU copy).
+        let p = prepared(&mut w);
+        let n = (p.width * p.height) as usize;
+        p.gpu.transfer(&[], &[BufCopy { src: &p.golden, dst: &p.out }], T).unwrap();
+        let mut truth = vec![0u32; n];
+        p.gpu.read(&p.out, &mut truth).unwrap();
+        let mut bad = truth.clone();
+        bad[n / 2 + 7] ^= 0x0040_0000;
+        p.set_golden(&bad).unwrap();
+
+        w.run_iteration(&c).expect("iteration");
+        match w.verify(&c, VerifyLevel::Full) {
+            VerifyOutcome::Fail { errors, detail } => {
+                assert_eq!(errors, 1, "{detail}");
+                assert!(detail.contains("GPU-resident golden"), "{detail}");
+            }
+            VerifyOutcome::Pass => panic!("expected Fail"),
+        }
+
+        prepared(&mut w).set_golden(&truth).unwrap();
+        w.run_iteration(&c).expect("iteration");
+        assert_eq!(w.verify(&c, VerifyLevel::Full), VerifyOutcome::Pass);
+        w.teardown();
+    }
+
+    /// The XOR logic op is really applied: clear alpha 0xFF XOR fragment alpha 0xFF leaves alpha 0 on covered pixels.
+    #[test]
+    #[ignore = "needs a Vulkan GPU"]
+    fn logic_op_xor_is_applied() {
+        let c = ctx();
+        let mut w = Raster { state: None };
+        w.prepare(&c, &json!({ "width": 640, "height": 360, "target_ms": 20 })).expect("prepare");
+        let p = prepared(&mut w);
+        p.submit(1, p.objects, Mode::CopyOut).expect("submit");
+        let mut px = vec![0u32; (p.width * p.height) as usize];
+        p.gpu.read(&p.out, &mut px).unwrap();
+        assert!(px.iter().any(|&v| v >> 24 == 0), "no pixel has alpha 0: logic op not applied");
+        w.teardown();
+    }
+
+    /// The largest legal render target either prepares or fails with an error: no panic, no poisoned or hung GPU.
+    #[test]
+    #[ignore = "needs a Vulkan GPU"]
+    fn max_resolution_prepares_or_errors() {
+        let c = ctx();
+        let mut w = Raster { state: None };
+        match w.prepare(&c, &json!({ "width": 7680, "height": 4320 })) {
+            Ok(()) => {
+                w.run_iteration(&c).expect("iteration");
+                assert_eq!(w.verify(&c, VerifyLevel::Full), VerifyOutcome::Pass);
+            }
+            Err(e) => println!("7680x4320: {e}"),
+        }
+        w.teardown();
+        // The GPU is still usable.
+        let mut w2 = Raster { state: None };
+        w2.prepare(&c, &json!({ "width": 640, "height": 360, "target_ms": 20 })).expect("fresh prepare");
+        w2.teardown();
+    }
+
+    /// Legal-but-huge parameters are rejected by calibration (or run normally on a fast GPU), never a GPU fault.
+    #[test]
+    #[ignore = "needs a Vulkan GPU"]
+    fn huge_params_are_a_config_error() {
+        let c = ctx();
+        let mut w = Raster { state: None };
+        match w.prepare(&c, &json!({ "objects": 65_536, "detail": 256 })) {
+            Ok(()) => {
+                println!("huge params prepared normally");
+                w.teardown();
+            }
+            Err(e) => {
+                println!("huge params: {e}");
+                assert_eq!(e.kind, ErrorKind::Config, "{e}");
+            }
+        }
+    }
+}
