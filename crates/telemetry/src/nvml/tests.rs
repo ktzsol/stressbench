@@ -184,3 +184,22 @@ fn two_devices_keep_order_and_prefixes() {
     assert_eq!(p.name(), "nvml");
     assert!(p.info().summary().starts_with("2 GPU: Fake GPU 0, Fake GPU 1, "));
 }
+
+#[test]
+fn devices_report_prefix_name_and_pci() {
+    let b = basic(1, basic(0, FakeBackend::new(2)));
+    let p = NvmlProvider::with_backend(b).unwrap();
+    let d = p.devices();
+    assert_eq!(d.len(), 2);
+    assert_eq!(
+        d[1],
+        TelemetryDevice {
+            provider: "nvml".into(),
+            channel_prefix: "nvml.gpu1_".into(),
+            name: "Fake GPU 1".into(),
+            pci_bus_id: Some("0000:01:00.0".into()),
+        }
+    );
+    assert_eq!(d[0].channel_prefix, "nvml.gpu0_");
+    assert_eq!(d[0].pci_bus_id.as_deref(), Some("0000:00:00.0"));
+}

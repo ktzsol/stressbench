@@ -9,7 +9,7 @@ mod tests;
 
 pub use backend::{GpuDevice, GpuMetric, NvmlBackend, ReadError, WrapperBackend};
 
-use crate::{ChannelDesc, ChannelKind, Reading, TelemetryProvider};
+use crate::{ChannelDesc, ChannelKind, Reading, TelemetryDevice, TelemetryProvider};
 use std::time::Instant;
 
 // Clock-event reason bits (nvmlClocksEventReason values).
@@ -267,6 +267,19 @@ impl<B: NvmlBackend> TelemetryProvider for NvmlProvider<B> {
 
     fn channels(&self) -> Vec<ChannelDesc> {
         self.channels.clone()
+    }
+
+    fn devices(&self) -> Vec<TelemetryDevice> {
+        self.info
+            .devices
+            .iter()
+            .map(|d| TelemetryDevice {
+                provider: "nvml".to_string(),
+                channel_prefix: format!("nvml.gpu{}_", d.index),
+                name: d.name.clone(),
+                pci_bus_id: Some(d.pci_bus_id.clone()).filter(|s| !s.is_empty()),
+            })
+            .collect()
     }
 
     fn sample(&mut self) -> Vec<Reading> {

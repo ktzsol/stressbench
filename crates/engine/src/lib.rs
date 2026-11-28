@@ -260,6 +260,24 @@ pub enum RunEvent {
         #[serde(default)]
         cycle: Vec<platform::LogicalProcessor>,
     },
+    /// Devices the telemetry providers read (sent right after Started, only when non-empty).
+    TelemetryDevices {
+        /// Nanoseconds since run start.
+        t_ns: u64,
+        /// The devices.
+        devices: Vec<telemetry::TelemetryDevice>,
+    },
+    /// `Workload::describe()` of one worker after its prepare (only when Some).
+    WorkloadInfo {
+        /// Repeat index.
+        repeat: u32,
+        /// Worker index.
+        worker: u32,
+        /// Nanoseconds since run start.
+        t_ns: u64,
+        /// The workload's description.
+        info: serde_json::Value,
+    },
     /// A repeat began.
     RepeatStarted {
         /// Repeat index.

@@ -60,3 +60,31 @@ fn fp32_cpu_model_comparison() {
         println!("{iters:>10} {fused_n:>8} {sep_n:>9} {neither:>8}   (of {})", gpu.len());
     }
 }
+
+#[test]
+#[ignore = "needs a Vulkan GPU"]
+fn fp32_describe_and_device_param() {
+    let f = workloads_gpu::factories().into_iter().find(|f| f.descriptor().id == "gpu.fp32").expect("gpu.fp32");
+    let d = f.descriptor();
+    let mut w = f.create();
+    assert!(w.describe().is_none(), "describe before prepare");
+    w.prepare(&ctx(), &d.default_params).expect("prepare");
+    let info = w.describe().expect("describe");
+    println!("describe: {info}");
+    assert_eq!(info["kind"], "gpu");
+    assert_eq!(info["api"], "vulkan");
+    assert!(info["vulkan_index"].as_u64().is_some_and(|i| i < 16));
+    let pci = info["pci_bus_id"].as_str().expect("pci_bus_id");
+    let b = pci.as_bytes();
+    assert!(pci.len() == 16 && b[8] == b':' && b[11] == b':' && b[14] == b'.', "{pci}");
+    assert!(pci.bytes().all(|c| matches!(c, b':' | b'.') || c.is_ascii_hexdigit()), "{pci}");
+    let luid = info["luid"].as_str().expect("luid");
+    assert!(luid.len() == 16 && luid.bytes().all(|c| c.is_ascii_hexdigit() && !c.is_ascii_uppercase()), "{luid}");
+    w.teardown();
+
+    let mut bad = f.create();
+    let mut p = d.default_params.clone();
+    p["device"] = serde_json::json!(15);
+    let e = bad.prepare(&ctx(), &p).expect_err("device 15 must fail");
+    assert_eq!(e.kind, workload_api::ErrorKind::Config, "{e}");
+}

@@ -906,6 +906,10 @@ struct Live {
     mem_auto_pages: bool,
     /// A large-page note was already printed.
     lp_noted: bool,
+    /// Telemetry devices announced by the run.
+    tele_devices: Vec<telemetry::TelemetryDevice>,
+    /// The stressed-device line was handled (only the first WorkloadInfo counts).
+    device_noted: bool,
 }
 
 #[derive(Clone, Copy)]
@@ -960,6 +964,21 @@ impl Live {
                         humantime::format_duration(spec.duration),
                         humantime::format_duration(spec.cycle_dwell)
                     );
+                }
+            }
+            RunEvent::TelemetryDevices { devices, .. } => self.tele_devices.clone_from(devices),
+            RunEvent::WorkloadInfo { info, .. } => {
+                if !std::mem::replace(&mut self.device_noted, true) {
+                    let v = serde_json::json!({"telemetry": self.tele_devices, "workload": info});
+                    if let Some(g) = store::stressed_gpu(&v) {
+                        let idx = g.vulkan_index.map_or("?".to_string(), |i| i.to_string());
+                        let pci = g.pci_bus_id.as_deref().unwrap_or("unknown");
+                        let tele = match (&g.telemetry_prefix, g.matched_by) {
+                            (Some(p), Some(by)) => format!("{} ({by})", p.trim_end_matches('_')),
+                            _ => "not matched".to_string(),
+                        };
+                        eprintln!("device: {} (Vulkan {idx}, PCI {pci}) · telemetry {tele}", g.name);
+                    }
                 }
             }
             RunEvent::Telemetry { readings, .. } => {

@@ -3,10 +3,11 @@
 //!
 //! The reference clock is `amd.core{N}_active_clock` of the cores the workload actually ran on. ALL knowledge of
 //! which channel is "the clock" lives in [`ref_clock_channel_core`] and [`reference_clock`]; they are the swap point
-//! for a future requested-clock (CPPC) channel.
+//! for a future requested-clock (CPPC) channel. GPU runs (`gpu.*` workloads) bypass both: their reference clock is the
+//! stressed GPU's NVML `graphics_clock` channel, found via the run's `devices_json` ([`reference_clock_gpu`]).
 
 use crate::compare::{CompareError, CompareNote, CompareRequest, Loaded};
-use crate::{RunId, Store, StoreError};
+use crate::{RunId, Store, StoreError, is_gpu_workload, stressed_gpu_json};
 use analysis::{ConfigSeries, ConfigVerdict, Progression, RegressionKind, RegressionParams, Verdict, analyze_progression};
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 
@@ -26,6 +27,8 @@ pub enum NoClockReason {
     NoClockChannel,
     /// Fewer than [`MIN_CLOCK_SAMPLES`] usable samples inside the repeat window.
     TooFewSamples,
+    /// A GPU run whose stressed device could not be matched to an NVML telemetry device.
+    GpuUnmapped,
 }
 
 /// Reference clock of one repeat.
@@ -226,6 +229,39 @@ fn reference_clock(
     })
 }
 
+/// Reference clock of one repeat of a GPU run: the mapped NVML `graphics_clock` channel over the repeat's ticks.
+/// `ch` is the channel id, or why the stressed GPU has none; `clock` holds that channel's samples by tick.
+fn reference_clock_gpu(
+    w: &RepeatWindow,
+    ticks: &[i64],
+    ch: &Result<String, NoClockReason>,
+    clock: &BTreeMap<i64, f64>,
+) -> Result<ClockStats, NoClockReason> {
+    if let Err(e) = ch {
+        return Err(*e);
+    }
+    if clock.is_empty() {
+        return Err(NoClockReason::NoClockChannel);
+    }
+    // Usable ticks k: ticks[k-1] >= start && ticks[k] <= end (same window rule as `reference_clock`).
+    let lo = ticks.partition_point(|&t| t < w.start) + 1;
+    let hi = ticks.partition_point(|&t| t <= w.end);
+    if hi == 0 || lo > hi - 1 {
+        return Err(NoClockReason::TooFewSamples);
+    }
+    let hi = hi - 1;
+    let vals: Vec<f64> = (lo..=hi).filter_map(|k| clock.get(&ticks[k]).copied()).collect();
+    if vals.len() < MIN_CLOCK_SAMPLES {
+        return Err(NoClockReason::TooFewSamples);
+    }
+    Ok(ClockStats {
+        mean_mhz: vals.iter().sum::<f64>() / vals.len() as f64,
+        min_mhz: vals.iter().copied().fold(f64::INFINITY, f64::min),
+        max_mhz: vals.iter().copied().fold(f64::NEG_INFINITY, f64::max),
+        samples: vals.len(),
+    })
+}
+
 /// Short text for a missing-clock reason.
 pub fn reason_text(r: NoClockReason) -> &'static str {
     match r {
@@ -234,6 +270,7 @@ pub fn reason_text(r: NoClockReason) -> &'static str {
         NoClockReason::NoTopology => "no topology",
         NoClockReason::NoClockChannel => "no active_clock telemetry",
         NoClockReason::TooFewSamples => "too few samples",
+        NoClockReason::GpuUnmapped => "GPU not matched to an NVML device",
     }
 }
 
@@ -353,6 +390,7 @@ impl NoClockReason {
             Self::NoTopology => "no_topology",
             Self::NoClockChannel => "no_clock_channel",
             Self::TooFewSamples => "too_few_samples",
+            Self::GpuUnmapped => "gpu_unmapped",
         }
     }
 }
@@ -377,26 +415,39 @@ impl Store {
                 }
             }
         }
+        let gpu = is_gpu_workload(&detail.row.workload_id);
+        let gpu_ch: Result<String, NoClockReason> = stressed_gpu_json(detail.devices_json.as_deref())
+            .and_then(|g| g.telemetry_prefix)
+            .map(|p| format!("{p}graphics_clock"))
+            .ok_or(NoClockReason::GpuUnmapped);
         let mut ticks: Vec<i64> = Vec::new();
         let mut clocks: HashMap<u32, BTreeMap<i64, f64>> = HashMap::new();
+        let mut gpu_clock: BTreeMap<i64, f64> = BTreeMap::new();
         self.for_each_telemetry::<StoreError>(id, |r| {
             if ticks.last() != Some(&r.t_ns) {
                 ticks.push(r.t_ns);
             }
-            if let Some(n) = ref_clock_channel_core(&r.channel)
+            if gpu {
+                if gpu_ch.as_ref().is_ok_and(|c| *c == r.channel) && r.value.is_finite() {
+                    gpu_clock.insert(r.t_ns, r.value);
+                }
+            } else if let Some(n) = ref_clock_channel_core(&r.channel)
                 && r.value.is_finite()
             {
                 clocks.entry(n).or_default().insert(r.t_ns, r.value);
             }
             Ok(())
         })?;
+        let clock_for = |w: &RepeatWindow| {
+            if gpu { reference_clock_gpu(w, &ticks, &gpu_ch, &gpu_clock) } else { reference_clock(w, &ticks, &clocks) }
+        };
         let mut clock_of: HashMap<i64, Result<ClockStats, NoClockReason>> = HashMap::new();
         let mut cur: Option<(i64, RepeatWindow)> = None;
         self.for_each_iteration::<StoreError>(id, |it| {
             if cur.as_ref().is_some_and(|(r, _)| *r != it.repeat)
                 && let Some((r, w)) = cur.take()
             {
-                clock_of.insert(r, reference_clock(&w, &ticks, &clocks));
+                clock_of.insert(r, clock_for(&w));
             }
             let (_, w) = cur.get_or_insert_with(|| (it.repeat, RepeatWindow::new()));
             let end = it.t_start_ns.saturating_add(it.duration_ns.max(0));
@@ -413,7 +464,7 @@ impl Store {
             Ok(())
         })?;
         if let Some((r, w)) = cur.take() {
-            clock_of.insert(r, reference_clock(&w, &ticks, &clocks));
+            clock_of.insert(r, clock_for(&w));
         }
         for rs in &summary.repeats {
             let clock = clock_of.remove(&i64::from(rs.repeat)).unwrap_or(Err(NoClockReason::NoIterations));

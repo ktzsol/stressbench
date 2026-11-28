@@ -26,3 +26,17 @@ fn embedded_spirv_looks_valid() {
     assert_eq!(spv.len() % 4, 0);
     assert_eq!(u32::from_le_bytes([spv[0], spv[1], spv[2], spv[3]]), 0x0723_0203);
 }
+
+#[test]
+fn fp32_device_param_schema() {
+    let f = workloads_gpu::factories().into_iter().find(|f| f.descriptor().id == "gpu.fp32").expect("gpu.fp32");
+    let d = f.descriptor();
+    assert_eq!(d.version, "0.2.0");
+    assert_eq!(d.params_schema["properties"]["device"]["default"], -1);
+    assert_eq!(d.default_params["device"], -1);
+    let v = jsonschema::validator_for(&d.params_schema).expect("schema");
+    assert!(v.is_valid(&d.default_params));
+    assert!(v.is_valid(&serde_json::json!({"device": 3})));
+    assert!(!v.is_valid(&serde_json::json!({"device": -2})));
+    assert!(!v.is_valid(&serde_json::json!({"device": 16})));
+}

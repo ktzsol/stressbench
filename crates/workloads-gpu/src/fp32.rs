@@ -27,7 +27,7 @@ impl WorkloadFactory for Fp32Factory {
     fn descriptor(&self) -> Descriptor {
         Descriptor {
             id: "gpu.fp32".into(),
-            version: "0.1.0".into(),
+            version: "0.2.0".into(),
             class: WorkloadClass::Gpu,
             name: "GPU FP32 FMA".into(),
             description: "Chaotic logistic-map FP32 multiply/FMA chains on the GPU (Vulkan compute). The result of every iteration is read back and compared bit-for-bit with a golden captured at prepare, which also checks that two identical runs agree. GPU workloads always run one worker.".into(),
@@ -47,11 +47,16 @@ impl WorkloadFactory for Fp32Factory {
                     "target_ms": {
                         "type": "integer", "minimum": 10, "maximum": 250, "default": DEFAULT_TARGET_MS,
                         "description": "GPU time per submit, set by calibration"
+                    },
+                    "device": {
+                        "type": "integer", "minimum": -1, "maximum": 15, "default": -1,
+                        "description": "Vulkan device index in enumeration order (-1 = auto: first discrete GPU, else the first usable device)"
                     }
                 }
             }),
             default_params: json!({
-                "elements": DEFAULT_ELEMENTS, "inner_iters": DEFAULT_ITERS, "target_ms": DEFAULT_TARGET_MS
+                "elements": DEFAULT_ELEMENTS, "inner_iters": DEFAULT_ITERS, "target_ms": DEFAULT_TARGET_MS,
+                "device": -1
             }),
             ops_unit: "FLOP".into(),
             requirements: Requirements::default(),
@@ -71,6 +76,19 @@ fn param_u64(params: &Value, key: &str, default: u64, min: u64, max: u64) -> Res
             let n = v
                 .as_u64()
                 .ok_or_else(|| WlError::new(ErrorKind::Config, format!("{key} must be a non-negative integer")))?;
+            if n < min || n > max {
+                return Err(WlError::new(ErrorKind::Config, format!("{key} must be in {min}..={max}")));
+            }
+            Ok(n)
+        }
+    }
+}
+
+fn param_i64(params: &Value, key: &str, default: i64, min: i64, max: i64) -> Result<i64, WlError> {
+    match params.get(key) {
+        None => Ok(default),
+        Some(v) => {
+            let n = v.as_i64().ok_or_else(|| WlError::new(ErrorKind::Config, format!("{key} must be an integer")))?;
             if n < min || n > max {
                 return Err(WlError::new(ErrorKind::Config, format!("{key} must be in {min}..={max}")));
             }
@@ -240,11 +258,12 @@ impl Workload for Fp32 {
         }
         let inner = param_u64(params, "inner_iters", DEFAULT_ITERS, 1, MAX_ITERS)?;
         let target_ms = param_u64(params, "target_ms", DEFAULT_TARGET_MS, 10, 250)?;
+        let device = param_i64(params, "device", -1, -1, 15)?;
         // Bounded by the schema limits above.
         let (elements, inner) = (elements as u32, inner as u32);
         let timeout = Duration::from_millis((20 * target_ms).max(2000));
 
-        let gpu = Gpu::open(None)?;
+        let gpu = Gpu::open(u32::try_from(device).ok())?;
         let (kernel, init, work, out, _) = setup(&gpu, elements, ctx.seed)?;
         let mut p = Prepared {
             gpu,
@@ -336,6 +355,29 @@ impl Workload for Fp32 {
 
     fn teardown(&mut self) {
         self.state = None;
+    }
+
+    fn describe(&self) -> Option<Value> {
+        let i = self.state.as_ref()?.gpu.info();
+        let pci = i.pci.map(|(d, b, dev, f)| format!("{d:08X}:{b:02X}:{dev:02X}.{f:X}"));
+        let luid = i.luid.map(|l| l.iter().map(|b| format!("{b:02x}")).collect::<String>());
+        Some(json!({
+            "kind": "gpu",
+            "api": "vulkan",
+            "name": i.name,
+            "vendor_id": i.vendor_id,
+            "device_id": i.device_id,
+            "driver_version": i.driver_version,
+            "api_version": format!(
+                "{}.{}.{}",
+                i.api_version >> 22,
+                (i.api_version >> 12) & 0x3ff,
+                i.api_version & 0xfff
+            ),
+            "vulkan_index": i.index,
+            "pci_bus_id": pci,
+            "luid": luid,
+        }))
     }
 }
 

@@ -248,6 +248,7 @@ impl Engine {
         let (tx, rx) = unbounded();
         let run_start = Instant::now();
         let channels: Vec<_> = telemetry.iter().flat_map(|p| p.channels()).collect();
+        let tele_devices: Vec<_> = telemetry.iter().flat_map(|p| p.devices()).collect();
 
         let st = Arc::new(RunState {
             run_start,
@@ -274,6 +275,9 @@ impl Engine {
             affinity,
             cycle,
         });
+        if !tele_devices.is_empty() {
+            st.send(RunEvent::TelemetryDevices { t_ns: st.now_ns(), devices: tele_devices });
+        }
 
         let spec = Arc::new(spec);
         let params = Arc::new(resolved);
@@ -416,7 +420,13 @@ fn worker_main(a: WorkerArgs) -> Totals {
     let mut workload: Option<Box<dyn Workload>> = None;
     match prep {
         None => {}
-        Some(Ok((w, Ok(())))) => workload = Some(w),
+        Some(Ok((w, Ok(())))) => {
+            // A panicking describe() is treated as "nothing to report".
+            if let Some(info) = catch_unwind(AssertUnwindSafe(|| w.describe())).ok().flatten() {
+                a.st.send(RunEvent::WorkloadInfo { repeat: a.repeat, worker: a.worker, t_ns: a.st.now_ns(), info });
+            }
+            workload = Some(w);
+        }
         Some(Ok((mut w, Err(e)))) => {
             a.st.workload_error(a.repeat, a.worker, cur_lp, e, true);
             guarded_teardown(&a, &mut *w, cur_lp);

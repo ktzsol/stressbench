@@ -6,6 +6,7 @@
 use ash::{Device, Entry, Instance, vk};
 use std::io::Cursor;
 use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
 use workload_api::{ErrorKind, WlError};
 
@@ -23,6 +24,12 @@ pub(crate) fn vk_err(what: &str, r: vk::Result) -> WlError {
 /// Static facts about the chosen device.
 #[derive(Debug, Clone)]
 pub(crate) struct GpuInfo {
+    /// Position in vkEnumeratePhysicalDevices order (= the `device` param).
+    pub index: u32,
+    /// VK_EXT_pci_bus_info (domain, bus, device, function); None if the extension is unsupported.
+    pub pci: Option<(u32, u32, u32, u32)>,
+    /// VkPhysicalDeviceIDProperties.deviceLUID when deviceLUIDValid.
+    pub luid: Option<[u8; 8]>,
     pub name: String,
     pub vendor_id: u32,
     pub device_id: u32,
@@ -37,6 +44,9 @@ pub(crate) struct GpuInfo {
 
 /// Instance + device, shared by everything created from them. Field order matters only through `Drop` below.
 struct Ctx {
+    /// Set by `Gpu::drop` when the device is hung: Buffer/Kernel drops then leak their handles instead of destroying
+    /// objects the GPU may still be using. (`Ctx::drop` needs no check: the leaked Arc keeps the Ctx alive forever.)
+    leak: AtomicBool,
     device: Device,
     instance: Instance,
     _entry: Entry,
@@ -74,8 +84,13 @@ pub(crate) struct Buffer {
 
 impl Drop for Buffer {
     fn drop(&mut self) {
+        if self.ctx.leak.load(Ordering::SeqCst) {
+            // Hung device: leak the handles (see Gpu::drop).
+            return;
+        }
         // SAFETY: the handles belong to this device (kept alive by `ctx`); null handles are valid no-ops. The owner
-        // declares its Gpu before its buffers, so Gpu::drop has already waited for the device to go idle.
+        // declares its Gpu before its buffers, so Gpu::drop has already waited for the device to go idle (or set the
+        // leak flag, handled above).
         unsafe {
             self.ctx.device.destroy_buffer(self.buffer, None);
             self.ctx.device.free_memory(self.memory, None);
@@ -95,8 +110,12 @@ pub(crate) struct Kernel {
 
 impl Drop for Kernel {
     fn drop(&mut self) {
+        if self.ctx.leak.load(Ordering::SeqCst) {
+            // Hung device: leak the handles (see Gpu::drop).
+            return;
+        }
         // SAFETY: the handles belong to this device (kept alive by `ctx`); null handles are valid no-ops and the pool
-        // frees its set. Gpu::drop has already idled the device (see Buffer).
+        // frees its set. Gpu::drop has already idled the device or set the leak flag (see Buffer).
         unsafe {
             self.ctx.device.destroy_pipeline(self.pipeline, None);
             self.ctx.device.destroy_pipeline_layout(self.pipeline_layout, None);
@@ -128,7 +147,13 @@ pub(crate) struct Gpu {
     info: GpuInfo,
     timestamps: bool,
     poisoned: Option<WlError>,
+    /// True between a successful vkQueueSubmit and a successful fence wait.
+    in_flight: bool,
 }
+
+/// How long `Gpu::drop` waits for a submit that was in flight when the Gpu was poisoned. Longer than the Windows TDR
+/// default (2 s), so a recoverable hang has been reset by then.
+const DROP_WAIT: Duration = Duration::from_secs(10);
 
 // SAFETY: every Vulkan handle here is used from one thread at a time (the Gpu is owned by a single workload and all
 // mutating calls take &mut self or externally synchronised objects), and the device/instance are only destroyed
@@ -205,7 +230,7 @@ impl Gpu {
         let usable = |c: &(vk::PhysicalDevice, vk::PhysicalDeviceProperties, u32)| {
             c.2 != u32::MAX && c.1.api_version >= vk::make_api_version(0, 1, 2, 0)
         };
-        let chosen = match device {
+        let (index, chosen) = match device {
             Some(i) => {
                 let c = candidates.get(i as usize).ok_or_else(|| {
                     WlError::new(ErrorKind::Config, format!("device {i} out of range ({} Vulkan devices)", devices.len()))
@@ -216,18 +241,37 @@ impl Gpu {
                         format!("device {i} has no compute queue or does not support Vulkan 1.2"),
                     ));
                 }
-                *c
+                (i as usize, *c)
             }
-            None => candidates
-                .iter()
-                .find(|c| usable(c) && c.1.device_type == vk::PhysicalDeviceType::DISCRETE_GPU)
-                .or_else(|| candidates.iter().find(|c| usable(c)))
-                .copied()
-                .ok_or_else(|| {
-                    WlError::new(ErrorKind::Unsupported, "no Vulkan 1.2 device with a compute queue found")
-                })?,
+            None => {
+                let i = candidates
+                    .iter()
+                    .position(|c| usable(c) && c.1.device_type == vk::PhysicalDeviceType::DISCRETE_GPU)
+                    .or_else(|| candidates.iter().position(usable))
+                    .ok_or_else(|| {
+                        WlError::new(ErrorKind::Unsupported, "no Vulkan 1.2 device with a compute queue found")
+                    })?;
+                (i, candidates[i])
+            }
         };
         let (pd, props, family) = chosen;
+        // SAFETY: valid physical device of this instance. An enumeration error is treated as "extension unsupported".
+        let has_pci = unsafe { instance.enumerate_device_extension_properties(pd) }.is_ok_and(|exts| {
+            exts.iter().any(|e| e.extension_name_as_c_str().is_ok_and(|n| n == vk::EXT_PCI_BUS_INFO_NAME))
+        });
+        let mut id_props = vk::PhysicalDeviceIDProperties::default();
+        let mut pci_props = vk::PhysicalDevicePCIBusInfoPropertiesEXT::default();
+        let mut p2 = vk::PhysicalDeviceProperties2::default().push_next(&mut id_props);
+        if has_pci {
+            // Only chained when the device extension is supported; querying needs no device extension enabled.
+            p2 = p2.push_next(&mut pci_props);
+        }
+        // SAFETY: `pd` belongs to `instance`, which was created with API 1.2 and `pd` supports >= 1.2 (filtered by
+        // `usable`), so the 1.1 entry point is valid; the chained structs outlive the call and have the right sTypes.
+        unsafe { instance.get_physical_device_properties2(pd, &mut p2) };
+        let pci = has_pci
+            .then_some((pci_props.pci_domain, pci_props.pci_bus, pci_props.pci_device, pci_props.pci_function));
+        let luid = (id_props.device_luid_valid != 0).then_some(id_props.device_luid);
         // SAFETY: valid physical device of this instance; the queue family properties are re-read for the chosen one.
         let (qprops, mem) = unsafe {
             (
@@ -242,6 +286,9 @@ impl Gpu {
             .map(|s| s.to_string_lossy().into_owned())
             .unwrap_or_else(|_| String::from("unknown"));
         let info = GpuInfo {
+            index: u32::try_from(index).unwrap_or(u32::MAX),
+            pci,
+            luid,
             name,
             vendor_id: props.vendor_id,
             device_id: props.device_id,
@@ -260,7 +307,7 @@ impl Gpu {
         // SAFETY: `pd` is a physical device of `instance`; create info and the arrays it points to outlive the call.
         let device_h = unsafe { instance.create_device(pd, &dinfo, None) }.map_err(|e| vk_err("vkCreateDevice", e))?;
         let (entry, instance) = guard.0.take().ok_or_else(|| WlError::new(ErrorKind::Internal, "instance guard"))?;
-        let ctx = Arc::new(Ctx { device: device_h, instance, _entry: entry });
+        let ctx = Arc::new(Ctx { leak: AtomicBool::new(false), device: device_h, instance, _entry: entry });
         // SAFETY: family index was validated to have at least one queue and the device was created with one.
         let queue = unsafe { ctx.device.get_device_queue(family, 0) };
         let mut gpu = Gpu {
@@ -274,6 +321,7 @@ impl Gpu {
             info,
             timestamps,
             poisoned: None,
+            in_flight: false,
         };
         let d = gpu.ctx.device.clone();
         let pinfo = vk::CommandPoolCreateInfo::default()
@@ -543,11 +591,12 @@ impl Gpu {
             let e = vk_err("vkQueueSubmit", e);
             self.poison(e)
         })?;
+        self.in_flight = true;
         let ns = u64::try_from(timeout.as_nanos()).unwrap_or(u64::MAX);
         // SAFETY: valid fence of this device.
         let waited = unsafe { d.wait_for_fences(&[self.fence], true, ns) };
         match waited {
-            Ok(()) => {}
+            Ok(()) => self.in_flight = false,
             Err(vk::Result::TIMEOUT) => {
                 let e = WlError::new(
                     ErrorKind::HardwareFault,
@@ -589,11 +638,28 @@ impl Gpu {
     }
 }
 
+/// Policy: leaking a hung device is preferred over blocking the worker thread forever or destroying objects the GPU
+/// may still be using (UB). A poisoned Gpu with a submit still in flight first waits a bounded time on its fence; if
+/// that times out the Ctx is leaked (never dropped, so the Vulkan loader stays loaded) and Buffer/Kernel drops leak
+/// their handles too.
 impl Drop for Gpu {
     fn drop(&mut self) {
+        if self.poisoned.is_some() && self.in_flight {
+            let ns = u64::try_from(DROP_WAIT.as_nanos()).unwrap_or(u64::MAX);
+            // SAFETY: the fence belongs to this device, which is still alive (held by `self.ctx`).
+            let waited = unsafe { self.ctx.device.wait_for_fences(&[self.fence], true, ns) };
+            if waited == Err(vk::Result::TIMEOUT) {
+                self.ctx.leak.store(true, Ordering::SeqCst);
+                // Never drop this Ctx: dropping it would destroy the device and (via the Entry) unload the Vulkan
+                // loader under a hung GPU.
+                std::mem::forget(Arc::clone(&self.ctx));
+                return;
+            }
+        }
         let d = &self.ctx.device;
         // SAFETY: the handles belong to this device (null handles are no-ops); waiting for idle first guarantees no
-        // submitted work still uses them. The idle error is ignored: a lost device cannot be waited on.
+        // submitted work still uses them (the hung-device case returned above). The idle error is ignored: a lost
+        // device cannot be waited on.
         unsafe {
             let _ = d.device_wait_idle();
             d.destroy_query_pool(self.query, None);
