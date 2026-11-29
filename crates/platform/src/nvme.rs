@@ -5,7 +5,8 @@
 use std::ffi::c_void;
 use windows::Win32::Foundation::{CloseHandle, HANDLE};
 use windows::Win32::Storage::FileSystem::{
-    BusTypeNvme, CreateFileW, FILE_FLAGS_AND_ATTRIBUTES, FILE_SHARE_READ, FILE_SHARE_WRITE, OPEN_EXISTING,
+    BusTypeNvme, CreateFileW, FILE_FLAGS_AND_ATTRIBUTES, FILE_SHARE_READ, FILE_SHARE_WRITE,
+    GetVolumeNameForVolumeMountPointW, IOCTL_VOLUME_GET_VOLUME_DISK_EXTENTS as CRATE_IOCTL_EXTENTS, OPEN_EXISTING,
 };
 use windows::Win32::System::IO::DeviceIoControl;
 use windows::Win32::System::Ioctl::{
@@ -15,6 +16,7 @@ use windows::Win32::System::Ioctl::{
 use windows::core::PCWSTR;
 
 const IOCTL_STORAGE_QUERY_PROPERTY: u32 = CRATE_IOCTL_QUERY;
+const IOCTL_VOLUME_GET_VOLUME_DISK_EXTENTS: u32 = CRATE_IOCTL_EXTENTS;
 const PROP_STORAGE_DEVICE: u32 = StorageDeviceProperty.0 as u32;
 const PROP_PROTOCOL_SPECIFIC: u32 = StorageDeviceProtocolSpecificProperty.0 as u32;
 const QUERY_STANDARD: u32 = PropertyStandardQuery.0 as u32;
@@ -28,6 +30,9 @@ const DATA_DESCRIPTOR_LEN: usize = 48;
 const QUERY_LEN: usize = 8 + SPECIFIC_DATA_LEN + NvmeHealth::LOG_LEN;
 const DESC_BUF_LEN: usize = 1024;
 const MAX_DRIVES: u32 = 64;
+const EXTENTS_HEADER_LEN: usize = 8;
+const EXTENT_LEN: usize = 24;
+const EXTENTS_BUF_LEN: usize = EXTENTS_HEADER_LEN + EXTENT_LEN * 16;
 
 /// NVMe query errors.
 #[derive(Debug, thiserror::Error)]
@@ -53,6 +58,14 @@ pub enum NvmeError {
     NotNvme {
         /// STORAGE_BUS_TYPE value.
         bus_type: u32,
+    },
+    /// CreateFileW on the volume device failed.
+    #[error("open volume {path}: {source}")]
+    OpenVolume {
+        /// Volume device path.
+        path: String,
+        /// OS error.
+        source: windows::core::Error,
     },
     /// The device returned something malformed.
     #[error("bad response: {0}")]
@@ -216,6 +229,10 @@ impl NvmeHealth {
 #[repr(C, align(8))]
 struct HealthBuf([u8; QUERY_LEN]);
 
+/// 8-aligned VOLUME_DISK_EXTENTS output buffer (header plus 16 extents).
+#[repr(C, align(8))]
+struct ExtentsBuf([u8; EXTENTS_BUF_LEN]);
+
 /// u32-aligned descriptor output buffer.
 #[repr(C, align(8))]
 struct DescBuf([u8; DESC_BUF_LEN]);
@@ -308,16 +325,18 @@ fn open(index: u32) -> Result<Device, NvmeError> {
     .map_err(|source| NvmeError::Open { index, source })
 }
 
-fn ioctl(dev: &Device, op: &'static str, input: &[u8], output: &mut [u8]) -> Result<usize, NvmeError> {
+fn ioctl(dev: &Device, code: u32, op: &'static str, input: &[u8], output: &mut [u8]) -> Result<usize, NvmeError> {
     let mut returned = 0u32;
-    // SAFETY: valid open handle; input and output are distinct live slices and the lengths passed are their lengths;
-    // `returned` is a valid out pointer; no overlapped I/O.
+    let (in_ptr, in_len) =
+        if input.is_empty() { (None, 0) } else { (Some(input.as_ptr().cast::<c_void>()), input.len() as u32) };
+    // SAFETY: valid open handle; input (when non-empty) and output are distinct live slices and the lengths passed
+    // are their lengths; `returned` is a valid out pointer; no overlapped I/O.
     unsafe {
         DeviceIoControl(
             dev.0,
-            IOCTL_STORAGE_QUERY_PROPERTY,
-            Some(input.as_ptr().cast::<c_void>()),
-            input.len() as u32,
+            code,
+            in_ptr,
+            in_len,
             Some(output.as_mut_ptr().cast::<c_void>()),
             output.len() as u32,
             Some(&mut returned),
@@ -333,19 +352,75 @@ fn descriptor(dev: &Device) -> Result<(String, String, u32), NvmeError> {
     put_u32(&mut input, 0, PROP_STORAGE_DEVICE);
     put_u32(&mut input, 4, QUERY_STANDARD);
     let mut out = DescBuf([0; DESC_BUF_LEN]);
-    let n = ioctl(dev, "IOCTL_STORAGE_QUERY_PROPERTY(device descriptor)", &input, &mut out.0)?;
+    let n = ioctl(dev, IOCTL_STORAGE_QUERY_PROPERTY, "IOCTL_STORAGE_QUERY_PROPERTY(device descriptor)", &input, &mut out.0)?;
     parse_device_descriptor(&out.0[..n.min(DESC_BUF_LEN)])
+}
+
+/// Opens `\\.\PhysicalDrive{index}` and reads its device descriptor (no serial).
+pub fn drive_info(index: u32) -> Result<DriveInfo, NvmeError> {
+    let dev = open(index)?;
+    let (model, firmware, bus_type) = descriptor(&dev)?;
+    Ok(DriveInfo { index, model, firmware, bus_type })
 }
 
 /// Enumerates `\\.\PhysicalDrive0..=63`; drives that fail to open or describe themselves are skipped.
 pub fn list_drives() -> Vec<DriveInfo> {
-    let mut v = Vec::new();
-    for index in 0..MAX_DRIVES {
-        let Ok(dev) = open(index) else { continue };
-        let Ok((model, firmware, bus_type)) = descriptor(&dev) else { continue };
-        v.push(DriveInfo { index, model, firmware, bus_type });
+    (0..MAX_DRIVES).filter_map(|i| drive_info(i).ok()).collect()
+}
+
+/// Decodes a VOLUME_DISK_EXTENTS buffer into sorted, de-duplicated disk numbers.
+fn parse_disk_extents(buf: &[u8], returned: usize) -> Result<Vec<u32>, NvmeError> {
+    let bad = |m: &str| NvmeError::BadResponse(m.to_string());
+    if returned < EXTENTS_HEADER_LEN || buf.len() < EXTENTS_HEADER_LEN {
+        return Err(bad("disk extents response shorter than its header"));
     }
-    v
+    let n = le_u32(buf, 0) as usize;
+    let need = n
+        .checked_mul(EXTENT_LEN)
+        .and_then(|b| b.checked_add(EXTENTS_HEADER_LEN))
+        .ok_or_else(|| bad("disk extent count overflow"))?;
+    if need > returned.min(buf.len()) {
+        return Err(bad("disk extents lie beyond the returned data"));
+    }
+    let mut v: Vec<u32> = (0..n).map(|i| le_u32(buf, EXTENTS_HEADER_LEN + i * EXTENT_LEN)).collect();
+    v.sort_unstable();
+    v.dedup();
+    Ok(v)
+}
+
+/// Physical disk numbers backing the volume mounted at `volume_root` (as returned by `volume_info`, trailing
+/// backslash required; mount-folder roots work too). Sorted, de-duplicated.
+pub fn disks_for_volume(volume_root: &str) -> Result<Vec<u32>, NvmeError> {
+    let root: Vec<u16> = volume_root.encode_utf16().chain(std::iter::once(0)).collect();
+    let mut name = [0u16; 64];
+    // SAFETY: `root` is a NUL-terminated wide string that outlives the call; `name` is a valid writable buffer whose
+    // length is passed implicitly by the slice.
+    unsafe { GetVolumeNameForVolumeMountPointW(PCWSTR(root.as_ptr()), &mut name) }
+        .map_err(|source| NvmeError::Ioctl { op: "GetVolumeNameForVolumeMountPointW", source })?;
+    let len = name.iter().position(|&c| c == 0).unwrap_or(name.len());
+    let mut path = String::from_utf16_lossy(&name[..len]);
+    if path.ends_with('\\') {
+        path.pop();
+    }
+    let wide: Vec<u16> = path.encode_utf16().chain(std::iter::once(0)).collect();
+    // SAFETY: `wide` is a NUL-terminated wide string that outlives the call; access 0 never opens the volume for
+    // I/O; no security attributes or template.
+    let dev = unsafe {
+        CreateFileW(
+            PCWSTR(wide.as_ptr()),
+            0,
+            FILE_SHARE_READ | FILE_SHARE_WRITE,
+            None,
+            OPEN_EXISTING,
+            FILE_FLAGS_AND_ATTRIBUTES(0),
+            None,
+        )
+    }
+    .map(Device)
+    .map_err(|source| NvmeError::OpenVolume { path: path.clone(), source })?;
+    let mut out = ExtentsBuf([0; EXTENTS_BUF_LEN]);
+    let n = ioctl(&dev, IOCTL_VOLUME_GET_VOLUME_DISK_EXTENTS, "IOCTL_VOLUME_GET_VOLUME_DISK_EXTENTS", &[], &mut out.0)?;
+    parse_disk_extents(&out.0, n)
 }
 
 /// Reads the SMART / Health log of `\\.\PhysicalDrive{index}`.
@@ -357,7 +432,7 @@ pub fn query_health(index: u32) -> Result<NvmeHealth, NvmeError> {
     }
     let input = build_health_query();
     let mut out = HealthBuf([0; QUERY_LEN]);
-    let returned = ioctl(&dev, "IOCTL_STORAGE_QUERY_PROPERTY(NVMe health log)", &input.0, &mut out.0)?;
+    let returned = ioctl(&dev, IOCTL_STORAGE_QUERY_PROPERTY, "IOCTL_STORAGE_QUERY_PROPERTY(NVMe health log)", &input.0, &mut out.0)?;
     health_from_response(&out.0, returned)
 }
 
@@ -416,6 +491,8 @@ mod tests {
         assert_eq!(PROTOCOL_TYPE_NVME, ProtocolTypeNvme.0 as u32);
         assert_eq!(DATA_TYPE_LOG_PAGE, 2);
         assert_eq!(DATA_TYPE_LOG_PAGE, NVMeDataTypeLogPage.0 as u32);
+        assert_eq!(IOCTL_VOLUME_GET_VOLUME_DISK_EXTENTS, 0x0056_0000);
+        assert_eq!(IOCTL_VOLUME_GET_VOLUME_DISK_EXTENTS, CRATE_IOCTL_EXTENTS);
         assert_eq!(BUS_TYPE_NVME, 17);
         assert_eq!(BUS_TYPE_NVME, BusTypeNvme.0 as u32);
         assert_eq!(NVME_LOG_PAGE_HEALTH_INFO, 0x02);
@@ -511,6 +588,28 @@ mod tests {
         assert!(matches!(parse_device_descriptor(&[0u8; 31]), Err(NvmeError::BadResponse(_))));
     }
 
+    fn extents(n: u32, disks: &[u32]) -> Vec<u8> {
+        let mut b = vec![0u8; EXTENTS_BUF_LEN];
+        b[0..4].copy_from_slice(&n.to_le_bytes());
+        for (i, d) in disks.iter().enumerate() {
+            let at = EXTENTS_HEADER_LEN + i * EXTENT_LEN;
+            b[at..at + 4].copy_from_slice(&d.to_le_bytes());
+        }
+        b
+    }
+
+    #[test]
+    fn disk_extents_cases() {
+        assert_eq!(parse_disk_extents(&extents(1, &[2]), 32).unwrap(), [2]);
+        assert_eq!(parse_disk_extents(&extents(3, &[3, 1, 3]), 80).unwrap(), [1, 3]);
+        assert!(parse_disk_extents(&extents(0, &[]), 8).unwrap().is_empty());
+        let bad = |r: Result<Vec<u32>, NvmeError>| assert!(matches!(r, Err(NvmeError::BadResponse(_))));
+        bad(parse_disk_extents(&extents(2, &[1, 2]), 8 + 24));
+        bad(parse_disk_extents(&extents(1, &[2]), 4));
+        bad(parse_disk_extents(&extents(u32::MAX, &[]), EXTENTS_BUF_LEN));
+        bad(parse_disk_extents(&[0u8; 4], 4));
+    }
+
     #[test]
     fn warning_flags() {
         assert!(critical_warning_flags(0).is_empty());
@@ -527,6 +626,18 @@ mod tests {
             if d.is_nvme() {
                 println!("  health: {:#?}", query_health(d.index));
             }
+        }
+        println!("disks_for_volume(C:\\) = {:?}", disks_for_volume("C:\\"));
+        for d in drives.iter().filter(|d| d.is_nvme()) {
+            let mut ms = Vec::new();
+            for _ in 0..200 {
+                let t = std::time::Instant::now();
+                let _ = query_health(d.index);
+                ms.push(t.elapsed().as_secs_f64() * 1000.0);
+            }
+            let mean = ms.iter().sum::<f64>() / ms.len() as f64;
+            let max = ms.iter().cloned().fold(0.0, f64::max);
+            println!("query_health PhysicalDrive{} x200: mean {mean:.3} ms max {max:.3} ms", d.index);
         }
         assert!(!drives.is_empty());
     }

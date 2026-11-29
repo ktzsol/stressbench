@@ -7,6 +7,8 @@ mod cliff;
 #[cfg(windows)]
 mod common;
 #[cfg(windows)]
+mod health;
+#[cfg(windows)]
 mod pattern;
 #[cfg(windows)]
 mod random;

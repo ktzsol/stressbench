@@ -210,6 +210,7 @@ impl Workload for Slc {
         }
         extra.push(metric("result.write_pass_complete", "", f64::from(u8::from(self.write_done))));
         extra.push(metric("result.first_pass_gib", "GiB", written_gib));
+        extra.extend(disk.health.sample());
         Ok(IterationResult { ops: stats.bytes >> 20, bytes: stats.bytes, extra })
     }
 

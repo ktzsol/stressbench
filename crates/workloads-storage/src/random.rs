@@ -175,10 +175,12 @@ impl Workload for Random {
         if writes && !stats.cancelled {
             disk.gens_dirty = was_dirty;
         }
+        let mut extra = io_metrics(&stats, secs, disk.qd);
+        extra.extend(disk.health.sample());
         Ok(IterationResult {
             ops: stats.reads + stats.writes,
             bytes: stats.bytes,
-            extra: io_metrics(&stats, secs, disk.qd),
+            extra,
         })
     }
 

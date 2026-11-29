@@ -1,4 +1,5 @@
 //! Parameters, the prepared test file and the verify machinery shared by the storage workloads.
+use crate::health::HealthMon;
 use crate::pattern::{check_block, fill_block};
 use platform::{IoFile, IoKind, IoQueue, IoReq, IoStats, OpenOpts, StorageError};
 use serde_json::{Value, json};
@@ -217,6 +218,8 @@ pub(crate) struct Disk {
     pub aborted: bool,
     /// SetFileValidData succeeded at open (false when prefill=true or the privilege/FS refused).
     pub valid_data_preset: bool,
+    /// NVMe health of the drive(s) backing the volume.
+    pub health: HealthMon,
     pending_errors: u64,
     first_mismatch: Option<String>,
     describe: Value,
@@ -240,6 +243,8 @@ impl Disk {
                 ),
             ));
         }
+        // Baseline before this repeat's prefill/writes.
+        let health = HealthMon::start(&vol.volume_root);
         let path = c.dir.join(format!("stressbench-{}-{}.tmp", std::process::id(), ctx.worker_index));
         let file = IoFile::create(&path, file_bytes, &OpenOpts { write_through: c.write_through, preset_valid_data: !prefill })
             .map_err(|e| {
@@ -292,6 +297,7 @@ impl Disk {
             "sparse": sparse,
             "encrypted": encrypted,
             "valid_data_preset": valid_data_preset,
+            "nvme": health.describe(),
         });
         Ok(Disk {
             queue,
@@ -304,6 +310,7 @@ impl Disk {
             check_full: c.check_full,
             gen_counter: 1,
             valid_data_preset,
+            health,
             gens_dirty: false,
             aborted,
             pending_errors: 0,
@@ -360,6 +367,12 @@ impl Disk {
     /// Report accumulated read errors, re-read blocks written since the last verify, then reset. The re-read stops
     /// early when `ctx` is cancelled; blocks left unverified are not faults.
     pub(crate) fn verify(&mut self, ctx: &WorkerCtx, level: VerifyLevel) -> VerifyOutcome {
+        let data = self.verify_data(ctx, level);
+        let hw = self.health.check();
+        crate::health::merge(data, hw)
+    }
+
+    fn verify_data(&mut self, ctx: &WorkerCtx, level: VerifyLevel) -> VerifyOutcome {
         if self.aborted {
             return VerifyOutcome::Pass;
         }

@@ -214,3 +214,23 @@ fn slc_cancel_returns_quickly_and_verify_passes() {
     assert_eq!(w.verify(&c, VerifyLevel::Full), VerifyOutcome::Pass);
     w.teardown();
 }
+
+#[test]
+fn nvme_health_monitoring_live() {
+    let c = ctx(130);
+    let mut w = make("storage.seq");
+    w.prepare(&c, &small(json!({}))).expect("prepare");
+    let d = w.describe().expect("describe");
+    let nvme = &d["nvme"];
+    println!("describe()[\"nvme\"] = {nvme}");
+    assert!(nvme.is_object());
+    assert!(nvme["drives"].is_array());
+    assert!(nvme["notes"].is_array());
+    let monitored = !nvme["drives"].as_array().unwrap().is_empty();
+    let r = w.run_iteration(&c).expect("iteration");
+    if monitored {
+        assert!(r.extra.iter().any(|m| m.name == "nvme_media_errors_delta"));
+        assert_eq!(w.verify(&c, VerifyLevel::Full), VerifyOutcome::Pass);
+    }
+    w.teardown();
+}
