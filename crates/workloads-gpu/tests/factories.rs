@@ -7,7 +7,7 @@ fn all_descriptors_are_valid() {
     let mut ids = HashSet::new();
     let factories = workloads_gpu::factories();
     let order: Vec<String> = factories.iter().map(|f| f.descriptor().id).collect();
-    assert_eq!(order, ["gpu.fp32", "gpu.fp16", "gpu.int", "gpu.power", "gpu.vram", "gpu.raster"]);
+    assert_eq!(order, ["gpu.fp32", "gpu.fp16", "gpu.int", "gpu.power", "gpu.vram", "gpu.raster", "gpu.rt"]);
     for f in factories {
         let d = f.descriptor();
         assert!(d.id.starts_with("gpu."), "{}", d.id);
@@ -24,7 +24,7 @@ fn all_descriptors_are_valid() {
 #[test]
 fn embedded_spirv_looks_valid() {
     let all = workloads_gpu::all_spirv();
-    assert_eq!(all.len(), 9);
+    assert_eq!(all.len(), 10);
     for (name, spv) in all {
         assert_eq!(spv.len() % 4, 0, "{name}");
         assert_eq!(u32::from_le_bytes([spv[0], spv[1], spv[2], spv[3]]), 0x0723_0203, "{name}");
@@ -194,5 +194,39 @@ fn raster_schema() {
     assert!(!v.is_valid(&serde_json::json!({ "width": 7681 })));
     assert!(!v.is_valid(&serde_json::json!({ "width": 63 })));
     assert!(!v.is_valid(&serde_json::json!({ "detail": 2 })));
+    assert!(!v.is_valid(&serde_json::json!({ "threads": 4 })));
+}
+
+#[test]
+fn rt_schema() {
+    let d = descriptor("gpu.rt");
+    assert_eq!(d.version, "0.1.0");
+    assert_eq!(d.name, "GPU ray query");
+    assert_eq!(d.ops_unit, "ray");
+    assert_eq!(d.params_schema["additionalProperties"], false);
+    let props = &d.params_schema["properties"];
+    let bounds = |k: &str| (props[k]["minimum"].clone(), props[k]["maximum"].clone(), props[k]["default"].clone());
+    let j = |a: u64, b: u64, c: u64| (serde_json::json!(a), serde_json::json!(b), serde_json::json!(c));
+    assert_eq!(bounds("width"), j(64, 7680, 1920));
+    assert_eq!(bounds("height"), j(64, 4320, 1080));
+    assert_eq!(bounds("objects"), j(1, 262_144, 4096));
+    assert_eq!(bounds("detail"), j(3, 512, 64));
+    assert_eq!(bounds("rays"), j(1, 64, 4));
+    assert_eq!(bounds("target_ms"), j(10, 2000, 100));
+    assert_eq!(props["device"]["default"], -1);
+    assert!(props.get("threads").is_none(), "must not clash with the engine run-level threads");
+    assert_eq!(
+        d.default_params,
+        serde_json::json!({
+            "width": 1920u64, "height": 1080u64, "objects": 4096u64, "detail": 64u64, "rays": 4u64,
+            "target_ms": 100u64, "device": -1
+        })
+    );
+    let v = jsonschema::validator_for(&d.params_schema).expect("schema");
+    assert!(v.is_valid(&d.default_params));
+    assert!(v.is_valid(&serde_json::json!({ "width": 64, "height": 64, "rays": 1 })));
+    assert!(!v.is_valid(&serde_json::json!({ "width": 7681 })));
+    assert!(!v.is_valid(&serde_json::json!({ "rays": 65 })));
+    assert!(!v.is_valid(&serde_json::json!({ "objects": 262_145 })));
     assert!(!v.is_valid(&serde_json::json!({ "threads": 4 })));
 }

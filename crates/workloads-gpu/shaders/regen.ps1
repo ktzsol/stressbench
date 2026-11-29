@@ -20,6 +20,8 @@ $shaders = @(
     @{ name = 'raster_vs'; profile = 'vs_6_6'; extra = @(); required = @()
        forbidden = @('OpCapability Int64', 'OpCapability Float64', 'OpCapability Float16', 'OpCapability Int16') },
     @{ name = 'raster_ps'; profile = 'ps_6_6'; extra = @(); required = @()
+       forbidden = @('OpCapability Int64', 'OpCapability Float64', 'OpCapability Float16', 'OpCapability Int16') },
+    @{ name = 'rt_trace'; extra = @(); required = @('OpCapability RayQueryKHR')
        forbidden = @('OpCapability Int64', 'OpCapability Float64', 'OpCapability Float16', 'OpCapability Int16') }
 )
 foreach ($s in $shaders) {

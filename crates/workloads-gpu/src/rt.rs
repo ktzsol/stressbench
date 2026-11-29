@@ -1,0 +1,780 @@
+//! `gpu.rt`: an offscreen compute-shader ray-query benchmark (VK_KHR_ray_query). A device-built TLAS of instanced
+//! procedural tori is traced by one thread per pixel with an orthographic camera and a chain of secondary rays; every
+//! hit is folded into a per-pixel hash word. The GPU time of the dispatches is measured with timestamps. Each frame
+//! chains from the previous one inside a submit, and after each iteration a GPU check pass (`check::EqCheck`) compares
+//! the final words with a golden that lives in GPU memory; only the small error report is read back.
+use crate::chain::{self, MAX_SUBMIT_MS, param_i64, param_u64, xorshift64star};
+use crate::check::{EqCheck, describe_report};
+use crate::vk::{AccelInstance, BufCopy, BufKind, Buffer, Gpu, Job, Kernel, Mesh, Pass, QueueNeed};
+use serde_json::{Value, json};
+use std::time::{Duration, Instant};
+use workload_api::{
+    CONTRACT_VERSION, Descriptor, ErrorKind, IterationResult, Metric, Requirements, VerifyLevel, VerifyOutcome,
+    WlError, WorkerCtx, Workload, WorkloadClass, WorkloadFactory,
+};
+
+pub(crate) const SPIRV: &[u8] = include_bytes!("../shaders/rt_trace.spv");
+
+/// Push constants: 8 u32 words, the same layout as `Push` in rt_trace.hlsl.
+const PUSH_BYTES: u32 = 32;
+/// Threads per group (numthreads in rt_trace.hlsl).
+const GROUP: u64 = 64;
+/// Slots in the GPU check report (same as gpu.power / gpu.raster).
+const MAX_RECORDS: u32 = 64;
+const DEFAULT_TARGET_MS: u64 = 100;
+const MIN_WIDTH: u64 = 64;
+const MAX_WIDTH: u64 = 7680;
+const DEFAULT_WIDTH: u64 = 1920;
+const MIN_HEIGHT: u64 = 64;
+const MAX_HEIGHT: u64 = 4320;
+const DEFAULT_HEIGHT: u64 = 1080;
+const MAX_OBJECTS: u64 = 262_144;
+const DEFAULT_OBJECTS: u64 = 4096;
+const MIN_DETAIL: u64 = 3;
+const MAX_DETAIL: u64 = 512;
+const DEFAULT_DETAIL: u64 = 64;
+const MAX_RAYS: u64 = 64;
+const DEFAULT_RAYS: u64 = 4;
+const MAX_TARGET_MS: u64 = 2000;
+const MAX_FRAMES: f64 = 4096.0;
+/// Pixel strides of the calibration ramp, coarsest first.
+const RAMP_STRIDES: [u32; 5] = [4096, 512, 64, 8, 1];
+/// Torus radii and grid spacing (world units).
+const MAJOR_R: f64 = 1.0;
+const MINOR_R: f64 = 0.35;
+const SPACING: f64 = 3.0;
+const INSTANCE_SEED: u64 = 0x5EED_7007;
+
+pub(crate) struct RtFactory;
+
+impl WorkloadFactory for RtFactory {
+    fn descriptor(&self) -> Descriptor {
+        Descriptor {
+            id: "gpu.rt".into(),
+            version: "0.1.0".into(),
+            class: WorkloadClass::Gpu,
+            name: "GPU ray query".into(),
+            description: "Ray-tracing load (VK_KHR_ray_query in a compute shader, no window): a device-built acceleration structure of instanced, procedurally generated tori is traced with an orthographic camera, one thread per pixel, with several data-dependent rays per pixel per frame; every hit is folded into a per-pixel hash. The result of each iteration is compared with a golden held in GPU memory by a check pass and only a small error report is read back. Throughput is reported in rays. GPU workloads always run one worker.".into(),
+            params_schema: json!({
+                "$schema": "https://json-schema.org/draft/2020-12/schema",
+                "type": "object",
+                "additionalProperties": false,
+                "properties": {
+                    "width": {
+                        "type": "integer", "minimum": MIN_WIDTH, "maximum": MAX_WIDTH, "default": DEFAULT_WIDTH,
+                        "description": "Image width in pixels (one thread per pixel)"
+                    },
+                    "height": {
+                        "type": "integer", "minimum": MIN_HEIGHT, "maximum": MAX_HEIGHT, "default": DEFAULT_HEIGHT,
+                        "description": "Image height in pixels"
+                    },
+                    "objects": {
+                        "type": "integer", "minimum": 1, "maximum": MAX_OBJECTS, "default": DEFAULT_OBJECTS,
+                        "description": "Torus instances on a square grid"
+                    },
+                    "detail": {
+                        "type": "integer", "minimum": MIN_DETAIL, "maximum": MAX_DETAIL, "default": DEFAULT_DETAIL,
+                        "description": "Torus tessellation: detail x detail quads (2 * detail^2 triangles per torus)"
+                    },
+                    "rays": {
+                        "type": "integer", "minimum": 1, "maximum": MAX_RAYS, "default": DEFAULT_RAYS,
+                        "description": "Rays per pixel per frame, including the primary ray"
+                    },
+                    "target_ms": {
+                        "type": "integer", "minimum": 10, "maximum": MAX_TARGET_MS, "default": DEFAULT_TARGET_MS,
+                        "description": "GPU time per submit, set by calibration"
+                    },
+                    "device": {
+                        "type": "integer", "minimum": -1, "maximum": 15, "default": -1,
+                        "description": "Vulkan device index in enumeration order (-1 = auto: first discrete GPU, else the first usable device)"
+                    }
+                }
+            }),
+            default_params: json!({
+                "width": DEFAULT_WIDTH, "height": DEFAULT_HEIGHT, "objects": DEFAULT_OBJECTS,
+                "detail": DEFAULT_DETAIL, "rays": DEFAULT_RAYS, "target_ms": DEFAULT_TARGET_MS,
+                "device": -1
+            }),
+            ops_unit: "ray".into(),
+            requirements: Requirements::default(),
+            contract_version: CONTRACT_VERSION,
+        }
+    }
+
+    fn create(&self) -> Box<dyn Workload> {
+        Box::new(Rt { state: None })
+    }
+}
+
+/// Validated workload parameters.
+#[derive(Debug, PartialEq, Eq)]
+struct Params {
+    width: u64,
+    height: u64,
+    objects: u64,
+    detail: u64,
+    rays: u64,
+    target_ms: u64,
+    device: i64,
+}
+
+fn parse(params: &Value) -> Result<Params, WlError> {
+    Ok(Params {
+        width: param_u64(params, "width", DEFAULT_WIDTH, MIN_WIDTH, MAX_WIDTH)?,
+        height: param_u64(params, "height", DEFAULT_HEIGHT, MIN_HEIGHT, MAX_HEIGHT)?,
+        objects: param_u64(params, "objects", DEFAULT_OBJECTS, 1, MAX_OBJECTS)?,
+        detail: param_u64(params, "detail", DEFAULT_DETAIL, MIN_DETAIL, MAX_DETAIL)?,
+        rays: param_u64(params, "rays", DEFAULT_RAYS, 1, MAX_RAYS)?,
+        target_ms: param_u64(params, "target_ms", DEFAULT_TARGET_MS, 10, MAX_TARGET_MS)?,
+        device: param_i64(params, "device", -1, -1, 15)?,
+    })
+}
+
+/// The 32-byte push block: width, height, rays, grid, ext_x, ext_y (f32 bits), stride, flags (bit0 = count primary
+/// hits into stats[0]).
+fn push_block(p: &Params, grid: u32, ext_x: f32, ext_y: f32, stride: u32, flags: u32) -> [u8; PUSH_BYTES as usize] {
+    // Every param is bounded by the limits above.
+    let words = [p.width as u32, p.height as u32, p.rays as u32, grid, ext_x.to_bits(), ext_y.to_bits(), stride, flags];
+    let mut b = [0u8; PUSH_BYTES as usize];
+    for (i, w) in words.iter().enumerate() {
+        b[i * 4..i * 4 + 4].copy_from_slice(&w.to_le_bytes());
+    }
+    b
+}
+
+/// A torus in the XY plane (hole axis Z): `detail` major x `detail` minor segments, wrap-around indices.
+/// Returns (xyz vertices, triangle indices); `detail * detail` vertices and `2 * detail * detail` triangles.
+fn torus(detail: u32) -> (Vec<f32>, Vec<u32>) {
+    let d = detail;
+    let mut verts = Vec::with_capacity((d * d * 3) as usize);
+    for i in 0..d {
+        let u = std::f64::consts::TAU * f64::from(i) / f64::from(d);
+        for j in 0..d {
+            let v = std::f64::consts::TAU * f64::from(j) / f64::from(d);
+            let ring = MAJOR_R + MINOR_R * v.cos();
+            verts.extend([(ring * u.cos()) as f32, (ring * u.sin()) as f32, (MINOR_R * v.sin()) as f32]);
+        }
+    }
+    let at = |i: u32, j: u32| (i % d) * d + (j % d);
+    let mut idx = Vec::with_capacity((d * d * 6) as usize);
+    for i in 0..d {
+        for j in 0..d {
+            let (a, b, c, e) = (at(i, j), at(i + 1, j), at(i + 1, j + 1), at(i, j + 1));
+            idx.extend([a, b, c, a, c, e]);
+        }
+    }
+    (verts, idx)
+}
+
+/// `objects` instances on a `grid` x `grid` square grid (row-major, spacing 3), each with a pseudo-random rotation
+/// Rx(a) * Ry(b); `custom_index` = instance number.
+fn instances(objects: u32, grid: u32) -> Vec<AccelInstance> {
+    let mut state = INSTANCE_SEED;
+    let mut angle = || (xorshift64star(&mut state) >> 11) as f64 / (1u64 << 53) as f64 * std::f64::consts::TAU;
+    let half = f64::from(grid - 1) * SPACING / 2.0;
+    (0..objects)
+        .map(|i| {
+            let (gx, gy) = (i % grid, i / grid);
+            let (a, b) = (angle(), angle());
+            let (sa, ca, sb, cb) = (a.sin(), a.cos(), b.sin(), b.cos());
+            let t = [f64::from(gx) * SPACING - half, f64::from(gy) * SPACING - half, 0.0];
+            let rows = [[cb, 0.0, sb], [sa * sb, ca, -sa * cb], [-ca * sb, sa, ca * cb]];
+            let mut transform = [0f32; 12];
+            for (r, row) in rows.iter().enumerate() {
+                transform[r * 4..r * 4 + 3].copy_from_slice(&row.map(|v| v as f32));
+                transform[r * 4 + 3] = t[r] as f32;
+            }
+            AccelInstance { transform, custom_index: i }
+        })
+        .collect()
+}
+
+/// Pixels a calibration step with pixel stride `stride` processes.
+fn sampled_pixels(total: u64, stride: u32) -> u64 {
+    total.div_ceil(u64::from(stride))
+}
+
+/// Workgroups for `pixels` threads.
+fn groups_for(pixels: u64) -> u64 {
+    pixels.div_ceil(GROUP)
+}
+
+/// Predicted milliseconds of the next calibration step from the measured one (cost proportional to pixels).
+fn predict_next_ms(ms: f64, pixels_cur: u64, pixels_next: u64) -> f64 {
+    ms * pixels_next as f64 / pixels_cur.max(1) as f64
+}
+
+/// Number of differing words.
+fn count_diff(a: &[u32], b: &[u32]) -> usize {
+    a.iter().zip(b).filter(|(x, y)| x != y).count()
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Mode {
+    /// Trace only.
+    Calibrate,
+    /// Trace, then the frame (and the stats words) copied to the readback buffers.
+    CopyOut,
+    /// Trace, then the GPU check pass against the golden; the report is copied to its readback buffer.
+    Check,
+}
+
+/// Everything prepare creates. `gpu` is declared first so it drops (and idles the device) before the rest; the
+/// acceleration structure is owned by `kernel`.
+struct Prepared {
+    gpu: Gpu,
+    kernel: Kernel,
+    eq: EqCheck,
+    out: Buffer,
+    golden: Buffer,
+    stats: Buffer,
+    readback: Buffer,
+    stats_rb: Buffer,
+    params: Params,
+    grid: u32,
+    ext_x: f32,
+    ext_y: f32,
+    pixels: u64,
+    frames: u32,
+    /// Triangles in the scene (per-torus count x objects).
+    triangles: u64,
+    timeout: Duration,
+    pending_errors: u64,
+    first: Option<String>,
+    /// Percentage of primary rays that hit the scene (prepare's empty-scene guard).
+    hit_pct: f64,
+}
+
+impl Prepared {
+    /// One submit of `frames` frames; `stride` > 1 samples every stride-th pixel (calibration only). Returns the GPU
+    /// ns of the dispatches if timestamps exist.
+    fn submit(&mut self, frames: u32, mode: Mode, flags: u32, stride: u32) -> Result<Option<f64>, WlError> {
+        let push = push_block(&self.params, self.grid, self.ext_x, self.ext_y, stride, flags);
+        let groups_x = u32::try_from(groups_for(sampled_pixels(self.pixels, stride)))
+            .map_err(|_| WlError::new(ErrorKind::Internal, "group count exceeds u32"))?;
+        let bufs = [&self.out, &self.stats];
+        let stress = Pass { kernel: &self.kernel, buffers: &bufs, push: &push, groups_x, dispatches: frames };
+        match mode {
+            Mode::Calibrate => {
+                let job = Job { zero: &bufs, copies_in: &[], stress, check: None, copies_out: &[] };
+                self.gpu.run(&job, self.timeout)
+            }
+            Mode::CopyOut => {
+                let outs = [
+                    BufCopy { src: &self.out, dst: &self.readback },
+                    BufCopy { src: &self.stats, dst: &self.stats_rb },
+                ];
+                let job = Job { zero: &bufs, copies_in: &[], stress, check: None, copies_out: &outs };
+                self.gpu.run(&job, self.timeout)
+            }
+            Mode::Check => {
+                let eqb = self.eq.bindings(&self.out, &self.golden)?;
+                let zero = [&self.out, &self.stats, self.eq.report_buffer()];
+                let outs = [self.eq.readback_copy()];
+                let job = Job {
+                    zero: &zero,
+                    copies_in: &[],
+                    stress,
+                    check: Some(self.eq.pass(&eqb)),
+                    copies_out: &outs,
+                };
+                self.gpu.run(&job, self.timeout)
+            }
+        }
+    }
+
+    /// Milliseconds for a calibration submit: GPU time when available, else wall clock.
+    fn ms(&mut self, frames: u32, stride: u32) -> Result<f64, WlError> {
+        let t0 = Instant::now();
+        let ns = self.submit(frames, Mode::Calibrate, 0, stride)?;
+        Ok(ns.map_or(t0.elapsed().as_secs_f64() * 1e3, |n| n / 1e6))
+    }
+
+    /// Frames per submit. Ramps the sampled pixel count x8 per step so legal-but-huge parameters give a Config error,
+    /// never a GPU hang: no submit is run when the prediction from the previous step (or a measurement) exceeds
+    /// MAX_SUBMIT_MS per frame.
+    fn calibrate_frames(&mut self, target_ms: u64) -> Result<u32, WlError> {
+        let (w, h, rays) = (self.params.width, self.params.height, self.params.rays);
+        let too_slow = |est: f64| {
+            WlError::new(
+                ErrorKind::Config,
+                format!("estimated {est:.0} ms per frame at {w}x{h} x {rays} rays; lower width/height/rays/objects"),
+            )
+        };
+        // Cold first submits are slow on some drivers: a discarded warm-up.
+        self.submit(1, Mode::Calibrate, 0, RAMP_STRIDES[0])?;
+        let mut ms = 0.0;
+        for (k, &s) in RAMP_STRIDES.iter().enumerate() {
+            ms = self.ms(1, s)?;
+            if let Some(&next) = RAMP_STRIDES.get(k + 1) {
+                let est = predict_next_ms(ms, sampled_pixels(self.pixels, s), sampled_pixels(self.pixels, next));
+                if est > MAX_SUBMIT_MS {
+                    return Err(too_slow(est));
+                }
+            }
+        }
+        // The prediction assumes uniform per-pixel cost, which is not true: check what was measured.
+        if ms > MAX_SUBMIT_MS {
+            return Err(too_slow(ms));
+        }
+        let ms4 = self.ms(4, 1)? / 4.0;
+        if ms4 > MAX_SUBMIT_MS {
+            return Err(too_slow(ms4));
+        }
+        Ok((target_ms as f64 / ms4.max(1e-6)).round().clamp(1.0, MAX_FRAMES) as u32)
+    }
+
+    /// Replaces the device-resident golden with `words` (via a temporary Upload buffer).
+    /// Test-only: used by the fault-injection test; production copies Device->Device.
+    #[cfg(test)]
+    fn set_golden(&mut self, words: &[u32]) -> Result<(), WlError> {
+        let tmp = self.gpu.buffer(std::mem::size_of_val(words) as u64, BufKind::Upload)?;
+        self.gpu.write(&tmp, words)?;
+        self.gpu.transfer(&[], &[BufCopy { src: &tmp, dst: &self.golden }], self.timeout)
+    }
+}
+
+struct Rt {
+    state: Option<Prepared>,
+}
+
+impl Workload for Rt {
+    fn prepare(&mut self, _ctx: &WorkerCtx, params: &Value) -> Result<(), WlError> {
+        let pr = parse(params)?;
+        let timeout = Duration::from_millis((20 * pr.target_ms).max(2000));
+        let mut gpu = Gpu::open_with(u32::try_from(pr.device).ok(), QueueNeed::RayQuery)?;
+        let cfg = |m: String| WlError::new(ErrorKind::Config, m);
+        let pixels = pr.width * pr.height;
+        let info = gpu.info();
+        let groups = groups_for(pixels);
+        if groups > u64::from(info.max_group_count_x) {
+            return Err(cfg(format!(
+                "{}x{} needs {groups} workgroups, over the device maxComputeWorkGroupCount ({})",
+                pr.width, pr.height, info.max_group_count_x
+            )));
+        }
+        let bytes = pixels * 4;
+        if bytes > u64::from(info.max_storage_buffer_range) {
+            return Err(cfg(format!(
+                "{}x{} image ({bytes} bytes) exceeds the device maxStorageBufferRange ({})",
+                pr.width, pr.height, info.max_storage_buffer_range
+            )));
+        }
+
+        // Every value is bounded by the parameter limits.
+        let (objects, detail) = (pr.objects as u32, pr.detail as u32);
+        let grid = (f64::from(objects).sqrt().ceil() as u32).max(1);
+        let ext_x = grid as f32 * SPACING as f32;
+        let ext_y = ext_x * pr.height as f32 / pr.width as f32;
+        let (verts, idx) = torus(detail);
+        let accel = gpu.build_accel(
+            &Mesh { vertices: &verts, indices: &idx },
+            &instances(objects, grid),
+            timeout,
+        )?;
+        let triangles = accel.triangles() * u64::from(objects);
+        drop((verts, idx));
+        let words = pixels as u32;
+        let kernel = gpu.rt_kernel(SPIRV, 2, PUSH_BYTES, accel)?;
+        let out = gpu.buffer(bytes, BufKind::Device)?;
+        let golden = gpu.buffer(bytes, BufKind::Device)?;
+        let stats = gpu.buffer(16, BufKind::Device)?;
+        let readback = gpu.buffer(bytes, BufKind::Readback)?;
+        let stats_rb = gpu.buffer(16, BufKind::Readback)?;
+        let eq = EqCheck::new(&gpu, words, MAX_RECORDS)?;
+
+        let target_ms = pr.target_ms;
+        let mut p = Prepared {
+            gpu,
+            kernel,
+            eq,
+            out,
+            golden,
+            stats,
+            readback,
+            stats_rb,
+            params: pr,
+            grid,
+            ext_x,
+            ext_y,
+            pixels,
+            frames: 1,
+            triangles,
+            timeout,
+            pending_errors: 0,
+            first: None,
+            hit_pct: 0.0,
+        };
+        p.frames = p.calibrate_frames(target_ms)?;
+
+        // Empty-scene guard: one full-resolution frame counting primary hits.
+        p.submit(1, Mode::CopyOut, 1, 1)?;
+        let mut st = [0u32; 4];
+        p.gpu.read(&p.stats_rb, &mut st)?;
+        if st[0] == 0 {
+            return Err(cfg(
+                "rt scene missed every primary ray at these width/height/objects; raise objects or use a squarer \
+                 aspect"
+                    .into(),
+            ));
+        }
+        p.hit_pct = f64::from(st[0]) * 100.0 / pixels as f64;
+
+        // Golden: two identical full runs must agree bit-for-bit; it then lives only in GPU memory.
+        let n = words as usize;
+        let mut a = vec![0u32; n];
+        let mut b = vec![0u32; n];
+        p.submit(p.frames, Mode::CopyOut, 0, 1)?;
+        p.gpu.read(&p.readback, &mut a)?;
+        p.submit(p.frames, Mode::CopyOut, 0, 1)?;
+        p.gpu.read(&p.readback, &mut b)?;
+        let k = count_diff(&a, &b);
+        if k > 0 {
+            return Err(WlError::new(
+                ErrorKind::HardwareFault,
+                format!("GPU ray-query frame not deterministic in prepare: {k} of {n} pixels differ"),
+            ));
+        }
+        // Device->Device copy of the second run's frame (`out` still holds it): no CPU copy of the golden.
+        p.gpu.transfer(&[], &[BufCopy { src: &p.out, dst: &p.golden }], p.timeout)?;
+        drop((a, b));
+
+        // Self-test: the check pass must find no mismatch against the fresh golden.
+        p.submit(p.frames, Mode::Check, 0, 1)?;
+        let r = p.eq.read(&p.gpu)?;
+        if r.count != 0 {
+            return Err(WlError::new(
+                ErrorKind::HardwareFault,
+                format!("rt check self-test failed: {}", describe_report(&r)),
+            ));
+        }
+        self.state = Some(p);
+        Ok(())
+    }
+
+    fn run_iteration(&mut self, _ctx: &WorkerCtx) -> Result<IterationResult, WlError> {
+        let p = self.state.as_mut().ok_or_else(|| WlError::new(ErrorKind::Internal, "run_iteration before prepare"))?;
+        let ns = p.submit(p.frames, Mode::Check, 0, 1)?;
+        let report = p.eq.read(&p.gpu)?;
+        if report.count > 0 {
+            p.pending_errors = p.pending_errors.saturating_add(u64::from(report.count));
+            if p.first.is_none() {
+                p.first = Some(describe_report(&report));
+            }
+        }
+        let ops = p.pixels.saturating_mul(p.params.rays).saturating_mul(u64::from(p.frames));
+        let mut extra = Vec::new();
+        if let Some(ns) = ns {
+            extra.push(Metric { name: "gpu_ms".into(), unit: "ms".into(), value: ns / 1e6 });
+        }
+        extra.push(Metric { name: "frames".into(), unit: "count".into(), value: f64::from(p.frames) });
+        extra.push(Metric { name: "triangles".into(), unit: "count".into(), value: p.triangles as f64 });
+        extra.push(Metric { name: "hit_pct".into(), unit: "%".into(), value: p.hit_pct });
+        Ok(IterationResult { ops, bytes: 0, extra })
+    }
+
+    fn verify(&mut self, _ctx: &WorkerCtx, _level: VerifyLevel) -> VerifyOutcome {
+        let Some(p) = self.state.as_mut() else { return VerifyOutcome::Pass };
+        if p.pending_errors == 0 {
+            return VerifyOutcome::Pass;
+        }
+        let errors = std::mem::take(&mut p.pending_errors);
+        let first = p.first.take().unwrap_or_default();
+        VerifyOutcome::Fail {
+            errors,
+            detail: format!("{errors} mismatching pixels vs GPU-resident golden frame; {first}"),
+        }
+    }
+
+    fn teardown(&mut self) {
+        self.state = None;
+    }
+
+    fn describe(&self) -> Option<Value> {
+        Some(chain::describe_gpu(self.state.as_ref()?.gpu.info()))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use workload_api::CancelToken;
+
+    const T: Duration = Duration::from_secs(10);
+
+    fn ctx() -> WorkerCtx {
+        WorkerCtx { worker_index: 0, worker_count: 1, seed: 0x5EED_1234_ABCD_0001, cancel: CancelToken::new() }
+    }
+
+    fn prepared(w: &mut Rt) -> &mut Prepared {
+        w.state.as_mut().expect("prepared")
+    }
+
+    #[test]
+    fn parse_defaults() {
+        let p = parse(&json!({})).unwrap();
+        assert_eq!(
+            p,
+            Params { width: 1920, height: 1080, objects: 4096, detail: 64, rays: 4, target_ms: 100, device: -1 }
+        );
+        let d = RtFactory.descriptor();
+        assert_eq!(parse(&d.default_params).unwrap(), p);
+    }
+
+    #[test]
+    fn parse_rejects_bad_values() {
+        for bad in [
+            json!({ "width": 63 }),
+            json!({ "width": 7681 }),
+            json!({ "height": 63 }),
+            json!({ "height": 4321 }),
+            json!({ "objects": 0 }),
+            json!({ "objects": 262_145 }),
+            json!({ "detail": 2 }),
+            json!({ "detail": 513 }),
+            json!({ "rays": 0 }),
+            json!({ "rays": 65 }),
+            json!({ "target_ms": 9 }),
+            json!({ "target_ms": 2001 }),
+            json!({ "device": -2 }),
+            json!({ "device": 16 }),
+            json!({ "bogus": 1 }),
+        ] {
+            let r = parse(&bad);
+            // Unknown keys are rejected by the engine's schema validation; parse itself ignores them.
+            if bad.get("bogus").is_some() {
+                assert!(r.is_ok());
+                let d = RtFactory.descriptor();
+                let v = jsonschema::validator_for(&d.params_schema).expect("schema");
+                assert!(!v.is_valid(&bad));
+            } else {
+                assert_eq!(r.expect_err(&bad.to_string()).kind, ErrorKind::Config, "{bad}");
+            }
+        }
+        let max = json!({
+            "width": 7680, "height": 4320, "objects": 262_144, "detail": 512, "rays": 64, "target_ms": 2000,
+            "device": 15
+        });
+        assert!(parse(&max).is_ok());
+        assert!(
+            parse(&json!({
+                "width": 64, "height": 64, "objects": 1, "detail": 3, "rays": 1, "target_ms": 10, "device": -1
+            }))
+            .is_ok()
+        );
+    }
+
+    #[test]
+    fn push_block_layout() {
+        let p = parse(&json!({ "width": 640, "height": 360, "rays": 5 })).unwrap();
+        let b = push_block(&p, 9, 27.0, 15.75, 64, 1);
+        let word = |i: usize| u32::from_le_bytes([b[i * 4], b[i * 4 + 1], b[i * 4 + 2], b[i * 4 + 3]]);
+        assert_eq!(
+            [word(0), word(1), word(2), word(3), word(4), word(5), word(6), word(7)],
+            [640, 360, 5, 9, 27.0f32.to_bits(), 15.75f32.to_bits(), 64, 1]
+        );
+    }
+
+    #[test]
+    fn calibration_ramp_arithmetic() {
+        assert_eq!(RAMP_STRIDES, [4096, 512, 64, 8, 1]);
+        let total = 1920u64 * 1080;
+        assert_eq!(sampled_pixels(total, 1), total);
+        assert_eq!(sampled_pixels(total, 4096), 507);
+        assert_eq!(sampled_pixels(64 * 64, 4096), 1);
+        assert_eq!(sampled_pixels(64 * 64, 1), 4096);
+        assert_eq!(groups_for(1), 1);
+        assert_eq!(groups_for(64), 1);
+        assert_eq!(groups_for(65), 2);
+        // Each step is at most ~x8 more pixels (ceil can add a hair), and the prediction scales linearly.
+        let mut prev = sampled_pixels(total, RAMP_STRIDES[0]);
+        for &s in &RAMP_STRIDES[1..] {
+            let cur = sampled_pixels(total, s);
+            let ratio = cur as f64 / prev as f64;
+            assert!((7.9..=8.1).contains(&ratio), "stride {s}: ratio {ratio}");
+            prev = cur;
+        }
+        assert!((predict_next_ms(2.0, 100, 800) - 16.0).abs() < 1e-12);
+        assert!(predict_next_ms(1.0, 0, 5) >= 5.0, "zero pixels must not divide by zero");
+        // The estimate gates the next step: 40 ms at 1/8 of the pixels predicts 320 ms > MAX_SUBMIT_MS.
+        assert!(predict_next_ms(40.0, 1000, 8000) > MAX_SUBMIT_MS);
+        assert!(predict_next_ms(10.0, 1000, 8000) <= MAX_SUBMIT_MS);
+    }
+
+    #[test]
+    fn torus_counts_and_indices_in_range() {
+        for d in [3u32, 64] {
+            let (v, i) = torus(d);
+            assert_eq!(v.len(), (d * d * 3) as usize);
+            assert_eq!(i.len(), (d * d * 6) as usize);
+            assert!(i.iter().all(|&x| x < d * d));
+            // Every vertex lies on the torus: (sqrt(x^2+y^2) - R)^2 + z^2 == r^2.
+            for p in v.as_chunks::<3>().0 {
+                let ring = f64::from(p[0]).hypot(f64::from(p[1]));
+                let e = (ring - MAJOR_R).powi(2) + f64::from(p[2]).powi(2) - MINOR_R * MINOR_R;
+                assert!(e.abs() < 1e-5, "{e}");
+            }
+            // Wrap-around: every vertex is referenced by some triangle.
+            let mut used = vec![false; (d * d) as usize];
+            for &x in &i {
+                used[x as usize] = true;
+            }
+            assert!(used.iter().all(|&u| u));
+        }
+    }
+
+    #[test]
+    fn instances_grid_layout() {
+        let n = 10u32;
+        let grid = 4u32;
+        let v = instances(n, grid);
+        assert_eq!(v.len(), n as usize);
+        for (i, inst) in v.iter().enumerate() {
+            assert_eq!(inst.custom_index, i as u32);
+            let t = inst.transform;
+            let rows = [[t[0], t[1], t[2]], [t[4], t[5], t[6]], [t[8], t[9], t[10]]];
+            for a in 0..3 {
+                for b in 0..3 {
+                    let dot: f32 = (0..3).map(|k| rows[a][k] * rows[b][k]).sum();
+                    let want = if a == b { 1.0 } else { 0.0 };
+                    assert!((dot - want).abs() < 1e-5, "instance {i} rows {a},{b}: {dot}");
+                }
+            }
+        }
+        // grid 4: centres at -4.5, -1.5, 1.5, 4.5.
+        let (first, last) = (&v[0].transform, &v[9].transform);
+        assert_eq!([first[3], first[7], first[11]], [-4.5, -4.5, 0.0]);
+        assert_eq!([last[3], last[7], last[11]], [-1.5, 1.5, 0.0]);
+        // Deterministic.
+        let w = instances(n, grid);
+        assert!(v.iter().zip(&w).all(|(a, b)| a.transform == b.transform));
+        let one = instances(1, 1);
+        assert_eq!([one[0].transform[3], one[0].transform[7], one[0].transform[11]], [0.0, 0.0, 0.0]);
+    }
+
+    #[test]
+    #[ignore = "needs a Vulkan GPU"]
+    fn runs_and_verifies_small() {
+        let c = ctx();
+        let mut w = Rt { state: None };
+        w.prepare(&c, &json!({ "width": 256, "height": 256, "objects": 16, "detail": 16, "target_ms": 20 }))
+            .expect("prepare");
+        let frames = u64::from(prepared(&mut w).frames);
+        for _ in 0..3 {
+            let r = w.run_iteration(&c).expect("iteration");
+            assert_eq!(r.ops, frames * 256 * 256 * 4);
+            assert_eq!(r.bytes, 0);
+        }
+        assert_eq!(w.verify(&c, VerifyLevel::Full), VerifyOutcome::Pass);
+        w.teardown();
+    }
+
+    #[test]
+    #[ignore = "needs a Vulkan GPU"]
+    fn default_hit_pct_is_sane() {
+        let c = ctx();
+        let mut w = Rt { state: None };
+        let t0 = Instant::now();
+        w.prepare(&c, &RtFactory.descriptor().default_params).expect("prepare");
+        let prep = t0.elapsed();
+        let (pct, frames, tris) = {
+            let p = prepared(&mut w);
+            (p.hit_pct, p.frames, p.triangles)
+        };
+        println!("default prepare {prep:?}: frames/submit {frames}, hit_pct {pct:.1}%, triangles {tris}");
+        assert!((5.0..=95.0).contains(&pct), "hit_pct {pct}%");
+        for i in 0..3 {
+            let r = w.run_iteration(&c).expect("iteration");
+            let ms = r.extra.iter().find(|m| m.name == "gpu_ms").map(|m| m.value);
+            let grays = ms.map(|ms| r.ops as f64 / (ms / 1e3) / 1e9);
+            println!("default iter {i}: gpu_ms {ms:?} ops {} Grays/s {grays:?}", r.ops);
+        }
+        assert_eq!(w.verify(&c, VerifyLevel::Full), VerifyOutcome::Pass);
+        w.teardown();
+    }
+
+    #[test]
+    #[ignore = "needs a Vulkan GPU"]
+    fn single_object_prepares() {
+        let c = ctx();
+        let mut w = Rt { state: None };
+        w.prepare(&c, &json!({ "width": 256, "height": 256, "objects": 1, "detail": 16, "target_ms": 20 }))
+            .expect("prepare");
+        assert!(prepared(&mut w).hit_pct > 0.0);
+        w.teardown();
+    }
+
+    #[test]
+    #[ignore = "needs a Vulkan GPU"]
+    fn fault_injection_detected_on_gpu() {
+        let c = ctx();
+        let mut w = Rt { state: None };
+        w.prepare(&c, &json!({ "width": 256, "height": 256, "objects": 16, "detail": 16, "target_ms": 20 }))
+            .expect("prepare");
+        w.run_iteration(&c).expect("iteration");
+        assert_eq!(w.verify(&c, VerifyLevel::Full), VerifyOutcome::Pass);
+
+        // Read the true golden back (there is no CPU copy).
+        let p = prepared(&mut w);
+        let n = p.pixels as usize;
+        p.gpu.transfer(&[], &[BufCopy { src: &p.golden, dst: &p.readback }], T).unwrap();
+        let mut truth = vec![0u32; n];
+        p.gpu.read(&p.readback, &mut truth).unwrap();
+        let mut bad = truth.clone();
+        bad[n / 2 + 7] ^= 0x0040_0000;
+        p.set_golden(&bad).unwrap();
+
+        w.run_iteration(&c).expect("iteration");
+        match w.verify(&c, VerifyLevel::Full) {
+            VerifyOutcome::Fail { errors, detail } => {
+                assert!(errors >= 1, "{detail}");
+                assert!(detail.contains("GPU-resident golden"), "{detail}");
+            }
+            VerifyOutcome::Pass => panic!("expected Fail"),
+        }
+
+        prepared(&mut w).set_golden(&truth).unwrap();
+        w.run_iteration(&c).expect("iteration");
+        assert_eq!(w.verify(&c, VerifyLevel::Full), VerifyOutcome::Pass);
+        w.teardown();
+    }
+
+    /// The largest legal image either prepares or fails with an error: no panic, no poisoned or hung GPU.
+    #[test]
+    #[ignore = "needs a Vulkan GPU"]
+    fn max_resolution_prepares_or_errors() {
+        let c = ctx();
+        let mut w = Rt { state: None };
+        match w.prepare(&c, &json!({ "width": 7680, "height": 4320 })) {
+            Ok(()) => {
+                w.run_iteration(&c).expect("iteration");
+                assert_eq!(w.verify(&c, VerifyLevel::Full), VerifyOutcome::Pass);
+            }
+            Err(e) => println!("7680x4320: {e}"),
+        }
+        w.teardown();
+        // The GPU is still usable.
+        let mut w2 = Rt { state: None };
+        w2.prepare(&c, &json!({ "width": 256, "height": 256, "objects": 16, "detail": 16, "target_ms": 20 }))
+            .expect("fresh prepare");
+        w2.teardown();
+    }
+
+    /// Legal-but-huge parameters are rejected by calibration (or run normally on a fast GPU), never a GPU fault.
+    #[test]
+    #[ignore = "needs a Vulkan GPU"]
+    fn huge_params_are_a_config_error() {
+        let c = ctx();
+        let mut w = Rt { state: None };
+        match w.prepare(&c, &json!({ "width": 7680, "height": 4320, "rays": 64, "objects": 262_144, "detail": 512 })) {
+            Ok(()) => {
+                println!("huge params prepared normally");
+                w.teardown();
+            }
+            Err(e) => {
+                println!("huge params: {e}");
+                assert_eq!(e.kind, ErrorKind::Config, "{e}");
+            }
+        }
+    }
+}

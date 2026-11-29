@@ -624,6 +624,10 @@ mod tests {
             max_image_dimension_2d: 16_384,
             max_framebuffer_width: 16_384,
             max_framebuffer_height: 16_384,
+            ray_query: false,
+            accel_scratch_align: 0,
+            max_instance_count: 0,
+            max_primitive_count: 0,
         }
     }
 

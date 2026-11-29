@@ -193,6 +193,12 @@ fn raster_runs_and_verifies() {
 
 #[test]
 #[ignore = "needs a Vulkan GPU"]
+fn rt_runs_and_verifies() {
+    assert!(run_five("gpu.rt") > 0);
+}
+
+#[test]
+#[ignore = "needs a Vulkan GPU"]
 fn vram_runs_and_verifies() {
     assert!(run_five_with("gpu.vram", &serde_json::json!({ "size_mib": 256 })) > 0);
 }

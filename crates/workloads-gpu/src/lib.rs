@@ -10,6 +10,7 @@ mod fp32;
 mod int;
 mod power;
 mod raster;
+mod rt;
 #[allow(unsafe_code)]
 mod vk;
 mod vram;
@@ -17,6 +18,7 @@ mod vram;
 use chain::ChainFactory;
 use power::PowerFactory;
 use raster::RasterFactory;
+use rt::RtFactory;
 use std::sync::Arc;
 use vram::VramFactory;
 use workload_api::{WlError, WorkloadFactory};
@@ -30,6 +32,7 @@ pub fn factories() -> Vec<Arc<dyn WorkloadFactory>> {
         Arc::new(PowerFactory),
         Arc::new(VramFactory),
         Arc::new(RasterFactory),
+        Arc::new(RtFactory),
     ]
 }
 
@@ -52,6 +55,7 @@ pub fn all_spirv() -> Vec<(&'static str, &'static [u8])> {
         ("vram_pattern", vram::SPIRV),
         ("raster_vs", raster::VS_SPIRV),
         ("raster_ps", raster::PS_SPIRV),
+        ("rt_trace", rt::SPIRV),
     ]
 }
 

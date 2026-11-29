@@ -55,6 +55,14 @@ pub(crate) struct GpuInfo {
     pub max_image_dimension_2d: u32,
     pub max_framebuffer_width: u32,
     pub max_framebuffer_height: u32,
+    /// Opened with `QueueNeed::RayQuery` (VK_KHR_ray_query + acceleration structures enabled).
+    pub ray_query: bool,
+    /// minAccelerationStructureScratchOffsetAlignment (0 unless `ray_query`).
+    pub accel_scratch_align: u32,
+    /// VkPhysicalDeviceAccelerationStructurePropertiesKHR.maxInstanceCount (0 unless `ray_query`).
+    pub max_instance_count: u64,
+    /// VkPhysicalDeviceAccelerationStructurePropertiesKHR.maxPrimitiveCount (0 unless `ray_query`).
+    pub max_primitive_count: u64,
 }
 
 /// What the opened device must offer.
@@ -64,6 +72,8 @@ pub(crate) enum QueueNeed {
     Compute,
     /// A graphics+compute queue, Vulkan >= 1.3, dynamicRendering and logicOp.
     Graphics,
+    /// Like `Compute`, plus VK_KHR_acceleration_structure / ray_query / deferred_host_operations and their features.
+    RayQuery,
 }
 
 /// Live budget of the DEVICE_LOCAL heap that `Gpu::buffer(.., Device)` allocates from.
@@ -148,6 +158,57 @@ pub(crate) struct Kernel {
     set: vk::DescriptorSet,
     bindings: u32,
     push_bytes: u32,
+    /// The TLAS this kernel's descriptor set points at (kept alive for as long as the kernel).
+    _accel: Option<Arc<Accel>>,
+}
+
+/// Mesh data for one BLAS: `vertices` = xyz triples, `indices` = triangle list into them.
+pub(crate) struct Mesh<'a> {
+    pub vertices: &'a [f32],
+    pub indices: &'a [u32],
+}
+
+/// One TLAS instance of the single BLAS; `transform` is a row-major 3x4 matrix.
+pub(crate) struct AccelInstance {
+    pub transform: [f32; 12],
+    /// Must be < 1 << 24; read back in shaders as InstanceID.
+    pub custom_index: u32,
+}
+
+/// A device-built BLAS + TLAS pair. Handles are declared before the buffers that back them.
+pub(crate) struct Accel {
+    ctx: Arc<Ctx>,
+    loader: ash::khr::acceleration_structure::Device,
+    blas: vk::AccelerationStructureKHR,
+    tlas: vk::AccelerationStructureKHR,
+    #[allow(dead_code)] // owns the memory behind `blas`
+    blas_buf: Buffer,
+    #[allow(dead_code)] // owns the memory behind `tlas`
+    tlas_buf: Buffer,
+    triangles: u64,
+}
+
+impl Accel {
+    /// Triangles in the (single) BLAS.
+    pub(crate) fn triangles(&self) -> u64 {
+        self.triangles
+    }
+}
+
+impl Drop for Accel {
+    fn drop(&mut self) {
+        if self.ctx.leak.load(Ordering::SeqCst) {
+            // Hung device: leak the handles (see Gpu::drop).
+            return;
+        }
+        // SAFETY: the handles belong to this device (kept alive by `ctx`); null handles are valid no-ops. Gpu::drop has
+        // already idled the device or set the leak flag (see Buffer). The TLAS is destroyed before the BLAS it
+        // references; the backing buffers are dropped after this body runs.
+        unsafe {
+            self.loader.destroy_acceleration_structure(self.tlas, None);
+            self.loader.destroy_acceleration_structure(self.blas, None);
+        }
+    }
 }
 
 impl Drop for Kernel {
@@ -299,6 +360,8 @@ pub(crate) struct Gpu {
     info: GpuInfo,
     /// The requirement this device was opened with (graphics features are enabled only for `Graphics`).
     need: QueueNeed,
+    /// VK_KHR_acceleration_structure entry points; `Some` only for `QueueNeed::RayQuery`.
+    accel: Option<ash::khr::acceleration_structure::Device>,
     timestamps: bool,
     poisoned: Option<WlError>,
     /// True between a successful vkQueueSubmit and a successful fence wait.
@@ -317,6 +380,8 @@ unsafe impl Send for Gpu {}
 unsafe impl Send for Buffer {}
 // SAFETY: see Gpu.
 unsafe impl Send for Kernel {}
+// SAFETY: see Gpu; Accel only holds handles, function pointers and an Arc<Ctx> and is never used concurrently.
+unsafe impl Send for Accel {}
 // SAFETY: see Gpu; Image only holds handles plus an Arc<Ctx> and is never used concurrently by the workload.
 unsafe impl Send for Image {}
 // SAFETY: see Gpu.
@@ -408,22 +473,36 @@ impl Gpu {
         if devices.is_empty() {
             return Err(WlError::new(ErrorKind::Unsupported, "no Vulkan physical device found"));
         }
-        // (physical device, properties, queue family)
-        let mut candidates: Vec<(vk::PhysicalDevice, vk::PhysicalDeviceProperties, u32)> = Vec::new();
+        // (physical device, properties, queue family, has the device extensions `need` requires)
+        type Candidate = (vk::PhysicalDevice, vk::PhysicalDeviceProperties, u32, bool);
+        let mut candidates: Vec<Candidate> = Vec::new();
         for &pd in &devices {
             // SAFETY: `pd` came from enumerate_physical_devices on this instance.
             let (props, qprops) = unsafe {
                 (instance.get_physical_device_properties(pd), instance.get_physical_device_queue_family_properties(pd))
             };
             let family = match need {
-                QueueNeed::Compute => compute_family(&qprops),
+                QueueNeed::Compute | QueueNeed::RayQuery => compute_family(&qprops),
                 QueueNeed::Graphics => graphics_family(&qprops),
             };
-            candidates.push((pd, props, family.unwrap_or(u32::MAX)));
+            let exts_ok = need != QueueNeed::RayQuery || {
+                // SAFETY: `pd` came from enumerate_physical_devices on this instance; an enumeration error is treated
+                // as "extensions unsupported".
+                let e = unsafe { instance.enumerate_device_extension_properties(pd) }.unwrap_or_default();
+                [
+                    ash::khr::acceleration_structure::NAME,
+                    ash::khr::ray_query::NAME,
+                    ash::khr::deferred_host_operations::NAME,
+                ]
+                .iter()
+                .all(|want| e.iter().any(|x| x.extension_name_as_c_str().is_ok_and(|n| n == *want)))
+            };
+            candidates.push((pd, props, family.unwrap_or(u32::MAX), exts_ok));
         }
-        let usable = |c: &(vk::PhysicalDevice, vk::PhysicalDeviceProperties, u32)| match need {
+        let usable = |c: &Candidate| match need {
             QueueNeed::Compute => c.2 != u32::MAX && c.1.api_version >= v12,
             QueueNeed::Graphics => c.2 != u32::MAX && c.1.api_version >= v13 && inst_version >= v13,
+            QueueNeed::RayQuery => c.2 != u32::MAX && c.1.api_version >= v12 && c.3,
         };
         let (index, chosen) = match device {
             Some(i) => {
@@ -431,8 +510,16 @@ impl Gpu {
                     WlError::new(ErrorKind::Config, format!("device {i} out of range ({} Vulkan devices)", devices.len()))
                 })?;
                 if !usable(c) {
+                    if need == QueueNeed::RayQuery && c.2 != u32::MAX && c.1.api_version >= v12 && !c.3 {
+                        return Err(WlError::new(
+                            ErrorKind::Unsupported,
+                            format!("device {i} lacks VK_KHR_ray_query/acceleration_structure"),
+                        ));
+                    }
                     let msg = match need {
-                        QueueNeed::Compute => format!("device {i} has no compute queue or does not support Vulkan 1.2"),
+                        QueueNeed::Compute | QueueNeed::RayQuery => {
+                            format!("device {i} has no compute queue or does not support Vulkan 1.2")
+                        }
                         QueueNeed::Graphics => {
                             format!("device {i} has no graphics queue or does not support Vulkan 1.3")
                         }
@@ -452,13 +539,16 @@ impl Gpu {
                             match need {
                                 QueueNeed::Compute => "no Vulkan 1.2 device with a compute queue found",
                                 QueueNeed::Graphics => "no Vulkan 1.3 device with a graphics queue found",
+                                QueueNeed::RayQuery => {
+                                    "no Vulkan 1.2 device with a compute queue and VK_KHR_ray_query found"
+                                }
                             },
                         )
                     })?;
                 (i, candidates[i])
             }
         };
-        let (pd, props, family) = chosen;
+        let (pd, props, family, _) = chosen;
         // SAFETY: valid physical device of this instance. An enumeration error is treated as "extensions unsupported".
         let exts = unsafe { instance.enumerate_device_extension_properties(pd) }.unwrap_or_default();
         let has_ext = |name: &std::ffi::CStr| {
@@ -490,18 +580,48 @@ impl Gpu {
         let has13 = props.api_version >= v13 && inst_version >= v13;
         let mut f12 = vk::PhysicalDeviceVulkan12Features::default();
         let mut f13 = vk::PhysicalDeviceVulkan13Features::default();
+        let mut f_as = vk::PhysicalDeviceAccelerationStructureFeaturesKHR::default();
+        let mut f_rq = vk::PhysicalDeviceRayQueryFeaturesKHR::default();
         let mut f2 = vk::PhysicalDeviceFeatures2::default().push_next(&mut f12);
         if has13 {
             // Only chained when both the instance and the device are 1.3 (the struct is a 1.3 core type).
             f2 = f2.push_next(&mut f13);
         }
+        if need == QueueNeed::RayQuery {
+            // Only chained for RayQuery: `usable` verified the device supports both extensions.
+            f2 = f2.push_next(&mut f_as).push_next(&mut f_rq);
+        }
         // SAFETY: `pd` belongs to `instance` (API >= 1.2) and supports >= 1.2 (filtered by `usable`), so the 1.1 entry
-        // point is valid; the chained Vulkan12Features (and Vulkan13Features, only when instance and device are both
-        // 1.3) outlive the call and have the right sTypes.
+        // point is valid; the chained Vulkan12Features (Vulkan13Features, only when instance and device are both 1.3;
+        // the acceleration-structure and ray-query feature structs, only for RayQuery, whose extensions `usable`
+        // verified) outlive the call and have the right sTypes.
         unsafe { instance.get_physical_device_features2(pd, &mut f2) };
         let logic_op = f2.features.logic_op != 0;
         let shader_float16 = f12.shader_float16 != 0;
         let dynamic_rendering = has13 && f13.dynamic_rendering != 0;
+        let mut ray_query = false;
+        let mut accel_scratch_align = 0u32;
+        let (mut max_instance_count, mut max_primitive_count) = (0u64, 0u64);
+        if need == QueueNeed::RayQuery {
+            if f_as.acceleration_structure == 0 {
+                return Err(WlError::new(ErrorKind::Unsupported, "device lacks accelerationStructure"));
+            }
+            if f_rq.ray_query == 0 {
+                return Err(WlError::new(ErrorKind::Unsupported, "device lacks rayQuery"));
+            }
+            if f12.buffer_device_address == 0 {
+                return Err(WlError::new(ErrorKind::Unsupported, "device lacks bufferDeviceAddress"));
+            }
+            let mut as_props = vk::PhysicalDeviceAccelerationStructurePropertiesKHR::default();
+            let mut ap2 = vk::PhysicalDeviceProperties2::default().push_next(&mut as_props);
+            // SAFETY: as for the features query above; VK_KHR_acceleration_structure is supported (`usable`) and the
+            // chained struct has the right sType and outlives the call. Property queries need no enabled extension.
+            unsafe { instance.get_physical_device_properties2(pd, &mut ap2) };
+            ray_query = true;
+            accel_scratch_align = as_props.min_acceleration_structure_scratch_offset_alignment;
+            max_instance_count = as_props.max_instance_count;
+            max_primitive_count = as_props.max_primitive_count;
+        }
         if need == QueueNeed::Graphics {
             if !dynamic_rendering {
                 return Err(WlError::new(ErrorKind::Unsupported, "device lacks dynamicRendering"));
@@ -538,24 +658,44 @@ impl Gpu {
             max_image_dimension_2d: props.limits.max_image_dimension2_d,
             max_framebuffer_width: props.limits.max_framebuffer_width,
             max_framebuffer_height: props.limits.max_framebuffer_height,
+            ray_query,
+            accel_scratch_align,
+            max_instance_count,
+            max_primitive_count,
         };
 
         let prio = [1.0f32];
         let qinfo = [vk::DeviceQueueCreateInfo::default().queue_family_index(family).queue_priorities(&prio)];
         let mut en12 = vk::PhysicalDeviceVulkan12Features::default().shader_float16(shader_float16);
+        if need == QueueNeed::RayQuery {
+            en12 = en12.buffer_device_address(true);
+        }
         let mut en13 = vk::PhysicalDeviceVulkan13Features::default().dynamic_rendering(true);
         let enabled = vk::PhysicalDeviceFeatures::default().logic_op(true);
+        let mut en_as = vk::PhysicalDeviceAccelerationStructureFeaturesKHR::default().acceleration_structure(true);
+        let mut en_rq = vk::PhysicalDeviceRayQueryFeaturesKHR::default().ray_query(true);
+        let rq_exts = [
+            ash::khr::acceleration_structure::NAME.as_ptr(),
+            ash::khr::ray_query::NAME.as_ptr(),
+            ash::khr::deferred_host_operations::NAME.as_ptr(),
+        ];
         let mut dinfo = vk::DeviceCreateInfo::default().queue_create_infos(&qinfo).push_next(&mut en12);
         if need == QueueNeed::Graphics {
             // pEnabledFeatures is valid here because no PhysicalDeviceFeatures2 is chained.
             dinfo = dinfo.push_next(&mut en13).enabled_features(&enabled);
         }
+        if need == QueueNeed::RayQuery {
+            dinfo = dinfo.push_next(&mut en_as).push_next(&mut en_rq).enabled_extension_names(&rq_exts);
+        }
         // SAFETY: `pd` is a physical device of `instance`; create info, the chained Vulkan12Features and (Graphics
-        // only) Vulkan13Features (dynamicRendering) and logicOp (all supported, as queried above) and the arrays they
-        // point to outlive the call.
+        // only) Vulkan13Features (dynamicRendering) and logicOp, or (RayQuery only) bufferDeviceAddress,
+        // accelerationStructure, rayQuery and the three extension names (all supported, as queried above) and the
+        // arrays they point to outlive the call.
         let device_h = unsafe { instance.create_device(pd, &dinfo, None) }.map_err(|e| vk_err("vkCreateDevice", e))?;
         let (entry, instance) = guard.0.take().ok_or_else(|| WlError::new(ErrorKind::Internal, "instance guard"))?;
         let ctx = Arc::new(Ctx { leak: AtomicBool::new(false), device: device_h, instance, _entry: entry });
+        let accel = (need == QueueNeed::RayQuery)
+            .then(|| ash::khr::acceleration_structure::Device::new(&ctx.instance, &ctx.device));
         // SAFETY: family index was validated to have at least one queue and the device was created with one.
         let queue = unsafe { ctx.device.get_device_queue(family, 0) };
         let mut gpu = Gpu {
@@ -569,6 +709,7 @@ impl Gpu {
             pd,
             info,
             need,
+            accel,
             timestamps,
             poisoned: None,
             in_flight: false,
@@ -675,6 +816,32 @@ impl Gpu {
 
     /// `bindings` storage-buffer bindings at set 0, bindings 0..bindings, COMPUTE stage (1..=MAX_BINDINGS).
     pub(crate) fn kernel(&self, spv: &[u8], bindings: u32, push_bytes: u32) -> Result<Kernel, WlError> {
+        self.build_kernel(spv, bindings, push_bytes, None)
+    }
+
+    /// Like `kernel` with `storage` storage-buffer bindings (1..=MAX_BINDINGS) at set 0 bindings 0..storage, plus the
+    /// TLAS of `accel` at binding `storage` (written once). Requires a Gpu opened with `QueueNeed::RayQuery`.
+    pub(crate) fn rt_kernel(
+        &self,
+        spv: &[u8],
+        storage: u32,
+        push_bytes: u32,
+        accel: Arc<Accel>,
+    ) -> Result<Kernel, WlError> {
+        if self.need != QueueNeed::RayQuery {
+            return Err(internal("rt_kernel requires a Gpu opened with QueueNeed::RayQuery"));
+        }
+        self.build_kernel(spv, storage, push_bytes, Some(accel))
+    }
+
+    /// Shared body of `kernel` / `rt_kernel`: `bindings` storage buffers, plus a TLAS binding when `accel` is given.
+    fn build_kernel(
+        &self,
+        spv: &[u8],
+        bindings: u32,
+        push_bytes: u32,
+        accel: Option<Arc<Accel>>,
+    ) -> Result<Kernel, WlError> {
         self.check()?;
         if bindings == 0 || bindings > MAX_BINDINGS {
             return Err(WlError::new(
@@ -685,6 +852,7 @@ impl Gpu {
         let words = ash::util::read_spv(&mut Cursor::new(spv))
             .map_err(|e| WlError::new(ErrorKind::Internal, format!("invalid SPIR-V: {e}")))?;
         let d = &self.ctx.device;
+        let tlas = accel.as_ref().map(|a| a.tlas);
         let mut k = Kernel {
             ctx: self.ctx.clone(),
             set_layout: vk::DescriptorSetLayout::null(),
@@ -694,8 +862,9 @@ impl Gpu {
             set: vk::DescriptorSet::null(),
             bindings,
             push_bytes,
+            _accel: accel,
         };
-        let layout_bindings: Vec<vk::DescriptorSetLayoutBinding> = (0..bindings)
+        let mut layout_bindings: Vec<vk::DescriptorSetLayoutBinding> = (0..bindings)
             .map(|i| {
                 vk::DescriptorSetLayoutBinding::default()
                     .binding(i)
@@ -704,6 +873,15 @@ impl Gpu {
                     .stage_flags(vk::ShaderStageFlags::COMPUTE)
             })
             .collect();
+        if tlas.is_some() {
+            layout_bindings.push(
+                vk::DescriptorSetLayoutBinding::default()
+                    .binding(bindings)
+                    .descriptor_type(vk::DescriptorType::ACCELERATION_STRUCTURE_KHR)
+                    .descriptor_count(1)
+                    .stage_flags(vk::ShaderStageFlags::COMPUTE),
+            );
+        }
         let li = vk::DescriptorSetLayoutCreateInfo::default().bindings(&layout_bindings);
         // SAFETY: valid device; create infos and the arrays they point to outlive the calls. Each handle is stored in
         // `k` immediately so its Drop destroys it on any later error.
@@ -731,8 +909,13 @@ impl Gpu {
             Ok(p) => k.pipeline = p[0],
             Err((_, e)) => return Err(vk_err("vkCreateComputePipelines", e)),
         }
-        let sizes =
-            [vk::DescriptorPoolSize::default().ty(vk::DescriptorType::STORAGE_BUFFER).descriptor_count(bindings)];
+        let mut sizes =
+            vec![vk::DescriptorPoolSize::default().ty(vk::DescriptorType::STORAGE_BUFFER).descriptor_count(bindings)];
+        if tlas.is_some() {
+            sizes.push(
+                vk::DescriptorPoolSize::default().ty(vk::DescriptorType::ACCELERATION_STRUCTURE_KHR).descriptor_count(1),
+            );
+        }
         let dpi = vk::DescriptorPoolCreateInfo::default().max_sets(1).pool_sizes(&sizes);
         // SAFETY: as above.
         k.pool = unsafe { d.create_descriptor_pool(&dpi, None) }.map_err(|e| vk_err("vkCreateDescriptorPool", e))?;
@@ -740,6 +923,20 @@ impl Gpu {
         // SAFETY: the pool has room for exactly this one set.
         let sets = unsafe { d.allocate_descriptor_sets(&dai) }.map_err(|e| vk_err("vkAllocateDescriptorSets", e))?;
         k.set = sets[0];
+        if let Some(tlas) = tlas {
+            let handles = [tlas];
+            let mut as_write = vk::WriteDescriptorSetAccelerationStructureKHR::default().acceleration_structures(&handles);
+            let write = vk::WriteDescriptorSet::default()
+                .dst_set(k.set)
+                .dst_binding(bindings)
+                .descriptor_type(vk::DescriptorType::ACCELERATION_STRUCTURE_KHR)
+                .descriptor_count(1)
+                .push_next(&mut as_write);
+            // SAFETY: the set was just allocated from a layout whose binding `bindings` is an acceleration structure
+            // descriptor (count 1); the TLAS handle is valid (kept alive by `k._accel`); `write` and `handles` outlive
+            // the call.
+            unsafe { d.update_descriptor_sets(&[write], &[]) };
+        }
         Ok(k)
     }
 
@@ -957,6 +1154,257 @@ impl Gpu {
             Err((_, e)) => return Err(vk_err("vkCreateGraphicsPipelines", e)),
         }
         Ok(k)
+    }
+
+    /// A buffer usable with `get_buffer_device_address` (SHADER_DEVICE_ADDRESS + `usage`), host-visible (`Upload` kind)
+    /// or device-local (`Device` kind), plus its device address. Never goes through validate_pass.
+    fn addr_buffer(
+        &self,
+        bytes: u64,
+        usage: vk::BufferUsageFlags,
+        host: bool,
+    ) -> Result<(Buffer, vk::DeviceAddress), WlError> {
+        let want = if host {
+            vk::MemoryPropertyFlags::HOST_VISIBLE | vk::MemoryPropertyFlags::HOST_COHERENT
+        } else {
+            vk::MemoryPropertyFlags::DEVICE_LOCAL
+        };
+        let kind = if host { BufKind::Upload } else { BufKind::Device };
+        let d = &self.ctx.device;
+        let bi = vk::BufferCreateInfo::default()
+            .size(bytes.max(16))
+            .usage(usage | vk::BufferUsageFlags::SHADER_DEVICE_ADDRESS)
+            .sharing_mode(vk::SharingMode::EXCLUSIVE);
+        // SAFETY: valid device and create info.
+        let handle = unsafe { d.create_buffer(&bi, None) }.map_err(|e| vk_err("vkCreateBuffer", e))?;
+        let mut buf = Buffer { ctx: self.ctx.clone(), buffer: handle, memory: vk::DeviceMemory::null(), bytes, kind };
+        // SAFETY: `handle` was just created on this device.
+        let req = unsafe { d.get_buffer_memory_requirements(handle) };
+        let ty = pick_type(&self.mem, req.memory_type_bits, want).ok_or_else(|| {
+            WlError::new(ErrorKind::Resource, "no suitable Vulkan memory type for an acceleration-structure buffer")
+        })?;
+        let mut flags = vk::MemoryAllocateFlagsInfo::default().flags(vk::MemoryAllocateFlags::DEVICE_ADDRESS);
+        let ai = vk::MemoryAllocateInfo::default().allocation_size(req.size).memory_type_index(ty).push_next(&mut flags);
+        // SAFETY: valid device; size and type index come from the buffer's requirements; bufferDeviceAddress is
+        // enabled (QueueNeed::RayQuery), which the DEVICE_ADDRESS allocate flag requires.
+        buf.memory = unsafe { d.allocate_memory(&ai, None) }.map_err(|e| vk_err("vkAllocateMemory", e))?;
+        // SAFETY: buffer and memory belong to this device, memory is large enough, offset 0, not yet bound.
+        unsafe { d.bind_buffer_memory(handle, buf.memory, 0) }.map_err(|e| vk_err("vkBindBufferMemory", e))?;
+        // SAFETY: the buffer was created with SHADER_DEVICE_ADDRESS usage and is bound to device-address memory.
+        let addr = unsafe { d.get_buffer_device_address(&vk::BufferDeviceAddressInfo::default().buffer(handle)) };
+        Ok((buf, addr))
+    }
+
+    /// Builds BLAS(mesh) + TLAS(instances) on the device in one submit; requires a Gpu opened with `RayQuery`.
+    pub(crate) fn build_accel(
+        &mut self,
+        mesh: &Mesh<'_>,
+        instances: &[AccelInstance],
+        timeout: Duration,
+    ) -> Result<Arc<Accel>, WlError> {
+        self.check()?;
+        let loader = match (&self.accel, self.need) {
+            (Some(l), QueueNeed::RayQuery) if self.info.ray_query => l.clone(),
+            _ => return Err(internal("build_accel requires a Gpu opened with QueueNeed::RayQuery")),
+        };
+        let cfg = |m: String| WlError::new(ErrorKind::Config, m);
+        if mesh.vertices.is_empty() || !mesh.vertices.len().is_multiple_of(3) {
+            return Err(internal("build_accel: vertices must be a non-empty list of xyz triples"));
+        }
+        if mesh.indices.is_empty() || !mesh.indices.len().is_multiple_of(3) {
+            return Err(internal("build_accel: indices must be a non-empty list of triangles"));
+        }
+        let vcount = mesh.vertices.len() / 3;
+        if mesh.indices.iter().any(|&i| i as usize >= vcount) {
+            return Err(internal("build_accel: index out of range of the vertex count"));
+        }
+        if instances.is_empty() {
+            return Err(internal("build_accel: no instances"));
+        }
+        if instances.iter().any(|i| i.custom_index >= 1 << 24) {
+            return Err(internal("build_accel: custom_index must be < 1 << 24"));
+        }
+        let triangles = (mesh.indices.len() / 3) as u64;
+        if instances.len() as u64 > self.info.max_instance_count {
+            return Err(cfg(format!(
+                "{} instances exceed the device maxInstanceCount ({})",
+                instances.len(),
+                self.info.max_instance_count
+            )));
+        }
+        if triangles > self.info.max_primitive_count {
+            return Err(cfg(format!(
+                "{triangles} triangles per object exceed the device maxPrimitiveCount ({})",
+                self.info.max_primitive_count
+            )));
+        }
+        let tri_count = u32::try_from(triangles).map_err(|_| cfg("too many triangles".into()))?;
+        let inst_count = u32::try_from(instances.len()).map_err(|_| cfg("too many instances".into()))?;
+        let vcount_u32 = u32::try_from(vcount).map_err(|_| cfg("too many vertices".into()))?;
+
+        // Host-visible build inputs (freed when this function returns).
+        let input_usage = vk::BufferUsageFlags::ACCELERATION_STRUCTURE_BUILD_INPUT_READ_ONLY_KHR;
+        let vwords: Vec<u32> = mesh.vertices.iter().map(|v| v.to_bits()).collect();
+        let mut iwords: Vec<u32> = Vec::with_capacity(instances.len() * 16);
+        // The BLAS address is only known after its creation; patch words 14/15 then.
+        for inst in instances {
+            iwords.extend(inst.transform.iter().map(|v| v.to_bits()));
+            let flags = (vk::GeometryInstanceFlagsKHR::TRIANGLE_FACING_CULL_DISABLE
+                | vk::GeometryInstanceFlagsKHR::FORCE_OPAQUE)
+                .as_raw();
+            iwords.extend([inst.custom_index | (0xFF << 24), flags << 24, 0, 0]);
+        }
+        let (vbuf, vaddr) = self.addr_buffer(vwords.len() as u64 * 4, input_usage, true)?;
+        let (ibuf, iaddr) = self.addr_buffer(mesh.indices.len() as u64 * 4, input_usage, true)?;
+        let (instbuf, instaddr) = self.addr_buffer(iwords.len() as u64 * 4, input_usage, true)?;
+        self.write(&vbuf, &vwords)?;
+        self.write(&ibuf, mesh.indices)?;
+
+        let tri_data = vk::AccelerationStructureGeometryTrianglesDataKHR::default()
+            .vertex_format(vk::Format::R32G32B32_SFLOAT)
+            .vertex_data(vk::DeviceOrHostAddressConstKHR { device_address: vaddr })
+            .vertex_stride(12)
+            .max_vertex(vcount_u32 - 1)
+            .index_type(vk::IndexType::UINT32)
+            .index_data(vk::DeviceOrHostAddressConstKHR { device_address: iaddr });
+        let blas_geom = [vk::AccelerationStructureGeometryKHR::default()
+            .geometry_type(vk::GeometryTypeKHR::TRIANGLES)
+            .geometry(vk::AccelerationStructureGeometryDataKHR { triangles: tri_data })
+            .flags(vk::GeometryFlagsKHR::OPAQUE)];
+        let blas_info = vk::AccelerationStructureBuildGeometryInfoKHR::default()
+            .ty(vk::AccelerationStructureTypeKHR::BOTTOM_LEVEL)
+            .flags(vk::BuildAccelerationStructureFlagsKHR::PREFER_FAST_TRACE)
+            .mode(vk::BuildAccelerationStructureModeKHR::BUILD)
+            .geometries(&blas_geom);
+        let mut blas_sizes = vk::AccelerationStructureBuildSizesInfoKHR::default();
+        // SAFETY: the loader belongs to this device (accelerationStructure enabled); `blas_info` and the geometry it
+        // points to outlive the call, and one primitive count is given for its single geometry.
+        unsafe {
+            loader.get_acceleration_structure_build_sizes(
+                vk::AccelerationStructureBuildTypeKHR::DEVICE,
+                &blas_info,
+                &[tri_count],
+                &mut blas_sizes,
+            );
+        }
+
+        let inst_data = vk::AccelerationStructureGeometryInstancesDataKHR::default()
+            .array_of_pointers(false)
+            .data(vk::DeviceOrHostAddressConstKHR { device_address: instaddr });
+        let tlas_geom = [vk::AccelerationStructureGeometryKHR::default()
+            .geometry_type(vk::GeometryTypeKHR::INSTANCES)
+            .geometry(vk::AccelerationStructureGeometryDataKHR { instances: inst_data })
+            .flags(vk::GeometryFlagsKHR::OPAQUE)];
+        let tlas_info = vk::AccelerationStructureBuildGeometryInfoKHR::default()
+            .ty(vk::AccelerationStructureTypeKHR::TOP_LEVEL)
+            .flags(vk::BuildAccelerationStructureFlagsKHR::PREFER_FAST_TRACE)
+            .mode(vk::BuildAccelerationStructureModeKHR::BUILD)
+            .geometries(&tlas_geom);
+        let mut tlas_sizes = vk::AccelerationStructureBuildSizesInfoKHR::default();
+        // SAFETY: as for the BLAS query.
+        unsafe {
+            loader.get_acceleration_structure_build_sizes(
+                vk::AccelerationStructureBuildTypeKHR::DEVICE,
+                &tlas_info,
+                &[inst_count],
+                &mut tlas_sizes,
+            );
+        }
+
+        let storage_usage = vk::BufferUsageFlags::ACCELERATION_STRUCTURE_STORAGE_KHR;
+        let (blas_buf, _) = self.addr_buffer(blas_sizes.acceleration_structure_size, storage_usage, false)?;
+        let (tlas_buf, _) = self.addr_buffer(tlas_sizes.acceleration_structure_size, storage_usage, false)?;
+        let align = u64::from(self.info.accel_scratch_align.max(1));
+        let scratch_bytes = blas_sizes.build_scratch_size.max(tlas_sizes.build_scratch_size) + align;
+        let (scratch, scratch_addr) =
+            self.addr_buffer(scratch_bytes, vk::BufferUsageFlags::STORAGE_BUFFER, false)?;
+        let scratch_addr = scratch_addr.div_ceil(align) * align;
+
+        // From here `acc` owns whatever was created: its Drop destroys non-null handles and the buffers.
+        let mut acc = Accel {
+            ctx: self.ctx.clone(),
+            loader: loader.clone(),
+            blas: vk::AccelerationStructureKHR::null(),
+            tlas: vk::AccelerationStructureKHR::null(),
+            blas_buf,
+            tlas_buf,
+            triangles,
+        };
+        let bci = vk::AccelerationStructureCreateInfoKHR::default()
+            .buffer(acc.blas_buf.buffer)
+            .offset(0)
+            .size(blas_sizes.acceleration_structure_size)
+            .ty(vk::AccelerationStructureTypeKHR::BOTTOM_LEVEL);
+        // SAFETY: the buffer was created with ACCELERATION_STRUCTURE_STORAGE usage on this device and is at least the
+        // queried size; offset 0 satisfies the 256-byte alignment.
+        acc.blas = unsafe { loader.create_acceleration_structure(&bci, None) }
+            .map_err(|e| vk_err("vkCreateAccelerationStructureKHR (BLAS)", e))?;
+        let tci = vk::AccelerationStructureCreateInfoKHR::default()
+            .buffer(acc.tlas_buf.buffer)
+            .offset(0)
+            .size(tlas_sizes.acceleration_structure_size)
+            .ty(vk::AccelerationStructureTypeKHR::TOP_LEVEL);
+        // SAFETY: as for the BLAS.
+        acc.tlas = unsafe { loader.create_acceleration_structure(&tci, None) }
+            .map_err(|e| vk_err("vkCreateAccelerationStructureKHR (TLAS)", e))?;
+        // SAFETY: the BLAS handle was just created on this device.
+        let blas_addr = unsafe {
+            loader.get_acceleration_structure_device_address(
+                &vk::AccelerationStructureDeviceAddressInfoKHR::default().acceleration_structure(acc.blas),
+            )
+        };
+        for chunk in iwords.as_chunks_mut::<16>().0 {
+            chunk[14] = blas_addr as u32;
+            chunk[15] = (blas_addr >> 32) as u32;
+        }
+        self.write(&instbuf, &iwords)?;
+
+        let blas_build = blas_info
+            .dst_acceleration_structure(acc.blas)
+            .scratch_data(vk::DeviceOrHostAddressKHR { device_address: scratch_addr });
+        let tlas_build = tlas_info
+            .dst_acceleration_structure(acc.tlas)
+            .scratch_data(vk::DeviceOrHostAddressKHR { device_address: scratch_addr });
+        let blas_range = [vk::AccelerationStructureBuildRangeInfoKHR::default().primitive_count(tri_count)];
+        let tlas_range = [vk::AccelerationStructureBuildRangeInfoKHR::default().primitive_count(inst_count)];
+
+        let ctx = self.ctx.clone();
+        let d = &ctx.device;
+        let cmd = self.cmd;
+        // SAFETY: the previous submit has completed (every submit waits on its fence; a poisoned Gpu never gets here).
+        let rec = unsafe {
+            d.begin_command_buffer(
+                cmd,
+                &vk::CommandBufferBeginInfo::default().flags(vk::CommandBufferUsageFlags::ONE_TIME_SUBMIT),
+            )
+        };
+        rec.map_err(|e| vk_err("vkBeginCommandBuffer", e))?;
+        let (asb, cs) = (vk::PipelineStageFlags::ACCELERATION_STRUCTURE_BUILD_KHR, vk::PipelineStageFlags::COMPUTE_SHADER);
+        let (aw, ar) = (
+            vk::AccessFlags::ACCELERATION_STRUCTURE_WRITE_KHR,
+            vk::AccessFlags::ACCELERATION_STRUCTURE_READ_KHR,
+        );
+        // SAFETY: `cmd` is recording; the geometry, scratch and instance buffers, the AS handles and their backing
+        // buffers belong to this device and outlive the submit (held by locals / `acc`; the fence wait below completes
+        // before returning). The build infos point at live geometry arrays with matching primitive counts, device
+        // addresses come from buffers with the required usage, the scratch address is aligned to
+        // minAccelerationStructureScratchOffsetAlignment and covers both builds (serialised by the barrier), and the
+        // BLAS is complete before the TLAS build reads it.
+        let end = unsafe {
+            loader.cmd_build_acceleration_structures(cmd, &[blas_build], &[&blas_range]);
+            cmd_barrier(d, cmd, asb, asb, aw, ar | aw);
+            loader.cmd_build_acceleration_structures(cmd, &[tlas_build], &[&tlas_range]);
+            cmd_barrier(d, cmd, asb, cs, aw, ar);
+            d.end_command_buffer(cmd)
+        };
+        end.map_err(|e| vk_err("vkEndCommandBuffer", e))?;
+        if let Err(e) = self.submit_wait(timeout) {
+            // The GPU may still be using every temporary and both AS: skip all destruction (Gpu is poisoned).
+            self.ctx.leak.store(true, Ordering::SeqCst);
+            return Err(e);
+        }
+        drop((vbuf, ibuf, instbuf, scratch));
+        Ok(Arc::new(acc))
     }
 
     /// Uploads `data` into an Upload buffer.
@@ -1625,7 +2073,7 @@ mod tests {
     #[test]
     #[ignore = "needs a Vulkan GPU"]
     fn gfx_kernel_requires_graphics_open() {
-        let mut gpu = Gpu::open(None).unwrap();
+        let gpu = Gpu::open(None).unwrap();
         let e = gpu
             .gfx_kernel(crate::raster::VS_SPIRV, crate::raster::PS_SPIRV, 32, 64, 64)
             .err()
