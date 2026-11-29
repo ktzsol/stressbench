@@ -121,6 +121,8 @@ fn record_as(
         hw_errors: 0,
         hw_memory_errors: 0,
         hw_sources: Vec::new(),
+        abort: None,
+        abandoned_workers: 0,
     }))
     .expect("finished");
     rec.finish().expect("finish");

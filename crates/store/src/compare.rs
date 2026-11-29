@@ -312,14 +312,14 @@ fn select(store: &Store, req: &CompareRequest) -> Result<Vec<RunRow>, StoreError
     Ok(rows)
 }
 
-/// Drops unfinished runs and (unless `include_failed`) failed/cancelled ones, with one note per dropped run.
+/// Drops unfinished runs and (unless `include_failed`) failed/cancelled/aborted ones, with one note per dropped run.
 fn drop_unusable(rows: Vec<RunRow>, include_failed: bool) -> (Vec<RunRow>, Vec<CompareNote>) {
     let mut kept = Vec::new();
     let mut notes = Vec::new();
     for r in rows {
         match r.status.as_deref() {
             None => notes.push(CompareNote::Unfinished(r.id)),
-            Some(s @ ("failed" | "cancelled")) if !include_failed => {
+            Some(s @ ("failed" | "cancelled" | "aborted")) if !include_failed => {
                 notes.push(CompareNote::DroppedStatus { run_id: r.id, status: s.to_string() });
             }
             Some(_) => kept.push(r),
@@ -555,6 +555,17 @@ mod tests {
         let mut other = row(5, None, &[1.0]);
         other.workload_id = "v".into();
         assert!(single_workload(&[row(1, None, &[1.0]), other]).is_err());
+    }
+
+    #[test]
+    fn aborted_runs_are_dropped_unless_include_failed() {
+        let mut ab = row(5, None, &[1.0]);
+        ab.status = Some("aborted".into());
+        let (kept, notes) = drop_unusable(vec![ab.clone()], false);
+        assert!(kept.is_empty());
+        assert_eq!(notes, vec![CompareNote::DroppedStatus { run_id: 5, status: "aborted".into() }]);
+        let (kept, notes) = drop_unusable(vec![ab], true);
+        assert_eq!((kept.len(), notes.len()), (1, 0));
     }
 
     #[test]

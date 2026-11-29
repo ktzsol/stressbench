@@ -4,9 +4,11 @@
 //! (every new field must carry `#[serde(default)]`).
 #![forbid(unsafe_code)]
 
+mod abort;
 mod registry;
 mod run;
 
+pub use abort::{AbortInfo, AbortKind, AbortLimits, ChannelLimit};
 pub use registry::Registry;
 pub use platform::{LogicalProcessor, SystemInfo, Topology};
 pub use run::{Engine, RunHandle};
@@ -57,6 +59,25 @@ pub mod serde_ms {
     /// Deserialize from milliseconds.
     pub fn deserialize<'de, D: Deserializer<'de>>(d: D) -> Result<Duration, D::Error> {
         Ok(Duration::from_millis(u64::deserialize(d)?))
+    }
+}
+
+/// Serde helper: `Option<Duration>` as optional whole milliseconds (u64).
+pub mod serde_opt_ms {
+    use serde::{Deserialize, Deserializer, Serializer};
+    use std::time::Duration;
+
+    /// Serialize as optional milliseconds (saturating).
+    pub fn serialize<S: Serializer>(d: &Option<Duration>, s: S) -> Result<S::Ok, S::Error> {
+        match d {
+            Some(d) => s.serialize_some(&u64::try_from(d.as_millis()).unwrap_or(u64::MAX)),
+            None => s.serialize_none(),
+        }
+    }
+
+    /// Deserialize from optional milliseconds.
+    pub fn deserialize<'de, D: Deserializer<'de>>(d: D) -> Result<Option<Duration>, D::Error> {
+        Ok(Option::<u64>::deserialize(d)?.map(Duration::from_millis))
     }
 }
 
@@ -118,6 +139,9 @@ pub struct RunSpec {
     /// Time per core in `CoreCycle` (milliseconds when serialized). Default 30 s, minimum 100 ms.
     #[serde(default = "default_cycle_dwell", with = "serde_ms")]
     pub cycle_dwell: Duration,
+    /// Abort limits (all off by default).
+    #[serde(default)]
+    pub abort: AbortLimits,
 }
 
 impl RunSpec {
@@ -139,6 +163,7 @@ impl RunSpec {
             pinning: Pinning::None,
             cores: Vec::new(),
             cycle_dwell: default_cycle_dwell(),
+            abort: AbortLimits::default(),
         }
     }
 }
@@ -179,6 +204,8 @@ pub enum RunStatus {
     Cancelled,
     /// A workload error or prepare failure occurred.
     Failed,
+    /// Stopped automatically by an abort limit (see `RunSummary::abort`).
+    Aborted,
 }
 
 /// Summary of one repeat.
@@ -227,6 +254,12 @@ pub struct RunSummary {
     /// Names of the hardware error sources monitored during the run, in order.
     #[serde(default)]
     pub hw_sources: Vec<String>,
+    /// Why the run was aborted; Some exactly when `status` is `Aborted`.
+    #[serde(default)]
+    pub abort: Option<AbortInfo>,
+    /// Workers detached because they stayed stuck in `run_iteration` after the run stopped; their teardown never ran.
+    #[serde(default)]
+    pub abandoned_workers: u32,
 }
 
 /// Typed event stream of a run.
@@ -332,6 +365,13 @@ pub enum RunEvent {
         t_ns: u64,
         /// The detection.
         error: telemetry::hwerr::HwError,
+    },
+    /// An abort limit tripped; the run is stopping (sent at most once, before Finished).
+    AbortLimit {
+        /// Nanoseconds since run start.
+        t_ns: u64,
+        /// Why the run is aborting.
+        abort: AbortInfo,
     },
     /// A repeat finished.
     RepeatFinished(RepeatSummary),

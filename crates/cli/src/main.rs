@@ -238,6 +238,39 @@ struct RunArgs {
     /// Hardware error detection: auto (WHEA + MCA, each if available), whea, mca, none.
     #[arg(long, value_enum, default_value = "auto")]
     hw_errors: HwErrorsArg,
+    /// Abort the run when any temperature channel reaches this many °C.
+    #[arg(long, value_name = "C")]
+    abort_temp: Option<f64>,
+    /// Abort the run when any measured power channel reaches this many W (applies to every measured power channel, CPU
+    /// and GPU alike; use --abort-channel to target one).
+    #[arg(long, value_name = "W")]
+    abort_power: Option<f64>,
+    /// Abort the run when the named telemetry channel reaches MAX, e.g. nvml.gpu0_temp=85 (repeatable).
+    #[arg(long, value_name = "ID=MAX")]
+    abort_channel: Vec<String>,
+    /// Abort the run once this many hardware errors were detected (replaces stop-on-first-hardware-error).
+    #[arg(long, value_name = "N")]
+    abort_hw_errors: Option<u64>,
+    /// Abort the run when one iteration of a worker runs longer than this (watchdog for a single iteration), e.g. 30s.
+    #[arg(long, value_name = "DURATION", value_parser = humantime::parse_duration)]
+    abort_stall: Option<Duration>,
+    /// Consecutive telemetry samples at/over a limit needed to abort.
+    #[arg(long, value_name = "N", default_value_t = 1)]
+    abort_sustain: u32,
+}
+
+/// Parse `ID=MAX` (split on the last `=`).
+fn parse_channel_limit(s: &str) -> Result<engine::ChannelLimit, String> {
+    let (id, max) = s.rsplit_once('=').ok_or_else(|| format!("'{s}': expected ID=MAX"))?;
+    let id = id.trim();
+    if id.is_empty() {
+        return Err(format!("'{s}': channel id is empty"));
+    }
+    let max: f64 = max.trim().parse().map_err(|_| format!("'{s}': '{}' is not a number", max.trim()))?;
+    if !max.is_finite() {
+        return Err(format!("'{s}': limit must be a finite number"));
+    }
+    Ok(engine::ChannelLimit { channel: id.to_string(), max })
 }
 
 fn default_db() -> PathBuf {
@@ -836,6 +869,7 @@ fn exit_code(s: RunStatus) -> u8 {
         RunStatus::CompletedWithErrors => 2,
         RunStatus::Failed => 3,
         RunStatus::Cancelled => 130,
+        RunStatus::Aborted => 4,
     }
 }
 
@@ -868,6 +902,14 @@ fn cmd_run(a: RunArgs, db: &std::path::Path) -> Result<u8, String> {
     };
     spec.cores = a.cores.clone();
     spec.cycle_dwell = a.dwell;
+    spec.abort = engine::AbortLimits {
+        temp_c: a.abort_temp,
+        power_w: a.abort_power,
+        channels: a.abort_channel.iter().map(|c| parse_channel_limit(c)).collect::<Result<_, _>>()?,
+        hw_errors: a.abort_hw_errors,
+        stall: a.abort_stall,
+        sustain: a.abort_sustain,
+    };
 
     let threads = if a.threads == 0 {
         std::thread::available_parallelism().map_or(1, |n| u32::try_from(n.get()).unwrap_or(1))
@@ -1126,6 +1168,7 @@ impl Live {
                 let on = lp.map(|l| format!(" on cpu {}:{}", l.group, l.number)).unwrap_or_default();
                 eprintln!("WORKLOAD ERROR rep {repeat} worker {worker}: {error}{on}");
             }
+            RunEvent::AbortLimit { abort, .. } => eprintln!("ABORT: {}", abort.detail),
             RunEvent::HardwareError { error, .. } => {
                 let prefix = if error.preexisting {
                     "HW (pre-existing)".to_string()
@@ -1225,6 +1268,15 @@ impl Live {
         if let Some(f) = &s.failure {
             println!("failure: {f}");
         }
+        if let Some(a) = &s.abort {
+            println!("aborted: {}", a.detail);
+        }
+        if s.abandoned_workers > 0 {
+            println!(
+                "warning: {} worker(s) did not stop and were abandoned; restart stressbench before the next run",
+                s.abandoned_workers
+            );
+        }
         self.print_results();
         self.print_telemetry();
         match stored {
@@ -1236,7 +1288,25 @@ impl Live {
 
 #[cfg(test)]
 mod tests {
-    use super::{nvme_health_lines, spd_port_note};
+    use super::{exit_code, nvme_health_lines, parse_channel_limit, spd_port_note};
+
+    #[test]
+    fn channel_limit_parsing() {
+        let ok = parse_channel_limit("a.b=450").unwrap();
+        assert_eq!((ok.channel.as_str(), ok.max), ("a.b", 450.0));
+        let last = parse_channel_limit("a=b=1").unwrap();
+        assert_eq!((last.channel.as_str(), last.max), ("a=b", 1.0));
+        let trimmed = parse_channel_limit(" x = 2.5 ").unwrap();
+        assert_eq!((trimmed.channel.as_str(), trimmed.max), ("x", 2.5));
+        for bad in ["=5", "x=", "x=nan", "x=inf", "x", ""] {
+            assert!(parse_channel_limit(bad).is_err(), "{bad}");
+        }
+    }
+
+    #[test]
+    fn aborted_exit_code_is_4() {
+        assert_eq!(exit_code(engine::RunStatus::Aborted), 4);
+    }
 
     fn health() -> platform::nvme::NvmeHealth {
         platform::nvme::NvmeHealth {

@@ -791,6 +791,8 @@ mod tests {
                 hw_errors: 0,
                 hw_memory_errors: 0,
                 hw_sources: Vec::new(),
+                abort: None,
+                abandoned_workers: 0,
             }))
             .unwrap();
             rec.finish().unwrap();
@@ -866,6 +868,8 @@ mod tests {
                 hw_errors: 0,
                 hw_memory_errors: 0,
                 hw_sources: Vec::new(),
+                abort: None,
+                abandoned_workers: 0,
             }))
             .unwrap();
             rec.finish().unwrap();

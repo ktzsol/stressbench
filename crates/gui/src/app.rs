@@ -952,6 +952,18 @@ fn dashboard(
             if let Some(f) = &s.failure {
                 ui.colored_label(theme::error(ui), format!("Failure: {f}"));
             }
+            if let Some(a) = &s.abort {
+                ui.colored_label(theme::warn(ui), format!("Aborted: {}", a.detail));
+            }
+            if s.abandoned_workers > 0 {
+                ui.colored_label(
+                    theme::warn(ui),
+                    format!(
+                        "{} worker(s) did not stop and were abandoned; restart stressbench before the next run",
+                        s.abandoned_workers
+                    ),
+                );
+            }
             for r in &s.repeats {
                 ui.label(format!(
                     "repeat {}: {:.2} {}/s",

@@ -238,6 +238,14 @@ pub(crate) fn run_blocks(r: &RunReport, meta: &Meta) -> (String, Vec<Block>) {
     if let Some(f) = r.summary.as_ref().and_then(|s| s.failure.as_ref()) {
         b.push(Block::Warn(format!("Failure: {f}")));
     }
+    if let Some(a) = r.summary.as_ref().and_then(|s| s.abort.as_ref()) {
+        b.push(Block::Warn(format!("Run aborted: {}", a.detail)));
+    }
+    if let Some(n) = r.summary.as_ref().map(|s| s.abandoned_workers).filter(|&n| n > 0) {
+        b.push(Block::Warn(format!(
+            "{n} worker(s) did not stop and were abandoned; restart stressbench before the next run"
+        )));
+    }
 
     b.push(Block::Heading("System".into()));
     let sys = r.detail.system_json.as_deref().and_then(|j| serde_json::from_str::<Value>(j).ok());

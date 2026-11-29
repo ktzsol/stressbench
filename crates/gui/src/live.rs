@@ -20,6 +20,7 @@ pub struct Series {
 
 /// Whether the run is still going.
 #[derive(Debug, Clone)]
+#[allow(clippy::large_enum_variant)] // Finished is set once per run; boxing would change every consumer.
 pub enum LiveStatus {
     /// Events are still arriving.
     Running,
@@ -328,6 +329,9 @@ impl LiveRun {
                 line.push_str(&format!(": {}", error.detail));
                 self.push_log(line);
             }
+            RunEvent::AbortLimit { abort, .. } => {
+                self.push_log(format!("abort: {}", abort.detail));
+            }
             RunEvent::RepeatStarted { repeat, .. } => {
                 self.push_log(format!("repeat {repeat} started"))
             }
@@ -345,6 +349,9 @@ impl LiveRun {
                 let mut line = format!("finished: {:?}", summary.status);
                 if let Some(f) = &summary.failure {
                     line.push_str(&format!(" ({f})"));
+                }
+                if let Some(a) = &summary.abort {
+                    line.push_str(&format!(" ({})", a.detail));
                 }
                 self.status = LiveStatus::Finished(summary.clone());
                 self.push_log(line);
@@ -469,6 +476,8 @@ mod tests {
             hw_errors: 0,
             hw_memory_errors: 0,
             hw_sources: Vec::new(),
+            abort: None,
+            abandoned_workers: 0,
         }
     }
 

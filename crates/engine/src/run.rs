@@ -1,16 +1,17 @@
 //! Engine, run handle and the coordinator/worker/sampler threads.
+use crate::abort::{self, AbortInfo, Watch};
 use crate::{
     EngineError, IterationRecord, Pinning, Registry, RepeatSummary, RunEvent, RunSpec, RunStatus, RunSummary,
 };
-use crossbeam_channel::{Receiver, Sender, unbounded};
+use crossbeam_channel::{Receiver, RecvTimeoutError, Sender, unbounded};
 use serde_json::Value;
 use std::any::Any;
 use std::panic::{AssertUnwindSafe, catch_unwind};
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
-use std::sync::{Arc, Mutex};
+use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
+use std::sync::{Arc, Mutex, RwLock};
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
-use telemetry::TelemetryProvider;
+use telemetry::{ChannelDesc, TelemetryProvider};
 use telemetry::hwerr::HwErrorSource;
 use workload_api::{
     CancelToken, ErrorKind, Mode, VerifyLevel, VerifyOutcome, WlError, Workload, WorkloadClass, WorkloadFactory,
@@ -61,6 +62,8 @@ impl RunHandle {
                 hw_errors: 0,
                 hw_memory_errors: 0,
                 hw_sources: Vec::new(),
+                abort: None,
+                abandoned_workers: 0,
             },
         }
     }
@@ -259,7 +262,10 @@ impl Engine {
         let user_cancel = CancelToken::new();
         let (tx, rx) = unbounded();
         let run_start = Instant::now();
-        let channels: Vec<_> = telemetry.iter().flat_map(|p| p.channels()).collect();
+        let per_provider: Vec<Vec<ChannelDesc>> = telemetry.iter().map(|p| p.channels()).collect();
+        let channels: Vec<ChannelDesc> = per_provider.iter().flatten().cloned().collect();
+        abort::validate(&spec.abort, &channels, !hw.is_empty())?;
+        let watch = Watch::new(&spec.abort, &per_provider);
         let tele_devices: Vec<_> = telemetry.iter().flat_map(|p| p.devices()).collect();
 
         let st = Arc::new(RunState {
@@ -274,6 +280,11 @@ impl Engine {
             repeats: Mutex::new(Vec::new()),
             hw_errors: AtomicU64::new(0),
             hw_memory_errors: AtomicU64::new(0),
+            abort: Mutex::new(None),
+            busy_since: (0..threads).map(|_| AtomicU64::new(0)).collect(),
+            body_done: AtomicBool::new(false),
+            finished: RwLock::new(false),
+            abandoned_workers: AtomicU32::new(0),
         });
         st.send(RunEvent::Started {
             run_id,
@@ -295,7 +306,7 @@ impl Engine {
         let params = Arc::new(resolved);
         let join = thread::Builder::new()
             .name("sb-coordinator".into())
-            .spawn(move || coordinator(st, spec, factory, params, threads, telemetry, hw))?;
+            .spawn(move || coordinator(st, spec, factory, params, threads, TeleSet { providers: telemetry, watch }, hw))?;
         Ok(RunHandle { run_id, rx, user_cancel, join })
     }
 }
@@ -320,6 +331,16 @@ struct RunState {
     hw_errors: AtomicU64,
     /// Counted hardware detections on memory (subset of `hw_errors`).
     hw_memory_errors: AtomicU64,
+    /// The abort that stopped the run, if any.
+    abort: Mutex<Option<AbortInfo>>,
+    /// Per worker: 0 = not inside `run_iteration`, else `t_ns + 1` at its start.
+    busy_since: Vec<AtomicU64>,
+    /// Set by the coordinator right after `run_repeats` returns.
+    body_done: AtomicBool,
+    /// Post-Finished gate: once true, `send` drops events.
+    finished: RwLock<bool>,
+    /// Workers detached because they stayed stuck in `run_iteration` after the run stopped.
+    abandoned_workers: AtomicU32,
 }
 
 impl RunState {
@@ -327,7 +348,27 @@ impl RunState {
         u64::try_from(self.run_start.elapsed().as_nanos()).unwrap_or(u64::MAX)
     }
     fn send(&self, ev: RunEvent) {
-        let _ = self.tx.send(ev); // receiver may be gone
+        let done = self.finished.read().unwrap_or_else(|e| e.into_inner());
+        if !*done {
+            let _ = self.tx.send(ev); // receiver may be gone
+        }
+    }
+    /// Send `Finished` and close the gate; nothing can follow it.
+    fn send_finished(&self, s: RunSummary) {
+        let mut done = self.finished.write().unwrap_or_else(|e| e.into_inner());
+        let _ = self.tx.send(RunEvent::Finished(s));
+        *done = true;
+    }
+    /// Record an abort when it is the first reason the run stops; returns whether it was recorded.
+    fn trip(&self, info: AbortInfo) -> bool {
+        let mut g = self.abort.lock().unwrap_or_else(|e| e.into_inner());
+        if g.is_some() || self.stop.is_cancelled() || self.body_done.load(Ordering::SeqCst) {
+            return false;
+        }
+        *g = Some(info.clone());
+        self.send(RunEvent::AbortLimit { t_ns: self.now_ns(), abort: info });
+        self.stop.cancel();
+        true
     }
     fn should_stop(&self) -> bool {
         self.stop.is_cancelled()
@@ -465,6 +506,7 @@ fn worker_main(a: WorkerArgs) -> Totals {
     let mut index: u64 = 0;
     let mut since_verify: u64 = 0;
     let mut broke = false;
+    let watch_busy = a.spec.abort.stall.is_some();
     loop {
         if a.st.should_stop() {
             break;
@@ -498,7 +540,13 @@ fn worker_main(a: WorkerArgs) -> Totals {
             slot_start = Instant::now();
         }
         let t0 = Instant::now();
+        if watch_busy {
+            a.st.busy_since[a.worker as usize].store(a.st.now_ns().saturating_add(1), Ordering::SeqCst);
+        }
         let r = catch_unwind(AssertUnwindSafe(|| w.run_iteration(&ctx)));
+        if watch_busy {
+            a.st.busy_since[a.worker as usize].store(0, Ordering::SeqCst);
+        }
         let dt = u64::try_from(t0.elapsed().as_nanos()).unwrap_or(u64::MAX);
         match r {
             Err(p) => {
@@ -547,7 +595,14 @@ fn worker_main(a: WorkerArgs) -> Totals {
     t
 }
 
-fn sampler_main(st: Arc<RunState>, mut providers: Vec<Box<dyn TelemetryProvider>>, interval: Duration, stop: Arc<AtomicBool>) {
+/// Telemetry providers plus the abort watch built from their start-time channel lists.
+struct TeleSet {
+    providers: Vec<Box<dyn TelemetryProvider>>,
+    watch: Option<Watch>,
+}
+
+fn sampler_main(st: Arc<RunState>, tele: TeleSet, interval: Duration, stop: Arc<AtomicBool>) {
+    let TeleSet { mut providers, mut watch } = tele;
     // Best effort: lets pinned MSR reads preempt the stress workers promptly.
     let _ = platform::raise_current_thread_priority();
     let mut alive = vec![true; providers.len()];
@@ -557,16 +612,35 @@ fn sampler_main(st: Arc<RunState>, mut providers: Vec<Box<dyn TelemetryProvider>
             return;
         }
         let mut readings = Vec::new();
-        for (p, ok) in providers.iter_mut().zip(alive.iter_mut()) {
+        let mut lost: Option<String> = None;
+        for (i, (p, ok)) in providers.iter_mut().zip(alive.iter_mut()).enumerate() {
             if !*ok {
                 continue;
             }
             match catch_unwind(AssertUnwindSafe(|| p.sample())) {
                 Ok(r) => readings.extend(r),
-                Err(_) => *ok = false,
+                Err(_) => {
+                    *ok = false;
+                    if lost.is_none() && watch.as_ref().is_some_and(|w| !w.is_done() && w.guards(i)) {
+                        lost = Some(catch_unwind(AssertUnwindSafe(|| p.name().to_string())).unwrap_or_else(|_| "?".into()));
+                    }
+                }
             }
         }
+        let snapshot = watch.as_ref().filter(|w| !w.is_done()).map(|_| readings.clone());
         st.send(RunEvent::Telemetry { t_ns: st.now_ns(), readings });
+        if let (Some(w), Some(snap)) = (watch.as_mut(), snapshot) {
+            let info = match lost {
+                Some(name) => {
+                    w.finish();
+                    Some(abort::provider_lost(&name))
+                }
+                None => w.on_tick(&snap),
+            };
+            if let Some(info) = info {
+                st.trip(info);
+            }
+        }
         next += interval;
         // A slow sample causes one immediate resample, not a burst of catch-up samples.
         if next < Instant::now() {
@@ -585,14 +659,18 @@ fn sampler_main(st: Arc<RunState>, mut providers: Vec<Box<dyn TelemetryProvider>
     }
 }
 
-/// Send one detection; a counted one marks the run and, under stop_on_error, stops it like VerifyFailed does.
-fn handle_hw_errors(st: &RunState, errors: Vec<telemetry::hwerr::HwError>, stop_on_error: bool) {
+/// Send one detection; a counted one marks the run, trips the count limit `hw_limit` and, under stop_on_error, stops
+/// it like VerifyFailed does.
+fn handle_hw_errors(st: &RunState, errors: Vec<telemetry::hwerr::HwError>, stop_on_error: bool, hw_limit: Option<u64>) {
     for error in errors {
         let counts = error.counts();
         let is_memory = error.component == telemetry::hwerr::HwComponent::Memory;
         st.send(RunEvent::HardwareError { t_ns: st.now_ns(), error });
         if counts {
-            st.hw_errors.fetch_add(1, Ordering::Relaxed);
+            let n = st.hw_errors.fetch_add(1, Ordering::Relaxed) + 1;
+            if let Some(l) = hw_limit.filter(|&l| n >= l) {
+                st.trip(abort::hw_errors_info(l, n));
+            }
             if is_memory {
                 st.hw_memory_errors.fetch_add(1, Ordering::Relaxed);
             }
@@ -604,7 +682,13 @@ fn handle_hw_errors(st: &RunState, errors: Vec<telemetry::hwerr::HwError>, stop_
 }
 
 /// Polls hardware error sources at normal priority (a raised thread pinning onto loaded cores would preempt workers).
-fn hwerr_main(st: Arc<RunState>, mut sources: Vec<Box<dyn HwErrorSource>>, stop: Arc<AtomicBool>, stop_on_error: bool) {
+fn hwerr_main(
+    st: Arc<RunState>,
+    mut sources: Vec<Box<dyn HwErrorSource>>,
+    stop: Arc<AtomicBool>,
+    stop_on_error: bool,
+    hw_limit: Option<u64>,
+) {
     let mut alive = vec![true; sources.len()];
     while !stop.load(Ordering::Relaxed) {
         for (s, ok) in sources.iter_mut().zip(alive.iter_mut()) {
@@ -612,7 +696,7 @@ fn hwerr_main(st: Arc<RunState>, mut sources: Vec<Box<dyn HwErrorSource>>, stop:
                 continue;
             }
             match catch_unwind(AssertUnwindSafe(|| s.poll())) {
-                Ok(errs) => handle_hw_errors(&st, errs, stop_on_error),
+                Ok(errs) => handle_hw_errors(&st, errs, stop_on_error, hw_limit),
                 Err(_) => *ok = false,
             }
         }
@@ -625,9 +709,111 @@ fn hwerr_main(st: Arc<RunState>, mut sources: Vec<Box<dyn HwErrorSource>>, stop:
             continue;
         }
         if let Ok(errs) = catch_unwind(AssertUnwindSafe(|| s.finish())) {
-            handle_hw_errors(&st, errs, stop_on_error);
+            handle_hw_errors(&st, errs, stop_on_error, hw_limit);
         }
     }
+}
+
+/// Watchdog: trips Stall when a worker has been inside one `run_iteration` for `stall`.
+fn watchdog_main(st: Arc<RunState>, stall: Duration, stop: Arc<AtomicBool>) {
+    let poll = (stall / 4).clamp(Duration::from_millis(10), Duration::from_millis(250));
+    let stall_ns = u64::try_from(stall.as_nanos()).unwrap_or(u64::MAX);
+    while !stop.load(Ordering::Relaxed) {
+        let now = st.now_ns();
+        for (i, b) in st.busy_since.iter().enumerate() {
+            let v = b.load(Ordering::SeqCst);
+            if v != 0 && now.saturating_sub(v - 1) >= stall_ns {
+                let worker = u32::try_from(i).unwrap_or(u32::MAX);
+                st.trip(abort::stall_info(worker, stall.as_secs_f64(), now.saturating_sub(v - 1) as f64 / 1e9));
+                return;
+            }
+        }
+        let until = Instant::now() + poll;
+        while Instant::now() < until && !stop.load(Ordering::Relaxed) {
+            thread::sleep(Duration::from_millis(5));
+        }
+    }
+}
+
+/// How long a stopping run waits for workers stuck in `run_iteration` before detaching them.
+#[cfg(not(test))]
+const RUN_ABANDON_GRACE: Duration = Duration::from_secs(10);
+#[cfg(test)]
+const RUN_ABANDON_GRACE: Duration = Duration::from_millis(500);
+
+/// Tells the coordinator, when dropped, that a worker thread has ended (normal return or panic).
+struct DoneGuard(Sender<u32>, u32);
+
+impl Drop for DoneGuard {
+    fn drop(&mut self) {
+        let _ = self.0.send(self.1);
+    }
+}
+
+/// Join one worker, collecting its totals or recording its panic.
+fn join_worker(st: &RunState, spec: &RunSpec, repeat: u32, i: u32, h: JoinHandle<Totals>, totals: &mut Vec<Totals>) {
+    match h.join() {
+        Ok(t) => totals.push(t),
+        Err(p) => {
+            let e = WlError::new(ErrorKind::Internal, format!("worker panicked: {}", panic_msg(&*p)));
+            st.workload_error(repeat, i, None, e, spec.stop_on_error);
+        }
+    }
+}
+
+/// Join with a bounded wait: workers stuck in `run_iteration` for at least `stall` are detached once the run has been
+/// stopping for `RUN_ABANDON_GRACE`. Other unfinished workers (verify, teardown) are waited for without limit.
+fn join_bounded(
+    st: &RunState,
+    spec: &RunSpec,
+    repeat: u32,
+    stall: Duration,
+    mut pending: Vec<(u32, JoinHandle<Totals>)>,
+    done_rx: &Receiver<u32>,
+) -> Vec<Totals> {
+    let stall_ns = u64::try_from(stall.as_nanos()).unwrap_or(u64::MAX);
+    let mut totals = Vec::new();
+    let mut stop_seen: Option<Instant> = None;
+    while !pending.is_empty() {
+        match done_rx.recv_timeout(Duration::from_millis(50)) {
+            Ok(i) => {
+                if let Some(pos) = pending.iter().position(|(w, _)| *w == i) {
+                    let (i, h) = pending.remove(pos);
+                    join_worker(st, spec, repeat, i, h, &mut totals);
+                }
+            }
+            Err(RecvTimeoutError::Timeout | RecvTimeoutError::Disconnected) => {
+                let mut k = 0;
+                while k < pending.len() {
+                    if pending[k].1.is_finished() {
+                        let (i, h) = pending.remove(k);
+                        join_worker(st, spec, repeat, i, h, &mut totals);
+                    } else {
+                        k += 1;
+                    }
+                }
+            }
+        }
+        if stop_seen.is_none() && st.should_stop() {
+            stop_seen = Some(Instant::now());
+        }
+        if stop_seen.is_some_and(|t| t.elapsed() >= RUN_ABANDON_GRACE) {
+            let now = st.now_ns();
+            pending.retain(|(i, h)| {
+                if h.is_finished() {
+                    return true;
+                }
+                let v = st.busy_since[*i as usize].load(Ordering::SeqCst);
+                if v != 0 && now.saturating_sub(v - 1) >= stall_ns {
+                    st.abandoned_workers.fetch_add(1, Ordering::Relaxed);
+                    false
+                } else {
+                    true
+                }
+            });
+        }
+    }
+    totals
 }
 
 fn run_repeats(st: &Arc<RunState>, spec: &Arc<RunSpec>, factory: &Arc<dyn WorkloadFactory>, params: &Arc<Value>, threads: u32) {
@@ -640,6 +826,7 @@ fn run_repeats(st: &Arc<RunState>, spec: &Arc<RunSpec>, factory: &Arc<dyn Worklo
         let (ready_tx, ready_rx) = unbounded::<()>();
         let (go_tx, go_rx) = unbounded::<()>();
         let mut handles: Vec<(u32, JoinHandle<Totals>)> = Vec::new();
+        let (done_tx, done_rx) = unbounded::<u32>();
         for i in 0..threads {
             let args = WorkerArgs {
                 st: st.clone(),
@@ -652,7 +839,12 @@ fn run_repeats(st: &Arc<RunState>, spec: &Arc<RunSpec>, factory: &Arc<dyn Worklo
                 ready_tx: ready_tx.clone(),
                 go_rx: go_rx.clone(),
             };
-            match thread::Builder::new().name(format!("sb-worker-{i}")).spawn(move || worker_main(args)) {
+            let guard = spec.abort.stall.map(|_| DoneGuard(done_tx.clone(), i));
+            let run = move || {
+                let _guard = guard;
+                worker_main(args)
+            };
+            match thread::Builder::new().name(format!("sb-worker-{i}")).spawn(run) {
                 Ok(h) => handles.push((i, h)),
                 Err(e) => {
                     let err = WlError::new(ErrorKind::Resource, format!("failed to spawn worker: {e}"));
@@ -671,16 +863,15 @@ fn run_repeats(st: &Arc<RunState>, spec: &Arc<RunSpec>, factory: &Arc<dyn Worklo
         drop(go_tx); // releases every worker waiting on the gate
         let rep_start = Instant::now();
 
-        let mut totals = Vec::with_capacity(handles.len());
-        for (i, h) in handles {
-            match h.join() {
-                Ok(t) => totals.push(t),
-                Err(p) => {
-                    let e = WlError::new(ErrorKind::Internal, format!("worker panicked: {}", panic_msg(&*p)));
-                    st.workload_error(repeat, i, None, e, spec.stop_on_error);
-                }
+        let totals = if let Some(stall) = spec.abort.stall {
+            join_bounded(st, spec, repeat, stall, handles, &done_rx)
+        } else {
+            let mut totals = Vec::with_capacity(handles.len());
+            for (i, h) in handles {
+                join_worker(st, spec, repeat, i, h, &mut totals);
             }
-        }
+            totals
+        };
         let wall_ns = u64::try_from(rep_start.elapsed().as_nanos()).unwrap_or(u64::MAX);
 
         let mut rs = RepeatSummary {
@@ -717,15 +908,20 @@ fn coordinator(
     factory: Arc<dyn WorkloadFactory>,
     params: Arc<Value>,
     threads: u32,
-    providers: Vec<Box<dyn TelemetryProvider>>,
+    tele: TeleSet,
     hw: Vec<Box<dyn HwErrorSource>>,
 ) -> RunSummary {
     let hw_sources: Vec<String> = hw.iter().map(|s| s.name().to_string()).collect();
     let hwerr_stop = Arc::new(AtomicBool::new(false));
     let mut hwerr = None;
     if !hw.is_empty() {
-        let (s2, stop2, stop_on_error) = (st.clone(), hwerr_stop.clone(), spec.stop_on_error);
-        match thread::Builder::new().name("sb-hwerr".into()).spawn(move || hwerr_main(s2, hw, stop2, stop_on_error)) {
+        // A hardware error count limit replaces "stop at the first hardware error".
+        let stop_on_error = spec.stop_on_error && spec.abort.hw_errors.is_none();
+        let (s2, stop2, hw_limit) = (st.clone(), hwerr_stop.clone(), spec.abort.hw_errors);
+        match thread::Builder::new()
+            .name("sb-hwerr".into())
+            .spawn(move || hwerr_main(s2, hw, stop2, stop_on_error, hw_limit))
+        {
             Ok(h) => hwerr = Some(h),
             Err(e) => {
                 let err = WlError::new(ErrorKind::Resource, format!("failed to spawn hwerr thread: {e}"));
@@ -735,11 +931,11 @@ fn coordinator(
     }
     let sampler_stop = Arc::new(AtomicBool::new(false));
     let mut sampler = None;
-    if !providers.is_empty() {
+    if !tele.providers.is_empty() {
         let (s2, stop2, interval) = (st.clone(), sampler_stop.clone(), spec.telemetry_interval);
         match thread::Builder::new()
             .name("sb-telemetry".into())
-            .spawn(move || sampler_main(s2, providers, interval, stop2))
+            .spawn(move || sampler_main(s2, tele, interval, stop2))
         {
             Ok(h) => sampler = Some(h),
             Err(e) => {
@@ -749,10 +945,28 @@ fn coordinator(
         }
     }
 
+    let watchdog_stop = Arc::new(AtomicBool::new(false));
+    let mut watchdog = None;
+    if let Some(stall) = spec.abort.stall {
+        let (s2, stop2) = (st.clone(), watchdog_stop.clone());
+        match thread::Builder::new().name("sb-watchdog".into()).spawn(move || watchdog_main(s2, stall, stop2)) {
+            Ok(h) => watchdog = Some(h),
+            Err(e) => {
+                let err = WlError::new(ErrorKind::Resource, format!("failed to spawn watchdog thread: {e}"));
+                st.workload_error(0, 0, None, err, true);
+            }
+        }
+    }
+
     let body = catch_unwind(AssertUnwindSafe(|| run_repeats(&st, &spec, &factory, &params, threads)));
+    st.body_done.store(true, Ordering::SeqCst);
 
     sampler_stop.store(true, Ordering::Relaxed);
     if let Some(h) = sampler {
+        let _ = h.join();
+    }
+    watchdog_stop.store(true, Ordering::Relaxed);
+    if let Some(h) = watchdog {
         let _ = h.join();
     }
     hwerr_stop.store(true, Ordering::Relaxed);
@@ -768,7 +982,10 @@ fn coordinator(
     let errors: u64 = repeats.iter().map(|r| r.errors).sum();
     let hw_errors = st.hw_errors.load(Ordering::Relaxed);
     let hw_memory_errors = st.hw_memory_errors.load(Ordering::Relaxed);
-    let status = if st.failed() {
+    let abort = st.abort.lock().unwrap_or_else(|e| e.into_inner()).clone();
+    let status = if abort.is_some() {
+        RunStatus::Aborted
+    } else if st.failed() {
         RunStatus::Failed
     } else if st.user.is_cancelled() {
         RunStatus::Cancelled
@@ -787,7 +1004,549 @@ fn coordinator(
         hw_errors,
         hw_memory_errors,
         hw_sources,
+        abort,
+        abandoned_workers: st.abandoned_workers.load(Ordering::Relaxed),
     };
-    st.send(RunEvent::Finished(summary.clone()));
+    st.send_finished(summary.clone());
     summary
+}
+
+#[cfg(test)]
+mod abort_tests {
+    use super::*;
+    use crate::{AbortKind, AbortLimits, ChannelLimit, Registry};
+    use serde_json::json;
+    use telemetry::hwerr::{HwComponent, HwError, HwErrorOrigin, HwSeverity};
+    use telemetry::{ChannelKind, Reading};
+    use workload_api::{Descriptor, IterationResult, Requirements, WorkloadClass, WorkloadFactory};
+
+    #[derive(Clone, Copy)]
+    enum K {
+        /// 5 ms iterations.
+        Spin,
+        /// run_iteration loops until the run is cancelled.
+        UntilCancel,
+        /// First iteration sleeps this many ms ignoring cancel.
+        Hang(u64),
+        /// 5 ms iterations; verify sleeps this many ms.
+        SlowVerify(u64),
+    }
+
+    struct Mock(K, Arc<AtomicU32>);
+
+    impl WorkloadFactory for Mock {
+        fn descriptor(&self) -> Descriptor {
+            Descriptor {
+                id: "test.mock".into(),
+                version: "1.0.0".into(),
+                class: WorkloadClass::Cpu,
+                name: "mock".into(),
+                description: "mock".into(),
+                params_schema: json!({"type": "object"}),
+                default_params: json!({}),
+                ops_unit: "ops".into(),
+                requirements: Requirements::default(),
+                contract_version: workload_api::CONTRACT_VERSION,
+            }
+        }
+        fn create(&self) -> Box<dyn Workload> {
+            Box::new(Wl { k: self.0, verified: self.1.clone(), first: true })
+        }
+    }
+
+    struct Wl {
+        k: K,
+        verified: Arc<AtomicU32>,
+        first: bool,
+    }
+
+    impl Workload for Wl {
+        fn prepare(&mut self, _ctx: &WorkerCtx, _p: &Value) -> Result<(), WlError> {
+            Ok(())
+        }
+        fn run_iteration(&mut self, ctx: &WorkerCtx) -> Result<IterationResult, WlError> {
+            match self.k {
+                K::UntilCancel => {
+                    while !ctx.cancel.is_cancelled() {
+                        thread::sleep(Duration::from_millis(5));
+                    }
+                }
+                K::Hang(ms) if self.first => thread::sleep(Duration::from_millis(ms)),
+                _ => thread::sleep(Duration::from_millis(5)),
+            }
+            self.first = false;
+            Ok(IterationResult { ops: 1, bytes: 0, extra: vec![] })
+        }
+        fn verify(&mut self, _ctx: &WorkerCtx, _l: VerifyLevel) -> VerifyOutcome {
+            if let K::SlowVerify(ms) = self.k {
+                thread::sleep(Duration::from_millis(ms));
+                self.verified.fetch_add(1, Ordering::SeqCst);
+            }
+            VerifyOutcome::Pass
+        }
+    }
+
+    type SampleFn = dyn FnMut(u32, &str) -> Option<f64> + Send;
+
+    /// Telemetry provider whose readings come from `f(tick, channel id)`; None omits the reading.
+    struct Fake {
+        chans: Vec<(&'static str, ChannelKind)>,
+        f: Box<SampleFn>,
+        tick: u32,
+    }
+
+    impl TelemetryProvider for Fake {
+        fn name(&self) -> &str {
+            "fake"
+        }
+        fn channels(&self) -> Vec<ChannelDesc> {
+            self.chans
+                .iter()
+                .map(|(id, kind)| ChannelDesc { id: (*id).into(), name: (*id).into(), unit: "u".into(), kind: *kind })
+                .collect()
+        }
+        fn sample(&mut self) -> Vec<Reading> {
+            let t = self.tick;
+            self.tick += 1;
+            let mut out = Vec::new();
+            for (id, _) in &self.chans {
+                if let Some(v) = (self.f)(t, id) {
+                    out.push(Reading { channel: (*id).into(), value: v });
+                }
+            }
+            out
+        }
+    }
+
+    fn fake(
+        chans: &[(&'static str, ChannelKind)],
+        f: impl FnMut(u32, &str) -> Option<f64> + Send + 'static,
+    ) -> Vec<Box<dyn TelemetryProvider>> {
+        vec![Box::new(Fake { chans: chans.to_vec(), f: Box::new(f), tick: 0 })]
+    }
+
+    fn temp(f: impl FnMut(u32, &str) -> Option<f64> + Send + 'static) -> Vec<Box<dyn TelemetryProvider>> {
+        fake(&[("x.temp", ChannelKind::TemperatureC)], f)
+    }
+
+    struct Scripted {
+        per_poll: usize,
+        poll_once: bool,
+        on_finish: usize,
+    }
+
+    fn hw_err() -> HwError {
+        HwError {
+            origin: HwErrorOrigin::Whea,
+            severity: HwSeverity::Corrected,
+            component: HwComponent::Memory,
+            event_id: Some(19),
+            record_id: None,
+            time_created: None,
+            apic_id: None,
+            lp: None,
+            bank: None,
+            mci_status: None,
+            mci_addr: None,
+            mci_misc: None,
+            error_type: None,
+            mca_ipid: None,
+            mci_synd: None,
+            preexisting: false,
+            detail: "scripted".into(),
+        }
+    }
+
+    impl HwErrorSource for Scripted {
+        fn name(&self) -> &str {
+            "scripted"
+        }
+        fn poll(&mut self) -> Vec<HwError> {
+            let n = self.per_poll;
+            if self.poll_once {
+                self.per_poll = 0;
+            }
+            (0..n).map(|_| hw_err()).collect()
+        }
+        fn finish(&mut self) -> Vec<HwError> {
+            (0..self.on_finish).map(|_| hw_err()).collect()
+        }
+    }
+
+    fn spec(abort: AbortLimits) -> RunSpec {
+        let mut s = RunSpec::new("test.mock", Mode::Stress);
+        s.threads = 1;
+        s.duration = Duration::from_secs(30);
+        s.telemetry_interval = Duration::from_millis(50);
+        s.stop_on_error = false;
+        s.abort = abort;
+        s
+    }
+
+    fn eng(k: K) -> (Engine, Arc<AtomicU32>) {
+        let verified = Arc::new(AtomicU32::new(0));
+        let mut r = Registry::new();
+        r.register(Arc::new(Mock(k, verified.clone()))).expect("register");
+        (Engine::new(r), verified)
+    }
+
+    struct Out {
+        evs: Vec<RunEvent>,
+        sum: RunSummary,
+        at_finished: Duration,
+    }
+
+    /// Run to Finished; `on_event` sees every event with the handle.
+    fn go_with(
+        k: K,
+        s: RunSpec,
+        tele: Vec<Box<dyn TelemetryProvider>>,
+        hw: Vec<Box<dyn HwErrorSource>>,
+        mut on_event: impl FnMut(&RunEvent, &RunHandle),
+    ) -> (Out, RunHandle, Arc<AtomicU32>) {
+        let (e, verified) = eng(k);
+        let t0 = Instant::now();
+        let h = e.start_with(s, tele, hw).expect("start");
+        let mut evs = Vec::new();
+        loop {
+            let ev = h.events().recv_timeout(Duration::from_secs(10)).expect("timeout waiting for events");
+            on_event(&ev, &h);
+            let fin = matches!(ev, RunEvent::Finished(_));
+            evs.push(ev);
+            if fin {
+                break;
+            }
+        }
+        let at_finished = t0.elapsed();
+        let sum = match evs.last() {
+            Some(RunEvent::Finished(s)) => s.clone(),
+            _ => unreachable!(),
+        };
+        (Out { evs, sum, at_finished }, h, verified)
+    }
+
+    fn go(k: K, s: RunSpec, tele: Vec<Box<dyn TelemetryProvider>>, hw: Vec<Box<dyn HwErrorSource>>) -> Out {
+        let (out, h, _) = go_with(k, s, tele, hw, |_, _| {});
+        let sum = h.join();
+        assert_eq!(sum.status, out.sum.status);
+        out
+    }
+
+    fn aborts(o: &Out) -> Vec<(usize, &AbortInfo)> {
+        o.evs
+            .iter()
+            .enumerate()
+            .filter_map(|(i, e)| if let RunEvent::AbortLimit { abort, .. } = e { Some((i, abort)) } else { None })
+            .collect()
+    }
+
+    /// Telemetry events sent before the AbortLimit event.
+    fn ticks_before_abort(o: &Out) -> usize {
+        o.evs
+            .iter()
+            .take_while(|e| !matches!(e, RunEvent::AbortLimit { .. }))
+            .filter(|e| matches!(e, RunEvent::Telemetry { .. }))
+            .count()
+    }
+
+    fn with_temp(t: f64) -> AbortLimits {
+        AbortLimits { temp_c: Some(t), ..AbortLimits::default() }
+    }
+
+    #[test]
+    fn a_temp_limit_trips() {
+        let o = go(K::Spin, spec(with_temp(90.0)), temp(|t, _| Some(50.0 + 20.0 * f64::from(t))), vec![]);
+        assert_eq!(o.sum.status, RunStatus::Aborted);
+        let a = aborts(&o);
+        assert_eq!(a.len(), 1);
+        assert!(a[0].0 < o.evs.len() - 1);
+        let info = o.sum.abort.as_ref().expect("abort in summary");
+        assert_eq!(info, a[0].1);
+        assert_eq!(info.kind, AbortKind::Temperature);
+        assert_eq!(info.channel.as_deref(), Some("x.temp"));
+        assert_eq!((info.limit, info.observed), (90.0, 90.0));
+        assert_eq!(info.detail, "x.temp reached 90.0 °C (limit 90.0 °C)");
+    }
+
+    #[test]
+    fn b_sustain() {
+        let mut s = spec(with_temp(90.0));
+        s.abort.sustain = 3;
+        s.duration = Duration::from_millis(700);
+        let o = go(K::Spin, s.clone(), temp(|t, _| Some(if t % 3 == 2 { 60.0 } else { 95.0 })), vec![]);
+        assert_eq!(o.sum.status, RunStatus::Completed);
+        assert!(o.sum.abort.is_none());
+        let o = go(K::Spin, s, temp(|_, _| Some(95.0)), vec![]);
+        assert_eq!(o.sum.status, RunStatus::Aborted);
+        assert_eq!(o.sum.abort.as_ref().map(|a| a.observed), Some(95.0));
+        assert_eq!(ticks_before_abort(&o), 3);
+    }
+
+    #[test]
+    fn c_power_ignores_configured_limit() {
+        let chans = [("x.gpu0_power_limit", ChannelKind::PowerW), ("x.gpu0_power", ChannelKind::PowerW)];
+        let mut s = spec(AbortLimits { power_w: Some(100.0), ..AbortLimits::default() });
+        s.duration = Duration::from_millis(500);
+        let o = go(
+            K::Spin,
+            s.clone(),
+            fake(&chans, |_, id| Some(if id.ends_with("_power_limit") { 500.0 } else { 50.0 })),
+            vec![],
+        );
+        assert_eq!(o.sum.status, RunStatus::Completed);
+        let o = go(
+            K::Spin,
+            s,
+            fake(&chans, |_, id| Some(if id.ends_with("_power_limit") { 500.0 } else { 150.0 })),
+            vec![],
+        );
+        assert_eq!(o.sum.status, RunStatus::Aborted);
+        let info = o.sum.abort.as_ref().unwrap();
+        assert_eq!(info.kind, AbortKind::Power);
+        assert_eq!(info.channel.as_deref(), Some("x.gpu0_power"));
+        assert_eq!(info.detail, "x.gpu0_power reached 150.0 W (limit 100.0 W)");
+    }
+
+    #[test]
+    fn c2_explicit_channel_limit() {
+        let limits = AbortLimits {
+            channels: vec![ChannelLimit { channel: "x.clock".into(), max: 4500.0 }],
+            ..AbortLimits::default()
+        };
+        let tele = fake(&[("x.clock", ChannelKind::ClockMhz)], |t, _| Some(4000.0 + 300.0 * f64::from(t)));
+        let o = go(K::Spin, spec(limits), tele, vec![]);
+        let info = o.sum.abort.as_ref().expect("aborted");
+        assert_eq!(info.kind, AbortKind::Channel);
+        assert_eq!(info.observed, 4600.0);
+        assert_eq!(info.detail, "x.clock reached 4600 (limit 4500)");
+    }
+
+    fn invalid(s: RunSpec, tele: Vec<Box<dyn TelemetryProvider>>, hw: Vec<Box<dyn HwErrorSource>>) -> String {
+        let (e, _) = eng(K::Spin);
+        match e.start_with(s, tele, hw) {
+            Err(EngineError::InvalidSpec(m)) => m,
+            Err(other) => panic!("wrong error: {other}"),
+            Ok(_) => panic!("expected InvalidSpec"),
+        }
+    }
+
+    #[test]
+    fn d_validation() {
+        let steady = || temp(|_, _| Some(1.0));
+        let lim = |f: fn(&mut AbortLimits)| {
+            let mut l = AbortLimits::default();
+            f(&mut l);
+            spec(l)
+        };
+        let nope = lim(|l| l.channels = vec![ChannelLimit { channel: "x.nope".into(), max: 5.0 }]);
+        let m = invalid(nope, steady(), vec![]);
+        assert!(m.contains("'x.nope' is not provided"), "{m}");
+        let other = || fake(&[("x.v", ChannelKind::Other)], |_, _| Some(1.0));
+        assert!(invalid(lim(|l| l.temp_c = Some(80.0)), other(), vec![]).contains("no temperature channel"));
+        assert!(invalid(lim(|l| l.temp_c = Some(80.0)), vec![], vec![]).contains("no temperature channel"));
+        assert!(invalid(lim(|l| l.power_w = Some(80.0)), steady(), vec![]).contains("power"));
+        assert!(invalid(lim(|l| l.hw_errors = Some(2)), steady(), vec![]).contains("no hardware error source"));
+        let src = || -> Vec<Box<dyn HwErrorSource>> {
+            vec![Box::new(Scripted { per_poll: 0, poll_once: true, on_finish: 0 })]
+        };
+        assert!(invalid(lim(|l| l.hw_errors = Some(0)), steady(), src()).contains("hw-error"));
+        assert!(invalid(lim(|l| l.stall = Some(Duration::from_millis(999))), steady(), vec![]).contains("stall"));
+        assert!(invalid(lim(|l| l.sustain = 0), steady(), vec![]).contains("sustain"));
+        assert!(invalid(lim(|l| l.temp_c = Some(f64::NAN)), steady(), vec![]).contains("finite"));
+        assert!(invalid(lim(|l| l.temp_c = Some(-5.0)), steady(), vec![]).contains("finite"));
+        assert!(invalid(lim(|l| l.power_w = Some(0.0)), steady(), vec![]).contains("finite"));
+        let inf = lim(|l| l.channels = vec![ChannelLimit { channel: "x.temp".into(), max: f64::INFINITY }]);
+        assert!(invalid(inf, steady(), vec![]).contains("finite"));
+    }
+
+    #[test]
+    fn e_hw_error_limit() {
+        let mut s = spec(AbortLimits { hw_errors: Some(3), ..AbortLimits::default() });
+        s.stop_on_error = true;
+        let src = Scripted { per_poll: 1, poll_once: false, on_finish: 0 };
+        let o = go(K::Spin, s, vec![], vec![Box::new(src)]);
+        assert_eq!(o.sum.status, RunStatus::Aborted);
+        let info = o.sum.abort.as_ref().unwrap();
+        assert_eq!((info.kind, info.observed, info.limit), (AbortKind::HwErrors, 3.0, 3.0));
+        assert_eq!(info.detail, "3 hardware error detections (limit 3)");
+        assert!(o.sum.hw_errors >= 3);
+        assert_eq!(aborts(&o).len(), 1);
+    }
+
+    #[test]
+    fn e2_stop_on_error_without_limit_still_stops_at_first() {
+        let mut s = spec(AbortLimits::default());
+        s.stop_on_error = true;
+        let src = Scripted { per_poll: 1, poll_once: false, on_finish: 0 };
+        let o = go(K::Spin, s, vec![], vec![Box::new(src)]);
+        assert_eq!(o.sum.status, RunStatus::CompletedWithErrors);
+        assert!(o.sum.abort.is_none());
+        assert!(o.at_finished < Duration::from_secs(5));
+    }
+
+    fn stall_limits() -> AbortLimits {
+        AbortLimits { stall: Some(Duration::from_secs(1)), ..AbortLimits::default() }
+    }
+
+    #[test]
+    fn f_stall_trips_and_worker_exits_on_cancel() {
+        let o = go(K::UntilCancel, spec(stall_limits()), vec![], vec![]);
+        assert_eq!(o.sum.status, RunStatus::Aborted);
+        let info = o.sum.abort.as_ref().unwrap();
+        assert_eq!((info.kind, info.worker), (AbortKind::Stall, Some(0)));
+        assert!(info.observed >= 1.0);
+        assert_eq!(o.sum.abandoned_workers, 0);
+        assert!(o.at_finished < Duration::from_secs(3));
+    }
+
+    #[test]
+    fn g_hung_worker_is_abandoned_and_nothing_follows_finished() {
+        let t0 = Instant::now();
+        let (o, h, _) = go_with(K::Hang(3000), spec(stall_limits()), vec![], vec![], |_, _| {});
+        assert_eq!(o.sum.status, RunStatus::Aborted);
+        assert_eq!(o.sum.abort.as_ref().map(|a| a.kind), Some(AbortKind::Stall));
+        assert_eq!(o.sum.abandoned_workers, 1);
+        assert!(o.at_finished < Duration::from_millis(2800), "{:?}", o.at_finished);
+        while t0.elapsed() < Duration::from_millis(3600) {
+            assert!(h.events().try_recv().is_err(), "event after Finished");
+            thread::sleep(Duration::from_millis(25));
+        }
+        assert_eq!(h.join().abandoned_workers, 1);
+    }
+
+    #[test]
+    fn g2_non_stall_abort_with_hung_worker() {
+        let mut s = spec(stall_limits());
+        s.abort.temp_c = Some(90.0);
+        let o = go(K::Hang(3000), s, temp(|t, _| Some(50.0 + 20.0 * f64::from(t))), vec![]);
+        assert_eq!(o.sum.status, RunStatus::Aborted);
+        assert_eq!(o.sum.abort.as_ref().map(|a| a.kind), Some(AbortKind::Temperature));
+        assert_eq!(o.sum.abandoned_workers, 1);
+        assert!(o.at_finished < Duration::from_millis(2800), "{:?}", o.at_finished);
+    }
+
+    #[test]
+    fn g3_long_final_verify_after_cancel_is_not_abandoned() {
+        let mut s = spec(stall_limits());
+        s.verify_every = 1000;
+        let (o, _h, verified) = go_with(K::SlowVerify(1500), s, vec![], vec![], |ev, h| {
+            if matches!(ev, RunEvent::RepeatStarted { .. }) {
+                let c = h.cancel_token();
+                thread::spawn(move || {
+                    thread::sleep(Duration::from_millis(200));
+                    c.cancel();
+                });
+            }
+        });
+        assert_eq!(o.sum.status, RunStatus::Cancelled);
+        assert_eq!(o.sum.abandoned_workers, 0);
+        assert!(o.sum.abort.is_none());
+        assert_eq!(verified.load(Ordering::SeqCst), 1);
+    }
+
+    #[test]
+    fn h_telemetry_lost_provider_death() {
+        let tele = temp(|t, _| {
+            assert!(t != 1, "boom sample");
+            Some(20.0)
+        });
+        let o = go(K::Spin, spec(with_temp(90.0)), tele, vec![]);
+        assert_eq!(o.sum.status, RunStatus::Aborted);
+        let info = o.sum.abort.as_ref().unwrap();
+        assert_eq!((info.kind, info.channel.as_deref()), (AbortKind::TelemetryLost, None));
+        assert_eq!(info.detail, "telemetry provider fake stopped while guarding an abort limit");
+    }
+
+    #[test]
+    fn h2_telemetry_lost_missing_readings() {
+        let o = go(K::Spin, spec(with_temp(90.0)), temp(|t, _| (t <= 2).then_some(20.0)), vec![]);
+        assert_eq!(o.sum.status, RunStatus::Aborted);
+        let info = o.sum.abort.as_ref().unwrap();
+        assert_eq!((info.kind, info.channel.as_deref()), (AbortKind::TelemetryLost, Some("x.temp")));
+        assert_eq!(ticks_before_abort(&o), 3 + crate::abort::LOST_TICKS as usize);
+    }
+
+    #[test]
+    fn h3_absent_on_first_tick_only_is_fine() {
+        let mut s = spec(with_temp(90.0));
+        s.duration = Duration::from_millis(600);
+        let o = go(K::Spin, s, temp(|t, _| (t > 0).then_some(20.0)), vec![]);
+        assert_eq!(o.sum.status, RunStatus::Completed);
+        assert!(o.sum.abort.is_none());
+    }
+
+    #[test]
+    fn i_cancel_then_would_be_trip_stays_cancelled() {
+        let hot = Arc::new(AtomicBool::new(false));
+        let hot2 = hot.clone();
+        let mut s = spec(with_temp(90.0));
+        s.verify_every = 1000;
+        let mut cancelled = false;
+        let tele = temp(move |_, _| Some(if hot2.load(Ordering::SeqCst) { 99.0 } else { 20.0 }));
+        let (o, _h, _) = go_with(K::SlowVerify(500), s, tele, vec![], |ev, h| {
+            if matches!(ev, RunEvent::Iteration(_)) && !cancelled {
+                cancelled = true;
+                h.cancel();
+                hot.store(true, Ordering::SeqCst);
+            }
+        });
+        assert_eq!(o.sum.status, RunStatus::Cancelled);
+        assert!(o.sum.abort.is_none());
+        assert!(aborts(&o).is_empty());
+    }
+
+    #[test]
+    fn i2_late_hw_error_after_body_done_does_not_abort() {
+        let mut s = spec(AbortLimits { hw_errors: Some(2), ..AbortLimits::default() });
+        s.duration = Duration::from_millis(300);
+        let src = Scripted { per_poll: 1, poll_once: true, on_finish: 1 };
+        let o = go(K::Spin, s, vec![], vec![Box::new(src)]);
+        assert_eq!(o.sum.status, RunStatus::CompletedWithErrors);
+        assert_eq!(o.sum.hw_errors, 2);
+        assert!(o.sum.abort.is_none());
+        assert!(aborts(&o).is_empty());
+    }
+
+    #[test]
+    fn j_serde() {
+        let mut v = serde_json::to_value(RunSpec::new("w", Mode::Stress)).unwrap();
+        v.as_object_mut().unwrap().remove("abort");
+        let s: RunSpec = serde_json::from_value(v).unwrap();
+        assert!(s.abort.is_empty());
+        assert_eq!(s.abort.sustain, 1);
+
+        let sum = RunSummary {
+            status: RunStatus::Aborted,
+            wall_ns: 1,
+            iterations: 0,
+            errors: 0,
+            repeats: vec![],
+            failure: None,
+            hw_errors: 0,
+            hw_memory_errors: 0,
+            hw_sources: vec![],
+            abort: None,
+            abandoned_workers: 0,
+        };
+        let mut v = serde_json::to_value(&sum).unwrap();
+        assert_eq!(v["status"], "aborted");
+        let o = v.as_object_mut().unwrap();
+        o.remove("abort");
+        o.remove("abandoned_workers");
+        let back: RunSummary = serde_json::from_value(v).unwrap();
+        assert!(back.abort.is_none());
+        assert_eq!(back.abandoned_workers, 0);
+
+        let l = AbortLimits {
+            temp_c: Some(85.0),
+            channels: vec![ChannelLimit { channel: "a".into(), max: 1.5 }],
+            stall: Some(Duration::from_millis(1500)),
+            sustain: 2,
+            ..AbortLimits::default()
+        };
+        let v = serde_json::to_value(&l).unwrap();
+        assert_eq!(v["stall"], 1500);
+        assert_eq!(serde_json::from_value::<AbortLimits>(v).unwrap(), l);
+        assert_eq!(serde_json::from_value::<AbortLimits>(json!({})).unwrap(), AbortLimits::default());
+    }
 }
