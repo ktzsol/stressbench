@@ -145,3 +145,70 @@ fn size_rules_are_config_errors() {
         assert_eq!(e.kind, ErrorKind::Config, "{p}: {}", e.message);
     }
 }
+
+fn slc_params() -> Value {
+    json!({ "file_mib": 64, "window_mib": 16, "block_kib": 1024, "qd": 4 })
+}
+
+fn metric(r: &workload_api::IterationResult, name: &str) -> f64 {
+    r.extra.iter().find(|m| m.name == name).unwrap_or_else(|| panic!("missing metric {name}")).value
+}
+
+#[test]
+fn slc_write_pass_then_read_back() {
+    let c = ctx(120);
+    let mut w = make("storage.slc");
+    w.prepare(&c, &slc_params()).expect("prepare");
+    let d = w.describe().expect("describe");
+    println!("valid_data_preset = {}", d["valid_data_preset"]);
+    assert!(d["valid_data_preset"].is_boolean());
+    for i in 0..8 {
+        let r = w.run_iteration(&c).expect("iteration");
+        assert_eq!(r.bytes, 16 << 20, "iteration {i}");
+        assert_eq!(w.verify(&c, VerifyLevel::Full), VerifyOutcome::Pass, "iteration {i}");
+        let pass = if i < 4 { 1.0 } else { 2.0 };
+        assert_eq!(metric(&r, "pass"), pass, "iteration {i}");
+        assert_eq!(metric(&r, "phase"), pass, "iteration {i}");
+        let gib = if i < 4 { 16.0 * (i + 1) as f64 / 1024.0 } else { 0.0625 };
+        assert!((metric(&r, "written_gib") - gib).abs() < 1e-9, "iteration {i}: {}", metric(&r, "written_gib"));
+        assert!((metric(&r, "result.first_pass_gib") - metric(&r, "written_gib")).abs() < 1e-9);
+        assert_eq!(metric(&r, "result.write_pass_complete"), if i >= 3 { 1.0 } else { 0.0 }, "iteration {i}");
+        assert!(r.extra.iter().any(|m| m.name == "result.cliff_detected"), "iteration {i}");
+        assert!(metric(&r, "window_mibs").is_finite());
+    }
+    w.teardown();
+    assert!(!file_path(120).exists());
+}
+
+#[test]
+fn slc_config_errors() {
+    let c = ctx(122);
+    let two = WorkerCtx { worker_count: 2, ..ctx(122) };
+    let e = make("storage.slc").prepare(&two, &slc_params()).expect_err("two workers");
+    assert_eq!(e.kind, ErrorKind::Config);
+    assert!(e.message.contains("one worker"), "{}", e.message);
+    for (p, needle) in [
+        (json!({ "file_mib": 64, "window_mib": 48, "block_kib": 1024, "qd": 4 }), "multiple of window_mib"),
+        (json!({ "file_mib": 192, "window_mib": 64, "block_kib": 3072, "qd": 4 }), "multiple of block_kib"),
+        (json!({ "kernel": "read" }), "kernel"),
+    ] {
+        let e = make("storage.slc").prepare(&c, &p).expect_err("config");
+        assert_eq!(e.kind, ErrorKind::Config, "{p}: {}", e.message);
+        assert!(e.message.contains(needle), "{p}: {}", e.message);
+    }
+    assert!(!file_path(122).exists());
+}
+
+#[test]
+fn slc_cancel_returns_quickly_and_verify_passes() {
+    let c = ctx(123);
+    let mut w = make("storage.slc");
+    w.prepare(&c, &json!({ "file_mib": 4096, "window_mib": 2048, "block_kib": 1024, "qd": 4 })).expect("prepare");
+    c.cancel.cancel();
+    let t = std::time::Instant::now();
+    let r = w.run_iteration(&c).expect("cancelled iteration is not an error");
+    assert!(t.elapsed().as_secs() < 5);
+    assert_eq!(r.bytes, 0);
+    assert_eq!(w.verify(&c, VerifyLevel::Full), VerifyOutcome::Pass);
+    w.teardown();
+}

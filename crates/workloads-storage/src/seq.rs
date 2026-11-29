@@ -9,7 +9,8 @@ use workload_api::{
     WorkloadClass, WorkloadFactory, WorkerCtx,
 };
 
-const SPEC: SchemaSpec = SchemaSpec { kernels: &["read", "write"], qd_default: 8, block_default: 1024, block_max: 65536 };
+const SPEC: SchemaSpec = SchemaSpec { kernels: &["read", "write"], qd_default: 8, block_default: 1024, block_max: 65536,
+    file_mib_default: DEFAULT_FILE_MIB };
 
 /// Factory for the sequential storage workload.
 pub struct SeqFactory;
@@ -61,7 +62,7 @@ impl Workload for Seq {
     fn prepare(&mut self, ctx: &WorkerCtx, params: &Value) -> Result<(), WlError> {
         let (c, write) = parse(params)?;
         self.disk = None;
-        self.disk = Some(Disk::open(ctx, &c)?);
+        self.disk = Some(Disk::open(ctx, &c, true)?);
         self.write = write;
         Ok(())
     }

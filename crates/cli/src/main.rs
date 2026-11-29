@@ -913,6 +913,8 @@ struct Live {
     tele_devices: Vec<telemetry::TelemetryDevice>,
     /// The stressed-device line was handled (only the first WorkloadInfo counts).
     device_noted: bool,
+    /// Latest `result.*` metrics per (repeat, worker).
+    results: BTreeMap<(u32, u32), Vec<workload_api::Metric>>,
 }
 
 #[derive(Clone, Copy)]
@@ -999,6 +1001,11 @@ impl Live {
                     eprintln!("{}", workloads_mem::fallback_note());
                     self.lp_noted = true;
                 }
+                let res: Vec<workload_api::Metric> =
+                    it.extra.iter().filter(|m| m.name.starts_with("result.")).cloned().collect();
+                if !res.is_empty() {
+                    self.results.insert((it.repeat, it.worker), res);
+                }
                 self.iterations += 1;
                 self.window.push_back((Instant::now(), it.ops));
             }
@@ -1074,6 +1081,22 @@ impl Live {
         }
     }
 
+    fn print_results(&self) {
+        let repeats: std::collections::BTreeSet<u32> = self.results.keys().map(|k| k.0).collect();
+        for rep in repeats {
+            let workers: Vec<_> = self.results.iter().filter(|(k, _)| k.0 == rep).collect();
+            println!("results (repeat {}):", rep + 1);
+            for ((_, worker), metrics) in &workers {
+                let prefix = if workers.len() > 1 { format!("worker {worker} ") } else { String::new() };
+                for m in *metrics {
+                    let name = m.name.strip_prefix("result.").unwrap_or(&m.name);
+                    let unit = if m.unit.is_empty() { String::new() } else { format!(" {}", m.unit) };
+                    println!("  {prefix}{name} = {:.2}{unit}", m.value);
+                }
+            }
+        }
+    }
+
     fn print_summary(&self, s: &RunSummary, stored: Option<i64>) {
         println!("status: {:?}", s.status);
         println!("wall: {:.2}s  iterations: {}  errors: {}", s.wall_ns as f64 / 1e9, s.iterations, s.errors);
@@ -1094,6 +1117,7 @@ impl Live {
         if let Some(f) = &s.failure {
             println!("failure: {f}");
         }
+        self.print_results();
         self.print_telemetry();
         match stored {
             Some(id) => println!("stored run id: {id}"),

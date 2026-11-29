@@ -84,13 +84,14 @@ pub(crate) struct SchemaSpec {
     pub qd_default: u64,
     pub block_default: u64,
     pub block_max: u64,
+    pub file_mib_default: u64,
 }
 
 pub(crate) fn schema(s: &SchemaSpec, extra: Value) -> (Value, Value) {
     let mut props = json!({
         "dir": { "type": "string", "default": "", "description": "directory for the test file; empty = the temp directory" },
         "file_mib": {
-            "type": "integer", "minimum": 8, "maximum": MAX_FILE_MIB, "default": DEFAULT_FILE_MIB,
+            "type": "integer", "minimum": 8, "maximum": MAX_FILE_MIB, "default": s.file_mib_default,
             "description": "test file size per worker in MiB"
         },
         "block_kib": { "type": "integer", "minimum": 4, "maximum": s.block_max, "default": s.block_default },
@@ -106,7 +107,7 @@ pub(crate) fn schema(s: &SchemaSpec, extra: Value) -> (Value, Value) {
         "kernel": { "type": "string", "enum": s.kernels, "default": "read" }
     });
     let mut defaults = json!({
-        "dir": "", "file_mib": DEFAULT_FILE_MIB, "block_kib": s.block_default, "qd": s.qd_default,
+        "dir": "", "file_mib": s.file_mib_default, "block_kib": s.block_default, "qd": s.qd_default,
         "write_through": false, "check": "full", "kernel": "read"
     });
     if let (Some(p), Some(d), Some(e)) = (props.as_object_mut(), defaults.as_object_mut(), extra.as_object()) {
@@ -145,7 +146,7 @@ pub(crate) fn parse_common(params: &Value, s: &SchemaSpec) -> Result<Common, WlE
     if !dir.is_dir() {
         return Err(WlError::new(ErrorKind::Config, "dir must be an existing directory"));
     }
-    let file_mib = param_u64(params, "file_mib", DEFAULT_FILE_MIB, 8, MAX_FILE_MIB)?;
+    let file_mib = param_u64(params, "file_mib", s.file_mib_default, 8, MAX_FILE_MIB)?;
     let block_kib = param_u64(params, "block_kib", s.block_default, 4, s.block_max)?;
     let qd = param_u64(params, "qd", s.qd_default, 1, 256)?;
     let write_through = param_bool(params, "write_through", false)?;
@@ -220,8 +221,10 @@ pub(crate) struct Disk {
 }
 
 impl Disk {
-    /// Create and prefill the file. A cancelled prefill yields `aborted == true` (not an error).
-    pub(crate) fn open(ctx: &WorkerCtx, c: &Common) -> Result<Disk, WlError> {
+    /// Create the file. With `prefill` it is written once (generation 1; a cancelled prefill yields `aborted == true`,
+    /// not an error). Without, it is not written at all: SetFileValidData is attempted and every generation is 0
+    /// ("never written"), so the caller must not read a block it has not written.
+    pub(crate) fn open(ctx: &WorkerCtx, c: &Common, prefill: bool) -> Result<Disk, WlError> {
         let file_bytes = c.file_mib * MIB;
         let vol = platform::volume_info(&c.dir).map_err(map_err)?;
         if file_bytes > vol.free_bytes / 10 * 9 {
@@ -236,7 +239,8 @@ impl Disk {
             ));
         }
         let path = c.dir.join(format!("stressbench-{}-{}.tmp", std::process::id(), ctx.worker_index));
-        let file = IoFile::create(&path, file_bytes, &OpenOpts { write_through: c.write_through }).map_err(|e| {
+        let file = IoFile::create(&path, file_bytes, &OpenOpts { write_through: c.write_through, preset_valid_data: !prefill })
+            .map_err(|e| {
             match &e {
                 StorageError::Win32 { disk_full: true, .. } => WlError::new(
                     ErrorKind::Config,
@@ -256,20 +260,25 @@ impl Disk {
         let block = u64::from(c.block);
         let blocks = file_bytes / block;
         let seed = worker_state(ctx, SEED_SALT);
-        let prefill_block = c.block.max(1 << 20);
-        let mut queue = IoQueue::new(file, c.qd.min(8), prefill_block).map_err(map_err)?;
-        let mut reqs = (0..file_bytes / u64::from(prefill_block))
-            .map(|b| IoReq { kind: IoKind::Write, offset: b * u64::from(prefill_block) });
-        let stats = queue
-            .run(
-                &mut reqs,
-                &mut |off, buf| fill_block(buf, off, 1, seed),
-                &mut |_, _| {},
-                &|| ctx.cancel.is_cancelled(),
-            )
-            .map_err(map_err)?;
-        let aborted = stats.cancelled;
-        queue.set_geometry(c.qd, c.block).map_err(map_err)?;
+        let valid_data_preset = file.valid_data_preset();
+        let (queue, aborted) = if prefill {
+            let prefill_block = c.block.max(1 << 20);
+            let mut queue = IoQueue::new(file, c.qd.min(8), prefill_block).map_err(map_err)?;
+            let mut reqs = (0..file_bytes / u64::from(prefill_block))
+                .map(|b| IoReq { kind: IoKind::Write, offset: b * u64::from(prefill_block) });
+            let stats = queue
+                .run(
+                    &mut reqs,
+                    &mut |off, buf| fill_block(buf, off, 1, seed),
+                    &mut |_, _| {},
+                    &|| ctx.cancel.is_cancelled(),
+                )
+                .map_err(map_err)?;
+            queue.set_geometry(c.qd, c.block).map_err(map_err)?;
+            (queue, stats.cancelled)
+        } else {
+            (IoQueue::new(file, c.qd, c.block).map_err(map_err)?, false)
+        };
         let describe = json!({
             "kind": "storage",
             "volume_root": vol.volume_root,
@@ -280,10 +289,11 @@ impl Disk {
             "compressed": compressed,
             "sparse": sparse,
             "encrypted": encrypted,
+            "valid_data_preset": valid_data_preset,
         });
         Ok(Disk {
             queue,
-            gens: vec![1; blocks as usize],
+            gens: vec![u32::from(prefill); blocks as usize],
             dirty: vec![0; blocks.div_ceil(64) as usize],
             blocks,
             block: c.block,
@@ -422,7 +432,7 @@ mod tests {
             write_through: false,
             check_full: true,
         };
-        let disk = Disk::open(ctx, &c).expect("open");
+        let disk = Disk::open(ctx, &c, true).expect("open");
         assert!(!disk.aborted);
         disk
     }

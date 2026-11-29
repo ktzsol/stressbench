@@ -1,5 +1,5 @@
 //! Unbuffered, overlapped file I/O driven through an I/O completion port, for the storage workloads.
-use crate::memory::{MemBuffer, PagePolicy};
+use crate::memory::{MemBuffer, PagePolicy, enable_manage_volume_privilege};
 use std::os::windows::ffi::OsStrExt;
 use std::path::{Path, PathBuf};
 use std::time::Instant;
@@ -9,7 +9,7 @@ use windows::Win32::Storage::FileSystem::{
     FILE_FLAG_DELETE_ON_CLOSE, FILE_FLAG_NO_BUFFERING, FILE_FLAG_OVERLAPPED, FILE_FLAG_WRITE_THROUGH, FILE_FLAGS_AND_ATTRIBUTES,
     FILE_SHARE_NONE, FILE_STORAGE_INFO, FileAllocationInfo, FileEndOfFileInfo, FileStorageInfo, GetDiskFreeSpaceExW,
     GetFileInformationByHandle, GetFileInformationByHandleEx, GetVolumeInformationW, GetVolumePathNameW, ReadFile,
-    SetFileInformationByHandle, WriteFile,
+    SetFileInformationByHandle, SetFileValidData, WriteFile,
 };
 use windows::Win32::System::IO::{CancelIoEx, CreateIoCompletionPort, GetQueuedCompletionStatusEx, OVERLAPPED, OVERLAPPED_ENTRY};
 use windows::core::{HRESULT, PCWSTR};
@@ -90,6 +90,13 @@ fn wide(p: &Path) -> Vec<u16> {
 pub struct OpenOpts {
     /// Also set FILE_FLAG_WRITE_THROUGH (forced unit access).
     pub write_through: bool,
+    /// SetFileValidData(size) after sizing (needs SeManageVolumePrivilege; best effort, see [`IoFile::valid_data_preset`]).
+    ///
+    /// Security: SetFileValidData skips zeroing, so not-yet-written ranges hold stale disk contents. While the process
+    /// runs only this FILE_SHARE_NONE handle sees them and the workload never reads a block it did not write;
+    /// DELETE_ON_CLOSE removes the file on any process exit, but after a BSOD or power loss the file survives in the
+    /// temp directory (user-ACL'd) with stale data in its unwritten tail.
+    pub preset_valid_data: bool,
 }
 
 /// A test file opened for unbuffered overlapped I/O; deleted when the handle closes.
@@ -98,6 +105,7 @@ pub struct IoFile {
     path: PathBuf,
     size: u64,
     align: u32,
+    valid_data_preset: bool,
 }
 
 // SAFETY: the HANDLE is owned exclusively by this value; file handles have no thread affinity.
@@ -107,6 +115,8 @@ impl IoFile {
     /// Create (or truncate) `path` with `size_bytes` preallocated.
     pub fn create(path: &Path, size_bytes: u64, opts: &OpenOpts) -> Result<IoFile, StorageError> {
         let name = wide(path);
+        // The privilege must be enabled when the file is opened.
+        let can_preset = opts.preset_valid_data && enable_manage_volume_privilege();
         let mut flags = FILE_FLAG_NO_BUFFERING | FILE_FLAG_OVERLAPPED | FILE_FLAG_DELETE_ON_CLOSE;
         if opts.write_through {
             flags |= FILE_FLAG_WRITE_THROUGH;
@@ -125,7 +135,7 @@ impl IoFile {
         }
         .map_err(|e| win32_err("CreateFileW", e))?;
         // From here on Drop closes the handle (and deletes the file) on any error.
-        let mut f = IoFile { handle, path: path.to_path_buf(), size: size_bytes, align: 4096 };
+        let mut f = IoFile { handle, path: path.to_path_buf(), size: size_bytes, align: 4096, valid_data_preset: false };
         let size = i64::try_from(size_bytes).map_err(|_| StorageError::Invalid(format!("file size {size_bytes} too large")))?;
         let alloc = FILE_ALLOCATION_INFO { AllocationSize: size };
         // SAFETY: valid open handle; `alloc` is a FILE_ALLOCATION_INFO and the size passed is its size.
@@ -149,6 +159,11 @@ impl IoFile {
             )
         }
         .map_err(|e| win32_err("SetFileInformationByHandle(end of file)", e))?;
+        if can_preset {
+            // SAFETY: valid open handle with GENERIC_WRITE; `size` equals the end of file just set. Failure (FAT, sparse,
+            // compressed, ...) is not an error: the file simply keeps the normal zero-on-extend behaviour.
+            f.valid_data_preset = unsafe { SetFileValidData(f.handle, size) }.is_ok();
+        }
         let mut info = FILE_STORAGE_INFO::default();
         // SAFETY: valid open handle; `info` is a FILE_STORAGE_INFO and the size passed is its size.
         let q = unsafe {
@@ -163,6 +178,11 @@ impl IoFile {
             f.align = info.PhysicalBytesPerSectorForPerformance.max(4096);
         }
         Ok(f)
+    }
+
+    /// True only if SetFileValidData succeeded (writes past the old valid length then skip synchronous zeroing).
+    pub fn valid_data_preset(&self) -> bool {
+        self.valid_data_preset
     }
 
     /// File size in bytes.
@@ -591,7 +611,7 @@ mod tests {
     }
 
     fn open(name: &str) -> IoQueue {
-        let f = IoFile::create(&temp(name), FILE, &OpenOpts { write_through: false }).expect("create");
+        let f = IoFile::create(&temp(name), FILE, &OpenOpts { write_through: false, preset_valid_data: false }).expect("create");
         IoQueue::new(f, 4, BLK).expect("queue")
     }
 
@@ -703,7 +723,7 @@ mod tests {
     #[test]
     fn file_removed_on_drop() {
         let path = temp("gone");
-        let f = IoFile::create(&path, FILE, &OpenOpts { write_through: false }).expect("create");
+        let f = IoFile::create(&path, FILE, &OpenOpts { write_through: false, preset_valid_data: false }).expect("create");
         assert!(path.exists());
         assert_eq!(f.size(), FILE);
         assert!(f.align() >= 4096);
@@ -714,14 +734,50 @@ mod tests {
 
     #[test]
     fn geometry_limits() {
-        let f = IoFile::create(&temp("geom"), FILE, &OpenOpts { write_through: false }).expect("create");
+        let f = IoFile::create(&temp("geom"), FILE, &OpenOpts { write_through: false, preset_valid_data: false }).expect("create");
         assert!(matches!(IoQueue::new(f, 0, BLK), Err(StorageError::Invalid(_))));
-        let f = IoFile::create(&temp("geom"), FILE, &OpenOpts { write_through: false }).expect("create");
+        let f = IoFile::create(&temp("geom"), FILE, &OpenOpts { write_through: false, preset_valid_data: false }).expect("create");
         assert!(matches!(IoQueue::new(f, 257, 4096), Err(StorageError::Invalid(_))));
-        let f = IoFile::create(&temp("geom"), FILE, &OpenOpts { write_through: false }).expect("create");
+        let f = IoFile::create(&temp("geom"), FILE, &OpenOpts { write_through: false, preset_valid_data: false }).expect("create");
         assert!(matches!(IoQueue::new(f, 1, 4096 + 512), Err(StorageError::Invalid(_))));
-        let f = IoFile::create(&temp("geom"), FILE, &OpenOpts { write_through: false }).expect("create");
+        let f = IoFile::create(&temp("geom"), FILE, &OpenOpts { write_through: false, preset_valid_data: false }).expect("create");
         assert!(matches!(IoQueue::new(f, 256, 8 << 20), Err(StorageError::Invalid(_))));
+    }
+
+    #[test]
+    fn preset_valid_data_write_read_ends() {
+        let f = IoFile::create(&temp("preset"), FILE, &OpenOpts { write_through: false, preset_valid_data: true }).expect("create");
+        println!("valid_data_preset = {}", f.valid_data_preset());
+        let mut q = IoQueue::new(f, 4, BLK).expect("queue");
+        let last = FILE - u64::from(BLK);
+        for off in [last, 0] {
+            let w = [IoReq { kind: IoKind::Write, offset: off }];
+            let s = q
+                .run(
+                    &mut w.into_iter(),
+                    &mut |o, b| b.iter_mut().enumerate().for_each(|(i, x)| *x = pat(o, i)),
+                    &mut |_, _| {},
+                    &|| false,
+                )
+                .expect("write");
+            assert_eq!(s.writes, 1);
+            let r = [IoReq { kind: IoKind::Read, offset: off }];
+            let bad = AtomicUsize::new(0);
+            let s = q
+                .run(
+                    &mut r.into_iter(),
+                    &mut |_, _| {},
+                    &mut |o, b| {
+                        if b.iter().enumerate().any(|(i, &x)| x != pat(o, i)) {
+                            bad.fetch_add(1, Ordering::Relaxed);
+                        }
+                    },
+                    &|| false,
+                )
+                .expect("read");
+            assert_eq!(s.reads, 1);
+            assert_eq!(bad.load(Ordering::Relaxed), 0);
+        }
     }
 
     #[test]

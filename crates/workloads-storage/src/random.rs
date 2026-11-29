@@ -12,7 +12,7 @@ use workload_api::{
 };
 
 const SPEC: SchemaSpec =
-    SchemaSpec { kernels: &["read", "write", "mixed"], qd_default: 32, block_default: 4, block_max: 1024 };
+    SchemaSpec { kernels: &["read", "write", "mixed"], qd_default: 32, block_default: 4, block_max: 1024, file_mib_default: DEFAULT_FILE_MIB };
 const DEFAULT_OPS: u64 = 65536;
 const MAX_OPS: u64 = 10_000_000;
 const DEFAULT_READ_PCT: u64 = 70;
@@ -138,7 +138,7 @@ impl Workload for Random {
     fn prepare(&mut self, ctx: &WorkerCtx, params: &Value) -> Result<(), WlError> {
         let (c, kernel, ops, read_pct) = parse(params)?;
         self.disk = None;
-        self.disk = Some(Disk::open(ctx, &c)?);
+        self.disk = Some(Disk::open(ctx, &c, true)?);
         self.kernel = kernel;
         self.ops = ops;
         self.read_pct = read_pct;

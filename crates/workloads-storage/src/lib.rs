@@ -3,6 +3,8 @@
 #![deny(unsafe_op_in_unsafe_fn)]
 
 #[cfg(windows)]
+mod cliff;
+#[cfg(windows)]
 mod common;
 #[cfg(windows)]
 mod pattern;
@@ -10,6 +12,8 @@ mod pattern;
 mod random;
 #[cfg(windows)]
 mod seq;
+#[cfg(windows)]
+mod slc;
 
 use std::sync::Arc;
 use workload_api::WorkloadFactory;
@@ -18,7 +22,7 @@ use workload_api::WorkloadFactory;
 pub fn factories() -> Vec<Arc<dyn WorkloadFactory>> {
     #[cfg(windows)]
     {
-        vec![Arc::new(seq::SeqFactory), Arc::new(random::RandomFactory)]
+        vec![Arc::new(seq::SeqFactory), Arc::new(random::RandomFactory), Arc::new(slc::SlcFactory)]
     }
     #[cfg(not(windows))]
     {

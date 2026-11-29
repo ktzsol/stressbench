@@ -3,9 +3,10 @@ use crate::{PlatformError, Residency};
 use serde::{Deserialize, Serialize};
 use std::ptr::NonNull;
 use std::sync::OnceLock;
+use windows::core::PCWSTR;
 use windows::Win32::Foundation::{CloseHandle, ERROR_NOT_ALL_ASSIGNED, ERROR_PRIVILEGE_NOT_HELD, GetLastError, HANDLE, LUID};
 use windows::Win32::Security::{
-    AdjustTokenPrivileges, LUID_AND_ATTRIBUTES, LookupPrivilegeValueW, SE_LOCK_MEMORY_NAME, SE_PRIVILEGE_ENABLED,
+    AdjustTokenPrivileges, LUID_AND_ATTRIBUTES, LookupPrivilegeValueW, SE_LOCK_MEMORY_NAME, SE_MANAGE_VOLUME_NAME, SE_PRIVILEGE_ENABLED,
     TOKEN_ADJUST_PRIVILEGES, TOKEN_PRIVILEGES, TOKEN_QUERY,
 };
 use windows::Win32::System::Memory::{
@@ -96,21 +97,21 @@ fn win32(call: &'static str, e: impl std::fmt::Display) -> AllocError {
     AllocError::Win32 { call, msg: e.to_string() }
 }
 
-fn enable_privilege_uncached() -> Result<(), AllocError> {
+fn enable_privilege(name: PCWSTR) -> Result<(), AllocError> {
     let mut token = HANDLE::default();
     // SAFETY: the pseudo handle of the current process is always valid; `token` is a valid out pointer.
     unsafe { OpenProcessToken(GetCurrentProcess(), TOKEN_ADJUST_PRIVILEGES | TOKEN_QUERY, &mut token) }
         .map_err(|e| win32("OpenProcessToken", e))?;
-    let r = adjust(token);
+    let r = adjust(token, name);
     // SAFETY: `token` was opened above and is closed exactly once; failure is ignored.
     let _ = unsafe { CloseHandle(token) };
     r
 }
 
-fn adjust(token: HANDLE) -> Result<(), AllocError> {
+fn adjust(token: HANDLE, name: PCWSTR) -> Result<(), AllocError> {
     let mut luid = LUID::default();
-    // SAFETY: SE_LOCK_MEMORY_NAME is a valid static wide string; `luid` is a valid out pointer.
-    unsafe { LookupPrivilegeValueW(None, SE_LOCK_MEMORY_NAME, &mut luid) }.map_err(|e| win32("LookupPrivilegeValueW", e))?;
+    // SAFETY: `name` is a valid NUL-terminated static wide string; `luid` is a valid out pointer.
+    unsafe { LookupPrivilegeValueW(None, name, &mut luid) }.map_err(|e| win32("LookupPrivilegeValueW", e))?;
     let tp = TOKEN_PRIVILEGES {
         PrivilegeCount: 1,
         Privileges: [LUID_AND_ATTRIBUTES { Luid: luid, Attributes: SE_PRIVILEGE_ENABLED }],
@@ -127,7 +128,13 @@ fn adjust(token: HANDLE) -> Result<(), AllocError> {
 /// Enable `SeLockMemoryPrivilege` for this process (once; the result is cached).
 pub fn enable_lock_memory_privilege() -> Result<(), AllocError> {
     static CACHE: OnceLock<Result<(), AllocError>> = OnceLock::new();
-    CACHE.get_or_init(enable_privilege_uncached).clone()
+    CACHE.get_or_init(|| enable_privilege(SE_LOCK_MEMORY_NAME)).clone()
+}
+
+/// Enable `SeManageVolumePrivilege` (needed by SetFileValidData) for this process (once; cached). False if unavailable.
+pub(crate) fn enable_manage_volume_privilege() -> bool {
+    static CACHE: OnceLock<bool> = OnceLock::new();
+    *CACHE.get_or_init(|| enable_privilege(SE_MANAGE_VOLUME_NAME).is_ok())
 }
 
 /// A zero-filled, page-aligned buffer of `u64` words backed by `VirtualAlloc`.
