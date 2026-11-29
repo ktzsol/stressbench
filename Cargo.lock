@@ -381,6 +381,7 @@ dependencies = [
  "workloads-cpu",
  "workloads-gpu",
  "workloads-mem",
+ "workloads-storage",
 ]
 
 [[package]]
@@ -1083,6 +1084,7 @@ dependencies = [
  "workloads-cpu",
  "workloads-gpu",
  "workloads-mem",
+ "workloads-storage",
 ]
 
 [[package]]
@@ -3161,6 +3163,16 @@ dependencies = [
 
 [[package]]
 name = "workloads-mem"
+version = "0.1.0"
+dependencies = [
+ "jsonschema",
+ "platform",
+ "serde_json",
+ "workload-api",
+]
+
+[[package]]
+name = "workloads-storage"
 version = "0.1.0"
 dependencies = [
  "jsonschema",

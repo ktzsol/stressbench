@@ -12,6 +12,8 @@ mod mutex;
 mod numa;
 mod process;
 mod smbios;
+#[cfg(windows)]
+mod storage;
 mod sysinfo;
 mod topology;
 
@@ -27,6 +29,8 @@ pub use mutex::{NamedMutex, NamedMutexGuard};
 pub use numa::{Residency, numa_node_count, numa_node_of};
 pub use process::{ProcessMemory, process_memory};
 pub use smbios::parse_smbios;
+#[cfg(windows)]
+pub use storage::{IoFile, IoKind, IoQueue, IoReq, IoStats, OpenOpts, StorageError, VolumeInfo, volume_info};
 pub use sysinfo::{CpuInfo, FirmwareInfo, GpuInfo, MemoryDevice, OsInfo, SystemInfo, cached, decode_family_model};
 pub use topology::{CacheDomain, CacheKind, Core, GroupInfo, RawRecord, Topology, build_topology};
 

@@ -252,6 +252,9 @@ fn registry() -> Result<Registry, String> {
     for f in workloads_gpu::factories() {
         r.register(f).map_err(|e| e.to_string())?;
     }
+    for f in workloads_storage::factories() {
+        r.register(f).map_err(|e| e.to_string())?;
+    }
     Ok(r)
 }
 

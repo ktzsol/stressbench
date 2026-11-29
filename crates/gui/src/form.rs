@@ -218,7 +218,12 @@ mod tests {
 
     #[test]
     fn defaults_roundtrip_for_all_workloads() {
-        for f in workloads_cpu::factories().into_iter().chain(workloads_mem::factories()).chain(workloads_gpu::factories()) {
+        for f in workloads_cpu::factories()
+            .into_iter()
+            .chain(workloads_mem::factories())
+            .chain(workloads_gpu::factories())
+            .chain(workloads_storage::factories())
+        {
             let d = f.descriptor();
             let form = FormState::from_descriptor(&d).unwrap();
             let p = form

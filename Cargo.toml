@@ -44,6 +44,7 @@ analysis = { path = "crates/analysis" }
 workloads-cpu = { path = "crates/workloads-cpu" }
 workloads-mem = { path = "crates/workloads-mem" }
 workloads-gpu = { path = "crates/workloads-gpu" }
+workloads-storage = { path = "crates/workloads-storage" }
 platform = { path = "crates/platform" }
 pawnio = { path = "crates/pawnio" }
 reportgen = { path = "crates/reportgen" }

@@ -11,7 +11,13 @@ serde.workspace = true
 thiserror.workspace = true
 
 [target.'cfg(windows)'.dependencies]
-windows = { workspace = true, features = ["Win32_System_EventLog", "Win32_System_Memory", "Win32_System_ProcessStatus"] }
+windows = { workspace = true, features = [
+    "Win32_Storage_FileSystem",
+    "Win32_System_EventLog",
+    "Win32_System_IO",
+    "Win32_System_Memory",
+    "Win32_System_ProcessStatus",
+] }
 
 [dev-dependencies]
 serde_json.workspace = true

@@ -166,6 +166,7 @@ impl Engine {
         }
         let requested = spec.threads;
         let is_gpu = descriptor.class == WorkloadClass::Gpu;
+        let is_storage = descriptor.class == WorkloadClass::Storage;
         if is_gpu && spec.pinning != Pinning::None {
             return Err(EngineError::InvalidSpec("gpu workloads do not support pinning".into()));
         }
@@ -189,13 +190,18 @@ impl Engine {
                 threads = if is_gpu {
                     1
                 } else if requested == 0 {
-                    default_threads()
+                    // Storage workers each own a file_mib-sized file: one worker unless asked for more.
+                    if is_storage { 1 } else { default_threads() }
                 } else {
                     requested
                 };
             }
             Pinning::PhysicalFirst => {
-                threads = if requested == 0 { default_threads() } else { requested };
+                threads = if requested == 0 {
+                    if is_storage { 1 } else { default_threads() }
+                } else {
+                    requested
+                };
                 let order = topo.physical_first_order();
                 if order.is_empty() {
                     return Err(EngineError::InvalidSpec("pinning unavailable: topology detection failed".into()));
@@ -219,7 +225,13 @@ impl Engine {
                         }
                     }
                 }
-                threads = if requested == 0 { u32::try_from(selected.len()).unwrap_or(u32::MAX) } else { requested };
+                threads = if requested != 0 {
+                    requested
+                } else if is_storage {
+                    1
+                } else {
+                    u32::try_from(selected.len()).unwrap_or(u32::MAX)
+                };
                 if threads as usize > order.len() {
                     return Err(EngineError::InvalidSpec(format!(
                         "pinning cores needs threads <= {} logical processors of the selected cores",
