@@ -20,7 +20,8 @@ pub struct AbortLimits {
     pub power_w: Option<f64>,
     /// Explicit ceilings for named channels (any kind).
     pub channels: Vec<ChannelLimit>,
-    /// Abort once this many counted hardware error detections have been seen.
+    /// Abort once this many counted hardware error detections have been seen. When set, it replaces
+    /// stop-on-first-hardware-error (spec.stop_on_error still governs verify and workload errors).
     pub hw_errors: Option<u64>,
     /// Watchdog: abort when one `run_iteration` call has been running this long (milliseconds when serialized).
     /// Covers `run_iteration` only; choose a limit above your longest iteration.

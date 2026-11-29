@@ -74,6 +74,8 @@ struct Detail {
     stats: String,
     repeats: Vec<RepeatSummary>,
     hw: Option<String>,
+    failure: Option<String>,
+    warnings: Vec<String>,
     params: String,
     spec: String,
     system: String,
@@ -109,10 +111,19 @@ fn load_detail(db: &Path, id: i64) -> Result<Detail, store::StoreError> {
         Some(st) => format!("mean {:.4e} ops/s   n={}", st.mean, st.n),
         None => "no repeats recorded".to_string(),
     };
+    let mut warnings = Vec::new();
+    let mut failure = None;
     let (repeats, hw) = match summary {
         Some(s) => {
             let sources = if s.hw_sources.is_empty() { "none".to_string() } else { s.hw_sources.join(", ") };
             let mem = if s.hw_memory_errors > 0 { format!(" ({} memory)", s.hw_memory_errors) } else { String::new() };
+            if let Some(a) = &s.abort {
+                warnings.push(format!("Aborted: {}", a.detail));
+            }
+            if s.abandoned_workers > 0 {
+                warnings.push(crate::app::abandoned_warning(s.abandoned_workers));
+            }
+            failure = s.failure.as_ref().map(ToString::to_string);
             (s.repeats, Some(format!("Hardware errors: {}{mem} (sources: {sources})", s.hw_errors)))
         }
         None => (Vec::new(), None),
@@ -122,6 +133,8 @@ fn load_detail(db: &Path, id: i64) -> Result<Detail, store::StoreError> {
         stats,
         repeats,
         hw,
+        failure,
+        warnings,
         params: pretty(&d.resolved_params_json),
         spec: pretty(&d.spec_json),
         system: d.system_json.as_deref().map(pretty).unwrap_or_else(|| "(not recorded)".to_string()),
@@ -395,6 +408,12 @@ impl HistoryView {
         }
         if let Some(hw) = &d.hw {
             ui.label(hw);
+        }
+        if let Some(f) = &d.failure {
+            ui.colored_label(theme::error(ui), format!("Failure: {f}"));
+        }
+        for w in &d.warnings {
+            ui.colored_label(theme::warn(ui), w);
         }
         for (title, text) in [("Params", &d.params), ("Spec", &d.spec), ("System", &d.system)] {
             egui::CollapsingHeader::new(title).id_salt(("history-detail", title)).show(ui, |ui| {

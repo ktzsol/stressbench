@@ -270,7 +270,7 @@ impl Engine {
 
         let st = Arc::new(RunState {
             run_start,
-            tx,
+            tx: RwLock::new(Some(tx)),
             user: user_cancel.clone(),
             stop: CancelToken::child_of(&user_cancel),
             affinity: Arc::new(affinity.clone()),
@@ -283,7 +283,6 @@ impl Engine {
             abort: Mutex::new(None),
             busy_since: (0..threads).map(|_| AtomicU64::new(0)).collect(),
             body_done: AtomicBool::new(false),
-            finished: RwLock::new(false),
             abandoned_workers: AtomicU32::new(0),
         });
         st.send(RunEvent::Started {
@@ -314,7 +313,9 @@ impl Engine {
 /// State shared by the coordinator, workers and sampler of one run.
 struct RunState {
     run_start: Instant,
-    tx: Sender<RunEvent>,
+    /// Event sender; None once Finished was sent (drops the Sender so receivers disconnect even if a detached worker
+    /// still holds Arc<RunState>).
+    tx: RwLock<Option<Sender<RunEvent>>>,
     /// Cancelled by the user (via the handle or its token).
     user: CancelToken,
     /// Stop token: child of `user`, so it reflects both user cancels and internal stops
@@ -337,8 +338,6 @@ struct RunState {
     busy_since: Vec<AtomicU64>,
     /// Set by the coordinator right after `run_repeats` returns.
     body_done: AtomicBool,
-    /// Post-Finished gate: once true, `send` drops events.
-    finished: RwLock<bool>,
     /// Workers detached because they stayed stuck in `run_iteration` after the run stopped.
     abandoned_workers: AtomicU32,
 }
@@ -348,16 +347,17 @@ impl RunState {
         u64::try_from(self.run_start.elapsed().as_nanos()).unwrap_or(u64::MAX)
     }
     fn send(&self, ev: RunEvent) {
-        let done = self.finished.read().unwrap_or_else(|e| e.into_inner());
-        if !*done {
-            let _ = self.tx.send(ev); // receiver may be gone
+        let tx = self.tx.read().unwrap_or_else(|e| e.into_inner());
+        if let Some(tx) = tx.as_ref() {
+            let _ = tx.send(ev); // receiver may be gone
         }
     }
-    /// Send `Finished` and close the gate; nothing can follow it.
+    /// Send `Finished` and drop the sender; nothing can follow it and receivers disconnect.
     fn send_finished(&self, s: RunSummary) {
-        let mut done = self.finished.write().unwrap_or_else(|e| e.into_inner());
-        let _ = self.tx.send(RunEvent::Finished(s));
-        *done = true;
+        let mut tx = self.tx.write().unwrap_or_else(|e| e.into_inner());
+        if let Some(tx) = tx.take() {
+            let _ = tx.send(RunEvent::Finished(s));
+        }
     }
     /// Record an abort when it is the first reason the run stops; returns whether it was recorded.
     fn trip(&self, info: AbortInfo) -> bool {
@@ -1407,6 +1407,11 @@ mod abort_tests {
         assert_eq!(o.sum.abort.as_ref().map(|a| a.kind), Some(AbortKind::Stall));
         assert_eq!(o.sum.abandoned_workers, 1);
         assert!(o.at_finished < Duration::from_millis(2800), "{:?}", o.at_finished);
+        assert!(
+            matches!(h.events().recv_timeout(Duration::from_millis(100)), Err(RecvTimeoutError::Disconnected)),
+            "channel still open after Finished"
+        );
+        assert!(t0.elapsed() < Duration::from_millis(3000), "disconnect came after the worker woke");
         while t0.elapsed() < Duration::from_millis(3600) {
             assert!(h.events().try_recv().is_err(), "event after Finished");
             thread::sleep(Duration::from_millis(25));

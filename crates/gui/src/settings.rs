@@ -61,6 +61,80 @@ pub struct GuiSettings {
     pub store_enabled: bool,
     /// Dashboard window.
     pub window: WindowChoice,
+    /// Abort limits.
+    pub abort: AbortSettings,
+}
+
+/// User-set abort limits as edited in the setup form. Per-channel limits are CLI-only.
+#[derive(Clone, Debug, PartialEq, serde::Serialize, serde::Deserialize)]
+#[serde(default)]
+pub struct AbortSettings {
+    /// Temperature limit enabled.
+    pub temp_on: bool,
+    /// Temperature limit in °C.
+    pub temp_c: f64,
+    /// Power limit enabled.
+    pub power_on: bool,
+    /// Power limit in watts.
+    pub power_w: f64,
+    /// Hardware-error count limit enabled.
+    pub hw_on: bool,
+    /// Counted hardware errors that stop the run.
+    pub hw_errors: u64,
+    /// Stall watchdog enabled.
+    pub stall_on: bool,
+    /// Stall watchdog limit in seconds.
+    pub stall_secs: f64,
+    /// Consecutive samples over a temperature/power limit.
+    pub sustain: u32,
+}
+
+impl Default for AbortSettings {
+    fn default() -> Self {
+        Self {
+            temp_on: false,
+            temp_c: 95.0,
+            power_on: false,
+            power_w: 250.0,
+            hw_on: false,
+            hw_errors: 1,
+            stall_on: false,
+            stall_secs: 60.0,
+            sustain: 1,
+        }
+    }
+}
+
+impl AbortSettings {
+    /// A non-finite value goes back to its default; everything is then clamped to the UI ranges.
+    pub fn sanitized(mut self) -> Self {
+        let d = Self::default();
+        let fix = |v: f64, def: f64, lo: f64, hi: f64| if v.is_finite() { v.clamp(lo, hi) } else { def };
+        self.temp_c = fix(self.temp_c, d.temp_c, 1.0, 150.0);
+        self.power_w = fix(self.power_w, d.power_w, 1.0, 5000.0);
+        self.stall_secs = fix(self.stall_secs, d.stall_secs, 1.0, 86_400.0);
+        self.hw_errors = self.hw_errors.clamp(1, 100_000);
+        self.sustain = self.sustain.clamp(1, 100);
+        self
+    }
+
+    /// Engine limits for the enabled rows. Never panics; all rows off equals `AbortLimits::default()`.
+    pub fn to_limits(&self) -> engine::AbortLimits {
+        let a = self.clone().sanitized();
+        engine::AbortLimits {
+            temp_c: a.temp_on.then_some(a.temp_c),
+            power_w: a.power_on.then_some(a.power_w),
+            channels: Vec::new(),
+            hw_errors: a.hw_on.then_some(a.hw_errors),
+            stall: a.stall_on.then(|| std::time::Duration::from_secs_f64(a.stall_secs)),
+            sustain: if a.temp_on || a.power_on { a.sustain } else { 1 },
+        }
+    }
+
+    /// Number of enabled limits.
+    pub fn enabled_count(&self) -> usize {
+        [self.temp_on, self.power_on, self.hw_on, self.stall_on].iter().filter(|b| **b).count()
+    }
 }
 
 impl Default for GuiSettings {
@@ -79,6 +153,7 @@ impl Default for GuiSettings {
             module_dir: None,
             store_enabled: true,
             window: WindowChoice::Min1,
+            abort: AbortSettings::default(),
         }
     }
 }
@@ -94,6 +169,7 @@ impl GuiSettings {
         } else {
             self.cycle_dwell_secs.clamp(0.1, 3600.0)
         };
+        self.abort = self.abort.sanitized();
         self
     }
 }
@@ -162,6 +238,16 @@ mod tests {
             theme: ThemeChoice::Light,
             workload_id: Some("w".into()),
             repeats: 7,
+            abort: AbortSettings {
+                temp_on: true,
+                temp_c: 88.5,
+                hw_on: true,
+                hw_errors: 4,
+                stall_on: true,
+                stall_secs: 12.0,
+                sustain: 3,
+                ..AbortSettings::default()
+            },
             ..GuiSettings::default()
         };
         save(&path, &s).unwrap();
@@ -199,6 +285,43 @@ mod tests {
     }
 
     #[test]
+    fn missing_abort_is_default() {
+        let s: GuiSettings = serde_json::from_str(r#"{"repeats":5}"#).unwrap();
+        assert_eq!(s.abort, AbortSettings::default());
+    }
+
+    #[test]
+    fn abort_sanitize_clamps() {
+        let a = AbortSettings {
+            temp_c: f64::NAN,
+            stall_secs: 0.2,
+            sustain: 0,
+            power_w: 1e9,
+            hw_errors: 0,
+            ..AbortSettings::default()
+        }
+        .sanitized();
+        assert_eq!((a.temp_c, a.stall_secs, a.sustain, a.power_w, a.hw_errors), (95.0, 1.0, 1, 5000.0, 1));
+        let g = GuiSettings {
+            abort: AbortSettings { power_w: f64::INFINITY, ..AbortSettings::default() },
+            ..GuiSettings::default()
+        }
+        .sanitized(4);
+        assert_eq!(g.abort.power_w, 250.0);
+    }
+
+    #[test]
+    fn abort_to_limits() {
+        let off = AbortSettings { sustain: 7, ..AbortSettings::default() };
+        assert_eq!(off.to_limits(), engine::AbortLimits::default());
+        let on = AbortSettings { temp_on: true, stall_on: true, ..AbortSettings::default() }.to_limits();
+        assert_eq!(on.temp_c, Some(95.0));
+        assert_eq!(on.stall, Some(std::time::Duration::from_secs(60)));
+        assert_eq!(on.hw_errors, None);
+        assert_eq!(on.power_w, None);
+    }
+
+    #[test]
     fn garbage_is_parse_error() {
         let dir = temp_dir();
         std::fs::create_dir_all(&dir).unwrap();
@@ -228,5 +351,7 @@ mod tests {
         assert_eq!(d.module_dir, None);
         assert!(d.store_enabled);
         assert_eq!(d.window, WindowChoice::Min1);
+        assert_eq!(d.abort, AbortSettings::default());
+        assert_eq!(d.abort.enabled_count(), 0);
     }
 }

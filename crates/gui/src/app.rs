@@ -74,6 +74,11 @@ pub(crate) fn cycle_shortfall(duration_s: f64, dwell_s: f64, n_cores: usize) -> 
     }
 }
 
+/// Warning shown when workers had to be abandoned after a run stopped.
+pub(crate) fn abandoned_warning(n: u32) -> String {
+    format!("{n} worker(s) did not stop and were abandoned; restart stressbench before the next run")
+}
+
 /// Top-level view selected in the navigation bar.
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum View {
@@ -100,6 +105,7 @@ pub struct GuiApp {
     cycle_dwell_secs: f64,
     telemetry: TelemetryChoice,
     hw_errors: HwErrorsChoice,
+    abort: settings::AbortSettings,
     module_dir: String,
     store_enabled: bool,
     db_path: std::path::PathBuf,
@@ -161,6 +167,7 @@ impl GuiApp {
             cycle_dwell_secs: 30.0,
             telemetry: TelemetryChoice::Auto,
             hw_errors: HwErrorsChoice::Auto,
+            abort: settings::AbortSettings::default(),
             module_dir: default_module_dir.clone(),
             store_enabled: true,
             db_path: default_db_path(),
@@ -205,6 +212,7 @@ impl GuiApp {
         self.cycle_dwell_secs = s.cycle_dwell_secs;
         self.telemetry = s.telemetry;
         self.hw_errors = s.hw_errors;
+        self.abort = s.abort.clone();
         self.module_dir = s.module_dir.clone().unwrap_or_else(|| self.default_module_dir.clone());
         self.store_enabled = s.store_enabled;
         self.window = s.window;
@@ -232,6 +240,7 @@ impl GuiApp {
             cycle_dwell_secs: self.cycle_dwell_secs,
             telemetry: self.telemetry,
             hw_errors: self.hw_errors,
+            abort: self.abort.clone(),
             module_dir: if self.module_dir.trim() == self.default_module_dir {
                 None
             } else {
@@ -287,6 +296,7 @@ impl GuiApp {
             spec.repeats = self.repeats;
         }
         spec.pinning = self.pinning;
+        spec.abort = self.abort.to_limits();
         let label = self.label.trim();
         spec.label = (!label.is_empty()).then(|| label.to_string());
         if matches!(self.pinning, Pinning::Cores | Pinning::CoreCycle) {
@@ -354,6 +364,7 @@ impl GuiApp {
             self.duration_secs = 5;
             self.threads = 2;
             self.pinning = Pinning::None;
+            self.abort = settings::AbortSettings::default();
             if let Some(f) = self.forms.get_mut(&sm.opts.workload_id) {
                 f.reset();
             }
@@ -454,6 +465,65 @@ impl GuiApp {
                 ui.colored_label(theme::error(ui), e);
             }
         });
+    }
+
+    /// Collapsed-by-default abort limit rows (per-channel limits are CLI-only).
+    fn abort_section(&mut self, ui: &mut egui::Ui) {
+        let n = self.abort.enabled_count();
+        let title = if n > 0 { format!("Abort limits ({n} on)") } else { "Abort limits".to_string() };
+        let needs_tele = self.telemetry == TelemetryChoice::None;
+        let needs_hw = self.hw_errors == HwErrorsChoice::None;
+        let a = &mut self.abort;
+        egui::CollapsingHeader::new(title)
+            .id_salt("abort-limits")
+            .default_open(false)
+            .show(ui, |ui| {
+                ui.horizontal(|ui| {
+                    ui.checkbox(&mut a.temp_on, "Temperature ≥").on_hover_text(
+                        "Stop the run when any temperature channel reaches this value. Needs telemetry.",
+                    );
+                    ui.add_enabled(
+                        a.temp_on,
+                        egui::DragValue::new(&mut a.temp_c).range(1.0..=150.0).speed(0.5).suffix(" °C"),
+                    );
+                });
+                if a.temp_on && needs_tele {
+                    ui.colored_label(theme::warn(ui), "needs telemetry");
+                }
+                ui.horizontal(|ui| {
+                    ui.checkbox(&mut a.power_on, "Power ≥").on_hover_text(
+                        "Stop the run when any measured power channel (CPU package, per-core, GPU board) reaches this value. Needs telemetry.",
+                    );
+                    ui.add_enabled(a.power_on, egui::DragValue::new(&mut a.power_w).range(1.0..=5000.0).suffix(" W"));
+                });
+                if a.power_on && needs_tele {
+                    ui.colored_label(theme::warn(ui), "needs telemetry");
+                }
+                ui.horizontal(|ui| {
+                    ui.checkbox(&mut a.hw_on, "Hardware errors ≥").on_hover_text(
+                        "Stop the run after this many counted WHEA/MCA hardware errors. Replaces stop-on-first-hardware-error. Needs hardware error detection.",
+                    );
+                    ui.add_enabled(a.hw_on, egui::DragValue::new(&mut a.hw_errors).range(1..=100_000));
+                });
+                if a.hw_on && needs_hw {
+                    ui.colored_label(theme::warn(ui), "needs hardware error detection");
+                }
+                ui.horizontal(|ui| {
+                    ui.checkbox(&mut a.stall_on, "Iteration stall >").on_hover_text(
+                        "Watchdog: stop the run when one iteration takes longer than this. Workers still stuck 10 s after the stop are abandoned; restart Stressbench afterwards.",
+                    );
+                    ui.add_enabled(
+                        a.stall_on,
+                        egui::DragValue::new(&mut a.stall_secs).range(1.0..=86_400.0).suffix(" s"),
+                    );
+                });
+                ui.horizontal(|ui| {
+                    ui.label("Sustain (samples)");
+                    ui.add(egui::DragValue::new(&mut a.sustain).range(1..=100)).on_hover_text(
+                        "Consecutive telemetry samples at or over a temperature/power limit needed to stop the run.",
+                    );
+                });
+            });
     }
 
     fn core_picker(&mut self, ui: &mut egui::Ui) {
@@ -677,6 +747,7 @@ impl GuiApp {
             ui.add(egui::TextEdit::singleline(&mut self.module_dir).desired_width(f32::INFINITY))
                 .on_hover_text(hover);
         }
+        self.abort_section(ui);
         ui.checkbox(&mut self.store_enabled, "Save run to history")
             .on_hover_text(self.db_path.display().to_string());
         ui.separator();
@@ -956,13 +1027,7 @@ fn dashboard(
                 ui.colored_label(theme::warn(ui), format!("Aborted: {}", a.detail));
             }
             if s.abandoned_workers > 0 {
-                ui.colored_label(
-                    theme::warn(ui),
-                    format!(
-                        "{} worker(s) did not stop and were abandoned; restart stressbench before the next run",
-                        s.abandoned_workers
-                    ),
-                );
+                ui.colored_label(theme::warn(ui), abandoned_warning(s.abandoned_workers));
             }
             for r in &s.repeats {
                 ui.label(format!(
@@ -1159,6 +1224,21 @@ mod tests {
         assert_eq!(a.saved, Some(a.settings_snapshot()));
         assert!(!path.exists());
         a.ctrl.shutdown();
+    }
+
+    #[test]
+    fn abort_settings_reach_the_spec() {
+        let path = std::env::temp_dir().join(format!("sb-gui-settings-{}.json", uuid::Uuid::new_v4()));
+        let gs = GuiSettings {
+            abort: crate::settings::AbortSettings { temp_on: true, ..Default::default() },
+            ..GuiSettings::default()
+        };
+        let mut a = app().with_settings(gs, path);
+        assert_eq!(a.build_spec().unwrap().abort.temp_c, Some(95.0));
+        a.ctrl.shutdown();
+        let mut d = app();
+        assert!(d.build_spec().unwrap().abort.is_empty());
+        d.ctrl.shutdown();
     }
 
     #[test]
