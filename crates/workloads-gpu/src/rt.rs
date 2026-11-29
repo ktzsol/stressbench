@@ -47,6 +47,11 @@ const MAX_TARGET_MS: u64 = 2000;
 const MAX_FRAMES: f64 = 4096.0;
 /// Pixel strides of the calibration ramp, coarsest first.
 const RAMP_STRIDES: [u32; 5] = [4096, 512, 64, 8, 1];
+/// Settle loop of the frame calibration: max submits, relative agreement of two consecutive per-frame readings,
+/// and the (target-independent) size of each settle submit in ms.
+const SETTLE_MAX: usize = 5;
+const SETTLE_TOL: f64 = 0.03;
+const SETTLE_SUBMIT_MS: u64 = 100;
 /// Torus radii and grid spacing (world units).
 const MAJOR_R: f64 = 1.0;
 const MINOR_R: f64 = 0.35;
@@ -124,6 +129,14 @@ impl WorkloadFactory for RtFactory {
 }
 
 /// `gpu.rt.d3d12` (Windows only): the same generic workload over the D3D12 backend (DXR 1.1 inline ray queries).
+///
+/// On RTX 5080 / NVIDIA 32.0.16.2140 the D3D12 inline ray-query path sustains ~1.25x the Vulkan per-ray cost
+/// (0.742 vs 0.592 ms/frame at defaults) with identical flags, shader and scene; not clocks (P0, same SM/mem
+/// clocks). Measured facts only: submits started within ~12 ms after the first trace PSO in the process is created
+/// run at Vulkan speed (and stay fast to their end), later PSOs in the same process are slow immediately, and
+/// rebuilding the AS does not restore it. Cause unconfirmed (consistent with the driver swapping shader variants);
+/// the D3D12 background-processing switch is untested (SetBackgroundProcessingMode -> 0x887A002D, Developer Mode
+/// off).
 #[cfg(windows)]
 pub(crate) struct RtD3d12Factory;
 
@@ -242,6 +255,11 @@ fn predict_next_ms(ms: f64, pixels_cur: u64, pixels_next: u64) -> f64 {
     ms * pixels_next as f64 / pixels_cur.max(1) as f64
 }
 
+/// Frames that fill `target_ms` at `per_frame_ms` each, clamped to 1..=MAX_FRAMES.
+fn frames_for(target_ms: u64, per_frame_ms: f64) -> u32 {
+    (target_ms as f64 / per_frame_ms.max(1e-6)).round().clamp(1.0, MAX_FRAMES) as u32
+}
+
 /// Number of differing words.
 fn count_diff(a: &[u32], b: &[u32]) -> usize {
     a.iter().zip(b).filter(|(x, y)| x != y).count()
@@ -335,6 +353,11 @@ impl<B: GpuBackend> Prepared<B> {
     /// Frames per submit. Ramps the sampled pixel count x8 per step so legal-but-huge parameters give a Config error,
     /// never a GPU hang: no submit is run when the prediction from the previous step (or a measurement) exceeds
     /// MAX_SUBMIT_MS per frame.
+    ///
+    /// The 4-frame estimate under-reads sustained per-frame cost (the first frame is cheap, and on NVIDIA D3D12
+    /// submits started within ~12 ms of the process's first trace-PSO creation run ~25% faster and stay fast to
+    /// their end). So ~SETTLE_SUBMIT_MS submits are repeated until two consecutive per-frame readings agree within
+    /// SETTLE_TOL (at most SETTLE_MAX), then F is scaled to target_ms.
     fn calibrate_frames(&mut self, target_ms: u64) -> Result<u32, WlError> {
         let (w, h, rays) = (self.params.width, self.params.height, self.params.rays);
         let too_slow = |est: f64| {
@@ -363,7 +386,23 @@ impl<B: GpuBackend> Prepared<B> {
         if ms4 > MAX_SUBMIT_MS {
             return Err(too_slow(ms4));
         }
-        Ok((target_ms as f64 / ms4.max(1e-6)).round().clamp(1.0, MAX_FRAMES) as u32)
+        let mut per_est = ms4;
+        let mut prev: Option<f64> = None;
+        for _ in 0..SETTLE_MAX {
+            let n = frames_for(SETTLE_SUBMIT_MS, per_est);
+            if n <= 4 {
+                break;
+            }
+            let per = self.ms(n, 1)? / f64::from(n);
+            if let Some(p) = prev
+                && ((per - p) / p).abs() <= SETTLE_TOL
+            {
+                return Ok(frames_for(target_ms, per));
+            }
+            prev = Some(per);
+            per_est = per;
+        }
+        Ok(frames_for(target_ms, per_est))
     }
 
     /// Replaces the device-resident golden with `words` (via a temporary Upload buffer).
@@ -540,6 +579,17 @@ mod tests {
     #[test]
     fn trace_dxil_is_signed_container() {
         crate::backend::check_dxil(TRACE.dxil).unwrap();
+    }
+
+    #[test]
+    fn frames_for_rounds_and_clamps() {
+        assert_eq!(frames_for(100, 0.742), 135);
+        assert_eq!(frames_for(100, 0.592), 169);
+        assert_eq!(frames_for(100, 100.0), 1);
+        assert_eq!(frames_for(10, 1000.0), 1);
+        assert_eq!(frames_for(2000, 0.0001), 4096);
+        assert_eq!(frames_for(100, 0.0), 4096);
+        assert_eq!(frames_for(100, -1.0), 4096);
     }
 
     fn ctx() -> WorkerCtx {
