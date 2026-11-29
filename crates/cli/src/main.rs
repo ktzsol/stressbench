@@ -126,6 +126,12 @@ enum Cmd {
         #[arg(long)]
         serial: bool,
     },
+    /// Show NVMe SMART / health for every physical drive (read-only).
+    Nvme {
+        /// Print JSON instead of text.
+        #[arg(long)]
+        json: bool,
+    },
 }
 
 #[derive(Clone, Copy, ValueEnum)]
@@ -276,6 +282,7 @@ fn main() -> ExitCode {
         Cmd::HwErrors { banks: true, pawnio_modules, .. } => cmd_hw_banks(pawnio_modules.as_deref()),
         Cmd::HwErrors { max, .. } => cmd_hw_errors(max),
         Cmd::Spd { pawnio_modules, port, json, raw, serial } => cmd_spd(pawnio_modules.as_deref(), port, json, raw, serial),
+        Cmd::Nvme { json } => cmd_nvme(json),
     };
     match res {
         Ok(code) => ExitCode::from(code),
@@ -600,6 +607,107 @@ fn spd_port_note(requested: Option<u8>, module: &str, port_now: Option<u8>) -> O
     } else {
         None
     }
+}
+
+fn fmt_temp(t: Option<f64>) -> String {
+    t.map_or_else(|| "n/a".to_string(), |c| format!("{c:.0} C"))
+}
+
+fn nvme_health_lines(h: &platform::nvme::NvmeHealth) -> Vec<String> {
+    let flags = h.warning_flags();
+    let cw = if flags.is_empty() {
+        format!("  critical warning: 0x{:02x} (none)", h.critical_warning)
+    } else {
+        format!("  critical warning: 0x{:02x} WARNING: {}", h.critical_warning, flags.join(", "))
+    };
+    let mut temp = format!("  temperature: {}", fmt_temp(h.composite_temp_c));
+    let sensors: Vec<String> = h
+        .sensor_temps_c
+        .iter()
+        .enumerate()
+        .filter_map(|(i, t)| t.map(|c| format!("{}: {c:.0}", i + 1)))
+        .collect();
+    if !sensors.is_empty() {
+        temp.push_str(&format!(" (sensors: {})", sensors.join(", ")));
+    }
+    let tb = |b: u128| b as f64 / 1e12;
+    let warn = if h.media_errors > 0 { "WARNING: " } else { "" };
+    vec![
+        cw,
+        temp,
+        format!("  available spare: {}% (threshold {}%)", h.available_spare_pct, h.available_spare_threshold_pct),
+        format!("  percentage used: {}%", h.percentage_used),
+        format!("  data read: {:.2} TB", tb(h.bytes_read())),
+        format!("  data written: {:.2} TB", tb(h.bytes_written())),
+        format!("  power-on hours: {}", h.power_on_hours),
+        format!("  power cycles: {}", h.power_cycles),
+        format!("  unsafe shutdowns: {}", h.unsafe_shutdowns),
+        format!("  {warn}media errors: {}", h.media_errors),
+        format!("  error log entries: {}", h.error_log_entries),
+        format!("  warning temperature time: {} min", h.warning_temp_minutes),
+        format!("  critical temperature time: {} min", h.critical_temp_minutes),
+    ]
+}
+
+fn nvme_health_json(h: &platform::nvme::NvmeHealth) -> Value {
+    serde_json::json!({
+        "critical_warning": h.critical_warning,
+        "warning_flags": h.warning_flags(),
+        "composite_temp_c": h.composite_temp_c,
+        "available_spare_pct": h.available_spare_pct,
+        "available_spare_threshold_pct": h.available_spare_threshold_pct,
+        "percentage_used": h.percentage_used,
+        "data_units_read": h.data_units_read,
+        "data_units_written": h.data_units_written,
+        "bytes_read": h.bytes_read() as f64,
+        "bytes_written": h.bytes_written() as f64,
+        "host_read_commands": h.host_read_commands,
+        "host_write_commands": h.host_write_commands,
+        "controller_busy_minutes": h.controller_busy_minutes,
+        "power_cycles": h.power_cycles,
+        "power_on_hours": h.power_on_hours,
+        "unsafe_shutdowns": h.unsafe_shutdowns,
+        "media_errors": h.media_errors,
+        "error_log_entries": h.error_log_entries,
+        "warning_temp_minutes": h.warning_temp_minutes,
+        "critical_temp_minutes": h.critical_temp_minutes,
+        "sensor_temps_c": h.sensor_temps_c,
+    })
+}
+
+fn cmd_nvme(as_json: bool) -> Result<u8, String> {
+    let drives = platform::nvme::list_drives();
+    if drives.is_empty() {
+        println!("no physical drives found");
+        return Ok(1);
+    }
+    let mut out = Vec::new();
+    for d in &drives {
+        let res = d.is_nvme().then(|| platform::nvme::query_health(d.index));
+        if as_json {
+            let (health, error) = match &res {
+                Some(Ok(h)) => (nvme_health_json(h), Value::Null),
+                Some(Err(e)) => (Value::Null, Value::String(e.to_string())),
+                None => (Value::Null, Value::Null),
+            };
+            out.push(serde_json::json!({
+                "index": d.index, "model": d.model, "firmware": d.firmware, "bus_type": d.bus_type,
+                "nvme": d.is_nvme(), "health": health, "error": error,
+            }));
+            continue;
+        }
+        let kind = if d.is_nvme() { "  NVMe".to_string() } else { format!("  bus type {} (not NVMe, skipped)", d.bus_type) };
+        println!("PhysicalDrive{}  {}  fw {}{kind}", d.index, d.model, d.firmware);
+        match res {
+            Some(Ok(h)) => nvme_health_lines(&h).iter().for_each(|l| println!("{l}")),
+            Some(Err(e)) => println!("  health unavailable: {e}"),
+            None => {}
+        }
+    }
+    if as_json {
+        println!("{}", pretty(&Value::Array(out)));
+    }
+    Ok(0)
 }
 
 fn cmd_spd(modules: Option<&Path>, port: Option<u8>, as_json: bool, raw: bool, serial: bool) -> Result<u8, String> {
@@ -1128,7 +1236,50 @@ impl Live {
 
 #[cfg(test)]
 mod tests {
-    use super::spd_port_note;
+    use super::{nvme_health_lines, spd_port_note};
+
+    fn health() -> platform::nvme::NvmeHealth {
+        platform::nvme::NvmeHealth {
+            critical_warning: 0,
+            composite_temp_c: None,
+            available_spare_pct: 100,
+            available_spare_threshold_pct: 5,
+            percentage_used: 3,
+            data_units_read: 2_000_000_000,
+            data_units_written: 1_000_000_000,
+            host_read_commands: 1,
+            host_write_commands: 2,
+            controller_busy_minutes: 3,
+            power_cycles: 40,
+            power_on_hours: 500,
+            unsafe_shutdowns: 7,
+            media_errors: 0,
+            error_log_entries: 0,
+            warning_temp_minutes: 0,
+            critical_temp_minutes: 0,
+            sensor_temps_c: [Some(45.2), Some(52.0), None, None, None, None, None, None],
+        }
+    }
+
+    #[test]
+    fn nvme_lines_formatting() {
+        let mut h = health();
+        let l = nvme_health_lines(&h).join("\n");
+        assert!(l.contains("critical warning: 0x00 (none)"), "{l}");
+        assert!(l.contains("temperature: n/a (sensors: 1: 45, 2: 52)"), "{l}");
+        assert!(l.contains("data read: 1024.00 TB"), "{l}");
+        assert!(l.contains("data written: 512.00 TB"), "{l}");
+        assert!(l.contains("available spare: 100% (threshold 5%)"), "{l}");
+        assert!(!l.contains("WARNING"), "{l}");
+        h.critical_warning = 0b0000_0110;
+        h.composite_temp_c = Some(44.85);
+        h.sensor_temps_c = [None; 8];
+        h.media_errors = 2;
+        let l = nvme_health_lines(&h).join("\n");
+        assert!(l.contains("WARNING: temperature threshold, reliability degraded"), "{l}");
+        assert!(l.contains("temperature: 45 C\n"), "{l}");
+        assert!(l.contains("WARNING: media errors: 2"), "{l}");
+    }
 
     #[test]
     fn spd_port_note_cases() {

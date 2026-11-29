@@ -9,6 +9,8 @@ mod eventlog;
 mod gpu;
 mod memory;
 mod mutex;
+#[cfg(windows)]
+pub mod nvme;
 mod numa;
 mod process;
 mod smbios;

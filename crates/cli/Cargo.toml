@@ -20,6 +20,7 @@ serde_json.workspace = true
 ctrlc.workspace = true
 chrono.workspace = true
 analysis.workspace = true
+platform.workspace = true
 serde.workspace = true
 reportgen.workspace = true
 
