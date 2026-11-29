@@ -253,6 +253,14 @@ impl Store {
         Ok(hypervisor_of(json.as_deref()))
     }
 
+    /// `devices_json` of one run (None when NULL); `NotFound` if the run is missing.
+    pub(crate) fn run_devices_json(&self, id: RunId) -> Result<Option<String>, StoreError> {
+        self.conn
+            .query_row("SELECT devices_json FROM runs WHERE id = ?1", params![id], |r| r.get(0))
+            .optional()?
+            .ok_or(StoreError::NotFound(id))
+    }
+
     /// Effective page kind of a run from its iterations' `large_pages` extra:
     /// Some("large") if every sample is 1, Some("normal") if every sample is 0,
     /// Some("mixed {large_workers}/{workers}") if both occur, None if no iteration carries the metric.

@@ -167,6 +167,10 @@ struct ConfigKey {
     pages: Value,
     /// Hypervisor present at run start (`system.cpu.hypervisor`, Bool); `Null` = unknown (run predates the field or has no system_json).
     hypervisor: Value,
+    /// Stressed GPU identity for gpu.* workloads; `Null` for other workloads. Deliberately NOT wildcard-filled, unlike
+    /// pages/hypervisor: there is no evidence which GPU an unresolved run used, so an unresolved run vs a resolved one IS
+    /// mixed (the user passes allow_mixed); two unresolved runs with the same device param match.
+    gpu: Value,
 }
 
 impl ConfigKey {
@@ -193,8 +197,29 @@ impl ConfigKey {
         if self.hypervisor != o.hypervisor {
             d.push("hypervisor");
         }
+        if self.gpu != o.gpu {
+            d.push("stressed GPU");
+        }
         d
     }
+}
+
+/// Identity string of the stressed GPU; `params` = the run's resolved params (for the unresolved fallback).
+fn gpu_identity(gpu: Option<&crate::devices::StressedGpu>, params: &Value) -> Value {
+    let device_param = || params.get("device").map_or("absent".to_string(), |d| d.to_string());
+    let Some(g) = gpu else {
+        return Value::String(format!("unresolved (device param {})", device_param()));
+    };
+    let name = g.name.trim();
+    let name = if name.is_empty() { "unnamed GPU" } else { name };
+    if let Some((dom, bus, dev, func)) = g.pci_bus_id.as_deref().and_then(crate::devices::parse_pci_bus_id) {
+        return Value::String(format!("{name} @ {dom:04x}:{bus:02x}:{dev:02x}.{func:x}"));
+    }
+    let (api, index) = g.api_and_index();
+    if index != "?" {
+        return Value::String(format!("{name} ({api} {index})"));
+    }
+    Value::String(format!("{name} (device param {})", device_param()))
 }
 
 fn config_key(spec_json: &str, resolved_params_json: &str, mode: &str, run_id: RunId) -> ConfigKey {
@@ -207,6 +232,7 @@ fn config_key(spec_json: &str, resolved_params_json: &str, mode: &str, run_id: R
             cores: json!(spec.cores),
             pages: Value::Null,
             hypervisor: Value::Null,
+            gpu: Value::Null,
         },
         Err(_) => ConfigKey {
             mode: mode.to_string(),
@@ -216,6 +242,7 @@ fn config_key(spec_json: &str, resolved_params_json: &str, mode: &str, run_id: R
             cores: Value::Null,
             pages: Value::Null,
             hypervisor: Value::Null,
+            gpu: Value::Null,
         },
     }
 }
@@ -234,12 +261,16 @@ fn mixed_description(keys: &[(RunId, ConfigKey)]) -> Option<String> {
     }
     let ids = |v: &[RunId]| v.iter().map(RunId::to_string).collect::<Vec<_>>().join(",");
     // Lines are per distinct key, so a wildcard-filled run (see `load_rows`) is listed under its group's page kind and
-    // hypervisor state. The hypervisor suffix only appears when the keys actually disagree on it.
+    // hypervisor state. The hypervisor and gpu suffixes only appear when the keys actually disagree on them.
     let hv_differs = distinct.iter().any(|(k, _)| k.hypervisor != distinct[0].0.hypervisor);
+    let gpu_differs = distinct.iter().any(|(k, _)| k.gpu != distinct[0].0.gpu);
     let suffix = |k: &ConfigKey| {
         let mut t = k.pages.as_str().map(|p| format!(" (pages: {p})")).unwrap_or_default();
         if hv_differs && let Some(on) = k.hypervisor.as_bool() {
             t.push_str(if on { " (hypervisor: on)" } else { " (hypervisor: off)" });
+        }
+        if gpu_differs && let Some(s) = k.gpu.as_str() {
+            t.push_str(&format!(" (gpu: {s})"));
         }
         t
     };
@@ -385,6 +416,16 @@ impl Store {
                     .map_or(Value::Null, Value::String);
             }
             key.hypervisor = self.run_hypervisor(r.id).map_err(|e| fail(e, &notes))?.map_or(Value::Null, Value::Bool);
+            if crate::devices::is_gpu_workload(&r.workload_id) {
+                let dj = self.run_devices_json(r.id).map_err(|e| fail(e, &notes))?;
+                let g = crate::devices::stressed_gpu_json(dj.as_deref());
+                // Must run before the strip below: the unresolved identity reads params["device"].
+                key.gpu = gpu_identity(g.as_ref(), &key.params);
+                // The identity replaces the raw selector (-1 auto vs explicit 0 on the same GPU is not a difference).
+                if let Some(m) = key.params.as_object_mut() {
+                    m.remove("device");
+                }
+            }
             keys.push((r.id, key));
         }
         // A run without samples has no evidence of its page kind and must not by itself trigger MixedConfigs.
@@ -526,6 +567,7 @@ mod tests {
             cores: json!([]),
             pages: Value::Null,
             hypervisor: Value::Null,
+            gpu: Value::Null,
         };
         assert!(mixed_description(&[(1, k(2, json!({"a": 1}))), (2, k(2, json!({"a": 1})))]).is_none());
         let kp = |pages: Value| ConfigKey { pages, ..k(2, json!({"pages": "auto"})) };
@@ -548,6 +590,7 @@ mod tests {
             cores: json!([]),
             pages: Value::Null,
             hypervisor,
+            gpu: Value::Null,
         };
         let d = mixed_description(&[(1, k(json!(true), 2)), (2, k(json!(false), 2))]).unwrap();
         let lines: Vec<&str> = d.lines().collect();
@@ -556,6 +599,61 @@ mod tests {
         assert!(mixed_description(&[(1, k(Value::Null, 2)), (2, k(Value::Null, 2))]).is_none());
         let d = mixed_description(&[(1, k(json!(true), 2)), (2, k(json!(true), 4))]).unwrap();
         assert!(!d.contains("hypervisor"), "{d}");
+    }
+
+    fn sgpu(name: &str, pci: Option<&str>, api: Option<&str>, vk: Option<u32>, d3d: Option<u32>) -> crate::devices::StressedGpu {
+        crate::devices::StressedGpu {
+            name: name.into(),
+            api: api.map(str::to_string),
+            vulkan_index: vk,
+            d3d12_index: d3d,
+            pci_bus_id: pci.map(str::to_string),
+            luid: None,
+            telemetry_prefix: None,
+            matched_by: None,
+        }
+    }
+
+    #[test]
+    fn gpu_identity_normalizes_pci_and_falls_back() {
+        let none = json!({});
+        let id = |g: &crate::devices::StressedGpu| gpu_identity(Some(g), &none);
+        let a = id(&sgpu(" RTX 5080 ", Some("00000000:0A:00.0"), None, None, None));
+        let b = id(&sgpu("RTX 5080", Some("0000:0a:00.0"), None, None, None));
+        assert_eq!(a, b);
+        assert_eq!(a, json!("RTX 5080 @ 0000:0a:00.0"));
+        assert_ne!(a, id(&sgpu("RTX 4090", Some("0000:0a:00.0"), None, None, None)));
+        assert_eq!(id(&sgpu("RTX 5080", None, None, Some(0), None)), json!("RTX 5080 (Vulkan 0)"));
+        assert_eq!(id(&sgpu("RTX 5080", Some("garbage"), None, Some(0), None)), json!("RTX 5080 (Vulkan 0)"));
+        assert_ne!(id(&sgpu("RTX 5080", None, None, Some(0), None)), id(&sgpu("RTX 5080", None, None, Some(1), None)));
+        assert_eq!(id(&sgpu("RTX 5080", None, None, Some(0), None)), id(&sgpu("RTX 5080", None, None, Some(0), None)));
+        assert_eq!(id(&sgpu("RTX 5080", None, Some("d3d12"), None, Some(1))), json!("RTX 5080 (D3D12 1)"));
+        assert_eq!(
+            gpu_identity(Some(&sgpu("RTX 5080", None, None, None, None)), &json!({"device": 2})),
+            json!("RTX 5080 (device param 2)")
+        );
+        assert_eq!(gpu_identity(None, &json!({"device": -1})), json!("unresolved (device param -1)"));
+        assert_eq!(gpu_identity(None, &json!({})), json!("unresolved (device param absent)"));
+    }
+
+    #[test]
+    fn gpu_differences_are_described() {
+        let k = |gpu: &str, threads: u32| ConfigKey {
+            mode: "bench".into(),
+            threads: json!(threads),
+            params: json!({}),
+            pinning: json!("none"),
+            cores: json!([]),
+            pages: Value::Null,
+            hypervisor: Value::Null,
+            gpu: json!(gpu),
+        };
+        let d = mixed_description(&[(1, k("A", 2)), (2, k("B", 2))]).unwrap();
+        let lines: Vec<&str> = d.lines().collect();
+        assert!(lines[1].contains("(gpu: A)"), "{d}");
+        assert!(lines[2].contains("differs in stressed GPU (gpu: B)"), "{d}");
+        let d = mixed_description(&[(1, k("A", 2)), (2, k("A", 4))]).unwrap();
+        assert!(!d.contains("(gpu:"), "{d}");
     }
 
     #[test]

@@ -1,0 +1,166 @@
+//! The stressed GPU is part of the run configuration for gpu.* workloads (compare and regression share `load_rows`).
+use analysis::RegressionParams;
+use engine::{RepeatSummary, RunEvent, RunSpec, RunStatus, RunSummary};
+use serde_json::{Value, json};
+use store::compare::{CompareError, CompareRequest};
+use store::{Store, StoreError};
+use workload_api::{CONTRACT_VERSION, Descriptor, Mode, Requirements, WorkloadClass};
+
+fn descriptor(id: &str) -> Descriptor {
+    Descriptor {
+        id: id.into(),
+        version: "1".into(),
+        class: WorkloadClass::Cpu,
+        name: "mock".into(),
+        description: "mock".into(),
+        params_schema: json!({"type": "object"}),
+        default_params: json!({}),
+        ops_unit: "ops".into(),
+        requirements: Requirements::default(),
+        contract_version: CONTRACT_VERSION,
+    }
+}
+
+/// Records a finished run with the given resolved params and events; returns its id.
+fn record_as(
+    store: &mut Store,
+    workload_id: &str,
+    label: &str,
+    resolved_params: Value,
+    events: Vec<RunEvent>,
+) -> i64 {
+    let mut spec = RunSpec::new(workload_id, Mode::Bench);
+    spec.label = Some(label.into());
+    let mut rec = store.recorder();
+    let id = rec
+        .record(&RunEvent::Started {
+            run_id: uuid::Uuid::new_v4(),
+            started_at: chrono::Utc::now(),
+            spec,
+            descriptor: descriptor(workload_id),
+            resolved_params,
+            threads: 2,
+            channels: Vec::new(),
+            system: engine::SystemInfo::default(),
+            affinity: Vec::new(),
+            cycle: Vec::new(),
+        })
+        .expect("started")
+        .expect("id");
+    for ev in &events {
+        rec.record(ev).expect("event");
+    }
+    let repeats = vec![RepeatSummary {
+        repeat: 0,
+        wall_ns: 1,
+        busy_ns: 1,
+        ops: 1,
+        bytes: 0,
+        ops_per_sec: 1000.0,
+        iterations: 1,
+        errors: 0,
+    }];
+    rec.record(&RunEvent::Finished(RunSummary {
+        status: RunStatus::Completed,
+        wall_ns: 1,
+        iterations: 1,
+        errors: 0,
+        repeats,
+        failure: None,
+        hw_errors: 0,
+        hw_memory_errors: 0,
+        hw_sources: Vec::new(),
+    }))
+    .expect("finished");
+    rec.finish().expect("finish");
+    id
+}
+
+fn gpu_devices_events(workload_pci: Option<&str>, vulkan_index: u32) -> Vec<RunEvent> {
+    let tele = |i: u32, pci: &str| telemetry::TelemetryDevice {
+        provider: "nvml".into(),
+        channel_prefix: format!("nvml.gpu{i}_"),
+        name: "RTX".into(),
+        pci_bus_id: Some(pci.into()),
+    };
+    vec![
+        RunEvent::TelemetryDevices { t_ns: 0, devices: vec![tele(0, "00000000:01:00.0"), tele(1, "00000000:0A:00.0")] },
+        RunEvent::WorkloadInfo {
+            repeat: 0,
+            worker: 0,
+            t_ns: 1,
+            info: json!({
+                "kind": "gpu", "name": "RTX", "vulkan_index": vulkan_index, "pci_bus_id": workload_pci, "luid": null
+            }),
+        },
+    ]
+}
+
+fn by_labels() -> CompareRequest {
+    CompareRequest { labels: vec!["a".into(), "b".into()], ..CompareRequest::default() }
+}
+
+fn mixed_desc(e: CompareError) -> String {
+    match e.error {
+        StoreError::MixedConfigs(d) => d,
+        other => panic!("expected MixedConfigs, got {other:?}"),
+    }
+}
+
+#[test]
+fn same_gpu_with_different_selector_is_not_mixed() {
+    let mut store = Store::open_in_memory().unwrap();
+    record_as(&mut store, "gpu.fp32", "a", json!({"device": -1}), gpu_devices_events(Some("00000000:01:00.0"), 0));
+    record_as(&mut store, "gpu.fp32", "b", json!({"device": 0}), gpu_devices_events(Some("00000000:01:00.0"), 0));
+    let r = store.compare(&by_labels()).expect("compare");
+    assert!(r.mixed.is_none());
+}
+
+#[test]
+fn different_gpu_is_mixed_in_compare_and_regression() {
+    let mut store = Store::open_in_memory().unwrap();
+    record_as(&mut store, "gpu.fp32", "a", json!({"device": 0}), gpu_devices_events(Some("00000000:01:00.0"), 0));
+    record_as(&mut store, "gpu.fp32", "b", json!({"device": 0}), gpu_devices_events(Some("00000000:0A:00.0"), 1));
+    let d = mixed_desc(store.compare(&by_labels()).expect_err("mixed"));
+    assert!(d.contains("stressed GPU"), "{d}");
+    assert!(d.contains("RTX @ 0000:0a:00.0"), "{d}");
+    let req = CompareRequest { allow_mixed: true, ..by_labels() };
+    assert!(store.compare(&req).expect("allow mixed").mixed.is_some());
+    // regression shares load_rows
+    let d = mixed_desc(store.regression(&by_labels(), &RegressionParams::default()).expect_err("mixed"));
+    assert!(d.contains("stressed GPU"), "{d}");
+}
+
+#[test]
+fn resolved_vs_unresolved_differs_only_in_gpu() {
+    let mut store = Store::open_in_memory().unwrap();
+    record_as(&mut store, "gpu.fp32", "a", json!({"device": -1}), gpu_devices_events(Some("00000000:01:00.0"), 0));
+    record_as(&mut store, "gpu.fp32", "b", json!({"device": -1}), Vec::new());
+    let d = mixed_desc(store.compare(&by_labels()).expect_err("mixed"));
+    assert!(d.contains("stressed GPU"), "{d}");
+    assert!(!d.contains("params"), "{d}");
+}
+
+#[test]
+fn non_gpu_device_param_still_differs_in_params() {
+    let mut store = Store::open_in_memory().unwrap();
+    record_as(&mut store, "test.mock", "a", json!({"device": 1}), Vec::new());
+    record_as(&mut store, "test.mock", "b", json!({"device": 2}), Vec::new());
+    let d = mixed_desc(store.compare(&by_labels()).expect_err("mixed"));
+    assert!(d.contains("params"), "{d}");
+    assert!(!d.contains("stressed GPU"), "{d}");
+}
+
+#[test]
+fn same_name_without_pci_is_told_apart_by_index() {
+    let mut store = Store::open_in_memory().unwrap();
+    record_as(&mut store, "gpu.fp32", "a", json!({"device": 0}), gpu_devices_events(None, 0));
+    record_as(&mut store, "gpu.fp32", "b", json!({"device": 1}), gpu_devices_events(None, 1));
+    let d = mixed_desc(store.compare(&by_labels()).expect_err("mixed"));
+    assert!(d.contains("stressed GPU"), "{d}");
+
+    let mut store = Store::open_in_memory().unwrap();
+    record_as(&mut store, "gpu.fp32", "a", json!({"device": -1}), gpu_devices_events(None, 0));
+    record_as(&mut store, "gpu.fp32", "b", json!({"device": 0}), gpu_devices_events(None, 0));
+    assert!(store.compare(&by_labels()).expect("same index").mixed.is_none());
+}
