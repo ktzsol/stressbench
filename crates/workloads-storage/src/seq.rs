@@ -97,9 +97,9 @@ impl Workload for Seq {
         })
     }
 
-    fn verify(&mut self, _ctx: &WorkerCtx, level: VerifyLevel) -> VerifyOutcome {
+    fn verify(&mut self, ctx: &WorkerCtx, level: VerifyLevel) -> VerifyOutcome {
         match self.disk.as_mut() {
-            Some(d) => d.verify(level),
+            Some(d) => d.verify(ctx, level),
             None => VerifyOutcome::Pass,
         }
     }

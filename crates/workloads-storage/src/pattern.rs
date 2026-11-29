@@ -171,6 +171,24 @@ mod tests {
     }
 
     #[test]
+    fn fill_block_format_unchanged() {
+        let (offset, generation) = (8192u64, 7u64);
+        let mut got = vec![0u8; 2 * CHUNK];
+        fill_block(&mut got, offset, generation, SEED);
+        let mut want = Vec::new();
+        for k in 0..2 {
+            let c = offset + (k * CHUNK) as u64;
+            let b = base(SEED, c, generation);
+            let header = [MAGIC, c, generation, SEED];
+            for i in 0..WORDS {
+                let w = header.get(i).copied().unwrap_or_else(|| splitmix64(b ^ i as u64));
+                want.extend_from_slice(&w.to_le_bytes());
+            }
+        }
+        assert_eq!(got, want);
+    }
+
+    #[test]
     fn perf_fill_and_check() {
         let mut buf = vec![0u8; 256 << 20];
         let gb = buf.len() as f64 / 1e9;

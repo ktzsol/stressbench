@@ -344,8 +344,9 @@ impl Disk {
         Ok((stats, t.elapsed().as_secs_f64()))
     }
 
-    /// Report accumulated read errors, re-read blocks written since the last verify, then reset.
-    pub(crate) fn verify(&mut self, level: VerifyLevel) -> VerifyOutcome {
+    /// Report accumulated read errors, re-read blocks written since the last verify, then reset. The re-read stops
+    /// early when `ctx` is cancelled; blocks left unverified are not faults.
+    pub(crate) fn verify(&mut self, ctx: &WorkerCtx, level: VerifyLevel) -> VerifyOutcome {
         if self.aborted {
             return VerifyOutcome::Pass;
         }
@@ -368,7 +369,7 @@ impl Disk {
                     let g = u64::from(gens[(off / blockb) as usize]);
                     record(pending_errors, first_mismatch, check_block(buf, off, g, seed, full), g);
                 },
-                &|| false,
+                &|| ctx.cancel.is_cancelled(),
             );
             self.dirty.fill(0);
             if let Err(e) = r {
@@ -398,5 +399,67 @@ fn record(
         && first.is_none()
     {
         *first = Some(format!("file offset {off:#x}: {}", m.describe(generation)));
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use workload_api::CancelToken;
+
+    const BLOCK: u64 = 65536;
+
+    fn ctx(index: u32) -> WorkerCtx {
+        WorkerCtx { worker_index: index, worker_count: 1, seed: 0x5EED, cancel: CancelToken::new() }
+    }
+
+    fn open(ctx: &WorkerCtx) -> Disk {
+        let c = Common {
+            dir: std::env::temp_dir(),
+            file_mib: 8,
+            block: BLOCK as u32,
+            qd: 4,
+            write_through: false,
+            check_full: true,
+        };
+        let disk = Disk::open(ctx, &c).expect("open");
+        assert!(!disk.aborted);
+        disk
+    }
+
+    #[test]
+    fn stale_generation_fails_verify() {
+        let ctx = ctx(201);
+        let mut disk = open(&ctx);
+        disk.gens[3] = 2;
+        let mut reqs = (0..disk.blocks).map(|b| IoReq { kind: IoKind::Read, offset: b * BLOCK });
+        disk.run(&mut reqs, 0, &ctx).expect("read pass");
+        match disk.verify(&ctx, VerifyLevel::Quick) {
+            VerifyOutcome::Fail { errors, detail } => {
+                assert_eq!(errors, 16);
+                assert!(detail.contains("generation"), "{detail}");
+            }
+            other => panic!("expected Fail, got {other:?}"),
+        }
+        assert!(matches!(disk.verify(&ctx, VerifyLevel::Quick), VerifyOutcome::Pass));
+    }
+
+    #[test]
+    fn cancelled_verify_skips_reread() {
+        let ctx = ctx(202);
+        let mut disk = open(&ctx);
+        let g = disk.next_gen();
+        disk.gens.fill(g);
+        disk.mark_all_dirty();
+        disk.gens_dirty = true;
+        let mut reqs = (0..disk.blocks).map(|b| IoReq { kind: IoKind::Write, offset: b * BLOCK });
+        let (stats, _) = disk.run(&mut reqs, g, &ctx).expect("write pass");
+        assert!(!stats.cancelled);
+        disk.gens_dirty = false;
+        disk.gens[3] = g + 1;
+        ctx.cancel.cancel();
+        assert!(matches!(disk.verify(&ctx, VerifyLevel::Full), VerifyOutcome::Pass));
+        let fresh = self::ctx(202);
+        assert!(matches!(disk.verify(&fresh, VerifyLevel::Full), VerifyOutcome::Pass));
     }
 }
