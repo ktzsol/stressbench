@@ -199,6 +199,17 @@ mod tests {
         let r = check_block(&buf, 0, 1, SEED, true);
         let check = gb / t.elapsed().as_secs_f64();
         assert_eq!(r.0, 0);
-        eprintln!("perf: fill_block {fill:.2} GB/s, check_block(full) {check:.2} GB/s");
+        // The first fill of a fresh (demand-zero) allocation also pays one page fault per 4 KiB page; time a second,
+        // warm fill so it is comparable with check, and a cache-resident 1 MiB block like a reused IoQueue buffer.
+        let t = std::time::Instant::now();
+        fill_block(&mut buf, 0, 2, SEED);
+        let warm = gb / t.elapsed().as_secs_f64();
+        let small = &mut buf[..1 << 20];
+        let t = std::time::Instant::now();
+        for g in 0..256 {
+            fill_block(small, 0, g, SEED);
+        }
+        let hot = gb / t.elapsed().as_secs_f64();
+        eprintln!("perf: fill_block cold {fill:.2} warm {warm:.2} 1MiB-hot {hot:.2} GB/s, check_block(full) {check:.2} GB/s");
     }
 }
