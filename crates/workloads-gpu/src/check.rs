@@ -1,9 +1,13 @@
 //! GPU-side check pass: a generic "got == expected" u32 compare kernel with an error-report buffer. Safe code only;
 //! the Vulkan plumbing lives in `vk`. First production user: `gpu.power`.
-use crate::vk::{BufCopy, BufKind, Buffer, Gpu, Kernel, Pass};
+use crate::backend::{Bind, BufCopy, BufKind, GpuBackend, GpuBuffer, Pass, Shader};
+use crate::vk;
 use workload_api::{ErrorKind, WlError};
 
 pub(crate) const CHECK_EQ_SPIRV: &[u8] = include_bytes!("../shaders/check_eq_u32.spv");
+/// check_eq_u32: got/expected are StructuredBuffers (read), report is a RWStructuredBuffer.
+pub(crate) const CHECK_EQ: Shader =
+    Shader { spirv: CHECK_EQ_SPIRV, bindings: &[Bind::Read, Bind::Read, Bind::ReadWrite] };
 /// Report header: [0] = mismatch count, [1..4] reserved (written 0 by the zero fill).
 pub(crate) const HEADER_WORDS: u32 = 4;
 /// One record: {index, got, expected}.
@@ -84,13 +88,13 @@ pub(crate) fn describe_report(r: &Report) -> String {
 
 /// The buffers of one check pass in shader order [got, expected, report]; only `EqCheck::bindings` builds it, so
 /// `pass` can never be handed an unchecked slice.
-pub(crate) struct EqBindings<'a>([&'a Buffer; 3]);
+pub(crate) struct EqBindings<'a, B: GpuBackend = vk::Gpu>([&'a B::Buffer; 3]);
 
 /// Generic "got == expected" word compare over n u32 words, result in a device-local report buffer.
-pub(crate) struct EqCheck {
-    kernel: Kernel,
-    report: Buffer,
-    readback: Buffer,
+pub(crate) struct EqCheck<B: GpuBackend = vk::Gpu> {
+    kernel: B::Kernel,
+    report: B::Buffer,
+    readback: B::Buffer,
     n: u32,
     max_records: u32,
     groups_x: u32,
@@ -98,24 +102,24 @@ pub(crate) struct EqCheck {
     scratch: Vec<u32>,
 }
 
-impl EqCheck {
+impl<B: GpuBackend> EqCheck<B> {
     /// 1 <= n <= MAX_CHECK_WORDS, n*4 <= max_storage_buffer_range, 1 <= max_records <= 4096, else Config.
-    pub(crate) fn new(gpu: &Gpu, n: u32, max_records: u32) -> Result<EqCheck, WlError> {
+    pub(crate) fn new(gpu: &B, n: u32, max_records: u32) -> Result<EqCheck<B>, WlError> {
         Self::with_groups_cap(gpu, n, max_records, u32::MAX)
     }
 
     /// Same, but groups_x additionally capped at `groups_cap` (>= 1). Exists so tests can force the grid-stride loop.
     pub(crate) fn with_groups_cap(
-        gpu: &Gpu,
+        gpu: &B,
         n: u32,
         max_records: u32,
         groups_cap: u32,
-    ) -> Result<EqCheck, WlError> {
+    ) -> Result<EqCheck<B>, WlError> {
         let cfg = |m: String| WlError::new(ErrorKind::Config, m);
         if n == 0 || n > MAX_CHECK_WORDS {
             return Err(cfg(format!("check size {n} words must be in 1..={MAX_CHECK_WORDS}")));
         }
-        let info = gpu.info();
+        let info = gpu.caps();
         if u64::from(n) * 4 > u64::from(info.max_storage_buffer_range) {
             return Err(cfg(format!(
                 "check size {n} words ({} bytes) exceeds the device maxStorageBufferRange ({})",
@@ -131,7 +135,7 @@ impl EqCheck {
         }
         let groups_x = n.div_ceil(LOCAL_SIZE).min(info.max_group_count_x).min(groups_cap).max(1);
         let stride = groups_x * LOCAL_SIZE;
-        let kernel = gpu.kernel(CHECK_EQ_SPIRV, 3, CHECK_PUSH_BYTES)?;
+        let kernel = gpu.kernel(&CHECK_EQ, CHECK_PUSH_BYTES)?;
         let words = report_words(max_records);
         let bytes = u64::from(words) * 4;
         let report = gpu.buffer(bytes, BufKind::Device)?;
@@ -153,7 +157,11 @@ impl EqCheck {
     }
 
     /// The three bindings in shader order: [got, expected, report]. Caller keeps the value alive for the Job.
-    pub(crate) fn bindings<'a>(&'a self, got: &'a Buffer, expected: &'a Buffer) -> Result<EqBindings<'a>, WlError> {
+    pub(crate) fn bindings<'a>(
+        &'a self,
+        got: &'a B::Buffer,
+        expected: &'a B::Buffer,
+    ) -> Result<EqBindings<'a, B>, WlError> {
         let need = u64::from(self.n) * 4;
         if got.bytes() < need || expected.bytes() < need {
             return Err(WlError::new(
@@ -167,22 +175,22 @@ impl EqCheck {
     /// A single-dispatch Pass over `bindings` (from `bindings()`). MUST stay single-dispatch: with stride
     /// groups_x*256 each index is visited by exactly one thread, which is what makes parse_report's distinct-index
     /// check meaningful.
-    pub(crate) fn pass<'a>(&'a self, b: &'a EqBindings<'a>) -> Pass<'a> {
+    pub(crate) fn pass<'a>(&'a self, b: &'a EqBindings<'a, B>) -> Pass<'a, B> {
         Pass { kernel: &self.kernel, buffers: &b.0, push: &self.push, groups_x: self.groups_x, dispatches: 1 }
     }
 
     /// Buffer the caller must put in Job.zero (every submit that runs this check).
-    pub(crate) fn report_buffer(&self) -> &Buffer {
+    pub(crate) fn report_buffer(&self) -> &B::Buffer {
         &self.report
     }
 
     /// Copy the caller must put in Job.copies_out.
-    pub(crate) fn readback_copy(&self) -> BufCopy<'_> {
+    pub(crate) fn readback_copy(&self) -> BufCopy<'_, B> {
         BufCopy { src: &self.report, dst: &self.readback }
     }
 
     /// After the submit returned Ok: reads the readback buffer and parses it.
-    pub(crate) fn read(&mut self, gpu: &Gpu) -> Result<Report, WlError> {
+    pub(crate) fn read(&mut self, gpu: &B) -> Result<Report, WlError> {
         gpu.read(&self.readback, &mut self.scratch)?;
         parse_report(&self.scratch, self.n, self.max_records)
     }
@@ -192,7 +200,7 @@ impl EqCheck {
 mod tests {
     use super::*;
     use crate::fp32;
-    use crate::vk::Job;
+    use crate::vk::{Buffer, Gpu, Job, Kernel};
     use std::collections::HashMap;
     use std::time::Duration;
 

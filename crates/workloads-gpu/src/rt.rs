@@ -3,9 +3,12 @@
 //! hit is folded into a per-pixel hash word. The GPU time of the dispatches is measured with timestamps. Each frame
 //! chains from the previous one inside a submit, and after each iteration a GPU check pass (`check::EqCheck`) compares
 //! the final words with a golden that lives in GPU memory; only the small error report is read back.
-use crate::chain::{self, MAX_SUBMIT_MS, param_i64, param_u64, xorshift64star};
+use crate::chain::{MAX_SUBMIT_MS, param_i64, param_u64, xorshift64star};
 use crate::check::{EqCheck, describe_report};
-use crate::vk::{AccelInstance, BufCopy, BufKind, Buffer, Gpu, Job, Kernel, Mesh, Pass, QueueNeed};
+use crate::backend::{
+    AccelInstance, Bind, BufCopy, BufKind, GpuAccel, GpuBackend, Job, Mesh, Pass, QueueNeed, Shader,
+};
+use crate::vk;
 use serde_json::{Value, json};
 use std::time::{Duration, Instant};
 use workload_api::{
@@ -14,6 +17,8 @@ use workload_api::{
 };
 
 pub(crate) const SPIRV: &[u8] = include_bytes!("../shaders/rt_trace.spv");
+/// rt_trace: frame and stats are RWStructuredBuffers; the TLAS is binding 2 (= `bindings.len()`).
+const TRACE: Shader = Shader { spirv: SPIRV, bindings: &[Bind::ReadWrite, Bind::ReadWrite] };
 
 /// Push constants: 8 u32 words, the same layout as `Push` in rt_trace.hlsl.
 const PUSH_BYTES: u32 = 32;
@@ -102,7 +107,7 @@ impl WorkloadFactory for RtFactory {
     }
 
     fn create(&self) -> Box<dyn Workload> {
-        Box::new(Rt { state: None })
+        Box::new(Rt::<vk::Gpu> { state: None })
     }
 }
 
@@ -221,15 +226,15 @@ enum Mode {
 
 /// Everything prepare creates. `gpu` is declared first so it drops (and idles the device) before the rest; the
 /// acceleration structure is owned by `kernel`.
-struct Prepared {
-    gpu: Gpu,
-    kernel: Kernel,
-    eq: EqCheck,
-    out: Buffer,
-    golden: Buffer,
-    stats: Buffer,
-    readback: Buffer,
-    stats_rb: Buffer,
+struct Prepared<B: GpuBackend> {
+    gpu: B,
+    kernel: B::Kernel,
+    eq: EqCheck<B>,
+    out: B::Buffer,
+    golden: B::Buffer,
+    stats: B::Buffer,
+    readback: B::Buffer,
+    stats_rb: B::Buffer,
     params: Params,
     grid: u32,
     ext_x: f32,
@@ -245,7 +250,7 @@ struct Prepared {
     hit_pct: f64,
 }
 
-impl Prepared {
+impl<B: GpuBackend> Prepared<B> {
     /// One submit of `frames` frames; `stride` > 1 samples every stride-th pixel (calibration only). Returns the GPU
     /// ns of the dispatches if timestamps exist.
     fn submit(&mut self, frames: u32, mode: Mode, flags: u32, stride: u32) -> Result<Option<f64>, WlError> {
@@ -334,18 +339,18 @@ impl Prepared {
     }
 }
 
-struct Rt {
-    state: Option<Prepared>,
+struct Rt<B: GpuBackend> {
+    state: Option<Prepared<B>>,
 }
 
-impl Workload for Rt {
+impl<B: GpuBackend> Workload for Rt<B> {
     fn prepare(&mut self, _ctx: &WorkerCtx, params: &Value) -> Result<(), WlError> {
         let pr = parse(params)?;
         let timeout = Duration::from_millis((20 * pr.target_ms).max(2000));
-        let mut gpu = Gpu::open_with(u32::try_from(pr.device).ok(), QueueNeed::RayQuery)?;
+        let mut gpu = B::open_with(u32::try_from(pr.device).ok(), QueueNeed::RayQuery)?;
         let cfg = |m: String| WlError::new(ErrorKind::Config, m);
         let pixels = pr.width * pr.height;
-        let info = gpu.info();
+        let info = gpu.caps();
         let groups = groups_for(pixels);
         if groups > u64::from(info.max_group_count_x) {
             return Err(cfg(format!(
@@ -375,7 +380,7 @@ impl Workload for Rt {
         let triangles = accel.triangles() * u64::from(objects);
         drop((verts, idx));
         let words = pixels as u32;
-        let kernel = gpu.rt_kernel(SPIRV, 2, PUSH_BYTES, accel)?;
+        let kernel = gpu.rt_kernel(&TRACE, PUSH_BYTES, accel)?;
         let out = gpu.buffer(bytes, BufKind::Device)?;
         let golden = gpu.buffer(bytes, BufKind::Device)?;
         let stats = gpu.buffer(16, BufKind::Device)?;
@@ -491,7 +496,7 @@ impl Workload for Rt {
     }
 
     fn describe(&self) -> Option<Value> {
-        Some(chain::describe_gpu(self.state.as_ref()?.gpu.info()))
+        Some(self.state.as_ref()?.gpu.describe())
     }
 }
 
@@ -506,7 +511,7 @@ mod tests {
         WorkerCtx { worker_index: 0, worker_count: 1, seed: 0x5EED_1234_ABCD_0001, cancel: CancelToken::new() }
     }
 
-    fn prepared(w: &mut Rt) -> &mut Prepared {
+    fn prepared(w: &mut Rt<vk::Gpu>) -> &mut Prepared<vk::Gpu> {
         w.state.as_mut().expect("prepared")
     }
 
@@ -656,7 +661,7 @@ mod tests {
     #[ignore = "needs a Vulkan GPU"]
     fn runs_and_verifies_small() {
         let c = ctx();
-        let mut w = Rt { state: None };
+        let mut w = Rt::<vk::Gpu> { state: None };
         w.prepare(&c, &json!({ "width": 256, "height": 256, "objects": 16, "detail": 16, "target_ms": 20 }))
             .expect("prepare");
         let frames = u64::from(prepared(&mut w).frames);
@@ -673,7 +678,7 @@ mod tests {
     #[ignore = "needs a Vulkan GPU"]
     fn default_hit_pct_is_sane() {
         let c = ctx();
-        let mut w = Rt { state: None };
+        let mut w = Rt::<vk::Gpu> { state: None };
         let t0 = Instant::now();
         w.prepare(&c, &RtFactory.descriptor().default_params).expect("prepare");
         let prep = t0.elapsed();
@@ -697,7 +702,7 @@ mod tests {
     #[ignore = "needs a Vulkan GPU"]
     fn single_object_prepares() {
         let c = ctx();
-        let mut w = Rt { state: None };
+        let mut w = Rt::<vk::Gpu> { state: None };
         w.prepare(&c, &json!({ "width": 256, "height": 256, "objects": 1, "detail": 16, "target_ms": 20 }))
             .expect("prepare");
         assert!(prepared(&mut w).hit_pct > 0.0);
@@ -708,7 +713,7 @@ mod tests {
     #[ignore = "needs a Vulkan GPU"]
     fn fault_injection_detected_on_gpu() {
         let c = ctx();
-        let mut w = Rt { state: None };
+        let mut w = Rt::<vk::Gpu> { state: None };
         w.prepare(&c, &json!({ "width": 256, "height": 256, "objects": 16, "detail": 16, "target_ms": 20 }))
             .expect("prepare");
         w.run_iteration(&c).expect("iteration");
@@ -744,7 +749,7 @@ mod tests {
     #[ignore = "needs a Vulkan GPU"]
     fn max_resolution_prepares_or_errors() {
         let c = ctx();
-        let mut w = Rt { state: None };
+        let mut w = Rt::<vk::Gpu> { state: None };
         match w.prepare(&c, &json!({ "width": 7680, "height": 4320 })) {
             Ok(()) => {
                 w.run_iteration(&c).expect("iteration");
@@ -754,7 +759,7 @@ mod tests {
         }
         w.teardown();
         // The GPU is still usable.
-        let mut w2 = Rt { state: None };
+        let mut w2 = Rt::<vk::Gpu> { state: None };
         w2.prepare(&c, &json!({ "width": 256, "height": 256, "objects": 16, "detail": 16, "target_ms": 20 }))
             .expect("fresh prepare");
         w2.teardown();
@@ -765,7 +770,7 @@ mod tests {
     #[ignore = "needs a Vulkan GPU"]
     fn huge_params_are_a_config_error() {
         let c = ctx();
-        let mut w = Rt { state: None };
+        let mut w = Rt::<vk::Gpu> { state: None };
         match w.prepare(&c, &json!({ "width": 7680, "height": 4320, "rays": 64, "objects": 262_144, "detail": 512 })) {
             Ok(()) => {
                 println!("huge params prepared normally");

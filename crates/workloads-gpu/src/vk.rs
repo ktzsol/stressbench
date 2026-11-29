@@ -4,11 +4,14 @@
 //! every object created from it whatever the drop order. `Gpu::drop` waits for the device to go idle first; callers that
 //! own a `Gpu` next to its buffers/kernels should declare the `Gpu` field first so it drops (and idles) first.
 use ash::{Device, Entry, Instance, vk};
+use crate::backend::{self, Caps, GpuAccel, GpuBackend, GpuBuffer, Shader};
 use std::io::Cursor;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
 use workload_api::{ErrorKind, WlError};
+
+pub(crate) use crate::backend::{AccelInstance, BufKind, ImageKind, Mesh, QueueNeed};
 
 /// Maps a Vulkan result to the engine's error kinds.
 pub(crate) fn vk_err(what: &str, r: vk::Result) -> WlError {
@@ -65,17 +68,6 @@ pub(crate) struct GpuInfo {
     pub max_primitive_count: u64,
 }
 
-/// What the opened device must offer.
-#[derive(Clone, Copy, PartialEq, Eq, Debug)]
-pub(crate) enum QueueNeed {
-    /// A compute queue on Vulkan >= 1.2 (the original behaviour).
-    Compute,
-    /// A graphics+compute queue, Vulkan >= 1.3, dynamicRendering and logicOp.
-    Graphics,
-    /// Like `Compute`, plus VK_KHR_acceleration_structure / ray_query / deferred_host_operations and their features.
-    RayQuery,
-}
-
 /// Live budget of the DEVICE_LOCAL heap that `Gpu::buffer(.., Device)` allocates from.
 #[derive(Clone, Copy, Debug)]
 pub(crate) struct VramBudget {
@@ -105,17 +97,6 @@ impl Drop for Ctx {
             self.instance.destroy_instance(None);
         }
     }
-}
-
-/// Which memory a buffer lives in.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(crate) enum BufKind {
-    /// DEVICE_LOCAL, storage + transfer src/dst.
-    Device,
-    /// HOST_VISIBLE | HOST_COHERENT, transfer src.
-    Upload,
-    /// Host-cached if possible, HOST_VISIBLE | HOST_COHERENT, transfer dst.
-    Readback,
 }
 
 pub(crate) struct Buffer {
@@ -160,19 +141,6 @@ pub(crate) struct Kernel {
     push_bytes: u32,
     /// The TLAS this kernel's descriptor set points at (kept alive for as long as the kernel).
     _accel: Option<Arc<Accel>>,
-}
-
-/// Mesh data for one BLAS: `vertices` = xyz triples, `indices` = triangle list into them.
-pub(crate) struct Mesh<'a> {
-    pub vertices: &'a [f32],
-    pub indices: &'a [u32],
-}
-
-/// One TLAS instance of the single BLAS; `transform` is a row-major 3x4 matrix.
-pub(crate) struct AccelInstance {
-    pub transform: [f32; 12],
-    /// Must be < 1 << 24; read back in shaders as InstanceID.
-    pub custom_index: u32,
 }
 
 /// A device-built BLAS + TLAS pair. Handles are declared before the buffers that back them.
@@ -228,15 +196,6 @@ impl Drop for Kernel {
     }
 }
 
-/// Which attachment image to create.
-#[derive(Clone, Copy, PartialEq, Eq, Debug)]
-pub(crate) enum ImageKind {
-    /// R8G8B8A8_UNORM, COLOR_ATTACHMENT | TRANSFER_SRC.
-    Color,
-    /// D32_SFLOAT, DEPTH_STENCIL_ATTACHMENT.
-    Depth,
-}
-
 /// A device-local 2D attachment image (1 mip, 1 layer, 1 sample) with its view.
 pub(crate) struct Image {
     ctx: Arc<Ctx>,
@@ -289,63 +248,14 @@ impl Drop for GfxKernel {
     }
 }
 
-/// `frames` frames rendered back to back into `color`/`depth`. Push-constant word 0 is the frame index: run_gfx pushes
-/// `push` (len == kernel.push_bytes) once, then before frame k pushes the 4 bytes `k as u32` at offset 0.
-pub(crate) struct GfxPass<'a> {
-    pub kernel: &'a GfxKernel,
-    pub color: &'a Image,
-    pub depth: &'a Image,
-    pub push: &'a [u8],
-    pub vertex_count: u32,
-    pub instance_count: u32,
-    pub frames: u32,
-}
-
-/// One graphics submit: zero fills, the timed frames, the final color frame copied into a buffer, an optional untimed
-/// compute check pass over that buffer, copies out.
-pub(crate) struct GfxJob<'a> {
-    /// vkCmdFillBuffer(WHOLE_SIZE, 0) on each, before rendering (e.g. the EqCheck report buffer).
-    pub zero: &'a [&'a Buffer],
-    /// Timed.
-    pub stress: GfxPass<'a>,
-    /// Device buffer >= w*h*4 bytes; receives the final color frame (tight rows, RGBA8 = one u32 per pixel).
-    pub readback: &'a Buffer,
-    /// Untimed compute pass after the image copy (EqCheck over `readback`).
-    pub check: Option<Pass<'a>>,
-    pub copies_out: &'a [BufCopy<'a>],
-}
-
 /// Most storage-buffer bindings a kernel may declare.
 pub(crate) const MAX_BINDINGS: u32 = 4;
 
-/// Buffer-to-buffer copy of min(src.bytes, dst.bytes) bytes at offset 0.
-#[derive(Clone, Copy)]
-pub(crate) struct BufCopy<'a> {
-    pub src: &'a Buffer,
-    pub dst: &'a Buffer,
-}
-
-/// One kernel bound to `buffers` (buffers[i] -> binding i), dispatched `dispatches` times with a
-/// COMPUTE->COMPUTE (SHADER_WRITE -> SHADER_READ|SHADER_WRITE) barrier between consecutive dispatches.
-pub(crate) struct Pass<'a> {
-    pub kernel: &'a Kernel,
-    pub buffers: &'a [&'a Buffer],
-    pub push: &'a [u8],
-    pub groups_x: u32,
-    pub dispatches: u32,
-}
-
-/// One submit: zero fills, copies in, a timed stress pass, an optional untimed check pass, copies out.
-pub(crate) struct Job<'a> {
-    /// vkCmdFillBuffer(WHOLE_SIZE, 0) on each, before `copies_in`.
-    pub zero: &'a [&'a Buffer],
-    pub copies_in: &'a [BufCopy<'a>],
-    /// Timed: the timestamps bracket exactly this pass.
-    pub stress: Pass<'a>,
-    /// Untimed, after the stress pass.
-    pub check: Option<Pass<'a>>,
-    pub copies_out: &'a [BufCopy<'a>],
-}
+// The backend-neutral job types pinned to Vulkan, so `vk::Pass { .. }` / `vk::Job<'_>` keep compiling unchanged.
+pub(crate) type BufCopy<'a> = backend::BufCopy<'a, Gpu>;
+pub(crate) type Pass<'a> = backend::Pass<'a, Gpu>;
+pub(crate) type Job<'a> = backend::Job<'a, Gpu>;
+pub(crate) type GfxJob<'a> = backend::GfxJob<'a, Gpu>;
 
 pub(crate) struct Gpu {
     ctx: Arc<Ctx>,
@@ -2047,6 +1957,95 @@ unsafe fn record_dispatches(d: &Device, cmd: vk::CommandBuffer, p: &Pass<'_>) {
                 );
             }
         }
+    }
+}
+
+impl GpuBuffer for Buffer {
+    fn bytes(&self) -> u64 {
+        Buffer::bytes(self)
+    }
+}
+
+impl GpuAccel for Accel {
+    fn triangles(&self) -> u64 {
+        Accel::triangles(self)
+    }
+}
+
+// Every method delegates to the inherent `Gpu::method` (inherent wins in path resolution), never to itself.
+impl GpuBackend for Gpu {
+    type Buffer = Buffer;
+    type Kernel = Kernel;
+    type Image = Image;
+    type GfxKernel = GfxKernel;
+    type Accel = Accel;
+
+    fn open_with(device: Option<u32>, need: QueueNeed) -> Result<Gpu, WlError> {
+        Gpu::open_with(device, need)
+    }
+
+    fn caps(&self) -> Caps {
+        let i = self.info();
+        Caps {
+            max_storage_buffer_range: i.max_storage_buffer_range,
+            max_group_count_x: i.max_group_count_x,
+            max_image_dimension_2d: i.max_image_dimension_2d,
+            max_framebuffer_width: i.max_framebuffer_width,
+            max_framebuffer_height: i.max_framebuffer_height,
+        }
+    }
+
+    fn describe(&self) -> serde_json::Value {
+        crate::chain::describe_gpu(self.info())
+    }
+
+    fn buffer(&self, bytes: u64, kind: BufKind) -> Result<Buffer, WlError> {
+        Gpu::buffer(self, bytes, kind)
+    }
+
+    fn write(&self, buf: &Buffer, words: &[u32]) -> Result<(), WlError> {
+        Gpu::write(self, buf, words)
+    }
+
+    fn read(&self, buf: &Buffer, words: &mut [u32]) -> Result<(), WlError> {
+        Gpu::read(self, buf, words)
+    }
+
+    fn kernel(&self, code: &Shader, push_bytes: u32) -> Result<Kernel, WlError> {
+        Gpu::kernel(self, code.spirv, code.bindings.len() as u32, push_bytes)
+    }
+
+    fn rt_kernel(&self, code: &Shader, push_bytes: u32, accel: Arc<Accel>) -> Result<Kernel, WlError> {
+        Gpu::rt_kernel(self, code.spirv, code.bindings.len() as u32, push_bytes, accel)
+    }
+
+    fn image(&self, w: u32, h: u32, kind: ImageKind) -> Result<Image, WlError> {
+        Gpu::image(self, w, h, kind)
+    }
+
+    fn gfx_kernel(&self, vs: &Shader, ps: &Shader, push_bytes: u32, w: u32, h: u32) -> Result<GfxKernel, WlError> {
+        Gpu::gfx_kernel(self, vs.spirv, ps.spirv, push_bytes, w, h)
+    }
+
+    fn build_accel(
+        &mut self,
+        mesh: &Mesh<'_>,
+        instances: &[AccelInstance],
+        timeout: Duration,
+    ) -> Result<Arc<Accel>, WlError> {
+        Gpu::build_accel(self, mesh, instances, timeout)
+    }
+
+    fn run(&mut self, job: &Job<'_>, timeout: Duration) -> Result<Option<f64>, WlError> {
+        Gpu::run(self, job, timeout)
+    }
+
+    fn run_gfx(&mut self, job: &GfxJob<'_>, timeout: Duration) -> Result<Option<f64>, WlError> {
+        Gpu::run_gfx(self, job, timeout)
+    }
+
+    fn transfer(&mut self, zero: &[&Buffer], copies: &[BufCopy<'_>], timeout: Duration) -> Result<(), WlError> {
+        Gpu::transfer(self, zero, copies, timeout)
     }
 }
 

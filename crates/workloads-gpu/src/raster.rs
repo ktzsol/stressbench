@@ -3,9 +3,10 @@
 //! timestamps. The color logic op is XOR, so the final image is the XOR accumulation of every fragment of every frame;
 //! after each iteration a GPU check pass (`check::EqCheck`) compares that image with a golden frame that lives in GPU
 //! memory, and only the small error report is read back.
-use crate::chain::{self, MAX_SUBMIT_MS, param_i64, param_u64};
+use crate::chain::{MAX_SUBMIT_MS, param_i64, param_u64};
 use crate::check::{EqCheck, describe_report};
-use crate::vk::{BufCopy, BufKind, Buffer, GfxJob, GfxKernel, GfxPass, Gpu, Image, ImageKind, QueueNeed};
+use crate::backend::{BufCopy, BufKind, GfxJob, GfxPass, GpuBackend, ImageKind, QueueNeed, Shader};
+use crate::vk;
 use serde_json::{Value, json};
 use std::time::{Duration, Instant};
 use workload_api::{
@@ -15,6 +16,9 @@ use workload_api::{
 
 pub(crate) const VS_SPIRV: &[u8] = include_bytes!("../shaders/raster_vs.spv");
 pub(crate) const PS_SPIRV: &[u8] = include_bytes!("../shaders/raster_ps.spv");
+/// Both stages take push constants only (no descriptor bindings).
+const VS: Shader = Shader { spirv: VS_SPIRV, bindings: &[] };
+const PS: Shader = Shader { spirv: PS_SPIRV, bindings: &[] };
 
 /// Push constants: 8 u32 words, the same layout as `Push` in raster_common.hlsli.
 const PUSH_BYTES: u32 = 32;
@@ -93,7 +97,7 @@ impl WorkloadFactory for RasterFactory {
     }
 
     fn create(&self) -> Box<dyn Workload> {
-        Box::new(Raster { state: None })
+        Box::new(Raster::<vk::Gpu> { state: None })
     }
 }
 
@@ -155,16 +159,16 @@ enum Mode {
 }
 
 /// Everything prepare creates. `gpu` is declared first so it drops (and idles the device) before the rest.
-struct Prepared {
-    gpu: Gpu,
-    kernel: GfxKernel,
-    eq: EqCheck,
-    color: Image,
-    depth: Image,
+struct Prepared<B: GpuBackend> {
+    gpu: B,
+    kernel: B::GfxKernel,
+    eq: EqCheck<B>,
+    color: B::Image,
+    depth: B::Image,
     /// Device buffer receiving the final color frame (the check pass compares it with `golden`).
-    readback: Buffer,
-    golden: Buffer,
-    out: Buffer,
+    readback: B::Buffer,
+    golden: B::Buffer,
+    out: B::Buffer,
     push: [u8; PUSH_BYTES as usize],
     width: u32,
     height: u32,
@@ -179,7 +183,7 @@ struct Prepared {
     coverage_pct: f64,
 }
 
-impl Prepared {
+impl<B: GpuBackend> Prepared<B> {
     /// One submit of `frames` frames drawing `instances` instances; returns the GPU ns of the frames if timestamps
     /// exist.
     fn submit(&mut self, frames: u32, instances: u32, mode: Mode) -> Result<Option<f64>, WlError> {
@@ -272,17 +276,17 @@ impl Prepared {
     }
 }
 
-struct Raster {
-    state: Option<Prepared>,
+struct Raster<B: GpuBackend> {
+    state: Option<Prepared<B>>,
 }
 
-impl Workload for Raster {
+impl<B: GpuBackend> Workload for Raster<B> {
     fn prepare(&mut self, ctx: &WorkerCtx, params: &Value) -> Result<(), WlError> {
         let pr = parse(params)?;
         let timeout = Duration::from_millis((20 * pr.target_ms).max(2000));
-        let gpu = Gpu::open_with(u32::try_from(pr.device).ok(), QueueNeed::Graphics)?;
+        let gpu = B::open_with(u32::try_from(pr.device).ok(), QueueNeed::Graphics)?;
         let (w, h) = (pr.width, pr.height);
-        let info = gpu.info();
+        let info = gpu.caps();
         let cfg = |m: String| WlError::new(ErrorKind::Config, m);
         if w > info.max_image_dimension_2d
             || h > info.max_image_dimension_2d
@@ -297,7 +301,7 @@ impl Workload for Raster {
 
         let color = gpu.image(w, h, ImageKind::Color)?;
         let depth = gpu.image(w, h, ImageKind::Depth)?;
-        let kernel = gpu.gfx_kernel(VS_SPIRV, PS_SPIRV, PUSH_BYTES, w, h)?;
+        let kernel = gpu.gfx_kernel(&VS, &PS, PUSH_BYTES, w, h)?;
         let words = w * h;
         let bytes = u64::from(words) * 4;
         let readback = gpu.buffer(bytes, BufKind::Device)?;
@@ -410,7 +414,7 @@ impl Workload for Raster {
     }
 
     fn describe(&self) -> Option<Value> {
-        Some(chain::describe_gpu(self.state.as_ref()?.gpu.info()))
+        Some(self.state.as_ref()?.gpu.describe())
     }
 }
 
@@ -425,7 +429,7 @@ mod tests {
         WorkerCtx { worker_index: 0, worker_count: 1, seed: 0x5EED_1234_ABCD_0001, cancel: CancelToken::new() }
     }
 
-    fn prepared(w: &mut Raster) -> &mut Prepared {
+    fn prepared(w: &mut Raster<vk::Gpu>) -> &mut Prepared<vk::Gpu> {
         w.state.as_mut().expect("prepared")
     }
 
@@ -473,7 +477,7 @@ mod tests {
     #[ignore = "needs a Vulkan GPU"]
     fn runs_and_verifies_small() {
         let c = ctx();
-        let mut w = Raster { state: None };
+        let mut w = Raster::<vk::Gpu> { state: None };
         w.prepare(&c, &json!({ "width": 640, "height": 360, "target_ms": 20 })).expect("prepare");
         let frames = u64::from(prepared(&mut w).frames);
         for _ in 0..3 {
@@ -489,7 +493,7 @@ mod tests {
     #[ignore = "needs a Vulkan GPU"]
     fn default_coverage_is_sane() {
         let c = ctx();
-        let mut w = Raster { state: None };
+        let mut w = Raster::<vk::Gpu> { state: None };
         w.prepare(&c, &RasterFactory.descriptor().default_params).expect("prepare");
         let pct = prepared(&mut w).coverage_pct;
         println!("coverage {pct:.1}%");
@@ -501,7 +505,7 @@ mod tests {
     #[ignore = "needs a Vulkan GPU"]
     fn single_object_prepares() {
         let c = ctx();
-        let mut w = Raster { state: None };
+        let mut w = Raster::<vk::Gpu> { state: None };
         w.prepare(&c, &json!({ "width": 640, "height": 360, "objects": 1, "target_ms": 20 })).expect("prepare");
         assert!(prepared(&mut w).coverage_pct > 0.0);
         w.teardown();
@@ -511,7 +515,7 @@ mod tests {
     #[ignore = "needs a Vulkan GPU"]
     fn fault_injection_detected_on_gpu() {
         let c = ctx();
-        let mut w = Raster { state: None };
+        let mut w = Raster::<vk::Gpu> { state: None };
         w.prepare(&c, &json!({ "width": 640, "height": 360, "target_ms": 20 })).expect("prepare");
         w.run_iteration(&c).expect("iteration");
         assert_eq!(w.verify(&c, VerifyLevel::Full), VerifyOutcome::Pass);
@@ -546,7 +550,7 @@ mod tests {
     #[ignore = "needs a Vulkan GPU"]
     fn logic_op_xor_is_applied() {
         let c = ctx();
-        let mut w = Raster { state: None };
+        let mut w = Raster::<vk::Gpu> { state: None };
         w.prepare(&c, &json!({ "width": 640, "height": 360, "target_ms": 20 })).expect("prepare");
         let p = prepared(&mut w);
         p.submit(1, p.objects, Mode::CopyOut).expect("submit");
@@ -561,7 +565,7 @@ mod tests {
     #[ignore = "needs a Vulkan GPU"]
     fn max_resolution_prepares_or_errors() {
         let c = ctx();
-        let mut w = Raster { state: None };
+        let mut w = Raster::<vk::Gpu> { state: None };
         match w.prepare(&c, &json!({ "width": 7680, "height": 4320 })) {
             Ok(()) => {
                 w.run_iteration(&c).expect("iteration");
@@ -571,7 +575,7 @@ mod tests {
         }
         w.teardown();
         // The GPU is still usable.
-        let mut w2 = Raster { state: None };
+        let mut w2 = Raster::<vk::Gpu> { state: None };
         w2.prepare(&c, &json!({ "width": 640, "height": 360, "target_ms": 20 })).expect("fresh prepare");
         w2.teardown();
     }
@@ -581,7 +585,7 @@ mod tests {
     #[ignore = "needs a Vulkan GPU"]
     fn huge_params_are_a_config_error() {
         let c = ctx();
-        let mut w = Raster { state: None };
+        let mut w = Raster::<vk::Gpu> { state: None };
         match w.prepare(&c, &json!({ "objects": 65_536, "detail": 256 })) {
             Ok(()) => {
                 println!("huge params prepared normally");
