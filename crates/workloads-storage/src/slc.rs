@@ -58,7 +58,10 @@ impl WorkloadFactory for SlcFactory {
                  worker only (the drive's cache is shared). The file is created with SetFileValidData when the process is \
                  elevated (SeManageVolumePrivilege), which skips zeroing: not-yet-written ranges then hold stale disk \
                  contents. The workload never reads a block it did not write and the file is deleted on close, but after a \
-                 crash or power loss it survives in the temp directory (user-ACL'd) with that stale data in its unwritten tail."
+                 crash or power loss it survives in the temp directory (user-ACL'd) with that stale data in its unwritten tail. \
+                 result.valid_data_preset = 1 confirms the preset was applied; 0 means it was not (not elevated, or the file \
+                 system refused), which can roughly halve the measured write speed, so plateau and cliff results are then not \
+                 representative."
                 .into(),
             params_schema,
             default_params,
@@ -199,6 +202,7 @@ impl Workload for Slc {
         extra.push(metric("pass", "", f64::from(self.pass)));
         extra.push(metric("written_gib", "GiB", written_gib));
         extra.push(metric("result.plateau_mibs", "MiB/s", self.tracker.plateau_mibs()));
+        extra.push(metric("result.valid_data_preset", "", f64::from(u8::from(disk.valid_data_preset))));
         extra.push(metric("result.cliff_detected", "", f64::from(u8::from(self.tracker.cliff_bytes().is_some()))));
         if let (Some(c), Some(post)) = (self.tracker.cliff_bytes(), self.tracker.post_cliff_mibs()) {
             extra.push(metric("result.cliff_gib", "GiB", c as f64 / GIB));

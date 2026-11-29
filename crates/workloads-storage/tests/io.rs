@@ -162,9 +162,11 @@ fn slc_write_pass_then_read_back() {
     let d = w.describe().expect("describe");
     println!("valid_data_preset = {}", d["valid_data_preset"]);
     assert!(d["valid_data_preset"].is_boolean());
+    let preset = d["valid_data_preset"].as_bool().expect("bool");
     for i in 0..8 {
         let r = w.run_iteration(&c).expect("iteration");
         assert_eq!(r.bytes, 16 << 20, "iteration {i}");
+        assert_eq!(metric(&r, "result.valid_data_preset"), f64::from(u8::from(preset)), "iteration {i}");
         assert_eq!(w.verify(&c, VerifyLevel::Full), VerifyOutcome::Pass, "iteration {i}");
         let pass = if i < 4 { 1.0 } else { 2.0 };
         assert_eq!(metric(&r, "pass"), pass, "iteration {i}");

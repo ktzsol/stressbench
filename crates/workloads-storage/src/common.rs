@@ -215,6 +215,8 @@ pub(crate) struct Disk {
     /// A cancelled / failed write pass left the generation table untrusted.
     pub gens_dirty: bool,
     pub aborted: bool,
+    /// SetFileValidData succeeded at open (false when prefill=true or the privilege/FS refused).
+    pub valid_data_preset: bool,
     pending_errors: u64,
     first_mismatch: Option<String>,
     describe: Value,
@@ -301,6 +303,7 @@ impl Disk {
             seed,
             check_full: c.check_full,
             gen_counter: 1,
+            valid_data_preset,
             gens_dirty: false,
             aborted,
             pending_errors: 0,
