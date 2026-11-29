@@ -8,7 +8,6 @@ mod chain;
 mod check;
 #[cfg(windows)]
 #[allow(unsafe_code)]
-#[allow(dead_code)] // rt_kernel/build_accel wired in M6c2b2
 mod d3d12;
 mod fp16;
 mod fp32;
@@ -28,7 +27,7 @@ use std::sync::Arc;
 use vram::VramFactory;
 use workload_api::{WlError, WorkloadFactory};
 
-/// All GPU workload factories. They register without a GPU; only `prepare` touches Vulkan.
+/// All GPU workload factories. They register without a GPU; only `prepare` touches the GPU.
 pub fn factories() -> Vec<Arc<dyn WorkloadFactory>> {
     #[allow(unused_mut)] // pushed to on Windows only
     let mut v: Vec<Arc<dyn WorkloadFactory>> = vec![
@@ -41,7 +40,10 @@ pub fn factories() -> Vec<Arc<dyn WorkloadFactory>> {
         Arc::new(RtFactory),
     ];
     #[cfg(windows)]
-    v.push(Arc::new(raster::RasterD3d12Factory));
+    {
+        v.push(Arc::new(raster::RasterD3d12Factory));
+        v.push(Arc::new(rt::RtD3d12Factory));
+    }
     v
 }
 

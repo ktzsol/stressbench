@@ -1,6 +1,7 @@
 //! Minimal Direct3D 12 layer (windows crate). With `vk`, the only module in this crate allowed to use `unsafe`.
 //! M6c2a: device + identity, buffers, root-signature compute kernels, `run` / `transfer`. M6c2b1: images and graphics
-//! kernels, `run_gfx`. Ray tracing (`rt_kernel`, `build_accel`) is a stub until M6c2b2.
+//! kernels, `run_gfx`. M6c2b2: DXR 1.1 acceleration structures (`build_accel`) and inline-ray-query compute kernels
+//! (`rt_kernel`).
 //!
 //! Vulkan-parity contracts (what generic code relies on):
 //! * Every submit waits for its fence before returning; a timeout, device removal or any failure after
@@ -16,7 +17,11 @@
 //!   timestamps are unavailable or went backwards.
 //! * Register convention (see `backend::Bind`): binding i -> SRV t<i> (Read) / UAV u<i> (ReadWrite), push constants
 //!   -> root constants at b0; shader resources are root descriptors; images own small non-shader-visible RTV/DSV
-//!   heaps.
+//!   heaps. An rt kernel's TLAS is one more root SRV right after the bindings (register t<bindings.len()>).
+//! * Acceleration-structure state rule: the BLAS and TLAS buffers are created in, and never leave,
+//!   D3D12_RESOURCE_STATE_RAYTRACING_ACCELERATION_STRUCTURE (never tracked by `Rec`; that state cannot decay or be
+//!   transitioned away from). `Accel` follows the Buffer/Kernel lifetime policy (dropped after the `Dx`; no per-object
+//!   leak).
 use crate::backend::{
     self, AccelInstance, Bind, BufCopy, BufKind, Caps, GfxJob, GpuAccel, GpuBackend, GpuBuffer, ImageKind, Job, Mesh,
     Pass, QueueNeed, Shader,
@@ -36,8 +41,8 @@ use windows::Win32::Foundation::{
 use windows::Win32::Graphics::Direct3D::{D3D_FEATURE_LEVEL_12_0, D3D_PRIMITIVE_TOPOLOGY_TRIANGLELIST, ID3DBlob};
 use windows::Win32::Graphics::Direct3D12::*;
 use windows::Win32::Graphics::Dxgi::Common::{
-    DXGI_FORMAT_D32_FLOAT, DXGI_FORMAT_R8G8B8A8_TYPELESS, DXGI_FORMAT_R8G8B8A8_UINT, DXGI_FORMAT_R8G8B8A8_UNORM,
-    DXGI_FORMAT_UNKNOWN, DXGI_SAMPLE_DESC,
+    DXGI_FORMAT_D32_FLOAT, DXGI_FORMAT_R32_UINT, DXGI_FORMAT_R32G32B32_FLOAT, DXGI_FORMAT_R8G8B8A8_TYPELESS,
+    DXGI_FORMAT_R8G8B8A8_UINT, DXGI_FORMAT_R8G8B8A8_UNORM, DXGI_FORMAT_UNKNOWN, DXGI_SAMPLE_DESC,
 };
 use windows::Win32::Graphics::Dxgi::{
     CreateDXGIFactory2, DXGI_ADAPTER_DESC1, DXGI_ADAPTER_FLAG_SOFTWARE, DXGI_ERROR_DEVICE_HUNG,
@@ -87,12 +92,28 @@ impl Drop for Event {
     }
 }
 
-/// An uninhabited type: the D3D12 backend has no acceleration structures until M6c2b2.
-pub(crate) enum NotYet {}
+/// The `device` parameter text shared by the D3D12 workload factories.
+pub(crate) const D3D12_DEVICE_TEXT: &str = "D3D12 adapter index in DXGI high-performance order, software adapters skipped (-1 = auto: the first, i.e. highest-performance, adapter)";
+/// D3D12_RAYTRACING_MAX_INSTANCES_PER_TOP_LEVEL_ACCELERATION_STRUCTURE.
+const MAX_TLAS_INSTANCES: u64 = 1 << 24;
+/// D3D12_RAYTRACING_MAX_PRIMITIVES_PER_BOTTOM_LEVEL_ACCELERATION_STRUCTURE.
+const MAX_BLAS_PRIMITIVES: u64 = 1 << 29;
+/// D3D12_RAYTRACING_ACCELERATION_STRUCTURE_BYTE_ALIGNMENT.
+const AS_ALIGN: u64 = 256;
 
-impl GpuAccel for NotYet {
+/// BLAS + TLAS, both committed DEFAULT-heap buffers created in and never leaving
+/// D3D12_RESOURCE_STATE_RAYTRACING_ACCELERATION_STRUCTURE (never tracked by Rec, never decays).
+/// The TLAS references the BLAS by GPU VA, so both live together. Immutable after build.
+pub(crate) struct Accel {
+    _blas: ID3D12Resource,
+    _tlas: ID3D12Resource,
+    tlas_va: u64,
+    triangles: u64,
+}
+
+impl GpuAccel for Accel {
     fn triangles(&self) -> u64 {
-        match *self {}
+        self.triangles
     }
 }
 
@@ -116,6 +137,9 @@ pub(crate) struct Kernel {
     push_bytes: u32,
     /// Root parameter index of binding 0: 1 if the kernel has root constants (param 0), else 0.
     first_binding_param: u32,
+    /// rt kernels only: the TLAS, bound as a root SRV at root param first_binding_param + bindings.len()
+    /// (register t<bindings.len()>). Keeps the Accel alive as long as the kernel.
+    accel: Option<Arc<Accel>>,
 }
 
 pub(crate) struct Image {
@@ -182,6 +206,9 @@ const _: fn() = || {
     s::<Kernel>();
     s::<Image>();
     s::<GfxKernel>();
+    s::<Accel>();
+    fn y<T: Sync>() {}
+    y::<Accel>();
 };
 
 fn heap_props(t: D3D12_HEAP_TYPE) -> D3D12_HEAP_PROPERTIES {
@@ -194,15 +221,17 @@ fn heap_props(t: D3D12_HEAP_TYPE) -> D3D12_HEAP_PROPERTIES {
     }
 }
 
-fn create_buffer(device: &ID3D12Device5, bytes: u64, kind: BufKind) -> Result<Buffer, WlError> {
+/// A committed buffer resource of `bytes` bytes in the given heap, with the given flags and initial state.
+fn committed_buffer(
+    device: &ID3D12Device5,
+    bytes: u64,
+    heap: D3D12_HEAP_TYPE,
+    flags: D3D12_RESOURCE_FLAGS,
+    state: D3D12_RESOURCE_STATES,
+) -> Result<ID3D12Resource, WlError> {
     if bytes == 0 {
         return Err(internal("buffer: zero bytes"));
     }
-    let (heap, flags, state) = match kind {
-        BufKind::Device => (D3D12_HEAP_TYPE_DEFAULT, D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS, D3D12_RESOURCE_STATE_COMMON),
-        BufKind::Upload => (D3D12_HEAP_TYPE_UPLOAD, D3D12_RESOURCE_FLAG_NONE, D3D12_RESOURCE_STATE_GENERIC_READ),
-        BufKind::Readback => (D3D12_HEAP_TYPE_READBACK, D3D12_RESOURCE_FLAG_NONE, D3D12_RESOURCE_STATE_COPY_DEST),
-    };
     let desc = D3D12_RESOURCE_DESC {
         Dimension: D3D12_RESOURCE_DIMENSION_BUFFER,
         Alignment: 0,
@@ -220,7 +249,16 @@ fn create_buffer(device: &ID3D12Device5, bytes: u64, kind: BufKind) -> Result<Bu
     // SAFETY: valid device; `props`, `desc` and the out pointer live across the call.
     unsafe { device.CreateCommittedResource(&props, D3D12_HEAP_FLAG_NONE, &desc, state, None, &mut res) }
         .map_err(|e| hr_err("CreateCommittedResource", &e))?;
-    let res = res.ok_or_else(|| internal("CreateCommittedResource returned no resource"))?;
+    res.ok_or_else(|| internal("CreateCommittedResource returned no resource"))
+}
+
+fn create_buffer(device: &ID3D12Device5, bytes: u64, kind: BufKind) -> Result<Buffer, WlError> {
+    let (heap, flags, state) = match kind {
+        BufKind::Device => (D3D12_HEAP_TYPE_DEFAULT, D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS, D3D12_RESOURCE_STATE_COMMON),
+        BufKind::Upload => (D3D12_HEAP_TYPE_UPLOAD, D3D12_RESOURCE_FLAG_NONE, D3D12_RESOURCE_STATE_GENERIC_READ),
+        BufKind::Readback => (D3D12_HEAP_TYPE_READBACK, D3D12_RESOURCE_FLAG_NONE, D3D12_RESOURCE_STATE_COPY_DEST),
+    };
+    let res = committed_buffer(device, bytes, heap, flags, state)?;
     // SAFETY: valid buffer resource.
     let va = unsafe { res.GetGPUVirtualAddress() };
     Ok(Buffer { res, va, bytes, kind })
@@ -406,7 +444,9 @@ impl Rec {
         self.flush();
         // SAFETY: the list is recording; the root signature / PSO belong to this device; the root layout built in
         // `kernel` is [constants if push_bytes > 0][one root descriptor per binding]; every VA is of a live buffer
-        // whose state was transitioned above; `words` holds push_bytes/4 <= 32 values.
+        // whose state was transitioned above; `words` holds push_bytes/4 <= 32 values. An rt kernel's TLAS root SRV
+        // (the parameter after the bindings) points at a TLAS that is in RAYTRACING_ACCELERATION_STRUCTURE for its whole
+        // life and outlives the submit through the Kernel's Arc<Accel>.
         unsafe {
             self.list.SetComputeRootSignature(&k.root);
             self.list.SetPipelineState(&k.pso);
@@ -420,6 +460,9 @@ impl Rec {
                     Bind::Read => self.list.SetComputeRootShaderResourceView(param, b.va),
                     Bind::ReadWrite => self.list.SetComputeRootUnorderedAccessView(param, b.va),
                 }
+            }
+            if let Some(a) = &k.accel {
+                self.list.SetComputeRootShaderResourceView(k.first_binding_param + k.bindings.len() as u32, a.tlas_va);
             }
             if let Some(h) = ts {
                 self.list.EndQuery(h, D3D12_QUERY_TYPE_TIMESTAMP, 0);
@@ -702,6 +745,74 @@ impl Dx {
         Ok(())
     }
 
+    /// Compute kernel (root constants + one root descriptor per binding, + the TLAS root SRV when `accel` is set).
+    fn build_kernel(&self, code: &Shader, push_bytes: u32, accel: Option<Arc<Accel>>) -> Result<Kernel, WlError> {
+        backend::check_dxil(code.dxil)?;
+        let n = code.bindings.len();
+        if n == 0 || n > MAX_BINDINGS {
+            return Err(internal(format!("kernel: {n} bindings, must be 1..={MAX_BINDINGS}")));
+        }
+        if !push_bytes.is_multiple_of(4) || push_bytes > 128 {
+            return Err(internal(format!("kernel: push_bytes {push_bytes} must be a multiple of 4 and <= 128")));
+        }
+        let with = |e: WlError| {
+            let s = self.debug_suffix();
+            if s.is_empty() { e } else { WlError::new(e.kind, format!("{}{s}", e.message)) }
+        };
+        let mut params: Vec<D3D12_ROOT_PARAMETER> = Vec::new();
+        if push_bytes > 0 {
+            params.push(D3D12_ROOT_PARAMETER {
+                ParameterType: D3D12_ROOT_PARAMETER_TYPE_32BIT_CONSTANTS,
+                Anonymous: D3D12_ROOT_PARAMETER_0 {
+                    Constants: D3D12_ROOT_CONSTANTS { ShaderRegister: 0, RegisterSpace: 0, Num32BitValues: push_bytes / 4 },
+                },
+                ShaderVisibility: D3D12_SHADER_VISIBILITY_ALL,
+            });
+        }
+        for (i, b) in code.bindings.iter().enumerate() {
+            params.push(D3D12_ROOT_PARAMETER {
+                ParameterType: match b {
+                    Bind::Read => D3D12_ROOT_PARAMETER_TYPE_SRV,
+                    Bind::ReadWrite => D3D12_ROOT_PARAMETER_TYPE_UAV,
+                },
+                Anonymous: D3D12_ROOT_PARAMETER_0 {
+                    Descriptor: D3D12_ROOT_DESCRIPTOR { ShaderRegister: i as u32, RegisterSpace: 0 },
+                },
+                ShaderVisibility: D3D12_SHADER_VISIBILITY_ALL,
+            });
+        }
+        if accel.is_some() {
+            // The TLAS: one root SRV right after the bindings, register t<n>.
+            params.push(D3D12_ROOT_PARAMETER {
+                ParameterType: D3D12_ROOT_PARAMETER_TYPE_SRV,
+                Anonymous: D3D12_ROOT_PARAMETER_0 {
+                    Descriptor: D3D12_ROOT_DESCRIPTOR { ShaderRegister: n as u32, RegisterSpace: 0 },
+                },
+                ShaderVisibility: D3D12_SHADER_VISIBILITY_ALL,
+            });
+        }
+        let root = self.root_signature(&params, D3D12_ROOT_SIGNATURE_FLAG_NONE)?;
+        let desc = D3D12_COMPUTE_PIPELINE_STATE_DESC {
+            pRootSignature: ManuallyDrop::new(Some(root.clone())),
+            CS: D3D12_SHADER_BYTECODE { pShaderBytecode: code.dxil.as_ptr().cast::<c_void>(), BytecodeLength: code.dxil.len() },
+            NodeMask: 0,
+            CachedPSO: D3D12_CACHED_PIPELINE_STATE::default(),
+            Flags: D3D12_PIPELINE_STATE_FLAG_NONE,
+        };
+        // SAFETY: valid device; `desc` and the DXIL bytes (static) live across the call.
+        let pso = unsafe { self.device.CreateComputePipelineState::<ID3D12PipelineState>(&desc) };
+        drop(ManuallyDrop::into_inner(desc.pRootSignature));
+        let pso = pso.map_err(|e| with(hr_err("CreateComputePipelineState", &e)))?;
+        Ok(Kernel {
+            root,
+            pso,
+            bindings: code.bindings.to_vec(),
+            push_bytes,
+            first_binding_param: u32::from(push_bytes > 0),
+            accel,
+        })
+    }
+
     fn wait_fence(&mut self, value: u64, timeout: Duration) -> Result<(), WlError> {
         // SAFETY: valid fence.
         if unsafe { self.fence.GetCompletedValue() } >= value {
@@ -766,7 +877,7 @@ impl GpuBackend for Dx {
     type Kernel = Kernel;
     type Image = Image;
     type GfxKernel = GfxKernel;
-    type Accel = NotYet;
+    type Accel = Accel;
 
     fn open_with(device: Option<u32>, need: QueueNeed) -> Result<Dx, WlError> {
         let mut debug = false;
@@ -1022,63 +1133,15 @@ impl GpuBackend for Dx {
 
     fn kernel(&self, code: &Shader, push_bytes: u32) -> Result<Kernel, WlError> {
         self.check()?;
-        backend::check_dxil(code.dxil)?;
-        let n = code.bindings.len();
-        if n == 0 || n > MAX_BINDINGS {
-            return Err(internal(format!("kernel: {n} bindings, must be 1..={MAX_BINDINGS}")));
-        }
-        if !push_bytes.is_multiple_of(4) || push_bytes > 128 {
-            return Err(internal(format!("kernel: push_bytes {push_bytes} must be a multiple of 4 and <= 128")));
-        }
-        let with = |e: WlError| {
-            let s = self.debug_suffix();
-            if s.is_empty() { e } else { WlError::new(e.kind, format!("{}{s}", e.message)) }
-        };
-        let mut params: Vec<D3D12_ROOT_PARAMETER> = Vec::new();
-        if push_bytes > 0 {
-            params.push(D3D12_ROOT_PARAMETER {
-                ParameterType: D3D12_ROOT_PARAMETER_TYPE_32BIT_CONSTANTS,
-                Anonymous: D3D12_ROOT_PARAMETER_0 {
-                    Constants: D3D12_ROOT_CONSTANTS { ShaderRegister: 0, RegisterSpace: 0, Num32BitValues: push_bytes / 4 },
-                },
-                ShaderVisibility: D3D12_SHADER_VISIBILITY_ALL,
-            });
-        }
-        for (i, b) in code.bindings.iter().enumerate() {
-            params.push(D3D12_ROOT_PARAMETER {
-                ParameterType: match b {
-                    Bind::Read => D3D12_ROOT_PARAMETER_TYPE_SRV,
-                    Bind::ReadWrite => D3D12_ROOT_PARAMETER_TYPE_UAV,
-                },
-                Anonymous: D3D12_ROOT_PARAMETER_0 {
-                    Descriptor: D3D12_ROOT_DESCRIPTOR { ShaderRegister: i as u32, RegisterSpace: 0 },
-                },
-                ShaderVisibility: D3D12_SHADER_VISIBILITY_ALL,
-            });
-        }
-        let root = self.root_signature(&params, D3D12_ROOT_SIGNATURE_FLAG_NONE)?;
-        let desc = D3D12_COMPUTE_PIPELINE_STATE_DESC {
-            pRootSignature: ManuallyDrop::new(Some(root.clone())),
-            CS: D3D12_SHADER_BYTECODE { pShaderBytecode: code.dxil.as_ptr().cast::<c_void>(), BytecodeLength: code.dxil.len() },
-            NodeMask: 0,
-            CachedPSO: D3D12_CACHED_PIPELINE_STATE::default(),
-            Flags: D3D12_PIPELINE_STATE_FLAG_NONE,
-        };
-        // SAFETY: valid device; `desc` and the DXIL bytes (static) live across the call.
-        let pso = unsafe { self.device.CreateComputePipelineState::<ID3D12PipelineState>(&desc) };
-        drop(ManuallyDrop::into_inner(desc.pRootSignature));
-        let pso = pso.map_err(|e| with(hr_err("CreateComputePipelineState", &e)))?;
-        Ok(Kernel {
-            root,
-            pso,
-            bindings: code.bindings.to_vec(),
-            push_bytes,
-            first_binding_param: u32::from(push_bytes > 0),
-        })
+        self.build_kernel(code, push_bytes, None)
     }
 
-    fn rt_kernel(&self, _code: &Shader, _push_bytes: u32, accel: Arc<NotYet>) -> Result<Kernel, WlError> {
-        match *accel {}
+    fn rt_kernel(&self, code: &Shader, push_bytes: u32, accel: Arc<Accel>) -> Result<Kernel, WlError> {
+        self.check()?;
+        if self.need != QueueNeed::RayQuery {
+            return Err(internal("rt_kernel requires a Dx opened with QueueNeed::RayQuery"));
+        }
+        self.build_kernel(code, push_bytes, Some(accel))
     }
 
     fn image(&self, w: u32, h: u32, kind: ImageKind) -> Result<Image, WlError> {
@@ -1292,11 +1355,177 @@ impl GpuBackend for Dx {
 
     fn build_accel(
         &mut self,
-        _mesh: &Mesh<'_>,
-        _instances: &[AccelInstance],
-        _timeout: Duration,
-    ) -> Result<Arc<NotYet>, WlError> {
-        Err(WlError::new(ErrorKind::Unsupported, "D3D12 acceleration structures land in M6c2b"))
+        mesh: &Mesh<'_>,
+        instances: &[AccelInstance],
+        timeout: Duration,
+    ) -> Result<Arc<Accel>, WlError> {
+        self.check()?;
+        if self.need != QueueNeed::RayQuery {
+            return Err(internal("build_accel requires a Dx opened with QueueNeed::RayQuery"));
+        }
+        let cfg = |m: String| WlError::new(ErrorKind::Config, m);
+        if mesh.vertices.is_empty() || !mesh.vertices.len().is_multiple_of(3) {
+            return Err(internal("build_accel: vertices must be a non-empty list of xyz triples"));
+        }
+        if mesh.indices.is_empty() || !mesh.indices.len().is_multiple_of(3) {
+            return Err(internal("build_accel: indices must be a non-empty list of triangles"));
+        }
+        let vcount = mesh.vertices.len() / 3;
+        if mesh.indices.iter().any(|&i| i as usize >= vcount) {
+            return Err(internal("build_accel: index out of range of the vertex count"));
+        }
+        if instances.is_empty() {
+            return Err(internal("build_accel: no instances"));
+        }
+        if instances.iter().any(|i| i.custom_index >= 1 << 24) {
+            return Err(internal("build_accel: custom_index must be < 1 << 24"));
+        }
+        let triangles = (mesh.indices.len() / 3) as u64;
+        if instances.len() as u64 > MAX_TLAS_INSTANCES {
+            return Err(cfg(format!("{} instances exceed the D3D12 limit ({MAX_TLAS_INSTANCES})", instances.len())));
+        }
+        if triangles > MAX_BLAS_PRIMITIVES {
+            return Err(cfg(format!("{triangles} triangles per object exceed the D3D12 limit ({MAX_BLAS_PRIMITIVES})")));
+        }
+        let index_count = u32::try_from(mesh.indices.len()).map_err(|_| cfg("too many triangles".into()))?;
+        let inst_count = u32::try_from(instances.len()).map_err(|_| cfg("too many instances".into()))?;
+        let vcount_u32 = u32::try_from(vcount).map_err(|_| cfg("too many vertices".into()))?;
+
+        let dev = self.device.clone();
+        let as_flags = D3D12_RAYTRACING_ACCELERATION_STRUCTURE_BUILD_FLAG_PREFER_FAST_TRACE;
+        // Host-visible build inputs (dropped after a successful wait).
+        let vwords: Vec<u32> = mesh.vertices.iter().map(|v| v.to_bits()).collect();
+        let vbuf = create_buffer(&dev, vwords.len() as u64 * 4, BufKind::Upload).map_err(|e| self.with_debug(e))?;
+        let ibuf = create_buffer(&dev, mesh.indices.len() as u64 * 4, BufKind::Upload).map_err(|e| self.with_debug(e))?;
+        self.write(&vbuf, &vwords)?;
+        self.write(&ibuf, mesh.indices)?;
+
+        // BLAS prebuild. The geometry desc and inputs stay on the stack across every call that reads them.
+        let geom = D3D12_RAYTRACING_GEOMETRY_DESC {
+            Type: D3D12_RAYTRACING_GEOMETRY_TYPE_TRIANGLES,
+            Flags: D3D12_RAYTRACING_GEOMETRY_FLAG_OPAQUE,
+            Anonymous: D3D12_RAYTRACING_GEOMETRY_DESC_0 {
+                Triangles: D3D12_RAYTRACING_GEOMETRY_TRIANGLES_DESC {
+                    Transform3x4: 0,
+                    IndexFormat: DXGI_FORMAT_R32_UINT,
+                    VertexFormat: DXGI_FORMAT_R32G32B32_FLOAT,
+                    IndexCount: index_count,
+                    VertexCount: vcount_u32,
+                    IndexBuffer: ibuf.va,
+                    VertexBuffer: D3D12_GPU_VIRTUAL_ADDRESS_AND_STRIDE { StartAddress: vbuf.va, StrideInBytes: 12 },
+                },
+            },
+        };
+        let blas_in = D3D12_BUILD_RAYTRACING_ACCELERATION_STRUCTURE_INPUTS {
+            Type: D3D12_RAYTRACING_ACCELERATION_STRUCTURE_TYPE_BOTTOM_LEVEL,
+            Flags: as_flags,
+            NumDescs: 1,
+            DescsLayout: D3D12_ELEMENTS_LAYOUT_ARRAY,
+            Anonymous: D3D12_BUILD_RAYTRACING_ACCELERATION_STRUCTURE_INPUTS_0 { pGeometryDescs: &geom },
+        };
+        let mut blas_info = D3D12_RAYTRACING_ACCELERATION_STRUCTURE_PREBUILD_INFO::default();
+        // SAFETY: valid device (DXR tier 1.1 checked at open); `blas_in` points at `geom`, which is alive, and its
+        // buffer addresses are of live upload buffers; the out struct is valid.
+        unsafe { dev.GetRaytracingAccelerationStructurePrebuildInfo(&blas_in, &mut blas_info) };
+        if blas_info.ResultDataMaxSizeInBytes == 0 {
+            return Err(internal("BLAS prebuild reported zero result size"));
+        }
+        let blas_bytes = blas_info.ResultDataMaxSizeInBytes.next_multiple_of(AS_ALIGN);
+        let blas = committed_buffer(
+            &dev,
+            blas_bytes,
+            D3D12_HEAP_TYPE_DEFAULT,
+            D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS,
+            D3D12_RESOURCE_STATE_RAYTRACING_ACCELERATION_STRUCTURE,
+        )
+        .map_err(|e| self.with_debug(e))?;
+        // SAFETY: valid buffer resource.
+        let blas_va = unsafe { blas.GetGPUVirtualAddress() };
+
+        // Instance descs: 16 u32 words per D3D12_RAYTRACING_INSTANCE_DESC (written raw, avoiding the bitfield members).
+        let inst_flags =
+            (D3D12_RAYTRACING_INSTANCE_FLAG_TRIANGLE_CULL_DISABLE.0 | D3D12_RAYTRACING_INSTANCE_FLAG_FORCE_OPAQUE.0) as u32;
+        let mut iwords: Vec<u32> = Vec::with_capacity(instances.len() * 16);
+        for inst in instances {
+            iwords.extend(inst.transform.iter().map(|v| v.to_bits()));
+            iwords.extend([inst.custom_index | (0xFF << 24), inst_flags << 24, blas_va as u32, (blas_va >> 32) as u32]);
+        }
+        let instbuf = create_buffer(&dev, iwords.len() as u64 * 4, BufKind::Upload).map_err(|e| self.with_debug(e))?;
+        self.write(&instbuf, &iwords)?;
+        let tlas_in = D3D12_BUILD_RAYTRACING_ACCELERATION_STRUCTURE_INPUTS {
+            Type: D3D12_RAYTRACING_ACCELERATION_STRUCTURE_TYPE_TOP_LEVEL,
+            Flags: as_flags,
+            NumDescs: inst_count,
+            DescsLayout: D3D12_ELEMENTS_LAYOUT_ARRAY,
+            Anonymous: D3D12_BUILD_RAYTRACING_ACCELERATION_STRUCTURE_INPUTS_0 { InstanceDescs: instbuf.va },
+        };
+        let mut tlas_info = D3D12_RAYTRACING_ACCELERATION_STRUCTURE_PREBUILD_INFO::default();
+        // SAFETY: valid device; `tlas_in` carries only NumDescs and the address of the live instance buffer.
+        unsafe { dev.GetRaytracingAccelerationStructurePrebuildInfo(&tlas_in, &mut tlas_info) };
+        if tlas_info.ResultDataMaxSizeInBytes == 0 {
+            return Err(internal("TLAS prebuild reported zero result size"));
+        }
+        let tlas_bytes = tlas_info.ResultDataMaxSizeInBytes.next_multiple_of(AS_ALIGN);
+        let tlas = committed_buffer(
+            &dev,
+            tlas_bytes,
+            D3D12_HEAP_TYPE_DEFAULT,
+            D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS,
+            D3D12_RESOURCE_STATE_RAYTRACING_ACCELERATION_STRUCTURE,
+        )
+        .map_err(|e| self.with_debug(e))?;
+        // SAFETY: valid buffer resource.
+        let tlas_va = unsafe { tlas.GetGPUVirtualAddress() };
+        // One scratch buffer serves both builds (the UAV barrier between them orders its reuse); committed resources
+        // are 64 KiB aligned, so offset 0 meets the scratch alignment.
+        let scratch_bytes =
+            blas_info.ScratchDataSizeInBytes.max(tlas_info.ScratchDataSizeInBytes).max(1).next_multiple_of(AS_ALIGN);
+        let scratch = committed_buffer(
+            &dev,
+            scratch_bytes,
+            D3D12_HEAP_TYPE_DEFAULT,
+            D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS,
+            D3D12_RESOURCE_STATE_UNORDERED_ACCESS,
+        )
+        .map_err(|e| self.with_debug(e))?;
+        // SAFETY: valid buffer resource.
+        let scratch_va = unsafe { scratch.GetGPUVirtualAddress() };
+
+        let blas_desc = D3D12_BUILD_RAYTRACING_ACCELERATION_STRUCTURE_DESC {
+            DestAccelerationStructureData: blas_va,
+            Inputs: blas_in,
+            SourceAccelerationStructureData: 0,
+            ScratchAccelerationStructureData: scratch_va,
+        };
+        let tlas_desc = D3D12_BUILD_RAYTRACING_ACCELERATION_STRUCTURE_DESC {
+            DestAccelerationStructureData: tlas_va,
+            Inputs: tlas_in,
+            SourceAccelerationStructureData: 0,
+            ScratchAccelerationStructureData: scratch_va,
+        };
+        let rec = self.begin()?;
+        // SAFETY: the list is recording. Every address is of a live committed buffer (inputs, scratch, BLAS, TLAS) that
+        // outlives the submit (locals; the wait below completes before they drop, and a failed wait leaks them). The
+        // descs and the geometry desc `blas_in` points to are on the stack across the calls. The destination buffers
+        // are in RAYTRACING_ACCELERATION_STRUCTURE (BLAS, TLAS) and UNORDERED_ACCESS (scratch) as required; the global
+        // UAV barrier makes the BLAS write complete before the TLAS build reads it and orders the scratch reuse; the
+        // final one completes the TLAS build before the submit ends.
+        unsafe {
+            rec.list.BuildRaytracingAccelerationStructure(&blas_desc, None);
+            rec.list.ResourceBarrier(&[uav_barrier()]);
+            rec.list.BuildRaytracingAccelerationStructure(&tlas_desc, None);
+            rec.list.ResourceBarrier(&[uav_barrier()]);
+        }
+        drop(rec);
+        if let Err(e) = self.submit_wait(timeout) {
+            if self.in_flight || self.poisoned.is_some() {
+                // The GPU may still be using every temporary and both AS: leak them (leak > use-after-free).
+                std::mem::forget((vbuf, ibuf, instbuf, scratch, blas, tlas));
+            }
+            return Err(self.with_debug(e));
+        }
+        drop((vbuf, ibuf, instbuf, scratch));
+        Ok(Arc::new(Accel { _blas: blas, _tlas: tlas, tlas_va, triangles }))
     }
 
     fn run(&mut self, job: &Job<'_, Dx>, timeout: Duration) -> Result<Option<f64>, WlError> {
@@ -1818,5 +2047,61 @@ mod tests {
         assert!(ok(&mut dx).is_ok(), "a valid job still runs after rejected ones");
         // submit_wait poisoning after ExecuteCommandLists (Signal / SetEventOnCompletion failure) cannot be injected
         // on a live device; it is covered by review only.
+    }
+
+    fn open_rt() -> Dx {
+        Dx::open_with(None, QueueNeed::RayQuery).expect("open D3D12 device (ray query)")
+    }
+
+    const TRI: [f32; 9] = [0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 1.0, 0.0];
+    const IDENT: [f32; 12] = [1.0, 0.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 0.0, 1.0, 0.0];
+
+    fn two_instances() -> [AccelInstance; 2] {
+        let mut moved = IDENT;
+        moved[3] = 3.0;
+        [AccelInstance { transform: IDENT, custom_index: 0 }, AccelInstance { transform: moved, custom_index: 1 }]
+    }
+
+    #[test]
+    #[ignore = "needs a D3D12 GPU"]
+    fn live_build_accel_and_rt_kernel() {
+        let mut dx = open_rt();
+        let accel = dx
+            .build_accel(&Mesh { vertices: &TRI, indices: &[0, 1, 2] }, &two_instances(), T)
+            .expect("build_accel");
+        assert_eq!(accel.triangles(), 1);
+        dx.rt_kernel(&crate::rt::TRACE, crate::rt::PUSH_BYTES, accel).expect("rt_kernel");
+        assert!(dx.poisoned.is_none());
+    }
+
+    /// Bad inputs are validation errors (Internal / Config): they never poison, a valid build still works.
+    #[test]
+    #[ignore = "needs a D3D12 GPU"]
+    fn live_build_accel_rejects_without_poison() {
+        let mut dx = open_rt();
+        let inst = two_instances();
+        let good = Mesh { vertices: &TRI, indices: &[0, 1, 2] };
+        let bad_custom = [AccelInstance { transform: IDENT, custom_index: 1 << 24 }];
+        let cases: [(Mesh<'_>, &[AccelInstance]); 5] = [
+            (Mesh { vertices: &TRI, indices: &[0, 1, 2] }, &[]),
+            (Mesh { vertices: &TRI, indices: &[0, 1, 3] }, &inst),
+            (Mesh { vertices: &TRI[..8], indices: &[0, 1, 2] }, &inst),
+            (Mesh { vertices: &TRI, indices: &[0, 1] }, &inst),
+            (Mesh { vertices: &TRI, indices: &[0, 1, 2] }, &bad_custom),
+        ];
+        for (i, (m, insts)) in cases.iter().enumerate() {
+            let e = dx.build_accel(m, insts, T).err().unwrap_or_else(|| panic!("case {i} must fail"));
+            assert!(matches!(e.kind, ErrorKind::Internal | ErrorKind::Config), "case {i}: {e}");
+            assert!(dx.poisoned.is_none(), "case {i} poisoned");
+            assert!(dx.build_accel(&good, &inst, T).is_ok(), "valid build after case {i}");
+        }
+        // A Compute-opened Dx has no ray-tracing support.
+        let mut cdx = open();
+        assert_eq!(cdx.build_accel(&good, &inst, T).err().expect("reject").kind, ErrorKind::Internal);
+        let accel = dx.build_accel(&good, &inst, T).unwrap();
+        assert_eq!(
+            cdx.rt_kernel(&crate::rt::TRACE, crate::rt::PUSH_BYTES, accel).err().expect("reject").kind,
+            ErrorKind::Internal
+        );
     }
 }

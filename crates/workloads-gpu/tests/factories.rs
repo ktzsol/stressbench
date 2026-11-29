@@ -10,7 +10,7 @@ fn all_descriptors_are_valid() {
     #[allow(unused_mut)] // pushed to on Windows only
     let mut expected = vec!["gpu.fp32", "gpu.fp16", "gpu.int", "gpu.power", "gpu.vram", "gpu.raster", "gpu.rt"];
     #[cfg(windows)]
-    expected.push("gpu.raster.d3d12");
+    expected.extend(["gpu.raster.d3d12", "gpu.rt.d3d12"]);
     assert_eq!(order, expected);
     for f in factories {
         let d = f.descriptor();
@@ -257,4 +257,28 @@ fn rt_schema() {
     assert!(!v.is_valid(&serde_json::json!({ "rays": 65 })));
     assert!(!v.is_valid(&serde_json::json!({ "objects": 262_145 })));
     assert!(!v.is_valid(&serde_json::json!({ "threads": 4 })));
+}
+
+/// gpu.rt.d3d12 is the same workload over D3D12: identical schema and defaults except the `device` text.
+#[cfg(windows)]
+#[test]
+fn rt_d3d12_schema() {
+    let d = descriptor("gpu.rt.d3d12");
+    let v = descriptor("gpu.rt");
+    assert_eq!(d.version, "0.1.0");
+    assert_eq!(d.class, WorkloadClass::Gpu);
+    assert_eq!(d.name, "GPU ray query (D3D12)");
+    assert_eq!(d.ops_unit, "ray");
+    assert_eq!(d.default_params, v.default_params);
+    let mut dp = d.params_schema.clone();
+    let mut vp = v.params_schema.clone();
+    let dev_d = dp["properties"]["device"]["description"].take();
+    let dev_v = vp["properties"]["device"]["description"].take();
+    assert_ne!(dev_d, dev_v);
+    assert!(dev_d.as_str().unwrap().starts_with("D3D12 adapter index"));
+    assert_eq!(dp, vp, "schema must match gpu.rt apart from the device description");
+    assert!(d.description.contains("(DXR 1.1 inline ray queries in a compute shader, no window)"));
+    assert!(!d.description.contains("VK_KHR_ray_query"));
+    let validator = jsonschema::validator_for(&d.params_schema).expect("schema");
+    assert!(validator.is_valid(&d.default_params));
 }

@@ -1,8 +1,10 @@
-//! `gpu.rt`: an offscreen compute-shader ray-query benchmark (VK_KHR_ray_query). A device-built TLAS of instanced
-//! procedural tori is traced by one thread per pixel with an orthographic camera and a chain of secondary rays; every
-//! hit is folded into a per-pixel hash word. The GPU time of the dispatches is measured with timestamps. Each frame
-//! chains from the previous one inside a submit, and after each iteration a GPU check pass (`check::EqCheck`) compares
-//! the final words with a golden that lives in GPU memory; only the small error report is read back.
+//! `gpu.rt` / `gpu.rt.d3d12`: an offscreen compute-shader ray-query benchmark (VK_KHR_ray_query on Vulkan, DXR 1.1
+//! inline ray queries on D3D12; the same generic `Rt<B>`). A device-built TLAS of instanced procedural tori is traced
+//! by a grid-stride loop over the pixels (one thread per pixel unless the device caps the workgroup count) with an
+//! orthographic camera and a chain of secondary rays; every hit is folded into a per-pixel hash word. The GPU time of
+//! the dispatches is measured with timestamps. Each frame chains from the previous one inside a submit, and after each
+//! iteration a GPU check pass (`check::EqCheck`) compares the final words with a golden that lives in GPU memory; only
+//! the small error report is read back.
 use crate::chain::{MAX_SUBMIT_MS, param_i64, param_u64, xorshift64star};
 use crate::check::{EqCheck, describe_report};
 use crate::backend::{
@@ -19,10 +21,10 @@ use workload_api::{
 pub(crate) const SPIRV: &[u8] = include_bytes!("../shaders/rt_trace.spv");
 /// rt_trace: frame and stats are RWStructuredBuffers; the TLAS is binding 2 (= `bindings.len()`).
 pub(crate) const DXIL: &[u8] = include_bytes!("../shaders/rt_trace.dxil");
-const TRACE: Shader = Shader { spirv: SPIRV, dxil: DXIL, bindings: &[Bind::ReadWrite, Bind::ReadWrite] };
+pub(crate) const TRACE: Shader = Shader { spirv: SPIRV, dxil: DXIL, bindings: &[Bind::ReadWrite, Bind::ReadWrite] };
 
 /// Push constants: 8 u32 words, the same layout as `Push` in rt_trace.hlsl.
-const PUSH_BYTES: u32 = 32;
+pub(crate) const PUSH_BYTES: u32 = 32;
 /// Threads per group (numthreads in rt_trace.hlsl).
 const GROUP: u64 = 64;
 /// Slots in the GPU check report (same as gpu.power / gpu.raster).
@@ -51,64 +53,92 @@ const MINOR_R: f64 = 0.35;
 const SPACING: f64 = 3.0;
 const INSTANCE_SEED: u64 = 0x5EED_7007;
 
+const VK_DEVICE_TEXT: &str =
+    "Vulkan device index in enumeration order (-1 = auto: first discrete GPU, else the first usable device)";
+const RT_DESCRIPTION: &str = "Ray-tracing load (VK_KHR_ray_query in a compute shader, no window): a device-built acceleration structure of instanced, procedurally generated tori is traced with an orthographic camera, one thread per pixel, with several data-dependent rays per pixel per frame; every hit is folded into a per-pixel hash. The result of each iteration is compared with a golden held in GPU memory by a check pass and only a small error report is read back. Throughput is reported in rays. GPU workloads always run one worker.";
+
+/// The shared descriptor body; only id, name, description and the `device` parameter text differ per backend.
+fn rt_descriptor(id: &str, name: &str, description: &str, device_text: &str) -> Descriptor {
+    Descriptor {
+        id: id.into(),
+        version: "0.1.0".into(),
+        class: WorkloadClass::Gpu,
+        name: name.into(),
+        description: description.into(),
+        params_schema: json!({
+            "$schema": "https://json-schema.org/draft/2020-12/schema",
+            "type": "object",
+            "additionalProperties": false,
+            "properties": {
+                "width": {
+                    "type": "integer", "minimum": MIN_WIDTH, "maximum": MAX_WIDTH, "default": DEFAULT_WIDTH,
+                    "description": "Image width in pixels (one thread per pixel)"
+                },
+                "height": {
+                    "type": "integer", "minimum": MIN_HEIGHT, "maximum": MAX_HEIGHT, "default": DEFAULT_HEIGHT,
+                    "description": "Image height in pixels"
+                },
+                "objects": {
+                    "type": "integer", "minimum": 1, "maximum": MAX_OBJECTS, "default": DEFAULT_OBJECTS,
+                    "description": "Torus instances on a square grid"
+                },
+                "detail": {
+                    "type": "integer", "minimum": MIN_DETAIL, "maximum": MAX_DETAIL, "default": DEFAULT_DETAIL,
+                    "description": "Torus tessellation: detail x detail quads (2 * detail^2 triangles per torus)"
+                },
+                "rays": {
+                    "type": "integer", "minimum": 1, "maximum": MAX_RAYS, "default": DEFAULT_RAYS,
+                    "description": "Rays per pixel per frame, including the primary ray"
+                },
+                "target_ms": {
+                    "type": "integer", "minimum": 10, "maximum": MAX_TARGET_MS, "default": DEFAULT_TARGET_MS,
+                    "description": "GPU time per submit, set by calibration"
+                },
+                "device": {
+                    "type": "integer", "minimum": -1, "maximum": 15, "default": -1,
+                    "description": device_text
+                }
+            }
+        }),
+        default_params: json!({
+            "width": DEFAULT_WIDTH, "height": DEFAULT_HEIGHT, "objects": DEFAULT_OBJECTS,
+            "detail": DEFAULT_DETAIL, "rays": DEFAULT_RAYS, "target_ms": DEFAULT_TARGET_MS,
+            "device": -1
+        }),
+        ops_unit: "ray".into(),
+        requirements: Requirements::default(),
+        contract_version: CONTRACT_VERSION,
+    }
+}
+
 pub(crate) struct RtFactory;
 
 impl WorkloadFactory for RtFactory {
     fn descriptor(&self) -> Descriptor {
-        Descriptor {
-            id: "gpu.rt".into(),
-            version: "0.1.0".into(),
-            class: WorkloadClass::Gpu,
-            name: "GPU ray query".into(),
-            description: "Ray-tracing load (VK_KHR_ray_query in a compute shader, no window): a device-built acceleration structure of instanced, procedurally generated tori is traced with an orthographic camera, one thread per pixel, with several data-dependent rays per pixel per frame; every hit is folded into a per-pixel hash. The result of each iteration is compared with a golden held in GPU memory by a check pass and only a small error report is read back. Throughput is reported in rays. GPU workloads always run one worker.".into(),
-            params_schema: json!({
-                "$schema": "https://json-schema.org/draft/2020-12/schema",
-                "type": "object",
-                "additionalProperties": false,
-                "properties": {
-                    "width": {
-                        "type": "integer", "minimum": MIN_WIDTH, "maximum": MAX_WIDTH, "default": DEFAULT_WIDTH,
-                        "description": "Image width in pixels (one thread per pixel)"
-                    },
-                    "height": {
-                        "type": "integer", "minimum": MIN_HEIGHT, "maximum": MAX_HEIGHT, "default": DEFAULT_HEIGHT,
-                        "description": "Image height in pixels"
-                    },
-                    "objects": {
-                        "type": "integer", "minimum": 1, "maximum": MAX_OBJECTS, "default": DEFAULT_OBJECTS,
-                        "description": "Torus instances on a square grid"
-                    },
-                    "detail": {
-                        "type": "integer", "minimum": MIN_DETAIL, "maximum": MAX_DETAIL, "default": DEFAULT_DETAIL,
-                        "description": "Torus tessellation: detail x detail quads (2 * detail^2 triangles per torus)"
-                    },
-                    "rays": {
-                        "type": "integer", "minimum": 1, "maximum": MAX_RAYS, "default": DEFAULT_RAYS,
-                        "description": "Rays per pixel per frame, including the primary ray"
-                    },
-                    "target_ms": {
-                        "type": "integer", "minimum": 10, "maximum": MAX_TARGET_MS, "default": DEFAULT_TARGET_MS,
-                        "description": "GPU time per submit, set by calibration"
-                    },
-                    "device": {
-                        "type": "integer", "minimum": -1, "maximum": 15, "default": -1,
-                        "description": "Vulkan device index in enumeration order (-1 = auto: first discrete GPU, else the first usable device)"
-                    }
-                }
-            }),
-            default_params: json!({
-                "width": DEFAULT_WIDTH, "height": DEFAULT_HEIGHT, "objects": DEFAULT_OBJECTS,
-                "detail": DEFAULT_DETAIL, "rays": DEFAULT_RAYS, "target_ms": DEFAULT_TARGET_MS,
-                "device": -1
-            }),
-            ops_unit: "ray".into(),
-            requirements: Requirements::default(),
-            contract_version: CONTRACT_VERSION,
-        }
+        rt_descriptor("gpu.rt", "GPU ray query", RT_DESCRIPTION, VK_DEVICE_TEXT)
     }
 
     fn create(&self) -> Box<dyn Workload> {
         Box::new(Rt::<vk::Gpu> { state: None })
+    }
+}
+
+/// `gpu.rt.d3d12` (Windows only): the same generic workload over the D3D12 backend (DXR 1.1 inline ray queries).
+#[cfg(windows)]
+pub(crate) struct RtD3d12Factory;
+
+#[cfg(windows)]
+impl WorkloadFactory for RtD3d12Factory {
+    fn descriptor(&self) -> Descriptor {
+        let description = RT_DESCRIPTION.replace(
+            "(VK_KHR_ray_query in a compute shader, no window)",
+            "(DXR 1.1 inline ray queries in a compute shader, no window)",
+        );
+        rt_descriptor("gpu.rt.d3d12", "GPU ray query (D3D12)", &description, crate::d3d12::D3D12_DEVICE_TEXT)
+    }
+
+    fn create(&self) -> Box<dyn Workload> {
+        Box::new(Rt::<crate::d3d12::Dx> { state: None })
     }
 }
 
@@ -136,11 +166,13 @@ fn parse(params: &Value) -> Result<Params, WlError> {
     })
 }
 
-/// The 32-byte push block: width, height, rays, grid, ext_x, ext_y (f32 bits), stride, flags (bit0 = count primary
-/// hits into stats[0]).
-fn push_block(p: &Params, grid: u32, ext_x: f32, ext_y: f32, stride: u32, flags: u32) -> [u8; PUSH_BYTES as usize] {
+/// The 32-byte push block: width, height, rays, threads (= groups_x * 64 of the dispatch; the shader's grid-stride
+/// step), ext_x, ext_y (f32 bits), stride, flags (bit0 = count primary hits into stats[0]).
+fn push_block(p: &Params, threads: u32, ext_x: f32, ext_y: f32, stride: u32, flags: u32) -> [u8; PUSH_BYTES as usize] {
+    debug_assert!(threads > 0, "a zero thread count would make the shader step 0");
+    debug_assert!(stride > 0, "a zero pixel stride would make the shader step 0");
     // Every param is bounded by the limits above.
-    let words = [p.width as u32, p.height as u32, p.rays as u32, grid, ext_x.to_bits(), ext_y.to_bits(), stride, flags];
+    let words = [p.width as u32, p.height as u32, p.rays as u32, threads, ext_x.to_bits(), ext_y.to_bits(), stride, flags];
     let mut b = [0u8; PUSH_BYTES as usize];
     for (i, w) in words.iter().enumerate() {
         b[i * 4..i * 4 + 4].copy_from_slice(&w.to_le_bytes());
@@ -237,7 +269,8 @@ struct Prepared<B: GpuBackend> {
     readback: B::Buffer,
     stats_rb: B::Buffer,
     params: Params,
-    grid: u32,
+    /// The device's workgroup-count limit (dispatches are capped to it; the shader grid-strides the rest).
+    max_groups: u32,
     ext_x: f32,
     ext_y: f32,
     pixels: u64,
@@ -255,9 +288,12 @@ impl<B: GpuBackend> Prepared<B> {
     /// One submit of `frames` frames; `stride` > 1 samples every stride-th pixel (calibration only). Returns the GPU
     /// ns of the dispatches if timestamps exist.
     fn submit(&mut self, frames: u32, mode: Mode, flags: u32, stride: u32) -> Result<Option<f64>, WlError> {
-        let push = push_block(&self.params, self.grid, self.ext_x, self.ext_y, stride, flags);
-        let groups_x = u32::try_from(groups_for(sampled_pixels(self.pixels, stride)))
+        // Capped at the device limit; the shader's grid-stride loop covers the remaining pixels. groups_x >= 1 since
+        // pixels >= 64 * 64 and max_groups >= 1; threads <= max_groups * 64 or <= pixels + 63, so it fits u32.
+        let groups_x = u32::try_from(groups_for(sampled_pixels(self.pixels, stride)).min(u64::from(self.max_groups)))
             .map_err(|_| WlError::new(ErrorKind::Internal, "group count exceeds u32"))?;
+        let threads = groups_x * GROUP as u32;
+        let push = push_block(&self.params, threads, self.ext_x, self.ext_y, stride, flags);
         let bufs = [&self.out, &self.stats];
         let stress = Pass { kernel: &self.kernel, buffers: &bufs, push: &push, groups_x, dispatches: frames };
         match mode {
@@ -352,13 +388,6 @@ impl<B: GpuBackend> Workload for Rt<B> {
         let cfg = |m: String| WlError::new(ErrorKind::Config, m);
         let pixels = pr.width * pr.height;
         let info = gpu.caps();
-        let groups = groups_for(pixels);
-        if groups > u64::from(info.max_group_count_x) {
-            return Err(cfg(format!(
-                "{}x{} needs {groups} workgroups, over the device maxComputeWorkGroupCount ({})",
-                pr.width, pr.height, info.max_group_count_x
-            )));
-        }
         let bytes = pixels * 4;
         if bytes > u64::from(info.max_storage_buffer_range) {
             return Err(cfg(format!(
@@ -400,7 +429,7 @@ impl<B: GpuBackend> Workload for Rt<B> {
             readback,
             stats_rb,
             params: pr,
-            grid,
+            max_groups: info.max_group_count_x,
             ext_x,
             ext_y,
             pixels,
@@ -517,8 +546,44 @@ mod tests {
         WorkerCtx { worker_index: 0, worker_count: 1, seed: 0x5EED_1234_ABCD_0001, cancel: CancelToken::new() }
     }
 
-    fn prepared(w: &mut Rt<vk::Gpu>) -> &mut Prepared<vk::Gpu> {
+    fn prepared<B: GpuBackend>(w: &mut Rt<B>) -> &mut Prepared<B> {
         w.state.as_mut().expect("prepared")
+    }
+
+    const SMALL: fn() -> Value = || json!({ "width": 256, "height": 256, "objects": 16, "detail": 16, "target_ms": 20 });
+
+    /// One full-resolution CopyOut frame (frames 1, stride 1) read back from the device.
+    fn one_frame<B: GpuBackend>(p: &mut Prepared<B>) -> Vec<u32> {
+        let mut out = vec![0u32; p.pixels as usize];
+        p.submit(1, Mode::CopyOut, 0, 1).expect("submit");
+        p.gpu.read(&p.readback, &mut out).expect("read");
+        out
+    }
+
+    /// Capped-path equivalence: the frame with the device's real group limit must be bit-identical to the frame
+    /// with a tiny cap (5 groups = 320 threads), which makes the shader grid-stride ~205 times (catches missed AND
+    /// double-processed pixels). Returns the (uncapped) frame and its hit_pct.
+    fn capped_equivalence<B: GpuBackend>() -> (Vec<u32>, f64) {
+        let c = ctx();
+        let mut w = Rt::<B> { state: None };
+        w.prepare(&c, &SMALL()).expect("prepare");
+        let p = prepared(&mut w);
+        let full = one_frame(p);
+        let real_cap = p.max_groups;
+        p.max_groups = 5;
+        let capped = one_frame(p);
+        p.max_groups = real_cap;
+        assert_eq!(count_diff(&full, &capped), 0, "capped frame differs from the uncapped frame");
+        let pct = p.hit_pct;
+        w.teardown();
+        (full, pct)
+    }
+
+    #[test]
+    #[ignore = "needs a Vulkan GPU"]
+    fn capped_frame_equals_uncapped_vulkan() {
+        let (_, pct) = capped_equivalence::<vk::Gpu>();
+        println!("vulkan 256x256 small: hit_pct {pct:.1}");
     }
 
     #[test]
@@ -578,11 +643,11 @@ mod tests {
     #[test]
     fn push_block_layout() {
         let p = parse(&json!({ "width": 640, "height": 360, "rays": 5 })).unwrap();
-        let b = push_block(&p, 9, 27.0, 15.75, 64, 1);
+        let b = push_block(&p, 9 * 64, 27.0, 15.75, 64, 1);
         let word = |i: usize| u32::from_le_bytes([b[i * 4], b[i * 4 + 1], b[i * 4 + 2], b[i * 4 + 3]]);
         assert_eq!(
             [word(0), word(1), word(2), word(3), word(4), word(5), word(6), word(7)],
-            [640, 360, 5, 9, 27.0f32.to_bits(), 15.75f32.to_bits(), 64, 1]
+            [640, 360, 5, 576, 27.0f32.to_bits(), 15.75f32.to_bits(), 64, 1]
         );
     }
 
@@ -785,6 +850,129 @@ mod tests {
             Err(e) => {
                 println!("huge params: {e}");
                 assert_eq!(e.kind, ErrorKind::Config, "{e}");
+            }
+        }
+    }
+
+    /// Windows-only live tests of the same generic workload over D3D12.
+    #[cfg(windows)]
+    mod d3d12 {
+        use super::*;
+        use crate::d3d12::Dx;
+
+        fn run3_and_verify(w: &mut Rt<Dx>, c: &WorkerCtx) {
+            for i in 0..3 {
+                let r = w.run_iteration(c).expect("iteration");
+                let ms = r.extra.iter().find(|m| m.name == "gpu_ms").map(|m| m.value);
+                let grays = ms.map(|ms| r.ops as f64 / (ms / 1e3) / 1e9);
+                println!("iter {i}: gpu_ms {ms:?} ops {} Grays/s {grays:?}", r.ops);
+            }
+            assert_eq!(w.verify(c, VerifyLevel::Full), VerifyOutcome::Pass);
+        }
+
+        #[test]
+        #[ignore = "needs a D3D12 GPU"]
+        fn default_hit_pct_is_sane() {
+            let c = ctx();
+            let mut w = Rt::<Dx> { state: None };
+            let t0 = Instant::now();
+            w.prepare(&c, &RtD3d12Factory.descriptor().default_params).expect("prepare");
+            let prep = t0.elapsed();
+            let (pct, frames, tris, groups) = {
+                let p = prepared(&mut w);
+                (p.hit_pct, p.frames, p.triangles, groups_for(p.pixels).min(u64::from(p.max_groups)))
+            };
+            println!("d3d12 default prepare {prep:?}: frames/submit {frames}, hit_pct {pct:.1}%, triangles {tris}, groups_x {groups}");
+            assert!((5.0..=95.0).contains(&pct), "hit_pct {pct}%");
+            run3_and_verify(&mut w, &c);
+            w.teardown();
+        }
+
+        #[test]
+        #[ignore = "needs a D3D12 GPU"]
+        fn runs_and_verifies_small_and_odd_sizes() {
+            let c = ctx();
+            for (width, height) in [(256u64, 256u64), (100, 65)] {
+                let mut w = Rt::<Dx> { state: None };
+                w.prepare(&c, &json!({ "width": width, "height": height, "objects": 16, "detail": 16, "target_ms": 20 }))
+                    .expect("prepare");
+                let frames = u64::from(prepared(&mut w).frames);
+                let r = w.run_iteration(&c).expect("iteration");
+                assert_eq!(r.ops, frames * width * height * 4);
+                run3_and_verify(&mut w, &c);
+                w.teardown();
+            }
+        }
+
+        /// 3840x2160 = 129,600 groups, over D3D12's 65,535 limit: the dispatch is capped and the shader grid-strides.
+        #[test]
+        #[ignore = "needs a D3D12 GPU"]
+        fn uhd_4k_grid_stride_covers_every_pixel() {
+            let c = ctx();
+            let mut w = Rt::<Dx> { state: None };
+            w.prepare(&c, &json!({ "width": 3840, "height": 2160, "rays": 1 })).expect("prepare 4K");
+            let p = prepared(&mut w);
+            let groups = groups_for(p.pixels);
+            let groups_x = groups.min(u64::from(p.max_groups));
+            println!("4K: {groups} groups wanted, groups_x {groups_x}, threads {}", groups_x * GROUP);
+            assert_eq!(groups, 129_600);
+            assert_eq!(groups_x, 65_535);
+            let frame = one_frame(p);
+            let zeros = frame.iter().filter(|&&x| x == 0).count();
+            assert_eq!(zeros, 0, "{zeros} of {} pixels were never written", frame.len());
+            run3_and_verify(&mut w, &c);
+            w.teardown();
+        }
+
+        #[test]
+        #[ignore = "needs a D3D12 GPU"]
+        fn capped_frame_equals_uncapped_d3d12() {
+            let (_, pct) = capped_equivalence::<Dx>();
+            println!("d3d12 256x256 small: hit_pct {pct:.1}");
+        }
+
+        /// Informational: Vulkan vs D3D12 at the same scene (no assertion; traversal float behaviour may differ).
+        #[test]
+        #[ignore = "needs a Vulkan GPU and a D3D12 GPU"]
+        fn cross_backend_informational() {
+            let (vf, vpct) = capped_equivalence::<vk::Gpu>();
+            let (df, dpct) = capped_equivalence::<Dx>();
+            let equal = vf.iter().zip(&df).filter(|(a, b)| a == b).count();
+            println!("256x256 small: hit_pct vulkan {vpct:.2} d3d12 {dpct:.2}; equal pixel words {equal} of {}", vf.len());
+        }
+
+        #[test]
+        #[ignore = "needs a D3D12 GPU"]
+        fn max_resolution_prepares_or_errors() {
+            let c = ctx();
+            let mut w = Rt::<Dx> { state: None };
+            match w.prepare(&c, &json!({ "width": 7680, "height": 4320 })) {
+                Ok(()) => {
+                    w.run_iteration(&c).expect("iteration");
+                    assert_eq!(w.verify(&c, VerifyLevel::Full), VerifyOutcome::Pass);
+                }
+                Err(e) => println!("7680x4320: {e}"),
+            }
+            w.teardown();
+            let mut w2 = Rt::<Dx> { state: None };
+            w2.prepare(&c, &SMALL()).expect("fresh prepare");
+            w2.teardown();
+        }
+
+        #[test]
+        #[ignore = "needs a D3D12 GPU"]
+        fn huge_params_are_a_config_error() {
+            let c = ctx();
+            let mut w = Rt::<Dx> { state: None };
+            match w.prepare(&c, &json!({ "width": 7680, "height": 4320, "rays": 64, "objects": 262_144, "detail": 512 })) {
+                Ok(()) => {
+                    println!("huge params prepared normally");
+                    w.teardown();
+                }
+                Err(e) => {
+                    println!("huge params: {e}");
+                    assert_eq!(e.kind, ErrorKind::Config, "{e}");
+                }
             }
         }
     }

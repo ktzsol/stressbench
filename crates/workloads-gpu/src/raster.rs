@@ -71,57 +71,55 @@ const VULKAN_DEVICE_TEXT: &str =
 
 /// The shared descriptor body; only id, name, description and the `device` parameter text differ per backend.
 fn raster_descriptor(id: &str, name: &str, description: &str, device_text: &str) -> Descriptor {
-    {
-        Descriptor {
-            id: id.into(),
-            version: "0.1.0".into(),
-            class: WorkloadClass::Gpu,
-            name: name.into(),
-            description: description.into(),
-            params_schema: json!({
-                "$schema": "https://json-schema.org/draft/2020-12/schema",
-                "type": "object",
-                "additionalProperties": false,
-                "properties": {
-                    "width": {
-                        "type": "integer", "minimum": MIN_WIDTH, "maximum": MAX_WIDTH, "default": DEFAULT_WIDTH,
-                        "description": "Render target width in pixels"
-                    },
-                    "height": {
-                        "type": "integer", "minimum": MIN_HEIGHT, "maximum": MAX_HEIGHT, "default": DEFAULT_HEIGHT,
-                        "description": "Render target height in pixels"
-                    },
-                    "objects": {
-                        "type": "integer", "minimum": 1, "maximum": MAX_OBJECTS, "default": DEFAULT_OBJECTS,
-                        "description": "Torus instances on a cube grid"
-                    },
-                    "detail": {
-                        "type": "integer", "minimum": MIN_DETAIL, "maximum": MAX_DETAIL, "default": DEFAULT_DETAIL,
-                        "description": "Torus tessellation: detail x detail quads (2 * detail^2 triangles per object)"
-                    },
-                    "shade_iters": {
-                        "type": "integer", "minimum": 0, "maximum": MAX_SHADE, "default": DEFAULT_SHADE,
-                        "description": "Procedural ALU rounds per fragment"
-                    },
-                    "target_ms": {
-                        "type": "integer", "minimum": 10, "maximum": 250, "default": DEFAULT_TARGET_MS,
-                        "description": "GPU time per submit, set by calibration"
-                    },
-                    "device": {
-                        "type": "integer", "minimum": -1, "maximum": 15, "default": -1,
-                        "description": device_text
-                    }
+    Descriptor {
+        id: id.into(),
+        version: "0.1.0".into(),
+        class: WorkloadClass::Gpu,
+        name: name.into(),
+        description: description.into(),
+        params_schema: json!({
+            "$schema": "https://json-schema.org/draft/2020-12/schema",
+            "type": "object",
+            "additionalProperties": false,
+            "properties": {
+                "width": {
+                    "type": "integer", "minimum": MIN_WIDTH, "maximum": MAX_WIDTH, "default": DEFAULT_WIDTH,
+                    "description": "Render target width in pixels"
+                },
+                "height": {
+                    "type": "integer", "minimum": MIN_HEIGHT, "maximum": MAX_HEIGHT, "default": DEFAULT_HEIGHT,
+                    "description": "Render target height in pixels"
+                },
+                "objects": {
+                    "type": "integer", "minimum": 1, "maximum": MAX_OBJECTS, "default": DEFAULT_OBJECTS,
+                    "description": "Torus instances on a cube grid"
+                },
+                "detail": {
+                    "type": "integer", "minimum": MIN_DETAIL, "maximum": MAX_DETAIL, "default": DEFAULT_DETAIL,
+                    "description": "Torus tessellation: detail x detail quads (2 * detail^2 triangles per object)"
+                },
+                "shade_iters": {
+                    "type": "integer", "minimum": 0, "maximum": MAX_SHADE, "default": DEFAULT_SHADE,
+                    "description": "Procedural ALU rounds per fragment"
+                },
+                "target_ms": {
+                    "type": "integer", "minimum": 10, "maximum": 250, "default": DEFAULT_TARGET_MS,
+                    "description": "GPU time per submit, set by calibration"
+                },
+                "device": {
+                    "type": "integer", "minimum": -1, "maximum": 15, "default": -1,
+                    "description": device_text
                 }
-            }),
-            default_params: json!({
-                "width": DEFAULT_WIDTH, "height": DEFAULT_HEIGHT, "objects": DEFAULT_OBJECTS,
-                "detail": DEFAULT_DETAIL, "shade_iters": DEFAULT_SHADE, "target_ms": DEFAULT_TARGET_MS,
-                "device": -1
-            }),
-            ops_unit: "pixel".into(),
-            requirements: Requirements::default(),
-            contract_version: CONTRACT_VERSION,
-        }
+            }
+        }),
+        default_params: json!({
+            "width": DEFAULT_WIDTH, "height": DEFAULT_HEIGHT, "objects": DEFAULT_OBJECTS,
+            "detail": DEFAULT_DETAIL, "shade_iters": DEFAULT_SHADE, "target_ms": DEFAULT_TARGET_MS,
+            "device": -1
+        }),
+        ops_unit: "pixel".into(),
+        requirements: Requirements::default(),
+        contract_version: CONTRACT_VERSION,
     }
 }
 
@@ -147,7 +145,7 @@ impl WorkloadFactory for RasterD3d12Factory {
             "gpu.raster.d3d12",
             "GPU raster scene (D3D12)",
             "Offscreen rasterization load (Direct3D 12 graphics pipeline): an animated grid of procedurally generated tori with depth testing and a Blinn-Phong pixel shader with extra procedural ALU work, rendered frame after frame without a window. The XOR logic op runs on an R8G8B8A8_UINT render target. The color logic op is XOR, so the final image accumulates every fragment of every frame; it is compared with a golden held in GPU memory by a check pass after every iteration and only a small error report is read back. GPU workloads always run one worker.",
-            "D3D12 adapter index in DXGI high-performance order, software adapters skipped (-1 = auto: the first, i.e. highest-performance, adapter)",
+            crate::d3d12::D3D12_DEVICE_TEXT,
         )
     }
 
