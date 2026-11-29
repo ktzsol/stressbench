@@ -6,6 +6,10 @@
 mod backend;
 mod chain;
 mod check;
+#[cfg(windows)]
+#[allow(unsafe_code)]
+#[allow(dead_code)] // wired into gpu.raster.d3d12 / gpu.rt.d3d12 in M6c2b; live tests only today
+mod d3d12;
 mod fp16;
 mod fp32;
 mod int;

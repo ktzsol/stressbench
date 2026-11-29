@@ -5,9 +5,10 @@ use crate::vk;
 use workload_api::{ErrorKind, WlError};
 
 pub(crate) const CHECK_EQ_SPIRV: &[u8] = include_bytes!("../shaders/check_eq_u32.spv");
+pub(crate) const CHECK_EQ_DXIL: &[u8] = include_bytes!("../shaders/check_eq_u32.dxil");
 /// check_eq_u32: got/expected are StructuredBuffers (read), report is a RWStructuredBuffer.
 pub(crate) const CHECK_EQ: Shader =
-    Shader { spirv: CHECK_EQ_SPIRV, bindings: &[Bind::Read, Bind::Read, Bind::ReadWrite] };
+    Shader { spirv: CHECK_EQ_SPIRV, dxil: CHECK_EQ_DXIL, bindings: &[Bind::Read, Bind::Read, Bind::ReadWrite] };
 /// Report header: [0] = mismatch count, [1..4] reserved (written 0 by the zero fill).
 pub(crate) const HEADER_WORDS: u32 = 4;
 /// One record: {index, got, expected}.
@@ -203,6 +204,11 @@ mod tests {
     use crate::vk::{Buffer, Gpu, Job, Kernel};
     use std::collections::HashMap;
     use std::time::Duration;
+
+    #[test]
+    fn check_eq_dxil_is_signed_container() {
+        crate::backend::check_dxil(CHECK_EQ.dxil).unwrap();
+    }
 
     const T: Duration = Duration::from_secs(10);
 

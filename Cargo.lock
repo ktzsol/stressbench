@@ -3155,6 +3155,7 @@ dependencies = [
  "ash",
  "jsonschema",
  "serde_json",
+ "windows",
  "workload-api",
 ]
 

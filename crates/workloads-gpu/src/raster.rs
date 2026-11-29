@@ -17,8 +17,8 @@ use workload_api::{
 pub(crate) const VS_SPIRV: &[u8] = include_bytes!("../shaders/raster_vs.spv");
 pub(crate) const PS_SPIRV: &[u8] = include_bytes!("../shaders/raster_ps.spv");
 /// Both stages take push constants only (no descriptor bindings).
-const VS: Shader = Shader { spirv: VS_SPIRV, bindings: &[] };
-const PS: Shader = Shader { spirv: PS_SPIRV, bindings: &[] };
+const VS: Shader = Shader { spirv: VS_SPIRV, dxil: &[], /* M6c2b: UINT-output PS variant + DXIL */ bindings: &[] };
+const PS: Shader = Shader { spirv: PS_SPIRV, dxil: &[], /* M6c2b: UINT-output PS variant + DXIL */ bindings: &[] };
 
 /// Push constants: 8 u32 words, the same layout as `Push` in raster_common.hlsli.
 const PUSH_BYTES: u32 = 32;

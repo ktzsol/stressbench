@@ -1,4 +1,4 @@
-# Dev-only: regenerates every .spv in this folder from its .hlsl. The .spv files are committed; end users never run this.
+# Dev-only: regenerates every .spv (and, for dxil = $true entries, a signed .dxil) in this folder from its .hlsl. The .spv files are committed; end users never run this.
 # Usage (script execution may be disabled by policy): powershell -ExecutionPolicy Bypass -File crates/workloads-gpu/shaders/regen.ps1
 $ErrorActionPreference = 'Stop'
 $here = Split-Path -Parent $MyInvocation.MyCommand.Path
@@ -8,7 +8,7 @@ if (-not (Test-Path $dxc)) { Write-Error "dxc not found at $dxc (set `$env:DXC o
 # Per shader: optional dxc profile (default cs_6_6), extra dxc args, capabilities/ops that must / must not appear in the disassembly.
 $shaders = @(
     @{ name = 'fp32_logistic'; extra = @(); required = @(); forbidden = @() },
-    @{ name = 'check_eq_u32'; extra = @(); required = @('OpAtomicIAdd'); forbidden = @() },
+    @{ name = 'check_eq_u32'; extra = @(); required = @('OpAtomicIAdd', 'PushConstant'); forbidden = @(); dxil = $true },
     @{ name = 'fp16_logistic'; extra = @('-enable-16bit-types'); required = @('OpCapability Float16')
        forbidden = @('OpCapability Int16', 'StorageBuffer16BitAccess', 'OpCapability Float64') },
     @{ name = 'int_hash'; extra = @(); required = @(); forbidden = @('OpCapability Int64', 'OpCapability Float64') },
@@ -21,7 +21,7 @@ $shaders = @(
        forbidden = @('OpCapability Int64', 'OpCapability Float64', 'OpCapability Float16', 'OpCapability Int16') },
     @{ name = 'raster_ps'; profile = 'ps_6_6'; extra = @(); required = @()
        forbidden = @('OpCapability Int64', 'OpCapability Float64', 'OpCapability Float16', 'OpCapability Int16') },
-    @{ name = 'rt_trace'; extra = @(); required = @('OpCapability RayQueryKHR')
+    @{ name = 'rt_trace'; extra = @(); dxil = $true; required = @('OpCapability RayQueryKHR', 'PushConstant')
        forbidden = @('OpCapability Int64', 'OpCapability Float64', 'OpCapability Float16', 'OpCapability Int16') }
 )
 foreach ($s in $shaders) {
@@ -47,6 +47,17 @@ foreach ($s in $shaders) {
     foreach ($f in $s.forbidden) {
         if ($text.Contains($f)) { Write-Error "$f must not appear in $name disassembly"; exit 1 }
         Write-Host "forbidden $f absent: True"
+    }
+    if ($s.dxil) {
+        $dout = Join-Path $here "$name.dxil"
+        & $dxc -T $prof -E main -O3 @($s.extra) -Fo $dout $src
+        if ($LASTEXITCODE -ne 0) { Write-Error "dxc (DXIL) failed for $name ($LASTEXITCODE)"; exit 1 }
+        $b = [System.IO.File]::ReadAllBytes($dout)
+        $magic = [System.Text.Encoding]::ASCII.GetString($b, 0, 4)
+        $signed = $b.Length -ge 20 -and $magic -eq 'DXBC' -and (($b[4..19] | Where-Object { $_ -ne 0 }).Count -gt 0)
+        Write-Host "${name}: DXIL signed: $signed"
+        if (-not $signed) { Write-Error "$name.dxil is not a signed DXBC container"; exit 1 }
+        Write-Host "wrote $dout"
     }
     Write-Host "wrote $out; disassembly at $dis"
 }

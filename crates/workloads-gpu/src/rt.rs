@@ -18,7 +18,8 @@ use workload_api::{
 
 pub(crate) const SPIRV: &[u8] = include_bytes!("../shaders/rt_trace.spv");
 /// rt_trace: frame and stats are RWStructuredBuffers; the TLAS is binding 2 (= `bindings.len()`).
-const TRACE: Shader = Shader { spirv: SPIRV, bindings: &[Bind::ReadWrite, Bind::ReadWrite] };
+pub(crate) const DXIL: &[u8] = include_bytes!("../shaders/rt_trace.dxil");
+const TRACE: Shader = Shader { spirv: SPIRV, dxil: DXIL, bindings: &[Bind::ReadWrite, Bind::ReadWrite] };
 
 /// Push constants: 8 u32 words, the same layout as `Push` in rt_trace.hlsl.
 const PUSH_BYTES: u32 = 32;
@@ -506,6 +507,11 @@ mod tests {
     use workload_api::CancelToken;
 
     const T: Duration = Duration::from_secs(10);
+
+    #[test]
+    fn trace_dxil_is_signed_container() {
+        crate::backend::check_dxil(TRACE.dxil).unwrap();
+    }
 
     fn ctx() -> WorkerCtx {
         WorkerCtx { worker_index: 0, worker_count: 1, seed: 0x5EED_1234_ABCD_0001, cancel: CancelToken::new() }

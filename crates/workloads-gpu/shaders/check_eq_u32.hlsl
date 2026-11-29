@@ -11,10 +11,14 @@ struct P
     uint _pad;
 };
 
-[[vk::binding(0, 0)]] StructuredBuffer<uint> got;
-[[vk::binding(1, 0)]] StructuredBuffer<uint> expected;
-[[vk::binding(2, 0)]] RWStructuredBuffer<uint> report;
+[[vk::binding(0, 0)]] StructuredBuffer<uint> got : register(t0);
+[[vk::binding(1, 0)]] StructuredBuffer<uint> expected : register(t1);
+[[vk::binding(2, 0)]] RWStructuredBuffer<uint> report : register(u2);
+#ifdef __spirv__
 [[vk::push_constant]] P pc;
+#else
+ConstantBuffer<P> pc : register(b0);
+#endif
 
 [numthreads(256, 1, 1)]
 void main(uint3 id : SV_DispatchThreadID)

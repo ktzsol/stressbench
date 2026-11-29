@@ -2,7 +2,7 @@
 //! gpu.rt, `EqCheck`) are written against. Safe code only; `vk::Gpu` is the Vulkan implementation.
 use std::sync::Arc;
 use std::time::Duration;
-use workload_api::WlError;
+use workload_api::{ErrorKind, WlError};
 
 /// What the opened device must offer.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -48,19 +48,46 @@ pub(crate) struct AccelInstance {
     pub custom_index: u32,
 }
 
-/// How a shader uses storage binding i (binding i == buffers[i] in a Pass). Vulkan ignores the kind
-/// (all are storage-buffer descriptors); D3D12 (M6c2) maps Read -> SRV t-register, ReadWrite -> UAV u-register.
+/// How a shader uses storage binding i (binding i == buffers[i] in a Pass). Vulkan ignores the kind (all are
+/// storage-buffer descriptors). D3D12 register convention, enforced in the shaders and in the root signature:
+/// binding i -> Read: SRV t<i>, ReadWrite: UAV u<i>, space0 (register number == binding index, NOT compacted per
+/// type); the TLAS of an rt kernel -> SRV t<bindings.len()>; push constants -> CBV b0 space0 (root constants).
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub(crate) enum Bind {
     Read,
     ReadWrite,
 }
 
-/// A compiled shader for every backend. M6c2a adds `pub dxil: &'static [u8]` (and a `name` if it needs one).
+/// A compiled shader for every backend.
 pub(crate) struct Shader {
     pub spirv: &'static [u8],
+    /// Signed DXIL container (shader model 6.6) with explicit registers per the `Bind` convention; empty if the
+    /// shader has no D3D12 variant yet.
+    #[allow(dead_code)] // read by d3d12 (M6c2b wires the raster shaders)
+    pub dxil: &'static [u8],
     /// Storage bindings in binding order (NOT counting the TLAS of an rt kernel, which is binding bindings.len()).
     pub bindings: &'static [Bind],
+}
+
+/// Validates a DXBC/DXIL container header: len >= 32, bytes[0..4] == b"DXBC", digest bytes[4..20] not all zero
+/// (retail D3D12 rejects unsigned DXIL), u32 LE at [24..28] == len.
+#[allow(dead_code)] // called by d3d12 (cfg(windows)) and tests
+pub(crate) fn check_dxil(code: &[u8]) -> Result<(), WlError> {
+    let bad = |why: &str| Err(WlError::new(ErrorKind::Internal, format!("invalid DXIL container: {why}")));
+    if code.len() < 32 {
+        return bad("shorter than 32 bytes");
+    }
+    if &code[0..4] != b"DXBC" {
+        return bad("missing DXBC magic");
+    }
+    if code[4..20].iter().all(|&b| b == 0) {
+        return bad("unsigned (zero digest)");
+    }
+    let size = u32::from_le_bytes([code[24], code[25], code[26], code[27]]);
+    if size as usize != code.len() {
+        return bad("container size field does not match the length");
+    }
+    Ok(())
 }
 
 /// Backend-neutral device limits the generic workloads read.
@@ -110,7 +137,8 @@ pub(crate) struct Pass<'a, B: GpuBackend> {
 
 /// One submit: zero fills, copies in, a timed stress pass, an optional untimed check pass, copies out.
 pub(crate) struct Job<'a, B: GpuBackend> {
-    /// vkCmdFillBuffer(WHOLE_SIZE, 0) on each, before `copies_in`.
+    /// Zero-filled (whole buffer) before `copies_in`: Vulkan vkCmdFillBuffer, D3D12 CopyBufferRegion from a zeroed
+    /// upload chunk.
     pub zero: &'a [&'a B::Buffer],
     pub copies_in: &'a [BufCopy<'a, B>],
     /// Timed: the timestamps bracket exactly this pass.
@@ -135,7 +163,8 @@ pub(crate) struct GfxPass<'a, B: GpuBackend> {
 /// One graphics submit: zero fills, the timed frames, the final color frame copied into a buffer, an optional untimed
 /// compute check pass over that buffer, copies out.
 pub(crate) struct GfxJob<'a, B: GpuBackend> {
-    /// vkCmdFillBuffer(WHOLE_SIZE, 0) on each, before rendering (e.g. the EqCheck report buffer).
+    /// Zero-filled (whole buffer) before rendering (e.g. the EqCheck report buffer): Vulkan vkCmdFillBuffer, D3D12
+    /// CopyBufferRegion from a zeroed upload chunk.
     pub zero: &'a [&'a B::Buffer],
     /// Timed.
     pub stress: GfxPass<'a, B>,
@@ -183,4 +212,32 @@ pub(crate) trait GpuBackend: Sized + Send + 'static {
     fn run_gfx(&mut self, job: &GfxJob<'_, Self>, timeout: Duration) -> Result<Option<f64>, WlError>;
     fn transfer(&mut self, zero: &[&Self::Buffer], copies: &[BufCopy<'_, Self>], timeout: Duration)
     -> Result<(), WlError>;
+}
+
+#[cfg(test)]
+mod tests {
+    use super::check_dxil;
+
+    fn good() -> Vec<u8> {
+        let mut v = vec![0u8; 40];
+        v[0..4].copy_from_slice(b"DXBC");
+        v[4] = 1;
+        v[24..28].copy_from_slice(&40u32.to_le_bytes());
+        v
+    }
+
+    #[test]
+    fn check_dxil_accepts_and_rejects() {
+        assert!(check_dxil(&good()).is_ok());
+        assert!(check_dxil(&good()[..20]).is_err(), "short");
+        let mut v = good();
+        v[0] = b'X';
+        assert!(check_dxil(&v).is_err(), "magic");
+        let mut v = good();
+        v[4] = 0;
+        assert!(check_dxil(&v).is_err(), "zero digest");
+        let mut v = good();
+        v[24] = 41;
+        assert!(check_dxil(&v).is_err(), "size mismatch");
+    }
 }

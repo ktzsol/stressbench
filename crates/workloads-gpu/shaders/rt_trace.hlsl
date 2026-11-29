@@ -16,10 +16,14 @@ struct Push
     uint flags;    // bit0: count primary hits into stats[0]
 };
 
+#ifdef __spirv__
 [[vk::push_constant]] Push pc;
-[[vk::binding(0, 0)]] RWStructuredBuffer<uint> frame;
-[[vk::binding(1, 0)]] RWStructuredBuffer<uint> stats;
-[[vk::binding(2, 0)]] RaytracingAccelerationStructure scene;
+#else
+ConstantBuffer<Push> pc : register(b0);
+#endif
+[[vk::binding(0, 0)]] RWStructuredBuffer<uint> frame : register(u0);
+[[vk::binding(1, 0)]] RWStructuredBuffer<uint> stats : register(u1);
+[[vk::binding(2, 0)]] RaytracingAccelerationStructure scene : register(t2);
 
 static const float TWO_PI = 6.28318530717959;
 
