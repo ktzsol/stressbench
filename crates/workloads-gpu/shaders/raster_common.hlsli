@@ -12,7 +12,11 @@ struct Push
     uint pad;
 };
 
+#ifdef __spirv__
 [[vk::push_constant]] Push pc;
+#else
+ConstantBuffer<Push> pc : register(b0);
+#endif
 
 static const float PI = 3.14159265358979;
 static const float SPACING = 3.0;

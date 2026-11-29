@@ -8,7 +8,7 @@ mod chain;
 mod check;
 #[cfg(windows)]
 #[allow(unsafe_code)]
-#[allow(dead_code)] // wired into gpu.raster.d3d12 / gpu.rt.d3d12 in M6c2b; live tests only today
+#[allow(dead_code)] // rt_kernel/build_accel wired in M6c2b2
 mod d3d12;
 mod fp16;
 mod fp32;
@@ -30,7 +30,8 @@ use workload_api::{WlError, WorkloadFactory};
 
 /// All GPU workload factories. They register without a GPU; only `prepare` touches Vulkan.
 pub fn factories() -> Vec<Arc<dyn WorkloadFactory>> {
-    vec![
+    #[allow(unused_mut)] // pushed to on Windows only
+    let mut v: Vec<Arc<dyn WorkloadFactory>> = vec![
         Arc::new(ChainFactory(&fp32::FP32)),
         Arc::new(ChainFactory(&fp16::FP16)),
         Arc::new(ChainFactory(&int::INT)),
@@ -38,7 +39,10 @@ pub fn factories() -> Vec<Arc<dyn WorkloadFactory>> {
         Arc::new(VramFactory),
         Arc::new(RasterFactory),
         Arc::new(RtFactory),
-    ]
+    ];
+    #[cfg(windows)]
+    v.push(Arc::new(raster::RasterD3d12Factory));
+    v
 }
 
 /// The embedded FP32 kernel (SPIR-V), for sanity tests.

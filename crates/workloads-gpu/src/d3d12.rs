@@ -1,17 +1,22 @@
-//! Minimal Direct3D 12 compute layer (windows crate). With `vk`, the only module in this crate allowed to use
-//! `unsafe`. M6c2a: device + identity, buffers, root-signature compute kernels, `run` / `transfer`. Graphics and
-//! ray-tracing entry points are stubs until M6c2b.
+//! Minimal Direct3D 12 layer (windows crate). With `vk`, the only module in this crate allowed to use `unsafe`.
+//! M6c2a: device + identity, buffers, root-signature compute kernels, `run` / `transfer`. M6c2b1: images and graphics
+//! kernels, `run_gfx`. Ray tracing (`rt_kernel`, `build_accel`) is a stub until M6c2b2.
 //!
 //! Vulkan-parity contracts (what generic code relies on):
-//! * Every submit waits for its fence before returning; a timeout or device removal poisons the `Dx` (all later calls
-//!   return the stored error). Validation errors never poison.
+//! * Every submit waits for its fence before returning; a timeout, device removal or any failure after
+//!   `ExecuteCommandLists` poisons the `Dx` (all later calls return the stored error). Validation errors never poison.
 //! * Device buffers rest in COMMON between submits (they decay to it when the queue drains); each recording tracks
 //!   transitions itself. Upload (GENERIC_READ) and Readback (COPY_DEST) buffers are never transitioned.
+//! * Image resource-state invariant: every `Image` is in COMMON at every submit boundary. Images are created in COMMON
+//!   and each `run_gfx` recording transitions them explicitly out of and back to COMMON (non-simultaneous-access
+//!   textures do not decay after `ExecuteCommandLists`, and RENDER_TARGET / DEPTH_WRITE cannot be implicitly promoted).
+//!   Image transitions are explicit before/after pairs, not tracked in `Rec::states`.
 //! * `Job::zero` / `GfxJob::zero` / transfer zero are CopyBufferRegion loops from a zeroed upload chunk.
 //! * `run` returns the GPU nanoseconds between the two timestamps that bracket the stress pass only; `None` if
 //!   timestamps are unavailable or went backwards.
 //! * Register convention (see `backend::Bind`): binding i -> SRV t<i> (Read) / UAV u<i> (ReadWrite), push constants
-//!   -> root constants at b0; every resource is a root descriptor (no descriptor heaps).
+//!   -> root constants at b0; shader resources are root descriptors; images own small non-shader-visible RTV/DSV
+//!   heaps.
 use crate::backend::{
     self, AccelInstance, Bind, BufCopy, BufKind, Caps, GfxJob, GpuAccel, GpuBackend, GpuBuffer, ImageKind, Job, Mesh,
     Pass, QueueNeed, Shader,
@@ -26,20 +31,21 @@ use windows::Wdk::Graphics::Direct3D::{
     D3DKMTCloseAdapter, D3DKMTOpenAdapterFromLuid, D3DKMTQueryAdapterInfo, KMTQAITYPE_ADAPTERADDRESS,
 };
 use windows::Win32::Foundation::{
-    CloseHandle, E_OUTOFMEMORY, GetLastError, HANDLE, WAIT_FAILED, WAIT_OBJECT_0, WAIT_TIMEOUT,
+    CloseHandle, E_OUTOFMEMORY, GetLastError, HANDLE, RECT, WAIT_FAILED, WAIT_OBJECT_0, WAIT_TIMEOUT,
 };
-use windows::Win32::Graphics::Direct3D::{
-    D3D_FEATURE_LEVEL_12_0, ID3DBlob,
-};
+use windows::Win32::Graphics::Direct3D::{D3D_FEATURE_LEVEL_12_0, D3D_PRIMITIVE_TOPOLOGY_TRIANGLELIST, ID3DBlob};
 use windows::Win32::Graphics::Direct3D12::*;
-use windows::Win32::Graphics::Dxgi::Common::{DXGI_FORMAT_UNKNOWN, DXGI_SAMPLE_DESC};
+use windows::Win32::Graphics::Dxgi::Common::{
+    DXGI_FORMAT_D32_FLOAT, DXGI_FORMAT_R8G8B8A8_TYPELESS, DXGI_FORMAT_R8G8B8A8_UINT, DXGI_FORMAT_R8G8B8A8_UNORM,
+    DXGI_FORMAT_UNKNOWN, DXGI_SAMPLE_DESC,
+};
 use windows::Win32::Graphics::Dxgi::{
     CreateDXGIFactory2, DXGI_ADAPTER_DESC1, DXGI_ADAPTER_FLAG_SOFTWARE, DXGI_ERROR_DEVICE_HUNG,
     DXGI_ERROR_DEVICE_REMOVED, DXGI_ERROR_DEVICE_RESET, DXGI_ERROR_NOT_FOUND, DXGI_GPU_PREFERENCE_HIGH_PERFORMANCE,
     IDXGIAdapter1, IDXGIDevice, IDXGIFactory6,
 };
 use windows::Win32::System::Threading::{CreateEventW, WaitForSingleObject};
-use windows::core::{Interface, PCWSTR};
+use windows::core::{BOOL, Interface, PCWSTR};
 use workload_api::{ErrorKind, WlError};
 
 /// Largest single zero-fill copy; also the size of the zeroed upload chunk.
@@ -81,7 +87,7 @@ impl Drop for Event {
     }
 }
 
-/// An uninhabited type: the D3D12 backend has no images, graphics kernels or acceleration structures until M6c2b.
+/// An uninhabited type: the D3D12 backend has no acceleration structures until M6c2b2.
 pub(crate) enum NotYet {}
 
 impl GpuAccel for NotYet {
@@ -110,6 +116,31 @@ pub(crate) struct Kernel {
     push_bytes: u32,
     /// Root parameter index of binding 0: 1 if the kernel has root constants (param 0), else 0.
     first_binding_param: u32,
+}
+
+pub(crate) struct Image {
+    res: ID3D12Resource,
+    kind: ImageKind,
+    w: u32,
+    h: u32,
+    /// Non-shader-visible. Color: 2 RTVs, [0] R8G8B8A8_UNORM (clear only), [1] R8G8B8A8_UINT (draw, logic op).
+    /// Depth: 1 DSV (D32_FLOAT). Kept alive for the handles below.
+    _heap: ID3D12DescriptorHeap,
+    /// CPU handles into `_heap`: color = [unorm, uint], depth = [dsv, dsv].
+    cpu: [D3D12_CPU_DESCRIPTOR_HANDLE; 2],
+    /// Color only, and only when w*4 % 256 != 0: Device buffer of row_pitch*h bytes for the 256-B-pitched texture
+    /// copy, repacked row by row into the job's tight-row readback.
+    staging: Option<Buffer>,
+    /// Color only: align_up(w*4, D3D12_TEXTURE_DATA_PITCH_ALIGNMENT); 0 for depth.
+    row_pitch: u32,
+}
+
+pub(crate) struct GfxKernel {
+    root: ID3D12RootSignature,
+    pso: ID3D12PipelineState,
+    push_bytes: u32,
+    w: u32,
+    h: u32,
 }
 
 struct Ident {
@@ -149,6 +180,8 @@ const _: fn() = || {
     s::<Dx>();
     s::<Buffer>();
     s::<Kernel>();
+    s::<Image>();
+    s::<GfxKernel>();
 };
 
 fn heap_props(t: D3D12_HEAP_TYPE) -> D3D12_HEAP_PROPERTIES {
@@ -285,6 +318,22 @@ impl Rec {
         });
     }
 
+    /// Queues an explicit transition of an image (not tracked in `states`; see the module doc invariant).
+    fn image_to(&mut self, img: &Image, before: D3D12_RESOURCE_STATES, after: D3D12_RESOURCE_STATES) {
+        self.pending.push(D3D12_RESOURCE_BARRIER {
+            Type: D3D12_RESOURCE_BARRIER_TYPE_TRANSITION,
+            Flags: D3D12_RESOURCE_BARRIER_FLAG_NONE,
+            Anonymous: D3D12_RESOURCE_BARRIER_0 {
+                Transition: ManuallyDrop::new(D3D12_RESOURCE_TRANSITION_BARRIER {
+                    pResource: ManuallyDrop::new(Some(img.res.clone())),
+                    Subresource: D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES,
+                    StateBefore: before,
+                    StateAfter: after,
+                }),
+            },
+        });
+    }
+
     /// Emits the queued barriers.
     fn flush(&mut self) {
         if self.pending.is_empty() {
@@ -362,10 +411,7 @@ impl Rec {
             self.list.SetComputeRootSignature(&k.root);
             self.list.SetPipelineState(&k.pso);
             if k.push_bytes > 0 {
-                let mut words = [0u32; 32];
-                for (w, c) in words.iter_mut().zip(p.push.chunks_exact(4)) {
-                    *w = u32::from_le_bytes([c[0], c[1], c[2], c[3]]);
-                }
+                let words = push_words(p.push);
                 self.list.SetComputeRoot32BitConstants(0, k.push_bytes / 4, words.as_ptr().cast::<c_void>(), 0);
             }
             for (i, b) in p.buffers.iter().enumerate() {
@@ -392,6 +438,47 @@ impl Rec {
             unsafe { self.list.EndQuery(h, D3D12_QUERY_TYPE_TIMESTAMP, 1) };
         }
     }
+}
+
+/// Push-constant bytes as little-endian root-constant words (at most 32; shorter input leaves the tail zero).
+fn push_words(push: &[u8]) -> [u32; 32] {
+    let mut words = [0u32; 32];
+    for (w, c) in words.iter_mut().zip(push.as_chunks::<4>().0) {
+        *w = u32::from_le_bytes(*c);
+    }
+    words
+}
+
+/// Records a whole-texture copy of a Color image (subresource 0, in COPY_SOURCE) into `dst` (in COPY_DEST) at offset 0
+/// with the image's 256-B-aligned row pitch.
+fn copy_image_to_buffer(list: &ID3D12GraphicsCommandList4, img: &Image, dst: &ID3D12Resource) {
+    let dst_loc = D3D12_TEXTURE_COPY_LOCATION {
+        pResource: ManuallyDrop::new(Some(dst.clone())),
+        Type: D3D12_TEXTURE_COPY_TYPE_PLACED_FOOTPRINT,
+        Anonymous: D3D12_TEXTURE_COPY_LOCATION_0 {
+            PlacedFootprint: D3D12_PLACED_SUBRESOURCE_FOOTPRINT {
+                Offset: 0,
+                Footprint: D3D12_SUBRESOURCE_FOOTPRINT {
+                    Format: DXGI_FORMAT_R8G8B8A8_TYPELESS,
+                    Width: img.w,
+                    Height: img.h,
+                    Depth: 1,
+                    RowPitch: img.row_pitch,
+                },
+            },
+        },
+    };
+    let src_loc = D3D12_TEXTURE_COPY_LOCATION {
+        pResource: ManuallyDrop::new(Some(img.res.clone())),
+        Type: D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX,
+        Anonymous: D3D12_TEXTURE_COPY_LOCATION_0 { SubresourceIndex: 0 },
+    };
+    // SAFETY: both locations live on the stack across the call; the source texture is in COPY_SOURCE and the
+    // destination buffer in COPY_DEST (the caller flushed those barriers) and holds row_pitch * h bytes from offset 0.
+    unsafe { list.CopyTextureRegion(&dst_loc, 0, 0, 0, &src_loc, None) };
+    // Release the references cloned into the locations (each taken exactly once; the locations are not used again).
+    drop(ManuallyDrop::into_inner(dst_loc.pResource));
+    drop(ManuallyDrop::into_inner(src_loc.pResource));
 }
 
 impl Dx {
@@ -444,6 +531,77 @@ impl Dx {
     fn debug_suffix(&self) -> String {
         let m = self.drain_errors();
         if m.is_empty() { String::new() } else { format!(" [D3D12 debug layer: {}]", m.join(" | ")) }
+    }
+
+    /// Appends the debug-layer messages (if any) to an error.
+    fn with_debug(&self, e: WlError) -> WlError {
+        let s = self.debug_suffix();
+        if s.is_empty() { e } else { WlError::new(e.kind, format!("{}{s}", e.message)) }
+    }
+
+    /// Serializes (v1.0) and creates a root signature.
+    fn root_signature(
+        &self,
+        params: &[D3D12_ROOT_PARAMETER],
+        flags: D3D12_ROOT_SIGNATURE_FLAGS,
+    ) -> Result<ID3D12RootSignature, WlError> {
+        let rs = D3D12_ROOT_SIGNATURE_DESC {
+            NumParameters: params.len() as u32,
+            pParameters: params.as_ptr(),
+            NumStaticSamplers: 0,
+            pStaticSamplers: std::ptr::null(),
+            Flags: flags,
+        };
+        let mut blob: Option<ID3DBlob> = None;
+        let mut err_blob: Option<ID3DBlob> = None;
+        // SAFETY: `rs` points at `params`, which outlives the call; out pointers are valid.
+        let ser = unsafe {
+            D3D12SerializeRootSignature(&rs, D3D_ROOT_SIGNATURE_VERSION_1_0, &mut blob, Some(&mut err_blob as *mut _))
+        };
+        if let Err(e) = ser {
+            let text = err_blob
+                .as_ref()
+                // SAFETY: the blob owns GetBufferSize() bytes at GetBufferPointer() for its lifetime.
+                .map(|b| unsafe { String::from_utf8_lossy(std::slice::from_raw_parts(b.GetBufferPointer().cast::<u8>(), b.GetBufferSize())).to_string() })
+                .unwrap_or_default();
+            return Err(internal(format!("D3D12SerializeRootSignature: {e} {text}")));
+        }
+        let blob = blob.ok_or_else(|| internal("D3D12SerializeRootSignature returned no blob"))?;
+        // SAFETY: the blob owns GetBufferSize() bytes at GetBufferPointer() for its lifetime.
+        let bytes = unsafe { std::slice::from_raw_parts(blob.GetBufferPointer().cast::<u8>(), blob.GetBufferSize()) };
+        // SAFETY: valid device; `bytes` is a serialized root signature.
+        unsafe { self.device.CreateRootSignature(0, bytes) }
+            .map_err(|e| self.with_debug(hr_err("CreateRootSignature", &e)))
+    }
+
+    /// Pass-level validation of a graphics job; never poisons.
+    fn validate_gfx(&self, job: &GfxJob<'_, Dx>) -> Result<(), WlError> {
+        if self.need != QueueNeed::Graphics {
+            return Err(internal("run_gfx requires a Dx opened with QueueNeed::Graphics"));
+        }
+        let p = &job.stress;
+        if p.color.kind != ImageKind::Color || p.depth.kind != ImageKind::Depth {
+            return Err(internal("gfx pass needs a Color image and a Depth image"));
+        }
+        let (w, h) = (p.kernel.w, p.kernel.h);
+        if (p.color.w, p.color.h) != (w, h) || (p.depth.w, p.depth.h) != (w, h) {
+            return Err(internal("gfx pass images must match the kernel's width and height"));
+        }
+        if p.push.len() != p.kernel.push_bytes as usize {
+            return Err(internal(format!("push is {} bytes, kernel expects {}", p.push.len(), p.kernel.push_bytes)));
+        }
+        if p.frames == 0 || p.vertex_count == 0 || p.instance_count == 0 {
+            return Err(internal("gfx pass with zero frames, vertices or instances"));
+        }
+        if job.readback.kind != BufKind::Device || job.readback.bytes < u64::from(w) * u64::from(h) * 4 {
+            return Err(internal("gfx readback must be a Device buffer of at least width*height*4 bytes"));
+        }
+        if let Some(c) = &job.check {
+            self.validate_pass(c)?;
+        }
+        Self::validate_transfers(job.zero, &[])?;
+        Self::validate_transfers(&[], job.copies_out)?;
+        Ok(())
     }
 
     fn validate_pass(&self, p: &Pass<'_, Dx>) -> Result<(), WlError> {
@@ -506,7 +664,8 @@ impl Dx {
     }
 
     /// Closes the list, submits, waits for the fence (bounded by `timeout`), checks for device removal and (debug
-    /// layer) validation errors. A timeout or device error poisons.
+    /// layer) validation errors. Any failure after ExecuteCommandLists poisons (the submit may still be running, so
+    /// nothing it uses may be reused); a Close failure and debug-layer errors after a completed wait do not.
     fn submit_wait(&mut self, timeout: Duration) -> Result<(), WlError> {
         // SAFETY: the list is in the recording state.
         unsafe { self.list.Close() }.map_err(|e| {
@@ -519,14 +678,14 @@ impl Dx {
         };
         // SAFETY: the list is closed; queue and list belong to this device.
         unsafe { self.queue.ExecuteCommandLists(&lists) };
+        self.in_flight = true;
         self.fence_value += 1;
         let value = self.fence_value;
         // SAFETY: valid queue and fence.
         unsafe { self.queue.Signal(&self.fence, value) }.map_err(|e| {
             let e = hr_err("ID3D12CommandQueue::Signal", &e);
-            self.fail(e)
+            self.poison(e)
         })?;
-        self.in_flight = true;
         self.wait_fence(value, timeout)?;
         self.in_flight = false;
         // SAFETY: valid device.
@@ -551,7 +710,7 @@ impl Dx {
         // SAFETY: valid fence and an event handle owned by `self`; the event outlives the wait.
         unsafe { self.fence.SetEventOnCompletion(value, self.event.0) }.map_err(|e| {
             let e = hr_err("SetEventOnCompletion", &e);
-            self.fail(e)
+            self.poison(e)
         })?;
         let ms = u32::try_from(timeout.as_millis().min(u128::from(u32::MAX - 1))).unwrap_or(u32::MAX - 1);
         // SAFETY: valid event handle owned by `self`.
@@ -567,7 +726,7 @@ impl Dx {
         } else {
             let detail = if w == WAIT_FAILED {
                 // SAFETY: trivial thread-local query.
-                format!("{}", unsafe { GetLastError().to_hresult().message() })
+                unsafe { GetLastError().to_hresult().message() }.to_string()
             } else {
                 format!("wait result {}", w.0)
             };
@@ -605,8 +764,8 @@ impl Dx {
 impl GpuBackend for Dx {
     type Buffer = Buffer;
     type Kernel = Kernel;
-    type Image = NotYet;
-    type GfxKernel = NotYet;
+    type Image = Image;
+    type GfxKernel = GfxKernel;
     type Accel = NotYet;
 
     fn open_with(device: Option<u32>, need: QueueNeed) -> Result<Dx, WlError> {
@@ -614,12 +773,12 @@ impl GpuBackend for Dx {
         if std::env::var("STRESSBENCH_D3D12_DEBUG").as_deref() == Ok("1") {
             let mut dbg: Option<ID3D12Debug> = None;
             // SAFETY: valid out pointer; failure (no Graphics Tools) is ignored.
-            if unsafe { D3D12GetDebugInterface(&mut dbg) }.is_ok() {
-                if let Some(d) = &dbg {
-                    // SAFETY: valid debug interface; must run before device creation.
-                    unsafe { d.EnableDebugLayer() };
-                    debug = true;
-                }
+            if unsafe { D3D12GetDebugInterface(&mut dbg) }.is_ok()
+                && let Some(d) = &dbg
+            {
+                // SAFETY: valid debug interface; must run before device creation.
+                unsafe { d.EnableDebugLayer() };
+                debug = true;
             }
         }
         // SAFETY: plain factory creation.
@@ -691,16 +850,20 @@ impl GpuBackend for Dx {
             Flags: D3D12_COMMAND_QUEUE_FLAG_NONE,
             NodeMask: 0,
         };
-        // SAFETY (all calls below): valid device; descriptors and out pointers live across each call.
+        // SAFETY: valid device; `qd` lives across the call.
         let queue: ID3D12CommandQueue =
             unsafe { device5.CreateCommandQueue(&qd) }.map_err(|e| hr_err("CreateCommandQueue", &e))?;
+        // SAFETY: valid device.
         let alloc: ID3D12CommandAllocator = unsafe { device5.CreateCommandAllocator(D3D12_COMMAND_LIST_TYPE_DIRECT) }
             .map_err(|e| hr_err("CreateCommandAllocator", &e))?;
+        // SAFETY: valid device; `alloc` is a DIRECT allocator of the same device.
         let list: ID3D12GraphicsCommandList4 = unsafe {
             device5.CreateCommandList(0, D3D12_COMMAND_LIST_TYPE_DIRECT, &alloc, None::<&ID3D12PipelineState>)
         }
         .map_err(|e| hr_err("CreateCommandList", &e))?;
+        // SAFETY: the new list is in the recording state.
         unsafe { list.Close() }.map_err(|e| hr_err("ID3D12GraphicsCommandList::Close", &e))?;
+        // SAFETY: valid device.
         let fence: ID3D12Fence =
             unsafe { device5.CreateFence(0, D3D12_FENCE_FLAG_NONE) }.map_err(|e| hr_err("CreateFence", &e))?;
         // SAFETY: plain auto-reset, initially unsignaled, unnamed event.
@@ -710,6 +873,7 @@ impl GpuBackend for Dx {
         );
         let qh = D3D12_QUERY_HEAP_DESC { Type: D3D12_QUERY_HEAP_TYPE_TIMESTAMP, Count: 2, NodeMask: 0 };
         let mut ts_heap: Option<ID3D12QueryHeap> = None;
+        // SAFETY: valid device; `qh` and the out pointer live across the call.
         unsafe { device5.CreateQueryHeap(&qh, &mut ts_heap) }.map_err(|e| hr_err("CreateQueryHeap", &e))?;
         let ts_heap = ts_heap.ok_or_else(|| internal("CreateQueryHeap returned no heap"))?;
         let ts_readback = create_buffer(&device5, 16, BufKind::Readback)?;
@@ -863,7 +1027,7 @@ impl GpuBackend for Dx {
         if n == 0 || n > MAX_BINDINGS {
             return Err(internal(format!("kernel: {n} bindings, must be 1..={MAX_BINDINGS}")));
         }
-        if push_bytes % 4 != 0 || push_bytes > 128 {
+        if !push_bytes.is_multiple_of(4) || push_bytes > 128 {
             return Err(internal(format!("kernel: push_bytes {push_bytes} must be a multiple of 4 and <= 128")));
         }
         let with = |e: WlError| {
@@ -892,33 +1056,7 @@ impl GpuBackend for Dx {
                 ShaderVisibility: D3D12_SHADER_VISIBILITY_ALL,
             });
         }
-        let rs = D3D12_ROOT_SIGNATURE_DESC {
-            NumParameters: params.len() as u32,
-            pParameters: params.as_ptr(),
-            NumStaticSamplers: 0,
-            pStaticSamplers: std::ptr::null(),
-            Flags: D3D12_ROOT_SIGNATURE_FLAG_NONE,
-        };
-        let mut blob: Option<ID3DBlob> = None;
-        let mut err_blob: Option<ID3DBlob> = None;
-        // SAFETY: `rs` points at `params`, which outlives the call; out pointers are valid.
-        let ser = unsafe {
-            D3D12SerializeRootSignature(&rs, D3D_ROOT_SIGNATURE_VERSION_1_0, &mut blob, Some(&mut err_blob as *mut _))
-        };
-        if let Err(e) = ser {
-            let text = err_blob
-                .as_ref()
-                // SAFETY: the blob owns GetBufferSize() bytes at GetBufferPointer() for its lifetime.
-                .map(|b| unsafe { String::from_utf8_lossy(std::slice::from_raw_parts(b.GetBufferPointer().cast::<u8>(), b.GetBufferSize())).to_string() })
-                .unwrap_or_default();
-            return Err(internal(format!("D3D12SerializeRootSignature: {e} {text}")));
-        }
-        let blob = blob.ok_or_else(|| internal("D3D12SerializeRootSignature returned no blob"))?;
-        // SAFETY: the blob owns GetBufferSize() bytes at GetBufferPointer() for its lifetime.
-        let bytes = unsafe { std::slice::from_raw_parts(blob.GetBufferPointer().cast::<u8>(), blob.GetBufferSize()) };
-        // SAFETY: valid device; `bytes` is a serialized root signature.
-        let root: ID3D12RootSignature = unsafe { self.device.CreateRootSignature(0, bytes) }
-            .map_err(|e| with(hr_err("CreateRootSignature", &e)))?;
+        let root = self.root_signature(&params, D3D12_ROOT_SIGNATURE_FLAG_NONE)?;
         let desc = D3D12_COMPUTE_PIPELINE_STATE_DESC {
             pRootSignature: ManuallyDrop::new(Some(root.clone())),
             CS: D3D12_SHADER_BYTECODE { pShaderBytecode: code.dxil.as_ptr().cast::<c_void>(), BytecodeLength: code.dxil.len() },
@@ -943,12 +1081,213 @@ impl GpuBackend for Dx {
         match *accel {}
     }
 
-    fn image(&self, _w: u32, _h: u32, _kind: ImageKind) -> Result<NotYet, WlError> {
-        Err(WlError::new(ErrorKind::Unsupported, "D3D12 images land in M6c2b"))
+    fn image(&self, w: u32, h: u32, kind: ImageKind) -> Result<Image, WlError> {
+        self.check()?;
+        if self.need != QueueNeed::Graphics {
+            return Err(internal("image requires a Dx opened with QueueNeed::Graphics"));
+        }
+        let max = self.caps().max_image_dimension_2d;
+        if w == 0 || h == 0 || w > max || h > max {
+            return Err(WlError::new(
+                ErrorKind::Config,
+                format!("{w}x{h} is outside the device maximum image dimension ({max})"),
+            ));
+        }
+        let with = |e: WlError| self.with_debug(e);
+        let (format, flags) = match kind {
+            ImageKind::Color => {
+                let mut fs = D3D12_FEATURE_DATA_FORMAT_SUPPORT { Format: DXGI_FORMAT_R8G8B8A8_UINT, ..Default::default() };
+                check_feature(&self.device, D3D12_FEATURE_FORMAT_SUPPORT, &mut fs)
+                    .map_err(|e| hr_err("CheckFeatureSupport(FORMAT_SUPPORT)", &e))?;
+                if (fs.Support1 & D3D12_FORMAT_SUPPORT1_RENDER_TARGET) != D3D12_FORMAT_SUPPORT1_RENDER_TARGET
+                    || (fs.Support2 & D3D12_FORMAT_SUPPORT2_OUTPUT_MERGER_LOGIC_OP)
+                        != D3D12_FORMAT_SUPPORT2_OUTPUT_MERGER_LOGIC_OP
+                {
+                    return Err(WlError::new(
+                        ErrorKind::Unsupported,
+                        "device cannot use an R8G8B8A8_UINT render target with logic ops",
+                    ));
+                }
+                (DXGI_FORMAT_R8G8B8A8_TYPELESS, D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET)
+            }
+            ImageKind::Depth => (
+                DXGI_FORMAT_D32_FLOAT,
+                D3D12_RESOURCE_FLAG_ALLOW_DEPTH_STENCIL | D3D12_RESOURCE_FLAG_DENY_SHADER_RESOURCE,
+            ),
+        };
+        let desc = D3D12_RESOURCE_DESC {
+            Dimension: D3D12_RESOURCE_DIMENSION_TEXTURE2D,
+            Alignment: 0,
+            Width: u64::from(w),
+            Height: h,
+            DepthOrArraySize: 1,
+            MipLevels: 1,
+            Format: format,
+            SampleDesc: DXGI_SAMPLE_DESC { Count: 1, Quality: 0 },
+            Layout: D3D12_TEXTURE_LAYOUT_UNKNOWN,
+            Flags: flags,
+        };
+        let props = heap_props(D3D12_HEAP_TYPE_DEFAULT);
+        let mut res: Option<ID3D12Resource> = None;
+        // SAFETY: valid device; `props`, `desc` and the out pointer live across the call.
+        unsafe {
+            self.device.CreateCommittedResource(
+                &props,
+                D3D12_HEAP_FLAG_NONE,
+                &desc,
+                D3D12_RESOURCE_STATE_COMMON,
+                None,
+                &mut res,
+            )
+        }
+        .map_err(|e| with(hr_err("CreateCommittedResource(image)", &e)))?;
+        let res = res.ok_or_else(|| internal("CreateCommittedResource returned no resource"))?;
+        let (ty, count) = match kind {
+            ImageKind::Color => (D3D12_DESCRIPTOR_HEAP_TYPE_RTV, 2),
+            ImageKind::Depth => (D3D12_DESCRIPTOR_HEAP_TYPE_DSV, 1),
+        };
+        let hd = D3D12_DESCRIPTOR_HEAP_DESC {
+            Type: ty,
+            NumDescriptors: count,
+            Flags: D3D12_DESCRIPTOR_HEAP_FLAG_NONE,
+            NodeMask: 0,
+        };
+        // SAFETY: valid device; `hd` lives across the call.
+        let heap: ID3D12DescriptorHeap = unsafe { self.device.CreateDescriptorHeap(&hd) }
+            .map_err(|e| with(hr_err("CreateDescriptorHeap", &e)))?;
+        // SAFETY: valid heap and device (plain queries).
+        let (start, inc) = unsafe {
+            (heap.GetCPUDescriptorHandleForHeapStart(), self.device.GetDescriptorHandleIncrementSize(ty) as usize)
+        };
+        let mut cpu = [start, start];
+        let mut staging = None;
+        let mut row_pitch = 0;
+        match kind {
+            ImageKind::Color => {
+                cpu[1] = D3D12_CPU_DESCRIPTOR_HANDLE { ptr: start.ptr + inc };
+                for (i, fmt) in [DXGI_FORMAT_R8G8B8A8_UNORM, DXGI_FORMAT_R8G8B8A8_UINT].into_iter().enumerate() {
+                    let rtv = D3D12_RENDER_TARGET_VIEW_DESC {
+                        Format: fmt,
+                        ViewDimension: D3D12_RTV_DIMENSION_TEXTURE2D,
+                        Anonymous: D3D12_RENDER_TARGET_VIEW_DESC_0 {
+                            Texture2D: D3D12_TEX2D_RTV { MipSlice: 0, PlaneSlice: 0 },
+                        },
+                    };
+                    // SAFETY: valid device and render-target texture; `rtv` lives across the call; the destination
+                    // handle is slot `i` of the 2-descriptor RTV heap.
+                    unsafe { self.device.CreateRenderTargetView(&res, Some(&rtv as *const _), cpu[i]) };
+                }
+                let align = D3D12_TEXTURE_DATA_PITCH_ALIGNMENT;
+                row_pitch = (w * 4).div_ceil(align) * align;
+                if row_pitch != w * 4 {
+                    staging = Some(create_buffer(&self.device, u64::from(row_pitch) * u64::from(h), BufKind::Device)?);
+                }
+            }
+            ImageKind::Depth => {
+                let dsv = D3D12_DEPTH_STENCIL_VIEW_DESC {
+                    Format: DXGI_FORMAT_D32_FLOAT,
+                    ViewDimension: D3D12_DSV_DIMENSION_TEXTURE2D,
+                    Flags: D3D12_DSV_FLAG_NONE,
+                    Anonymous: D3D12_DEPTH_STENCIL_VIEW_DESC_0 { Texture2D: D3D12_TEX2D_DSV { MipSlice: 0 } },
+                };
+                // SAFETY: valid device and depth texture; `dsv` lives across the call; the destination handle is the
+                // only slot of the DSV heap.
+                unsafe { self.device.CreateDepthStencilView(&res, Some(&dsv as *const _), cpu[0]) };
+            }
+        }
+        Ok(Image { res, kind, w, h, _heap: heap, cpu, staging, row_pitch })
     }
 
-    fn gfx_kernel(&self, _vs: &Shader, _ps: &Shader, _push_bytes: u32, _w: u32, _h: u32) -> Result<NotYet, WlError> {
-        Err(WlError::new(ErrorKind::Unsupported, "D3D12 graphics kernels land in M6c2b"))
+    fn gfx_kernel(&self, vs: &Shader, ps: &Shader, push_bytes: u32, w: u32, h: u32) -> Result<GfxKernel, WlError> {
+        self.check()?;
+        if self.need != QueueNeed::Graphics {
+            return Err(internal("gfx_kernel requires a Dx opened with QueueNeed::Graphics"));
+        }
+        if push_bytes == 0 || !push_bytes.is_multiple_of(4) || push_bytes > 128 {
+            return Err(internal(format!("gfx_kernel: push_bytes {push_bytes} must be a multiple of 4 in 4..=128")));
+        }
+        if w == 0 || h == 0 {
+            return Err(internal("gfx_kernel: zero width or height"));
+        }
+        backend::check_dxil(vs.dxil)?;
+        backend::check_dxil(ps.dxil)?;
+        if !vs.bindings.is_empty() || !ps.bindings.is_empty() {
+            return Err(internal("graphics kernels take root constants only"));
+        }
+        let params = [D3D12_ROOT_PARAMETER {
+            ParameterType: D3D12_ROOT_PARAMETER_TYPE_32BIT_CONSTANTS,
+            Anonymous: D3D12_ROOT_PARAMETER_0 {
+                Constants: D3D12_ROOT_CONSTANTS { ShaderRegister: 0, RegisterSpace: 0, Num32BitValues: push_bytes / 4 },
+            },
+            ShaderVisibility: D3D12_SHADER_VISIBILITY_ALL,
+        }];
+        let root = self.root_signature(
+            &params,
+            D3D12_ROOT_SIGNATURE_FLAG_DENY_HULL_SHADER_ROOT_ACCESS
+                | D3D12_ROOT_SIGNATURE_FLAG_DENY_DOMAIN_SHADER_ROOT_ACCESS
+                | D3D12_ROOT_SIGNATURE_FLAG_DENY_GEOMETRY_SHADER_ROOT_ACCESS,
+        )?;
+        let keep = D3D12_DEPTH_STENCILOP_DESC {
+            StencilFailOp: D3D12_STENCIL_OP_KEEP,
+            StencilDepthFailOp: D3D12_STENCIL_OP_KEEP,
+            StencilPassOp: D3D12_STENCIL_OP_KEEP,
+            StencilFunc: D3D12_COMPARISON_FUNC_ALWAYS,
+        };
+        let mut desc = D3D12_GRAPHICS_PIPELINE_STATE_DESC {
+            pRootSignature: ManuallyDrop::new(Some(root.clone())),
+            VS: D3D12_SHADER_BYTECODE { pShaderBytecode: vs.dxil.as_ptr().cast::<c_void>(), BytecodeLength: vs.dxil.len() },
+            PS: D3D12_SHADER_BYTECODE { pShaderBytecode: ps.dxil.as_ptr().cast::<c_void>(), BytecodeLength: ps.dxil.len() },
+            SampleMask: u32::MAX,
+            RasterizerState: D3D12_RASTERIZER_DESC {
+                FillMode: D3D12_FILL_MODE_SOLID,
+                CullMode: D3D12_CULL_MODE_NONE,
+                FrontCounterClockwise: BOOL::from(true),
+                DepthBias: 0,
+                DepthBiasClamp: 0.0,
+                SlopeScaledDepthBias: 0.0,
+                DepthClipEnable: BOOL::from(true),
+                MultisampleEnable: BOOL::from(false),
+                AntialiasedLineEnable: BOOL::from(false),
+                ForcedSampleCount: 0,
+                ConservativeRaster: D3D12_CONSERVATIVE_RASTERIZATION_MODE_OFF,
+            },
+            DepthStencilState: D3D12_DEPTH_STENCIL_DESC {
+                DepthEnable: BOOL::from(true),
+                DepthWriteMask: D3D12_DEPTH_WRITE_MASK_ALL,
+                DepthFunc: D3D12_COMPARISON_FUNC_LESS,
+                StencilEnable: BOOL::from(false),
+                StencilReadMask: 0xFF,
+                StencilWriteMask: 0xFF,
+                FrontFace: keep,
+                BackFace: keep,
+            },
+            PrimitiveTopologyType: D3D12_PRIMITIVE_TOPOLOGY_TYPE_TRIANGLE,
+            NumRenderTargets: 1,
+            DSVFormat: DXGI_FORMAT_D32_FLOAT,
+            SampleDesc: DXGI_SAMPLE_DESC { Count: 1, Quality: 0 },
+            NodeMask: 0,
+            ..Default::default()
+        };
+        // The XOR logic op makes the final image the XOR accumulation of every fragment of every frame, so an error in
+        // any frame changes the verified image. It needs an integer render target (R8G8B8A8_UINT).
+        desc.BlendState.RenderTarget[0] = D3D12_RENDER_TARGET_BLEND_DESC {
+            BlendEnable: BOOL::from(false),
+            LogicOpEnable: BOOL::from(true),
+            SrcBlend: D3D12_BLEND_ONE,
+            DestBlend: D3D12_BLEND_ZERO,
+            BlendOp: D3D12_BLEND_OP_ADD,
+            SrcBlendAlpha: D3D12_BLEND_ONE,
+            DestBlendAlpha: D3D12_BLEND_ZERO,
+            BlendOpAlpha: D3D12_BLEND_OP_ADD,
+            LogicOp: D3D12_LOGIC_OP_XOR,
+            RenderTargetWriteMask: D3D12_COLOR_WRITE_ENABLE_ALL.0 as u8,
+        };
+        desc.RTVFormats[0] = DXGI_FORMAT_R8G8B8A8_UINT;
+        // SAFETY: valid device; `desc` and the DXIL bytes (static) live across the call; every enum field is set.
+        let pso = unsafe { self.device.CreateGraphicsPipelineState::<ID3D12PipelineState>(&desc) };
+        drop(ManuallyDrop::into_inner(std::mem::take(&mut desc.pRootSignature)));
+        let pso = pso.map_err(|e| self.with_debug(hr_err("CreateGraphicsPipelineState", &e)))?;
+        Ok(GfxKernel { root, pso, push_bytes, w, h })
     }
 
     fn build_accel(
@@ -996,8 +1335,85 @@ impl GpuBackend for Dx {
         self.read_timestamps()
     }
 
-    fn run_gfx(&mut self, job: &GfxJob<'_, Dx>, _timeout: Duration) -> Result<Option<f64>, WlError> {
-        match *job.stress.color {}
+    fn run_gfx(&mut self, job: &GfxJob<'_, Dx>, timeout: Duration) -> Result<Option<f64>, WlError> {
+        self.check()?;
+        self.validate_gfx(job)?;
+        let p = &job.stress;
+        let (color, depth) = (p.color, p.depth);
+        let (w, h) = (p.kernel.w, p.kernel.h);
+
+        let mut rec = self.begin()?;
+        rec.zero(job.zero);
+        rec.image_to(color, D3D12_RESOURCE_STATE_COMMON, D3D12_RESOURCE_STATE_RENDER_TARGET);
+        rec.image_to(depth, D3D12_RESOURCE_STATE_COMMON, D3D12_RESOURCE_STATE_DEPTH_WRITE);
+        rec.flush();
+        let words = push_words(p.push);
+        let viewport = D3D12_VIEWPORT { TopLeftX: 0.0, TopLeftY: 0.0, Width: w as f32, Height: h as f32, MinDepth: 0.0, MaxDepth: 1.0 };
+        let scissor = RECT { left: 0, top: 0, right: w as i32, bottom: h as i32 };
+        let use_ts = self.ts_freq.is_some();
+        // SAFETY: the list is recording; the pipeline, root signature and both images belong to this device and
+        // outlive the submit (the caller holds them and `submit_wait` completes before returning). validate_gfx
+        // checked that image extents match the pipeline and that push.len() == push_bytes (<= 128, so <= 32 words);
+        // the images were transitioned to RENDER_TARGET / DEPTH_WRITE (flushed above); the UINT RTV (cpu[1]) matches
+        // the pipeline's RTV format and the depth DSV its DSV format; the root layout is one root-constants
+        // parameter. Clears go through the UNORM view of the same resource in the same state.
+        unsafe {
+            let l = &rec.list;
+            l.SetPipelineState(&p.kernel.pso);
+            l.SetGraphicsRootSignature(&p.kernel.root);
+            l.IASetPrimitiveTopology(D3D_PRIMITIVE_TOPOLOGY_TRIANGLELIST);
+            l.RSSetViewports(&[viewport]);
+            l.RSSetScissorRects(&[scissor]);
+            l.OMSetRenderTargets(1, Some(&color.cpu[1] as *const _), false, Some(&depth.cpu[0] as *const _));
+            l.SetGraphicsRoot32BitConstants(0, p.kernel.push_bytes / 4, words.as_ptr().cast::<c_void>(), 0);
+            if use_ts {
+                l.EndQuery(&self.ts_heap, D3D12_QUERY_TYPE_TIMESTAMP, 0);
+            }
+            for k in 0..p.frames {
+                l.SetGraphicsRoot32BitConstant(0, k, 0);
+                if k == 0 {
+                    l.ClearRenderTargetView(color.cpu[0], &[0.0, 0.0, 0.0, 1.0], None);
+                }
+                l.ClearDepthStencilView(depth.cpu[0], D3D12_CLEAR_FLAG_DEPTH, 1.0, 0, None);
+                l.DrawInstanced(p.vertex_count, p.instance_count, 0, 0);
+            }
+            if use_ts {
+                l.EndQuery(&self.ts_heap, D3D12_QUERY_TYPE_TIMESTAMP, 1);
+            }
+        }
+        rec.image_to(color, D3D12_RESOURCE_STATE_RENDER_TARGET, D3D12_RESOURCE_STATE_COPY_SOURCE);
+        rec.image_to(depth, D3D12_RESOURCE_STATE_DEPTH_WRITE, D3D12_RESOURCE_STATE_COMMON);
+        let tex_dst = color.staging.as_ref().unwrap_or(job.readback);
+        rec.need(tex_dst, D3D12_RESOURCE_STATE_COPY_DEST);
+        rec.flush();
+        copy_image_to_buffer(&rec.list, color, &tex_dst.res);
+        if let Some(s) = &color.staging {
+            // Repack the 256-B-pitched rows into the tight-row readback.
+            rec.need(s, D3D12_RESOURCE_STATE_COPY_SOURCE);
+            rec.need(job.readback, D3D12_RESOURCE_STATE_COPY_DEST);
+            rec.flush();
+            let (row, pitch) = (u64::from(w) * 4, u64::from(color.row_pitch));
+            for y in 0..u64::from(h) {
+                // SAFETY: src is the staging buffer (COPY_SOURCE, row_pitch*h bytes; y*pitch + row <= that) and dst
+                // the readback (COPY_DEST, >= w*h*4 bytes; y*row + row <= that); both transitioned and flushed.
+                unsafe { rec.list.CopyBufferRegion(&job.readback.res, y * row, &s.res, y * pitch, row) };
+            }
+        }
+        rec.image_to(color, D3D12_RESOURCE_STATE_COPY_SOURCE, D3D12_RESOURCE_STATE_COMMON);
+        rec.flush();
+        if let Some(c) = &job.check {
+            rec.pass(c, None);
+        }
+        rec.copies(job.copies_out);
+        if use_ts {
+            // SAFETY: the heap has the two timestamps written above; the readback buffer is 16 bytes in COPY_DEST.
+            unsafe {
+                rec.list.ResolveQueryData(&self.ts_heap, D3D12_QUERY_TYPE_TIMESTAMP, 0, 2, &self.ts_readback.res, 0);
+            }
+        }
+        drop(rec);
+        self.submit_wait(timeout)?;
+        self.read_timestamps()
     }
 
     fn transfer(&mut self, zero: &[&Buffer], copies: &[BufCopy<'_, Dx>], timeout: Duration) -> Result<(), WlError> {
@@ -1020,7 +1436,8 @@ impl GpuBackend for Dx {
 
 /// Policy mirrors vk::Gpu: leaking a hung device is preferred over blocking forever. A poisoned Dx with a submit in
 /// flight waits a bounded time on its fence and, if that times out, leaks the device and queue (extra COM references
-/// that are never released). Otherwise it drains the queue before releasing anything.
+/// that are never released). Otherwise it drains the queue before releasing anything. Image / GfxKernel follow the same
+/// policy as Buffer / Kernel: they are dropped after the Dx, with no per-object leak.
 impl Drop for Dx {
     fn drop(&mut self) {
         if self.poisoned.is_some() && !self.in_flight {
@@ -1046,6 +1463,7 @@ impl Drop for Dx {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::backend::GfxPass;
     use crate::check::{self, EqCheck, Report};
 
     const T: Duration = Duration::from_secs(10);
@@ -1053,6 +1471,46 @@ mod tests {
 
     fn open() -> Dx {
         Dx::open_with(None, QueueNeed::Compute).expect("open D3D12 device")
+    }
+
+    fn open_gfx() -> Dx {
+        Dx::open_with(None, QueueNeed::Graphics).expect("open D3D12 device (graphics)")
+    }
+
+    fn gfx_push(w: u32, h: u32) -> [u8; 32] {
+        let words = [0u32, 1, 8, 1, w, h, 7, 0];
+        let mut b = [0u8; 32];
+        for (i, v) in words.iter().enumerate() {
+            b[i * 4..i * 4 + 4].copy_from_slice(&v.to_le_bytes());
+        }
+        b
+    }
+
+    fn gfx_rig(dx: &Dx, w: u32, h: u32) -> (GfxKernel, Image, Image, Buffer) {
+        let vs = Shader { spirv: &[], dxil: crate::raster::VS_DXIL, bindings: &[] };
+        let ps = Shader { spirv: &[], dxil: crate::raster::PS_DXIL, bindings: &[] };
+        let k = dx.gfx_kernel(&vs, &ps, 32, w, h).unwrap();
+        let c = dx.image(w, h, ImageKind::Color).unwrap();
+        let d = dx.image(w, h, ImageKind::Depth).unwrap();
+        let rb = dx.buffer(u64::from(w) * u64::from(h) * 4, BufKind::Device).unwrap();
+        (k, c, d, rb)
+    }
+
+    fn gfx_job<'a>(
+        k: &'a GfxKernel,
+        color: &'a Image,
+        depth: &'a Image,
+        push: &'a [u8],
+        readback: &'a Buffer,
+        frames: u32,
+    ) -> GfxJob<'a, Dx> {
+        GfxJob {
+            zero: &[],
+            stress: GfxPass { kernel: k, color, depth, push, vertex_count: 6 * 8 * 8, instance_count: 1, frames },
+            readback,
+            check: None,
+            copies_out: &[],
+        }
     }
 
     fn upload(dx: &Dx, words: &[u32]) -> Buffer {
@@ -1306,5 +1764,59 @@ mod tests {
         }
         let (r, _) = run_eq(&mut dx, &mut eq, &p, &p);
         assert_eq!(r.count, 0);
+    }
+
+    #[test]
+    #[ignore = "needs a D3D12 GPU"]
+    fn live_image_staging_and_rejects() {
+        let dx = open_gfx();
+        let c = dx.image(100, 64, ImageKind::Color).unwrap();
+        assert_eq!((c.row_pitch, c.staging.is_some()), (512, true), "100 px = 400 B rows -> staging path");
+        let c = dx.image(128, 64, ImageKind::Color).unwrap();
+        assert_eq!((c.row_pitch, c.staging.is_some()), (512, false), "128 px = 512 B rows -> direct path");
+        let d = dx.image(100, 64, ImageKind::Depth).unwrap();
+        assert_eq!((d.row_pitch, d.staging.is_some()), (0, false));
+        for (w, h) in [(0, 64), (64, 0), (16_385, 64), (64, 16_385)] {
+            for kind in [ImageKind::Color, ImageKind::Depth] {
+                assert_eq!(dx.image(w, h, kind).err().expect("reject").kind, ErrorKind::Config, "{w}x{h} {kind:?}");
+            }
+        }
+        let vs = Shader { spirv: &[], dxil: crate::raster::VS_DXIL, bindings: &[] };
+        let ps = Shader { spirv: &[], dxil: crate::raster::PS_DXIL, bindings: &[] };
+        for pb in [0, 3, 132] {
+            assert_eq!(dx.gfx_kernel(&vs, &ps, pb, 64, 64).err().expect("reject").kind, ErrorKind::Internal, "{pb}");
+        }
+        assert_eq!(dx.gfx_kernel(&vs, &ps, 32, 0, 64).err().expect("reject").kind, ErrorKind::Internal);
+        let bound = Shader { spirv: &[], dxil: crate::raster::VS_DXIL, bindings: &[Bind::Read] };
+        assert_eq!(dx.gfx_kernel(&bound, &ps, 32, 64, 64).err().expect("reject").kind, ErrorKind::Internal);
+        let empty = Shader { spirv: &[], dxil: &[], bindings: &[] };
+        assert_eq!(dx.gfx_kernel(&empty, &ps, 32, 64, 64).err().expect("reject").kind, ErrorKind::Internal);
+        assert!(dx.gfx_kernel(&vs, &ps, 32, 64, 64).is_ok());
+        assert!(dx.poisoned.is_none());
+        // A compute-opened Dx has no graphics objects.
+        let cdx = open();
+        assert_eq!(cdx.image(64, 64, ImageKind::Color).err().expect("reject").kind, ErrorKind::Internal);
+    }
+
+    /// Mismatched / malformed graphics jobs are validation errors: they never poison, a valid job still runs.
+    #[test]
+    #[ignore = "needs a D3D12 GPU"]
+    fn live_gfx_validation_does_not_poison() {
+        let mut dx = open_gfx();
+        let (k, color, depth, rb) = gfx_rig(&dx, 64, 64);
+        let wide = dx.image(128, 64, ImageKind::Color).unwrap();
+        let small_rb = dx.buffer(64 * 64 * 4 - 4, BufKind::Device).unwrap();
+        let push = gfx_push(64, 64);
+        let ok = |dx: &mut Dx| dx.run_gfx(&gfx_job(&k, &color, &depth, &push, &rb, 2), T);
+        assert!(ok(&mut dx).is_ok());
+        assert_eq!(dx.run_gfx(&gfx_job(&k, &wide, &depth, &push, &rb, 2), T).unwrap_err().kind, ErrorKind::Internal);
+        assert_eq!(dx.run_gfx(&gfx_job(&k, &depth, &color, &push, &rb, 2), T).unwrap_err().kind, ErrorKind::Internal);
+        assert_eq!(dx.run_gfx(&gfx_job(&k, &color, &depth, &push[..28], &rb, 2), T).unwrap_err().kind, ErrorKind::Internal);
+        assert_eq!(dx.run_gfx(&gfx_job(&k, &color, &depth, &push, &small_rb, 2), T).unwrap_err().kind, ErrorKind::Internal);
+        assert_eq!(dx.run_gfx(&gfx_job(&k, &color, &depth, &push, &rb, 0), T).unwrap_err().kind, ErrorKind::Internal);
+        assert!(dx.poisoned.is_none());
+        assert!(ok(&mut dx).is_ok(), "a valid job still runs after rejected ones");
+        // submit_wait poisoning after ExecuteCommandLists (Signal / SetEventOnCompletion failure) cannot be injected
+        // on a live device; it is covered by review only.
     }
 }

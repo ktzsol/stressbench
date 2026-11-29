@@ -971,13 +971,13 @@ impl Live {
                 if !std::mem::replace(&mut self.device_noted, true) {
                     let v = serde_json::json!({"telemetry": self.tele_devices, "workload": info});
                     if let Some(g) = store::stressed_gpu(&v) {
-                        let idx = g.vulkan_index.map_or("?".to_string(), |i| i.to_string());
+                        let (api, idx) = g.api_and_index();
                         let pci = g.pci_bus_id.as_deref().unwrap_or("unknown");
                         let tele = match (&g.telemetry_prefix, g.matched_by) {
                             (Some(p), Some(by)) => format!("{} ({by})", p.trim_end_matches('_')),
                             _ => "not matched".to_string(),
                         };
-                        eprintln!("device: {} (Vulkan {idx}, PCI {pci}) · telemetry {tele}", g.name);
+                        eprintln!("device: {} ({api} {idx}, PCI {pci}) · telemetry {tele}", g.name);
                     }
                 }
             }

@@ -63,7 +63,7 @@ pub(crate) struct Shader {
     pub spirv: &'static [u8],
     /// Signed DXIL container (shader model 6.6) with explicit registers per the `Bind` convention; empty if the
     /// shader has no D3D12 variant yet.
-    #[allow(dead_code)] // read by d3d12 (M6c2b wires the raster shaders)
+    #[cfg_attr(not(windows), allow(dead_code))] // read by d3d12 only
     pub dxil: &'static [u8],
     /// Storage bindings in binding order (NOT counting the TLAS of an rt kernel, which is binding bindings.len()).
     pub bindings: &'static [Bind],

@@ -6,8 +6,12 @@ use serde_json::Value;
 pub struct StressedGpu {
     /// Device name as the workload saw it.
     pub name: String,
+    /// Graphics API the workload used: "vulkan", "d3d12", ... (None in old rows: treat as Vulkan).
+    pub api: Option<String>,
     /// Vulkan enumeration index.
     pub vulkan_index: Option<u32>,
+    /// D3D12 adapter index (DXGI high-performance order, software adapters skipped).
+    pub d3d12_index: Option<u32>,
     /// PCI address as the workload reported it.
     pub pci_bus_id: Option<String>,
     /// Device LUID (hex), recorded for a future DXGI/ADLX path.
@@ -16,6 +20,14 @@ pub struct StressedGpu {
     pub telemetry_prefix: Option<String>,
     /// "pci" or "name" when matched.
     pub matched_by: Option<&'static str>,
+}
+
+impl StressedGpu {
+    /// ("D3D12", d3d12_index) when api == "d3d12", else ("Vulkan", vulkan_index); index "?" when absent.
+    pub fn api_and_index(&self) -> (&'static str, String) {
+        let idx = |i: Option<u32>| i.map_or("?".to_string(), |i| i.to_string());
+        if self.api.as_deref() == Some("d3d12") { ("D3D12", idx(self.d3d12_index)) } else { ("Vulkan", idx(self.vulkan_index)) }
+    }
 }
 
 /// True for GPU-class workload ids (the store has no class column): id starts with "gpu.".
@@ -51,9 +63,12 @@ pub fn stressed_gpu(devices: &Value) -> Option<StressedGpu> {
     let str_of = |k: &str| w.get(k).and_then(Value::as_str).map(str::to_string);
     let name = str_of("name").unwrap_or_default();
     let pci_bus_id = str_of("pci_bus_id");
+    let index_of = |k: &str| w.get(k).and_then(Value::as_u64).and_then(|v| u32::try_from(v).ok());
     let mut g = StressedGpu {
         name,
-        vulkan_index: w.get("vulkan_index").and_then(Value::as_u64).and_then(|v| u32::try_from(v).ok()),
+        api: str_of("api"),
+        vulkan_index: index_of("vulkan_index"),
+        d3d12_index: index_of("d3d12_index"),
         pci_bus_id,
         luid: str_of("luid"),
         telemetry_prefix: None,
@@ -137,6 +152,22 @@ mod tests {
         assert_eq!(g.telemetry_prefix.as_deref(), Some("nvml.gpu1_"));
         assert_eq!(g.matched_by, Some("pci"));
         assert_eq!(g.vulkan_index, Some(1));
+    }
+
+    #[test]
+    fn api_and_index_per_api() {
+        let d = dev(Some("00000000:0A:00.0"), "RTX", vec![]);
+        assert_eq!(stressed_gpu(&d).unwrap().api_and_index(), ("Vulkan", "1".to_string()));
+        let d = json!({"telemetry": [], "workload": {"kind": "gpu", "name": "RTX", "api": "d3d12", "d3d12_index": 0}});
+        let g = stressed_gpu(&d).unwrap();
+        assert_eq!((g.api.as_deref(), g.vulkan_index, g.d3d12_index), (Some("d3d12"), None, Some(0)));
+        assert_eq!(g.api_and_index(), ("D3D12", "0".to_string()));
+        let d = json!({"telemetry": [], "workload": {"kind": "gpu", "name": "RTX", "api": "d3d12"}});
+        assert_eq!(stressed_gpu(&d).unwrap().api_and_index(), ("D3D12", "?".to_string()));
+        let d = json!({"telemetry": [], "workload": {"kind": "gpu", "name": "RTX", "api": "vulkan", "vulkan_index": 2}});
+        assert_eq!(stressed_gpu(&d).unwrap().api_and_index(), ("Vulkan", "2".to_string()));
+        let d = json!({"telemetry": [], "workload": {"kind": "gpu", "name": "RTX"}});
+        assert_eq!(stressed_gpu(&d).unwrap().api_and_index(), ("Vulkan", "?".to_string()));
     }
 
     #[test]

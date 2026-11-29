@@ -2,7 +2,12 @@
 // ALU work (domain-warped value-noise style) on the world position that modulate the albedo.
 #include "raster_common.hlsli"
 
+#ifdef RASTER_UINT_RT
+// D3D12: logic ops need an integer render target (R8G8B8A8_UINT); same bytes as the UNORM store would write.
+uint4 main(VSOut i) : SV_Target0
+#else
 float4 main(VSOut i) : SV_Target0
+#endif
 {
     float3 n = normalize(i.nrm);
     float3 vdir = normalize(cameraEye() - i.wpos);
@@ -36,5 +41,9 @@ float4 main(VSOut i) : SV_Target0
     }
     float tex = lerp(0.7, 1.3, frac(m));
     float3 c = i.albedo * lit * tex + spec * 0.4;
+#ifdef RASTER_UINT_RT
+    return uint4(uint3(round(saturate(c) * 255.0)), 255u);
+#else
     return float4(saturate(c), 1.0);
+#endif
 }

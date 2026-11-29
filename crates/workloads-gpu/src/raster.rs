@@ -1,5 +1,6 @@
-//! `gpu.raster`: an offscreen, procedurally generated, animated 3D scene drawn with a Vulkan 1.3 dynamic-rendering
-//! graphics pipeline (no window, no swapchain, no assets). The GPU time of the rendered frames is measured with
+//! `gpu.raster` (Vulkan 1.3 dynamic rendering) and `gpu.raster.d3d12` (Direct3D 12, Windows only): an offscreen,
+//! procedurally generated, animated 3D scene drawn with a graphics pipeline (no window, no swapchain, no assets);
+//! one generic `Raster<B>` serves both backends. The GPU time of the rendered frames is measured with
 //! timestamps. The color logic op is XOR, so the final image is the XOR accumulation of every fragment of every frame;
 //! after each iteration a GPU check pass (`check::EqCheck`) compares that image with a golden frame that lives in GPU
 //! memory, and only the small error report is read back.
@@ -16,9 +17,28 @@ use workload_api::{
 
 pub(crate) const VS_SPIRV: &[u8] = include_bytes!("../shaders/raster_vs.spv");
 pub(crate) const PS_SPIRV: &[u8] = include_bytes!("../shaders/raster_ps.spv");
+#[cfg(windows)]
+pub(crate) const VS_DXIL: &[u8] = include_bytes!("../shaders/raster_vs.dxil");
+/// The UINT-render-target variant (`-D RASTER_UINT_RT`): D3D12 logic ops need an integer render target.
+#[cfg(windows)]
+pub(crate) const PS_DXIL: &[u8] = include_bytes!("../shaders/raster_ps.dxil");
 /// Both stages take push constants only (no descriptor bindings).
-const VS: Shader = Shader { spirv: VS_SPIRV, dxil: &[], /* M6c2b: UINT-output PS variant + DXIL */ bindings: &[] };
-const PS: Shader = Shader { spirv: PS_SPIRV, dxil: &[], /* M6c2b: UINT-output PS variant + DXIL */ bindings: &[] };
+const VS: Shader = Shader {
+    spirv: VS_SPIRV,
+    #[cfg(windows)]
+    dxil: VS_DXIL,
+    #[cfg(not(windows))]
+    dxil: &[],
+    bindings: &[],
+};
+const PS: Shader = Shader {
+    spirv: PS_SPIRV,
+    #[cfg(windows)]
+    dxil: PS_DXIL,
+    #[cfg(not(windows))]
+    dxil: &[],
+    bindings: &[],
+};
 
 /// Push constants: 8 u32 words, the same layout as `Push` in raster_common.hlsli.
 const PUSH_BYTES: u32 = 32;
@@ -42,14 +62,22 @@ const MAX_FRAMES: f64 = 4096.0;
 
 pub(crate) struct RasterFactory;
 
-impl WorkloadFactory for RasterFactory {
-    fn descriptor(&self) -> Descriptor {
+/// `gpu.raster.d3d12` (Windows only): the same generic workload over the D3D12 backend.
+#[cfg(windows)]
+pub(crate) struct RasterD3d12Factory;
+
+const VULKAN_DEVICE_TEXT: &str =
+    "Vulkan device index in enumeration order (-1 = auto: first discrete GPU, else the first usable device)";
+
+/// The shared descriptor body; only id, name, description and the `device` parameter text differ per backend.
+fn raster_descriptor(id: &str, name: &str, description: &str, device_text: &str) -> Descriptor {
+    {
         Descriptor {
-            id: "gpu.raster".into(),
+            id: id.into(),
             version: "0.1.0".into(),
             class: WorkloadClass::Gpu,
-            name: "GPU raster scene".into(),
-            description: "Offscreen rasterization load (Vulkan 1.3 dynamic rendering): an animated grid of procedurally generated tori with depth testing and a Blinn-Phong pixel shader with extra procedural ALU work, rendered frame after frame without a window. The color logic op is XOR, so the final image accumulates every fragment of every frame; it is compared with a golden held in GPU memory by a check pass after every iteration and only a small error report is read back. GPU workloads always run one worker.".into(),
+            name: name.into(),
+            description: description.into(),
             params_schema: json!({
                 "$schema": "https://json-schema.org/draft/2020-12/schema",
                 "type": "object",
@@ -81,7 +109,7 @@ impl WorkloadFactory for RasterFactory {
                     },
                     "device": {
                         "type": "integer", "minimum": -1, "maximum": 15, "default": -1,
-                        "description": "Vulkan device index in enumeration order (-1 = auto: first discrete GPU, else the first usable device)"
+                        "description": device_text
                     }
                 }
             }),
@@ -95,9 +123,36 @@ impl WorkloadFactory for RasterFactory {
             contract_version: CONTRACT_VERSION,
         }
     }
+}
+
+impl WorkloadFactory for RasterFactory {
+    fn descriptor(&self) -> Descriptor {
+        raster_descriptor(
+            "gpu.raster",
+            "GPU raster scene",
+            "Offscreen rasterization load (Vulkan 1.3 dynamic rendering): an animated grid of procedurally generated tori with depth testing and a Blinn-Phong pixel shader with extra procedural ALU work, rendered frame after frame without a window. The color logic op is XOR, so the final image accumulates every fragment of every frame; it is compared with a golden held in GPU memory by a check pass after every iteration and only a small error report is read back. GPU workloads always run one worker.",
+            VULKAN_DEVICE_TEXT,
+        )
+    }
 
     fn create(&self) -> Box<dyn Workload> {
         Box::new(Raster::<vk::Gpu> { state: None })
+    }
+}
+
+#[cfg(windows)]
+impl WorkloadFactory for RasterD3d12Factory {
+    fn descriptor(&self) -> Descriptor {
+        raster_descriptor(
+            "gpu.raster.d3d12",
+            "GPU raster scene (D3D12)",
+            "Offscreen rasterization load (Direct3D 12 graphics pipeline): an animated grid of procedurally generated tori with depth testing and a Blinn-Phong pixel shader with extra procedural ALU work, rendered frame after frame without a window. The XOR logic op runs on an R8G8B8A8_UINT render target. The color logic op is XOR, so the final image accumulates every fragment of every frame; it is compared with a golden held in GPU memory by a check pass after every iteration and only a small error report is read back. GPU workloads always run one worker.",
+            "D3D12 adapter index in DXGI high-performance order, software adapters skipped (-1 = auto: the first, i.e. highest-performance, adapter)",
+        )
+    }
+
+    fn create(&self) -> Box<dyn Workload> {
+        Box::new(Raster::<crate::d3d12::Dx> { state: None })
     }
 }
 
@@ -595,6 +650,104 @@ mod tests {
                 println!("huge params: {e}");
                 assert_eq!(e.kind, ErrorKind::Config, "{e}");
             }
+        }
+    }
+
+    #[cfg(windows)]
+    mod dx {
+        use super::*;
+        use crate::d3d12::Dx;
+
+        fn prepared(w: &mut Raster<Dx>) -> &mut Prepared<Dx> {
+            w.state.as_mut().expect("prepared")
+        }
+
+        /// Prepare + 3 iterations + verify; returns (frames, last ops, last gpu_ms).
+        fn run_size(params: Value) -> (u32, u64, Option<f64>) {
+            let c = ctx();
+            let mut w = Raster::<Dx> { state: None };
+            w.prepare(&c, &params).expect("prepare");
+            let frames = prepared(&mut w).frames;
+            let (pw, ph) = (prepared(&mut w).width, prepared(&mut w).height);
+            let mut last = (0, None);
+            for _ in 0..3 {
+                let r = w.run_iteration(&c).expect("iteration");
+                assert_eq!(r.ops, u64::from(frames) * u64::from(pw) * u64::from(ph));
+                last = (r.ops, r.extra.iter().find(|m| m.name == "gpu_ms").map(|m| m.value));
+            }
+            assert_eq!(w.verify(&c, VerifyLevel::Full), VerifyOutcome::Pass);
+            w.teardown();
+            (frames, last.0, last.1)
+        }
+
+        #[test]
+        #[ignore = "needs a D3D12 GPU"]
+        fn live_default_params() {
+            let (frames, ops, ms) = run_size(RasterD3d12Factory.descriptor().default_params);
+            let ms = ms.expect("timestamps");
+            println!("gpu.raster.d3d12 defaults: {frames} frames/submit, {:.3} Gpix/s ({ms:.1} ms)", ops as f64 / (ms * 1e6));
+        }
+
+        #[test]
+        #[ignore = "needs a D3D12 GPU"]
+        fn live_staging_row_pitch_100x64() {
+            // 100 px = 400 B rows: the 256-B-pitched staging path.
+            let (_, _, ms) = run_size(json!({ "width": 100, "height": 64, "objects": 4, "detail": 12, "target_ms": 20 }));
+            assert!(ms.is_some());
+        }
+
+        #[test]
+        #[ignore = "needs a D3D12 GPU"]
+        fn live_direct_row_pitch_128x64() {
+            // 128 px = 512 B rows: the direct texture-to-readback path.
+            let (_, _, ms) = run_size(json!({ "width": 128, "height": 64, "objects": 4, "detail": 12, "target_ms": 20 }));
+            assert!(ms.is_some());
+        }
+
+        #[test]
+        #[ignore = "needs a D3D12 GPU"]
+        fn live_4k() {
+            run_size(json!({ "width": 3840, "height": 2160, "objects": 64, "detail": 24, "shade_iters": 4, "target_ms": 20 }));
+        }
+
+        /// 7680x4320 = 129,600 groups uncapped: EqCheck clamps to 65,535 and the shader grid-strides.
+        #[test]
+        #[ignore = "needs a D3D12 GPU"]
+        fn live_8k_grid_stride() {
+            run_size(json!({ "width": 7680, "height": 4320, "objects": 16, "detail": 16, "shade_iters": 2, "target_ms": 20 }));
+        }
+
+        #[test]
+        #[ignore = "needs a D3D12 GPU"]
+        fn live_logic_op_xor_is_applied() {
+            let c = ctx();
+            let mut w = Raster::<Dx> { state: None };
+            w.prepare(&c, &json!({ "width": 640, "height": 360, "target_ms": 20 })).expect("prepare");
+            let p = prepared(&mut w);
+            p.submit(1, p.objects, Mode::CopyOut).expect("submit");
+            let mut px = vec![0u32; (p.width * p.height) as usize];
+            p.gpu.read(&p.out, &mut px).unwrap();
+            assert!(px.iter().any(|&v| v >> 24 == 0), "no pixel has alpha 0: logic op not applied");
+            w.teardown();
+        }
+
+        /// One frame of a single object: uncovered pixels are exactly the UNORM clear (0,0,0,1) = 0xFF000000.
+        #[test]
+        #[ignore = "needs a D3D12 GPU"]
+        fn live_empty_scene_clear_value() {
+            let c = ctx();
+            let mut w = Raster::<Dx> { state: None };
+            w.prepare(&c, &json!({ "width": 640, "height": 360, "objects": 1, "target_ms": 20 })).expect("prepare");
+            let p = prepared(&mut w);
+            p.submit(1, 1, Mode::CopyOut).expect("submit");
+            let mut px = vec![0u32; (p.width * p.height) as usize];
+            p.gpu.read(&p.out, &mut px).unwrap();
+            let clear = px.iter().filter(|&&v| v == 0xFF00_0000).count();
+            let other = px.len() - clear;
+            println!("clear {clear}, covered {other} of {}", px.len());
+            assert!(other > 0, "nothing drawn");
+            assert!(clear * 2 > px.len(), "one object should leave most pixels uncovered");
+            w.teardown();
         }
     }
 }

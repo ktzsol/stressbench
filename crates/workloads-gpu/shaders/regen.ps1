@@ -17,9 +17,10 @@ $shaders = @(
     @{ name = 'fill_hash'; extra = @(); required = @(); forbidden = @('OpCapability Int64', 'OpCapability Float64') },
     @{ name = 'vram_pattern'; extra = @(); required = @('OpAtomicIAdd')
        forbidden = @('OpCapability Int64', 'OpCapability Float64', 'OpCapability Float16', 'OpCapability Int16') },
-    @{ name = 'raster_vs'; profile = 'vs_6_6'; extra = @(); required = @()
+    @{ name = 'raster_vs'; profile = 'vs_6_6'; extra = @(); dxil = $true; required = @('PushConstant')
        forbidden = @('OpCapability Int64', 'OpCapability Float64', 'OpCapability Float16', 'OpCapability Int16') },
-    @{ name = 'raster_ps'; profile = 'ps_6_6'; extra = @(); required = @()
+    # raster_ps.dxil is the UINT-render-target variant (uint4 output, -D RASTER_UINT_RT); raster_ps.spv is the UNORM one.
+    @{ name = 'raster_ps'; profile = 'ps_6_6'; extra = @(); dxil = $true; dxil_extra = @('-D', 'RASTER_UINT_RT'); required = @('PushConstant')
        forbidden = @('OpCapability Int64', 'OpCapability Float64', 'OpCapability Float16', 'OpCapability Int16') },
     @{ name = 'rt_trace'; extra = @(); dxil = $true; required = @('OpCapability RayQueryKHR', 'PushConstant')
        forbidden = @('OpCapability Int64', 'OpCapability Float64', 'OpCapability Float16', 'OpCapability Int16') }
@@ -50,7 +51,8 @@ foreach ($s in $shaders) {
     }
     if ($s.dxil) {
         $dout = Join-Path $here "$name.dxil"
-        & $dxc -T $prof -E main -O3 @($s.extra) -Fo $dout $src
+        $dx = if ($s.dxil_extra) { $s.dxil_extra } else { @() }
+        & $dxc -T $prof -E main -O3 @($s.extra) @($dx) -Fo $dout $src
         if ($LASTEXITCODE -ne 0) { Write-Error "dxc (DXIL) failed for $name ($LASTEXITCODE)"; exit 1 }
         $b = [System.IO.File]::ReadAllBytes($dout)
         $magic = [System.Text.Encoding]::ASCII.GetString($b, 0, 4)
