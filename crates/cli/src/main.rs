@@ -1,6 +1,7 @@
 //! `stressbench` command line interface.
 #![forbid(unsafe_code)]
 
+mod bundle_cmd;
 mod params;
 mod report;
 mod report_cmd;
@@ -72,6 +73,9 @@ enum Cmd {
     /// Write an HTML or Markdown report of a run or a comparison.
     #[command(subcommand)]
     Report(report_cmd::ReportCmd),
+    /// Export, import or inspect portable run bundles (.sbrun).
+    #[command(subcommand)]
+    Bundle(bundle_cmd::BundleCmd),
     /// Print system information as JSON.
     Sysinfo,
     /// Show one stored run as JSON.
@@ -298,7 +302,7 @@ fn registry() -> Result<Registry, String> {
 }
 
 /// Open the store and mark runs left behind by dead processes as interrupted, noting each on stderr.
-fn open_store(db: &Path) -> Result<Store, store::StoreError> {
+pub(crate) fn open_store(db: &Path) -> Result<Store, store::StoreError> {
     let mut store = Store::open(db)?;
     let marked = match store.reconcile_interrupted(&store::OsProbe) {
         Ok(runs) => runs,
@@ -338,6 +342,7 @@ fn main() -> ExitCode {
         Cmd::Regress(a) => cmd_regress(&db, &a),
         Cmd::Export(a) => cmd_export(&db, &a),
         Cmd::Report(c) => cmd_report(&db, &c),
+        Cmd::Bundle(c) => cmd_bundle(&db, &c),
         Cmd::Sysinfo => cmd_sysinfo(),
         Cmd::Show { run_id } => cmd_show(&db, run_id),
         Cmd::Sensors { pawnio_modules, interval, count } => cmd_sensors(pawnio_modules.as_deref(), interval, count),
@@ -438,6 +443,11 @@ fn cmd_export(db: &std::path::Path, a: &report::ExportArgs) -> Result<u8, String
 fn cmd_report(db: &std::path::Path, c: &report_cmd::ReportCmd) -> Result<u8, String> {
     let store = open_store(db).map_err(|e| e.to_string())?;
     report_cmd::run_report(&store, c).map_err(|e| e.to_string())?;
+    Ok(0)
+}
+
+fn cmd_bundle(db: &std::path::Path, c: &bundle_cmd::BundleCmd) -> Result<u8, String> {
+    bundle_cmd::run_bundle(db, c).map_err(|e| e.to_string())?;
     Ok(0)
 }
 

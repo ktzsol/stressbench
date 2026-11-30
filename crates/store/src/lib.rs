@@ -1,10 +1,15 @@
 //! SQLite run store: consumes `RunEvent`s and answers history queries.
 #![forbid(unsafe_code)]
 
+mod bundle;
 pub mod compare;
 mod crash;
 pub mod devices;
 mod regression;
+pub use bundle::{
+    BUNDLE_EXTENSION, BUNDLE_FORMAT, BUNDLE_VERSION, BundleInfo, BundleOptions, BundleRun, ImportOutcome, REDACTED,
+    default_bundles_dir, read_bundle_info, scrub_profile_paths, unique_bundle_path,
+};
 pub use crash::{CrashProbe, CrashReport, InterruptCause, InterruptedRun, OsProbe, PostMortem, PostMortemEvent, INTERRUPTED};
 pub use devices::{StressedGpu, is_gpu_workload, stressed_gpu, stressed_gpu_json};
 pub use regression::*;
@@ -43,6 +48,9 @@ pub enum StoreError {
     /// Selected runs have differing configurations; the String says which runs differ in what.
     #[error("{0}")]
     MixedConfigs(String),
+    /// Portable bundle problem (invalid, corrupt or unsupported bundle, or an export that cannot be written).
+    #[error("bundle: {0}")]
+    Bundle(String),
 }
 
 /// Name of the per-iteration page-kind metric; must match workloads-mem common.rs `large_pages_metric`.
