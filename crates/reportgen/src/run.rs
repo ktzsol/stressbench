@@ -314,6 +314,18 @@ pub(crate) fn run_blocks(r: &RunReport, meta: &Meta) -> (String, Vec<Block>) {
                 b.push(Block::Table { head, rows, numeric_from: 1 });
                 b.push(Block::Bars { title: "Ops/s per repeat".into(), unit: "ops/s".into(), items: bars });
             }
+            let drift = store::drift::run_drift(
+                &r.detail.row.workload_id,
+                s,
+                r.points.as_ref(),
+                &analysis::drift::DriftParams::default(),
+            );
+            if let Some(w) = store::drift::drift_warning(&drift) {
+                b.push(Block::Warn(w));
+            }
+            if let Some(line) = store::drift::drift_summary(&drift, s.repeats.len()) {
+                b.push(Block::Para(line));
+            }
         }
     }
     b.push(footer(meta));

@@ -1072,6 +1072,13 @@ fn dashboard(
                     r.repeat, r.ops_per_sec, live.ops_unit
                 ));
             }
+            let d = store::drift::run_drift(&live.workload_id, s, None, &analysis::drift::DriftParams::default());
+            if let Some(line) = store::drift::drift_summary(&d, s.repeats.len()) {
+                ui.label(line);
+            }
+            if let Some(w) = store::drift::drift_warning(&d) {
+                ui.colored_label(theme::warn(ui), w);
+            }
         });
     }
 

@@ -1195,7 +1195,15 @@ fn cmd_run(a: RunArgs, db: &std::path::Path) -> Result<u8, String> {
         }
     }
     let summary = summary.unwrap_or(final_summary);
-    ui.print_summary(&summary, stored_id);
+    // Within-run drift: only a confirmed drop on a clock-bearing workload needs the stored per-repeat clock. Plain
+    // `Store::open` (not `open_store`: no reconcile / event-log I/O); any failure just skips the clock classification.
+    let params = analysis::drift::DriftParams::default();
+    let d0 = store::drift::run_drift(&a.id, &summary, None, &params);
+    let points = match stored_id {
+        Some(id) if store::drift::needs_points(&d0) => Store::open(db).and_then(|s| s.repeat_points(id)).ok(),
+        _ => None,
+    };
+    ui.print_summary(&summary, stored_id, &a.id, points.as_ref());
     Ok(exit_code(summary.status))
 }
 
@@ -1407,7 +1415,7 @@ impl Live {
         }
     }
 
-    fn print_summary(&self, s: &RunSummary, stored: Option<i64>) {
+    fn print_summary(&self, s: &RunSummary, stored: Option<i64>, workload_id: &str, points: Option<&store::RunPoints>) {
         println!("status: {:?}", s.status);
         println!("wall: {:.2}s  iterations: {}  errors: {}", s.wall_ns as f64 / 1e9, s.iterations, s.errors);
         for r in &s.repeats {
@@ -1418,6 +1426,13 @@ impl Live {
             if let Some(st) = analysis::sample_stats(&xs) {
                 let ci = if st.mean != 0.0 { st.ci95_half / st.mean.abs() * 100.0 } else { 0.0 };
                 println!("  mean: {:.3e} {}/s  ±{:.2}% (95% CI)  CV: {:.2}%", st.mean, self.unit, ci, st.cv_pct);
+            }
+            let d = store::drift::run_drift(workload_id, s, points, &analysis::drift::DriftParams::default());
+            if let Some(line) = store::drift::drift_summary(&d, s.repeats.len()) {
+                println!("  {line}");
+            }
+            if let Some(w) = store::drift::drift_warning(&d) {
+                println!("warning: {w}");
             }
         }
         if !s.hw_sources.is_empty() {

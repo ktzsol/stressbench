@@ -72,6 +72,8 @@ impl RowText {
 struct Detail {
     header: String,
     stats: String,
+    /// Neutral within-run drift line (the warning, if any, is in `warnings`).
+    drift: Option<String>,
     repeats: Vec<RepeatSummary>,
     hw: Option<String>,
     failure: Option<String>,
@@ -113,8 +115,21 @@ fn load_detail(db: &Path, id: i64) -> Result<Detail, store::StoreError> {
     };
     let mut warnings = Vec::new();
     let mut failure = None;
+    let mut drift = None;
     let (repeats, hw) = match summary {
         Some(s) => {
+            // Load the per-repeat clock only when a confirmed drop has to be classified.
+            let params = analysis::drift::DriftParams::default();
+            let mut dr = store::drift::run_drift(&r.workload_id, &s, None, &params);
+            if store::drift::needs_points(&dr)
+                && let Ok(p) = store.repeat_points(id)
+            {
+                dr = store::drift::run_drift(&r.workload_id, &s, Some(&p), &params);
+            }
+            if let Some(w) = store::drift::drift_warning(&dr) {
+                warnings.push(w);
+            }
+            drift = store::drift::drift_summary(&dr, s.repeats.len());
             let sources = if s.hw_sources.is_empty() { "none".to_string() } else { s.hw_sources.join(", ") };
             let mem = if s.hw_memory_errors > 0 { format!(" ({} memory)", s.hw_memory_errors) } else { String::new() };
             if let Some(a) = &s.abort {
@@ -134,6 +149,7 @@ fn load_detail(db: &Path, id: i64) -> Result<Detail, store::StoreError> {
     Ok(Detail {
         header,
         stats,
+        drift,
         repeats,
         hw,
         failure,
@@ -458,6 +474,9 @@ impl HistoryView {
             .clicked();
         export::result_ui(ui, &self.export_result);
         ui.label(&d.stats);
+        if let Some(line) = &d.drift {
+            ui.weak(line);
+        }
         if !d.repeats.is_empty() {
             egui::Grid::new("history-repeats").striped(true).show(ui, |ui| {
                 for h in ["repeat", "ops/s", "iterations", "errors", "wall s"] {

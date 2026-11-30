@@ -3,6 +3,7 @@
 
 use serde::Serialize;
 
+pub mod drift;
 mod progression;
 pub use progression::*;
 
@@ -48,6 +49,25 @@ pub fn t_critical_95(df: f64) -> f64 {
     let z3 = z.powi(3);
     let z5 = z.powi(5);
     z + (z3 + z) / (4.0 * df) + (5.0 * z5 + 16.0 * z3 + 3.0 * z) / (96.0 * df * df)
+}
+
+/// One-sided 95% Student-t critical values (= two-sided 90%) for df 1..=30.
+const T95_ONE_SIDED: [f64; 30] = [
+    6.314, 2.920, 2.353, 2.132, 2.015, 1.943, 1.895, 1.860, 1.833, 1.812, 1.796, 1.782, 1.771, 1.761, 1.753, 1.746, 1.740, 1.734,
+    1.729, 1.725, 1.721, 1.717, 1.714, 1.711, 1.708, 1.706, 1.703, 1.701, 1.699, 1.697,
+];
+
+/// One-sided 95% Student-t critical value. `df < 1.0` or non-finite gives infinity (nothing is significant).
+/// For `df <= 30` the table value at `floor(df)` is used; above 30 a Cornish-Fisher expansion.
+pub fn t_critical_one_sided_95(df: f64) -> f64 {
+    if !df.is_finite() || df < 1.0 {
+        return f64::INFINITY;
+    }
+    if df <= 30.0 {
+        return T95_ONE_SIDED[df.floor() as usize - 1];
+    }
+    let z: f64 = 1.6449;
+    z + (z.powi(3) + z) / (4.0 * df)
 }
 
 /// Statistics of the finite values of `xs`; non-finite values are dropped. None if nothing finite remains.
@@ -184,6 +204,15 @@ mod tests {
     fn zero_mean_cv() {
         let s = sample_stats(&[-1.0, 1.0]).unwrap();
         assert_eq!(s.cv_pct, 0.0);
+    }
+
+    #[test]
+    fn t_one_sided_values() {
+        assert_eq!(t_critical_one_sided_95(3.0), 2.353);
+        assert_eq!(t_critical_one_sided_95(30.0), 1.697);
+        assert!((t_critical_one_sided_95(1000.0) - 1.645).abs() < 0.01);
+        assert!(t_critical_one_sided_95(0.5).is_infinite());
+        assert!(t_critical_one_sided_95(f64::NAN).is_infinite());
     }
 
     #[test]

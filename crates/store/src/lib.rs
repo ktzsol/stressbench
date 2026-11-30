@@ -5,6 +5,7 @@ mod bundle;
 pub mod compare;
 mod crash;
 pub mod devices;
+pub mod drift;
 mod regression;
 pub use bundle::{
     BUNDLE_EXTENSION, BUNDLE_FORMAT, BUNDLE_VERSION, BundleInfo, BundleOptions, BundleRun, ImportOutcome, REDACTED,

@@ -313,6 +313,36 @@ mod tests {
     }
 
     #[test]
+    fn run_report_flags_same_clock_drift() {
+        let store = seeded_store();
+        let mut r = gather_run(&store, 1).unwrap();
+        r.detail.row.workload_id = "cpu.x".into();
+        let ys = [100.0, 97.0, 96.0, 95.7, 95.6];
+        let mut sum = r.summary.clone().unwrap();
+        sum.repeats = ys.iter().enumerate().map(|(i, y)| repeat(i as u32, *y)).collect();
+        r.summary = Some(sum);
+        r.points = Some(store::RunPoints {
+            run_id: 1,
+            label: None,
+            repeats: ys
+                .iter()
+                .enumerate()
+                .map(|(i, y)| store::RepeatPoint {
+                    repeat: i as u32,
+                    ops_per_sec: *y,
+                    clock: Ok(store::ClockStats { mean_mhz: 4500.0, min_mhz: 4500.0, max_mhz: 4500.0, samples: 5 }),
+                    ops_per_mhz: Some(*y / 4500.0),
+                })
+                .collect(),
+        });
+        for fmt in [Format::Markdown, Format::Html] {
+            let out = render_run(&r, fmt, &meta());
+            assert!(out.contains("at a steady effective clock") && out.contains("not explained by the clock"), "{out}");
+            assert!(out.contains("Warning:"));
+        }
+    }
+
+    #[test]
     fn run_report_shows_stressed_gpu_only_with_devices_json() {
         let store = seeded_store();
         let mut r = gather_run(&store, 1).unwrap();

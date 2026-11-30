@@ -51,6 +51,8 @@ pub enum StoreStatus {
 pub struct LiveRun {
     /// Workload display name.
     pub workload_name: String,
+    /// Workload id of the run (for drift classification).
+    pub workload_id: String,
     /// Unit of `ops`.
     pub ops_unit: String,
     /// Telemetry series, in `Started.channels` order.
@@ -98,6 +100,7 @@ impl LiveRun {
     pub fn new() -> Self {
         Self {
             workload_name: String::new(),
+            workload_id: String::new(),
             ops_unit: String::new(),
             series: Vec::new(),
             throughput: RingSeries::new(RETENTION_SECS as usize),
@@ -191,6 +194,7 @@ impl LiveRun {
                     && resolved_params.get("pages").is_none_or(|p| p.as_str() == Some("auto"));
                 self.workers = vec![0; *threads as usize];
                 self.workload_name = descriptor.name.clone();
+                self.workload_id = spec.workload_id.clone();
                 self.ops_unit = descriptor.ops_unit.clone();
                 let secs = spec.telemetry_interval.as_secs_f64().max(1e-3);
                 let cap = ((RETENTION_SECS / secs).ceil() as usize).clamp(1_000, 36_000);
