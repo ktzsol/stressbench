@@ -25,8 +25,8 @@ Commands: `list`, `describe`, `run`, `history`, `compare`, `regress`, `export`, 
 | Code | Meaning |
 |---|---|
 | 0 | Completed |
-| 2 | Completed with errors (for example verification failures) |
-| 3 | Failed |
+| 2 | Completed with errors (verification failures or counted hardware errors were seen) |
+| 3 | Failed (a workload error or prepare failure) |
 | 4 | Aborted (an abort limit was reached) |
 | 130 | Cancelled |
 | 1 | Command error (bad arguments, invalid parameters, and so on) |
@@ -256,6 +256,8 @@ stressbench report compare --label A --label B --format md --out compare.md
 
 Export, import or inspect portable run bundles (`.sbrun`). Subcommands: `export`, `import`, `info`.
 
+To browse a bundle's runs without importing them, see "Viewing a bundle" in [results.md](results.md).
+
 ### bundle export
 
 Write stored runs to a bundle. The bundle is redacted by default: redaction strips the storage `dir` parameter, the
@@ -394,6 +396,6 @@ stressbench-gui [--plugin <absolute path to dll>]... [--smoke <workload-id>]
 | Flag | Value | Meaning |
 |---|---|---|
 | `--plugin` | absolute path to a DLL | Load a workload plugin (repeatable). |
-| `--smoke` | workload id | Start the GUI in its smoke mode for this workload. |
+| `--smoke` | workload id | Developer/test flag: start the GUI, run this workload briefly as a self-test (stress mode, 5 seconds, 2 threads, default parameters), print a `SMOKE:` result line and exit. The exit code is 0 only if the run completed with iterations and telemetry points, otherwise 1. |
 
 Bad arguments without `--smoke` start the GUI normally with an "arguments ignored" notice.

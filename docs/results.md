@@ -1,0 +1,246 @@
+# Results, comparison, reports and bundles
+
+This page explains what Stressbench stores for a run, how to compare runs and find regressions, how to write
+reports, and how to move runs between machines with bundles.
+
+## Stored runs
+
+A run is stored in the database unless you pass `--no-store` (CLI) or clear "Save run to history" (GUI). Each run has an
+id, a UUID, the workload, the mode (`stress` or `bench`), an optional label, and a status: `completed`,
+`completed_with_errors`, `failed`, `cancelled`, `aborted` or `interrupted`. A run that has not finished yet has no
+status and `history` shows it as `unfinished`. See [safety.md](safety.md) for aborted and interrupted runs.
+
+Besides the summary, a run keeps the full run options and resolved workload parameters, the system information
+captured at the start (CPU, topology, firmware, memory modules, GPUs, operating system, PawnIO state), the
+per-iteration timings, the telemetry readings and the run events (hardware errors, verification failures, aborts).
+
+The default database is `%LOCALAPPDATA%\Stressbench\stressbench.db`. Use `--db <path>` to work with another file.
+
+### Labels
+
+`--label <text>` tags a run with a configuration name, for example `baseline` or `ram-6000`. A label is free text and
+is what `compare` and `regress` group by. Give every run of one configuration the same label. Runs without a label
+form one group shown as `(unlabelled)`.
+
+### Throughput numbers
+
+Every workload reports throughput in its own unit (`ops_unit` in `stressbench describe`): for example `flop`, `MiB`,
+`loads`, `ray` or `IO`. `history` and `compare` show it as ops per second. These values:
+
+- are comparable between runs of the same workload with the same parameters on the same machine,
+- are not comparable between different workloads, and
+- are not comparable with Cinebench, 3DMark or any other tool.
+
+A run has one throughput value per repeat. `--mode stress` runs one repeat by default and `--mode bench` runs three
+(`--repeats` changes either). The run's reported mean is the mean of its repeats.
+
+## Looking at runs
+
+```
+stressbench history
+stressbench history --workload cpu.fft --label A --limit 50
+stressbench show 12
+```
+
+`history` prints one line per run: id, start time, workload, mode, status, mean ops/s (with a 95% interval when the run
+has at least two repeats), errors and label. `--json` prints JSON. `show <id>` prints the whole run as JSON: spec,
+resolved parameters, system information, per-repeat summary, `ops_per_sec` statistics, the counts of events,
+iterations and telemetry readings, and a `crash` object (null unless the run was interrupted). The JSON contains
+hardware identifiers of the machine (CPU model, GPU names, firmware and board strings), so look at it before you
+post it.
+
+## Comparing configurations
+
+```
+stressbench compare --label A --label B
+stressbench compare --workload cpu.fft --label A --label B --baseline A
+stressbench compare 3 4 7 9
+```
+
+`compare` groups the selected runs by label and prints one row per group: the number of runs, the number of
+repeats `n`, verification errors, the mean throughput, the 95% confidence interval as a percentage of the mean
+(`±CI95`), the coefficient of variation (`CV`), min, max, and the change against the baseline group.
+
+- With run ids, those runs are compared. Without them, `--workload`, `--label` and `--mode` select runs. Repeat
+  `--label` to choose groups: the order of the flags is the order of the rows.
+- The baseline is the first group unless `--baseline <label>` names another one.
+- Samples are the per-repeat throughput values, pooled across all runs of a label. Repeats within one run are
+  correlated, so the interval is optimistic when a label has several runs.
+- The change column shows the difference of the mean against the baseline in percent. A `*` marks a difference that is
+  significant in Welch's t-test at the 95% level (p < 0.05). No `*` means the data do not show a difference, not that
+  there is none.
+- A group needs at least two repeats in total for an interval and a test. With fewer, the table shows `n<2` and
+  prints a hint: use `--mode bench`, `--repeats`, or add runs. A single stress run has one repeat.
+- Failed and cancelled runs are left out unless you pass `--include-failed`. Unfinished and interrupted runs are never
+  used. The CLI prints a note for every run it drops.
+- `--json` prints JSON instead of a table.
+
+### What counts as the same configuration
+
+All compared runs must be of one workload; otherwise `compare` stops with an error. They must also share one
+configuration, built from:
+
+- the mode (`stress` or `bench`),
+- the thread count option,
+- the pinning policy and the selected cores,
+- the resolved workload parameters (every parameter and its effective value),
+- the page kind that was actually obtained, for workloads that request `auto` pages,
+- whether a hypervisor was present when the run started, and
+- for `gpu.*` workloads, the identity of the stressed GPU (name and PCI address, or the API and index when there is no
+  PCI address). The `device` parameter itself is ignored; two runs on the same GPU match even if one used automatic
+  selection and the other an explicit index.
+
+The duration, seed, label and repeat count are not part of the configuration. Telemetry and BIOS or driver settings
+are not either: those are what you change between labels.
+
+If the configurations differ, `compare` refuses and lists which runs differ and in what (`mode`, `threads`,
+`pinning`, `cores`, `params`, `effective page kind`, `hypervisor`, `stressed GPU`). Pass `--allow-mixed` to compare
+anyway. The CLI prints a `warning:` line with the differences, and differences in the table may come from the
+configuration instead of the change you made. A `gpu.*` run whose GPU could not be identified counts as a different
+GPU from an identified one, so comparing the two needs `--allow-mixed`.
+
+## Finding a regression
+
+```
+stressbench regress --workload cpu.fft --label 4000 --label 4200 --label 4400
+```
+
+`regress` walks the labelled configurations in order and compares each with the best result so far (the running
+peak). Its table has one row per configuration: the label, `n` (repeats), mean throughput with a 95% interval, the
+reference clock, throughput per MHz, the change in throughput and in clock against the peak, and a verdict.
+
+- **Order.** The order of the `--label` flags is the progression order. Without `--label`, groups are ordered by the
+  first run id of each label.
+- **Regression.** A configuration regresses when its throughput is significantly lower than the running peak (Welch's
+  t-test, 95%) by at least `--drop-pct` percent (default 2).
+- **Reference clock.** For CPU workloads it is the active clock of the cores the workload ran on
+  (`amd.core<N>_active_clock` telemetry, so AMD telemetry through PawnIO is required), averaged over each repeat. It
+  needs a pinned run (`--pin` other than `none`), because the cores come from the recorded logical processor of each
+  iteration. For `gpu.*` workloads it is the NVML graphics clock of the stressed GPU.
+- **Clock held.** The clock counts as held when it is at most `--clock-tol-pct` percent below the peak's clock
+  (default 1).
+
+The verdicts are:
+
+| Verdict | Meaning |
+|---|---|
+| baseline | The first configuration with at least two repeats. |
+| improved | Throughput is significantly higher than the running peak. |
+| no significant change | Nothing significant. |
+| REGRESSION (clock held or rose) | Throughput dropped and the clock did not: the loss is not explained by frequency. |
+| regression (clock dropped) | Throughput dropped and the clock dropped by more than the tolerance. |
+| regression (clock unknown) | Throughput dropped, but there is no reference clock to compare. |
+| efficiency drop | Throughput did not regress, but throughput per MHz is significantly lower than the peak's by at least `--drop-pct`. |
+| insufficient data | Fewer than two repeats, or no earlier peak to compare with. |
+
+The line under the table names the peak and the first regression, or says that none was detected. Notes list runs
+without a reference clock and the reason (for example "unpinned or recorded before LP tracking"). Flags and defaults
+are in [cli.md](cli.md). The GUI Compare view uses the same analysis.
+
+## Reports
+
+```
+stressbench report run 12
+stressbench report run 12 --format md --out run-12.md
+stressbench report compare --label A --label B
+```
+
+`report run <id>` writes a report of one stored run: the run, the system, the configuration and parameters, and the
+throughput. `report compare` writes the comparison table and a clock-normalised regression section (leave that out with
+`--no-regress`); it takes the same selection flags as `compare` and the regression thresholds of `regress`.
+
+- `--format html` (default) writes one self-contained HTML file. `--format md` writes Markdown.
+- Without `--out`, the report goes to a new file in `%LOCALAPPDATA%\Stressbench\reports` and its path is printed.
+  File names are `run-<id>-<time>` and `compare-<workload>-<time>`. `--out -` writes to standard output.
+- In the GUI, the History detail panel and the Compare view have **Export HTML** and **Export Markdown** buttons that
+  write into the same reports folder.
+
+Reports contain the system information of the run (CPU model, GPUs, firmware strings). Check a report before you share
+it.
+
+## Exporting data
+
+```
+stressbench export 1 2 3 --format csv --what repeats --out repeats.csv
+```
+
+`export` writes the selected runs as JSON (default) or CSV, to standard output or `--out`. `--what` chooses the rows:
+`summary` (one per run, default), `repeats`, `iterations` (one per iteration) or `telemetry` (one per reading). The
+last two can be large.
+
+## Bundles
+
+A bundle is a single `.sbrun` file that carries finished runs from one database to another, for example to share a
+result or a problem report. It is a normal Stressbench database file plus a small metadata table, so it holds the
+complete runs: summary, parameters, system information, iterations, telemetry readings and events.
+
+```
+stressbench bundle export 12 13 --out my-runs.sbrun
+stressbench bundle info my-runs.sbrun
+stressbench bundle import my-runs.sbrun
+```
+
+- `bundle export` writes a new file. It refuses to overwrite an existing file. Without `--out` the file goes to a new
+  name in `%LOCALAPPDATA%\Stressbench\bundles` and its path is printed. Only finished runs can be exported.
+- `bundle info` shows the bundle version, creation time, application version, whether it is redacted and the runs it
+  holds. `--json` prints JSON.
+- `bundle import` copies the bundle's runs into the database in one transaction. Runs get new local ids. A run whose
+  UUID is already in the database is skipped, so importing the same bundle twice does nothing the second time. Runs
+  without a final status in the bundle are skipped. The bundle is checked first and imported from a temporary copy, so
+  the file itself is never written.
+
+### What redaction removes and what it keeps
+
+A bundle is redacted by default. Redaction strips:
+
+- the value of every `dir` parameter (the storage test directory) in the run options and resolved parameters, replaced
+  by `<redacted>`;
+- the PawnIO library path in the system information, replaced by `<redacted>`;
+- the user-profile part of Windows paths in the stored text (run options, parameters, channel list, summary, system
+  information, affinity, devices, crash report, events and per-iteration extra data). Your profile folder, and any
+  path that starts with a drive letter and a `Users` folder, become `%USERPROFILE%`.
+
+Redaction keeps everything else. In particular the bundle still contains the label, the workload parameters, the CPU
+model, topology and firmware strings, memory module part numbers, GPU names and PCI and LUID identifiers, the
+operating system version, the telemetry readings and the timings. Free text typed into a label or a parameter is kept
+as typed. A redacted bundle is therefore not anonymous. Read `bundle info --json` and the contents before you publish
+one.
+
+Two other changes apply to every bundle, redacted or not: the process id and creation time of the process that ran
+the job are dropped, and a crash report is marked as already post-mortem checked, so the receiving machine never
+searches its own event log for a foreign run.
+
+`bundle export --no-redact` keeps paths and other redacted fields as stored. The GUI always redacts; use the CLI for
+an unredacted bundle.
+
+One effect of redaction: compare keeps the full resolved parameters, so a redacted storage run (`dir` is
+`<redacted>`) is a different configuration from a local storage run with a real `dir`. Compare imported storage runs
+among themselves, pass `--allow-mixed`, or export with `--no-redact`.
+
+### Viewing a bundle
+
+Every command takes `--db <path>`, and a bundle is a database, so you can browse one without importing it:
+
+```
+stressbench --db my-runs.sbrun history
+stressbench --db my-runs.sbrun show 1
+stressbench --db my-runs.sbrun compare --label A --label B
+```
+
+Run ids are the ids inside the bundle (`bundle info` lists them). Two warnings:
+
+- Opening a bundle this way modifies the file. The first open switches the database to WAL journal mode, which is
+  stored in the file, so the file changes (its hash changes) even though no run is touched. Work on a copy if the
+  original must stay byte-identical, for example when you have published its checksum.
+- Do not run commands that write against a bundle: a `run` without `--no-store` would store a new run in the bundle
+  file, and `bundle import` would import into it. Use `--no-store` and keep bundles read-only in practice.
+
+`bundle info` and `bundle import` read a bundle without changing it.
+
+### In the GUI
+
+- **Save bundle**: in the History view, the detail panel of a run has a "Save bundle" button, and the run list has
+  "Save bundle (n)" for the runs you ticked. The file goes to the bundles folder, redacted.
+- **Import**: drop one or more `.sbrun` files on the window, paste a path into the "Import bundle" section of the
+  History view, or pick a file from the bundles folder listed there. Dropping from Explorer works only when Explorer
+  also runs as administrator, because the GUI runs elevated.

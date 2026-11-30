@@ -1,8 +1,8 @@
 # Built-in workloads
 
-Stressbench ships 20 workloads in four classes: CPU, memory, GPU and storage. List them with `stressbench list` and
-print one descriptor with `stressbench describe <id>`. Workload versions are not listed here. `stressbench list`
-shows them.
+Stressbench ships its built-in workloads in four classes: CPU, memory, GPU and storage. List them with
+`stressbench list` and print one descriptor with `stressbench describe <id>`. Workload versions are not listed here.
+`stressbench list` shows them.
 
 ## How workloads verify results
 

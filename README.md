@@ -39,19 +39,26 @@ Start the GUI with `stressbench-gui`. Or use the CLI from an elevated terminal:
 stressbench list
 stressbench describe cpu.fft
 stressbench run cpu.fft --duration 10s --no-store
-stressbench run cpu.fft --duration 30s --label baseline
+stressbench run cpu.fft --mode bench --duration 10s --label A
+stressbench run cpu.fft --mode bench --duration 10s --label B
 stressbench history
 stressbench compare --label A --label B
 stressbench report run <id>
 ```
 
 `--no-store` makes a throwaway run: nothing is written to the database. Without it, the run is stored and its id is
-printed. `stressbench report run <id>` takes the id of a stored run (see `stressbench history`). The full list of
-options is in [docs/cli.md](docs/cli.md).
+printed. To compare two configurations, change something on the machine between the `A` and `B` runs (a BIOS or driver
+setting, for example) and keep the run options identical. `compare` groups the runs by label and refuses runs whose
+options differ unless you pass `--allow-mixed`. Each label needs at least two repeats for a confidence interval, which
+is why the example uses `--mode bench` (three repeats by default; `--repeats` also works). See
+[docs/results.md](docs/results.md).
+
+`stressbench report run <id>` takes the id of a stored run (see `stressbench history`). The full list of options is in
+[docs/cli.md](docs/cli.md).
 
 ## Workloads
 
-Twenty built-in workloads. Details, parameters and defaults are in [docs/workloads.md](docs/workloads.md).
+The built-in workloads are listed below. Details, parameters and defaults are in [docs/workloads.md](docs/workloads.md).
 
 | Class | Workload | What it does |
 |---|---|---|
