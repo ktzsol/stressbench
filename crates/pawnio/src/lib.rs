@@ -340,6 +340,16 @@ mod tests {
     }
 
     #[test]
+    fn missing_absolute_path_has_hint() {
+        let p = std::env::temp_dir().join("stressbench-no-such-dir-7f3a9c").join("PawnIOLib.dll");
+        assert!(p.is_absolute());
+        assert!(!p.exists());
+        let Err(e) = Library::load_from(&p) else { panic!("load_from unexpectedly succeeded") };
+        assert!(matches!(e, Error::NotInstalled { .. }));
+        assert_eq!(e.hint(), Some(INSTALL_HINT));
+    }
+
+    #[test]
     fn version_decode_display() {
         let v = Version::decode(0x0002_0200);
         assert_eq!(v, Version { major: 2, minor: 2, patch: 0 });

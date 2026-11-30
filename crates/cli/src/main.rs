@@ -12,7 +12,7 @@ use serde_json::Value;
 use std::collections::{BTreeMap, HashMap, VecDeque};
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
-use std::sync::atomic::{AtomicU32, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 use std::time::{Duration, Instant};
 use store::{Recorder, Store};
 use telemetry::TelemetryProvider;
@@ -524,20 +524,37 @@ impl std::fmt::Display for AmdOpenError {
 impl AmdOpenError {
     /// Print the install hint on its own stderr line, if there is one.
     fn print_hint(&self) {
-        if let Some(h) = self.hint {
-            eprintln!("{h}");
-        }
+        print_pawnio_hint(self.hint);
     }
 }
 
 impl From<AmdOpenError> for String {
-    /// Used by `?` where the error becomes the command's final message: the hint follows on its own line.
+    /// Used by `?` where the error becomes the command's final message: the hint follows on its own line
+    /// (unless it was already shown).
     fn from(e: AmdOpenError) -> String {
-        match e.hint {
-            Some(h) => format!("{}\n{h}", e.msg),
-            None => e.msg,
-        }
+        format!("{}{}", e.msg, pawnio_hint_suffix(e.hint))
     }
+}
+
+/// Set once the PawnIO install hint has been shown, so a run that hits several PawnIO failures shows it once.
+static PAWNIO_HINT_SHOWN: AtomicBool = AtomicBool::new(false);
+
+/// Returns `h` the first time it is Some for `flag`, None afterwards (and always None for None).
+fn take_hint_with(flag: &AtomicBool, h: Option<&'static str>) -> Option<&'static str> {
+    let h = h?;
+    if flag.swap(true, Ordering::Relaxed) { None } else { Some(h) }
+}
+
+/// Process-wide: print the hint on its own stderr line unless already shown.
+fn print_pawnio_hint(h: Option<&'static str>) {
+    if let Some(h) = take_hint_with(&PAWNIO_HINT_SHOWN, h) {
+        eprintln!("{h}");
+    }
+}
+
+/// Process-wide: "\n<hint>" for appending to a fatal error message, or "" if None / already shown.
+fn pawnio_hint_suffix(h: Option<&'static str>) -> String {
+    take_hint_with(&PAWNIO_HINT_SHOWN, h).map(|h| format!("\n{h}")).unwrap_or_default()
 }
 
 /// Open the AMD provider and print its success line.
@@ -606,9 +623,7 @@ fn cmd_hw_banks(pawnio_modules: Option<&Path>) -> Result<u8, String> {
         Ok(p) => p,
         Err(e) => {
             println!("{e}");
-            if let Some(h) = e.hint() {
-                eprintln!("{h}");
-            }
+            print_pawnio_hint(e.hint());
             return Ok(1);
         }
     };
@@ -873,10 +888,8 @@ fn cmd_spd(modules: Option<&Path>, port: Option<u8>, as_json: bool, raw: bool, s
         Ok(b) => b,
         Err(e) => {
             println!("{e}");
-            if let telemetry::spd::SpdError::Pawnio(p) = &e
-                && let Some(h) = p.hint()
-            {
-                eprintln!("{h}");
+            if let telemetry::spd::SpdError::Pawnio(p) = &e {
+                print_pawnio_hint(p.hint());
             }
             return Ok(1);
         }
@@ -1078,16 +1091,11 @@ fn cmd_run(a: RunArgs, db: &std::path::Path) -> Result<u8, String> {
         match McaPoller::open(&resolve_module_dir(a.pawnio_modules.as_deref())) {
             Ok(m) => mca = Some(m),
             Err(e) if matches!(a.hw_errors, HwErrorsArg::Mca) => {
-                return Err(match e.hint() {
-                    Some(h) => format!("{e}\n{h}"),
-                    None => e.to_string(),
-                });
+                return Err(format!("{e}{}", pawnio_hint_suffix(e.hint())));
             }
             Err(e) => {
                 eprintln!("hw-errors: MCA polling unavailable ({e})");
-                if let Some(h) = e.hint() {
-                    eprintln!("{h}");
-                }
+                print_pawnio_hint(e.hint());
             }
         }
     }
@@ -1439,8 +1447,22 @@ impl Live {
 
 #[cfg(test)]
 mod tests {
-    use super::{Cli, Cmd, describe_json, exit_code, list_row, nvme_health_lines, parse_channel_limit, spd_port_note};
+    use super::{
+        Cli, Cmd, describe_json, exit_code, list_row, nvme_health_lines, parse_channel_limit, spd_port_note,
+        take_hint_with,
+    };
     use clap::Parser;
+    use std::sync::atomic::AtomicBool;
+
+    #[test]
+    fn hint_shown_once() {
+        let f = AtomicBool::new(false);
+        assert_eq!(take_hint_with(&f, None), None);
+        assert!(!f.load(std::sync::atomic::Ordering::Relaxed));
+        assert_eq!(take_hint_with(&f, Some("x")), Some("x"));
+        assert_eq!(take_hint_with(&f, Some("x")), None);
+        assert_eq!(take_hint_with(&f, None), None);
+    }
 
     fn desc() -> workload_api::Descriptor {
         workload_api::Descriptor {
