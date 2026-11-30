@@ -12,6 +12,8 @@ mod memory;
 mod mutex;
 #[cfg(windows)]
 pub mod nvme;
+#[cfg(windows)]
+pub mod pcie;
 mod numa;
 mod process;
 mod smbios;
