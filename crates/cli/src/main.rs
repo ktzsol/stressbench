@@ -38,11 +38,18 @@ struct Cli {
 #[allow(clippy::large_enum_variant)]
 enum Cmd {
     /// List workloads.
-    List,
+    List {
+        /// Load a workload plugin DLL (absolute path; repeatable).
+        #[arg(long = "plugin", value_name = "PATH")]
+        plugins: Vec<PathBuf>,
+    },
     /// Describe a workload as JSON.
     Describe {
         /// Workload id.
         id: String,
+        /// Load a workload plugin DLL (absolute path; repeatable).
+        #[arg(long = "plugin", value_name = "PATH")]
+        plugins: Vec<PathBuf>,
     },
     /// Run a workload.
     Run(RunArgs),
@@ -182,6 +189,9 @@ enum PinArg {
 struct RunArgs {
     /// Workload id.
     id: String,
+    /// Load a workload plugin DLL (absolute path; repeatable).
+    #[arg(long = "plugin", value_name = "PATH")]
+    plugins: Vec<PathBuf>,
     #[arg(long, value_enum, default_value = "stress")]
     mode: ModeArg,
     /// Duration per repeat, e.g. 60s.
@@ -284,7 +294,7 @@ fn default_db() -> PathBuf {
     }
 }
 
-fn registry() -> Result<Registry, String> {
+fn registry(plugins: &[PathBuf]) -> Result<(Registry, plugin_host::PluginReport), String> {
     let mut r = Registry::new();
     for f in workloads_cpu::factories() {
         r.register(f).map_err(|e| e.to_string())?;
@@ -298,7 +308,11 @@ fn registry() -> Result<Registry, String> {
     for f in workloads_storage::factories() {
         r.register(f).map_err(|e| e.to_string())?;
     }
-    Ok(r)
+    let report = plugin_host::load_into(&mut r, plugin_host::exe_plugins_dir().as_deref(), plugins)?;
+    for n in &report.notices {
+        eprintln!("{n}");
+    }
+    Ok((r, report))
 }
 
 /// Open the store and mark runs left behind by dead processes as interrupted, noting each on stderr.
@@ -334,8 +348,8 @@ fn main() -> ExitCode {
     let db = cli.db.unwrap_or_else(default_db);
     engine::panic_log::install(db.parent().map(|p| p.join("panic.log")));
     let res = match cli.cmd {
-        Cmd::List => cmd_list(),
-        Cmd::Describe { id } => cmd_describe(&id),
+        Cmd::List { plugins } => cmd_list(&plugins),
+        Cmd::Describe { id, plugins } => cmd_describe(&id, &plugins),
         Cmd::Run(a) => cmd_run(a, &db),
         Cmd::History { limit, label, workload, mode, json } => cmd_history(&db, limit, label, workload, mode, json),
         Cmd::Compare(a) => cmd_compare(&db, &a),
@@ -364,21 +378,48 @@ fn pretty(v: &Value) -> String {
     serde_json::to_string_pretty(v).unwrap_or_else(|_| v.to_string())
 }
 
-fn cmd_list() -> Result<u8, String> {
-    for d in registry()?.list() {
-        println!("{}  {}  {}  {}", d.id, d.version, class_str(&d), d.name);
+fn cmd_list(plugins: &[PathBuf]) -> Result<u8, String> {
+    let (reg, report) = registry(plugins)?;
+    for d in reg.list() {
+        println!("{}", list_row(&d, report.provenance(&d.id)));
     }
     Ok(0)
+}
+
+/// One `list` line; plugin workloads get a provenance suffix, built-ins are unchanged.
+fn list_row(d: &workload_api::Descriptor, prov: Option<&plugin_host::PluginLoad>) -> String {
+    let mut row = format!("{}  {}  {}  {}", d.id, d.version, class_str(d), d.name);
+    if let Some(p) = prov {
+        row.push_str(&format!("  [plugin {} {}, {}]", p.info.name, p.info.version, p.info.file_name));
+    }
+    row
+}
+
+/// `describe` output; plugin workloads additionally carry a `plugin` object.
+fn describe_json(d: &workload_api::Descriptor, prov: Option<&plugin_host::PluginLoad>) -> Result<Value, String> {
+    let mut v = serde_json::to_value(d).map_err(|e| e.to_string())?;
+    if let (Some(p), Some(obj)) = (prov, v.as_object_mut()) {
+        obj.insert(
+            "plugin".into(),
+            serde_json::json!({
+                "name": p.info.name,
+                "version": p.info.version,
+                "file": p.info.file_name,
+                "path": p.path.display().to_string(),
+            }),
+        );
+    }
+    Ok(v)
 }
 
 fn class_str(d: &workload_api::Descriptor) -> String {
     serde_json::to_value(d.class).ok().and_then(|v| v.as_str().map(str::to_string)).unwrap_or_default()
 }
 
-fn cmd_describe(id: &str) -> Result<u8, String> {
-    let reg = registry()?;
+fn cmd_describe(id: &str, plugins: &[PathBuf]) -> Result<u8, String> {
+    let (reg, report) = registry(plugins)?;
     let f = reg.get(id).ok_or_else(|| format!("unknown workload {id}"))?;
-    let v = serde_json::to_value(f.descriptor()).map_err(|e| e.to_string())?;
+    let v = describe_json(&f.descriptor(), report.provenance(id))?;
     println!("{}", pretty(&v));
     Ok(0)
 }
@@ -917,7 +958,7 @@ fn exit_code(s: RunStatus) -> u8 {
 }
 
 fn cmd_run(a: RunArgs, db: &std::path::Path) -> Result<u8, String> {
-    let engine = Engine::new(registry()?);
+    let engine = Engine::new(registry(&a.plugins)?.0);
     let mode = match a.mode {
         ModeArg::Stress => Mode::Stress,
         ModeArg::Bench => Mode::Bench,
@@ -1178,7 +1219,10 @@ impl Live {
             RunEvent::WorkloadInfo { info, .. } => {
                 if !std::mem::replace(&mut self.device_noted, true) {
                     let v = serde_json::json!({"telemetry": self.tele_devices, "workload": info});
-                    if let Some(g) = store::stressed_gpu(&v) {
+                    // A plugin may report kind gpu without a name; print nothing rather than a blank device line.
+                    if let Some(g) = store::stressed_gpu(&v)
+                        && !g.name.trim().is_empty()
+                    {
                         let (api, idx) = g.api_and_index();
                         let pci = g.pci_bus_id.as_deref().unwrap_or("unknown");
                         let tele = match (&g.telemetry_prefix, g.matched_by) {
@@ -1341,7 +1385,72 @@ impl Live {
 
 #[cfg(test)]
 mod tests {
-    use super::{exit_code, nvme_health_lines, parse_channel_limit, spd_port_note};
+    use super::{Cli, Cmd, describe_json, exit_code, list_row, nvme_health_lines, parse_channel_limit, spd_port_note};
+    use clap::Parser;
+
+    fn desc() -> workload_api::Descriptor {
+        workload_api::Descriptor {
+            id: "cpu.sample.xorshift".into(),
+            version: "1.2.3".into(),
+            class: workload_api::WorkloadClass::Cpu,
+            name: "Sample".into(),
+            description: "d".into(),
+            params_schema: serde_json::json!({"type": "object"}),
+            default_params: serde_json::json!({}),
+            ops_unit: "ops".into(),
+            requirements: workload_api::Requirements::default(),
+            contract_version: workload_api::CONTRACT_VERSION,
+        }
+    }
+
+    fn load() -> plugin_host::PluginLoad {
+        plugin_host::PluginLoad {
+            path: std::path::PathBuf::from(r"C:\p\sample.dll"),
+            source: plugin_host::PluginSource::Explicit,
+            info: plugin_host::PluginInfo {
+                name: "Sample plugin".into(),
+                version: "0.1".into(),
+                file_name: "sample.dll".into(),
+                workload_ids: vec!["cpu.sample.xorshift".into()],
+            },
+            registered: vec!["cpu.sample.xorshift".into()],
+        }
+    }
+
+    #[test]
+    fn plugin_flag_parses_where_allowed() {
+        let a = Cli::try_parse_from(["stressbench", "list", "--plugin", "C:\\a.dll", "--plugin", "C:\\b.dll"]).unwrap();
+        assert!(matches!(a.cmd, Cmd::List { ref plugins } if plugins.len() == 2));
+        let a = Cli::try_parse_from(["stressbench", "describe", "X", "--plugin", "C:\\a.dll"]).unwrap();
+        assert!(matches!(a.cmd, Cmd::Describe { ref plugins, .. } if plugins.len() == 1));
+        let a = Cli::try_parse_from(["stressbench", "run", "X", "--plugin", "C:\\a.dll", "--plugin", "C:\\b.dll"]).unwrap();
+        assert!(matches!(a.cmd, Cmd::Run(ref r) if r.plugins.len() == 2));
+        assert!(Cli::try_parse_from(["stressbench", "history", "--plugin", "C:\\a.dll"]).is_err());
+    }
+
+    #[test]
+    fn list_row_marks_plugins_only() {
+        let d = desc();
+        assert_eq!(list_row(&d, None), "cpu.sample.xorshift  1.2.3  cpu  Sample");
+        assert_eq!(
+            list_row(&d, Some(&load())),
+            "cpu.sample.xorshift  1.2.3  cpu  Sample  [plugin Sample plugin 0.1, sample.dll]"
+        );
+    }
+
+    #[test]
+    fn describe_json_adds_plugin_object() {
+        let d = desc();
+        let plain = describe_json(&d, None).unwrap();
+        assert_eq!(plain, serde_json::to_value(&d).unwrap());
+        assert!(plain.get("plugin").is_none());
+        let v = describe_json(&d, Some(&load())).unwrap();
+        assert_eq!(
+            v["plugin"],
+            serde_json::json!({"name": "Sample plugin", "version": "0.1", "file": "sample.dll", "path": r"C:\p\sample.dll"})
+        );
+        assert_eq!(v["id"], "cpu.sample.xorshift");
+    }
 
     #[test]
     fn channel_limit_parsing() {

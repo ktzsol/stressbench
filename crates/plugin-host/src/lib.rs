@@ -8,6 +8,9 @@
 #[allow(unsafe_code)]
 mod ffi;
 
+mod discover;
+pub use discover::{PluginLoad, PluginReport, PluginSource, exe_plugins_dir, load_into, load_into_with};
+
 #[cfg(any(feature = "dynamic", test))]
 use plugin_abi::SbPluginV1;
 use std::path::{Path, PathBuf};

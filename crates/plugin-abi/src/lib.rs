@@ -29,6 +29,10 @@
 //!   or `teardown` having run (e.g. `create` succeeded, `prepare` never called) and is never called for abandoned
 //!   instances; `describe` is called only after a successful `prepare` and may write instance-owned buffers;
 //!   `create` returning null is reported as a Resource error.
+//! - (m) Describe output (JSON object) is stored with the run. For class gpu it SHOULD contain "kind":"gpu", a
+//!   non-empty "name", and either "pci_bus_id" ("DDDD:BB:DD.F" hex) or "api" ("vulkan"|"d3d12") with
+//!   "vulkan_index"/"d3d12_index"; without them runs compare as "unresolved" GPU identity. The key "plugin" is
+//!   reserved (the host overwrites it).
 #![forbid(unsafe_code)]
 
 use core::ffi::c_void;
@@ -296,6 +300,159 @@ mod tests {
         assert_eq!(offset_of!(SbWorkloadV1, factory_data), 24);
         assert_eq!(offset_of!(SbWorkloadV1, create), 32);
         assert_eq!(offset_of!(SbWorkloadV1, describe), 80);
+    }
+
+    const HEADER: &str = include_str!("../include/stressbench_plugin.h");
+
+    /// Value text of `#define NAME value`.
+    fn define(name: &str) -> String {
+        HEADER
+            .lines()
+            .find_map(|l| {
+                let mut it = l.trim().splitn(3, char::is_whitespace);
+                (it.next() == Some("#define") && it.next() == Some(name)).then(|| it.next().unwrap_or("").trim().to_owned())
+            })
+            .unwrap_or_else(|| panic!("header misses #define {name}"))
+    }
+
+    fn define_u64(name: &str) -> u64 {
+        let v = define(name);
+        let v = v.trim_end_matches(['u', 'U', 'l', 'L']);
+        match v.strip_prefix("0x") {
+            Some(h) => u64::from_str_radix(h, 16),
+            None => v.parse(),
+        }
+        .unwrap_or_else(|e| panic!("{name}: {e}"))
+    }
+
+    #[test]
+    fn header_constants_match() {
+        let u = [
+            ("SB_ABI_VERSION", u64::from(ABI_VERSION)),
+            ("SB_CONTRACT_VERSION", u64::from(CONTRACT_VERSION)),
+            ("SB_ABI_HASH", ABI_HASH),
+            ("SB_OK", SB_OK as u64),
+            ("SB_ERR", SB_ERR as u64),
+            ("SB_NONE", SB_NONE as u64),
+            ("SB_KIND_CONFIG", u64::from(SB_KIND_CONFIG)),
+            ("SB_KIND_RESOURCE", u64::from(SB_KIND_RESOURCE)),
+            ("SB_KIND_HARDWARE_FAULT", u64::from(SB_KIND_HARDWARE_FAULT)),
+            ("SB_KIND_UNSUPPORTED", u64::from(SB_KIND_UNSUPPORTED)),
+            ("SB_KIND_INTERNAL", u64::from(SB_KIND_INTERNAL)),
+            ("SB_VERIFY_QUICK", u64::from(SB_VERIFY_QUICK)),
+            ("SB_VERIFY_FULL", u64::from(SB_VERIFY_FULL)),
+            ("SB_OUTCOME_PASS", u64::from(SB_OUTCOME_PASS)),
+            ("SB_OUTCOME_FAIL", u64::from(SB_OUTCOME_FAIL)),
+        ];
+        for (n, v) in u {
+            assert_eq!(define_u64(n), v, "{n}");
+        }
+        let sym = ENTRY_SYMBOL.strip_suffix(b"\0").unwrap();
+        assert_eq!(define("SB_ENTRY_SYMBOL"), format!("\"{}\"", core::str::from_utf8(sym).unwrap()));
+    }
+
+    /// C type text -> expected check for an ABI_LAYOUT type token.
+    fn type_ok(layout: &str, c: &str) -> bool {
+        let c = c.trim();
+        match layout {
+            "usize" => c == "size_t",
+            "u32" => c == "uint32_t",
+            "u64" => c == "uint64_t",
+            "i32" => c == "int32_t" || c == "SbStatus",
+            "bool" => c == "bool",
+            "ptr" => c.contains('*'),
+            "SbStr" => c == "SbStr",
+            other => panic!("unmapped layout type {other}"),
+        }
+    }
+
+    /// Splits at top-level commas (parentheses nest).
+    fn split_top(s: &str) -> Vec<&str> {
+        let (mut out, mut depth, mut start) = (Vec::new(), 0i32, 0);
+        for (i, ch) in s.char_indices() {
+            match ch {
+                '(' => depth += 1,
+                ')' => depth -= 1,
+                ',' if depth == 0 => {
+                    out.push(&s[start..i]);
+                    start = i + 1;
+                }
+                _ => {}
+            }
+        }
+        if start < s.len() {
+            out.push(&s[start..]);
+        }
+        out
+    }
+
+    /// `(type, name)` of a C declaration or parameter such as `const void* x` / `uint32_t level`.
+    fn split_decl(d: &str) -> (String, String) {
+        let d = d.trim();
+        let at = d.rfind(|c: char| c == '*' || c.is_whitespace()).expect("declaration has a name");
+        let (ty, name) = d.split_at(at + 1);
+        (ty.trim().to_owned(), name.trim().to_owned())
+    }
+
+    #[test]
+    fn header_structs_match_layout() {
+        for entry in ABI_LAYOUT.split(';').filter(|e| !e.is_empty()) {
+            let (name, rest) = entry.split_once('{').unwrap();
+            if name.ends_with("Fn") || name == "SbEntryV1" {
+                continue;
+            }
+            let (body, _) = rest.split_once('}').unwrap();
+            let start = HEADER.find(&format!("struct {name} {{")).unwrap_or_else(|| panic!("header misses struct {name}"));
+            let hbody = &HEADER[start..];
+            let hbody = &hbody[hbody.find('{').unwrap() + 1..];
+            let hbody = &hbody[..hbody.find('}').unwrap()];
+            let decls: Vec<&str> = hbody.lines().map(str::trim).filter(|l| !l.is_empty() && !l.starts_with("/*")).collect();
+            let fields = split_top(body);
+            assert_eq!(decls.len(), fields.len(), "{name}: field count");
+            for (f, d) in fields.iter().zip(decls) {
+                let (fname, fty) = f.split_once(':').unwrap();
+                let d = d.strip_suffix(';').unwrap_or_else(|| panic!("{name}.{fname}: one declaration per line"));
+                if fty.starts_with("fnptr") {
+                    assert!(d.contains(&format!("(*{fname})(")), "{name}.{fname}: fn pointer `{d}`");
+                } else {
+                    let (cty, cname) = split_decl(d);
+                    assert_eq!(cname, fname, "{name}: field order/name");
+                    assert!(type_ok(fty, &cty), "{name}.{fname}: layout `{fty}` vs C `{cty}`");
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn header_fn_types_match_layout() {
+        for entry in ABI_LAYOUT.split(';').filter(|e| !e.is_empty()) {
+            let (name, rest) = entry.split_once('{').unwrap();
+            if !(name.ends_with("Fn") || name == "SbEntryV1") {
+                continue;
+            }
+            let (body, ret) = rest.split_once('}').unwrap();
+            let line = HEADER
+                .lines()
+                .find(|l| l.starts_with("typedef ") && l.contains(&format!("(*{name})(")))
+                .unwrap_or_else(|| panic!("header misses typedef for {name}"));
+            let line = line.strip_prefix("typedef ").unwrap();
+            let (cret, after) = line.split_once(&format!("(*{name})(")).unwrap();
+            let params = after.strip_suffix(");").unwrap_or_else(|| panic!("{name}: typedef must end with `);`"));
+            let cret = cret.trim();
+            match ret.strip_prefix("->") {
+                None => assert_eq!(cret, "void", "{name} return"),
+                Some(r) => assert!(type_ok(r, cret), "{name} return: layout `{r}` vs C `{cret}`"),
+            }
+            let want = split_top(body);
+            let have = split_top(params);
+            assert_eq!(want.len(), have.len(), "{name}: parameter count");
+            for (w, h) in want.iter().zip(have) {
+                let (wname, wty) = w.split_once(':').unwrap();
+                let (cty, cname) = split_decl(h);
+                assert_eq!(cname, wname, "{name}: parameter name/order");
+                assert!(type_ok(wty, &cty), "{name}.{wname}: layout `{wty}` vs C `{cty}`");
+            }
+        }
     }
 
     #[test]

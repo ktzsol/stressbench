@@ -372,6 +372,7 @@ dependencies = [
  "engine",
  "humantime",
  "platform",
+ "plugin-host",
  "reportgen",
  "serde",
  "serde_json",
@@ -2071,6 +2072,7 @@ version = "0.1.0"
 dependencies = [
  "engine",
  "libloading 0.9.1",
+ "platform",
  "plugin-abi",
  "serde_json",
  "thiserror 2.0.21",

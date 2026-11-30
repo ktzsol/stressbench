@@ -216,6 +216,10 @@ fn gpu_identity(gpu: Option<&crate::devices::StressedGpu>, params: &Value) -> Va
         return Value::String(format!("{name} @ {dom:04x}:{bus:02x}:{dev:02x}.{func:x}"));
     }
     let (api, index) = g.api_and_index();
+    if g.name.trim().is_empty() && index == "?" {
+        // Resolved but empty (no name, no PCI id, no index): not an identity, so treat it as unresolved.
+        return Value::String(format!("unresolved (device param {})", device_param()));
+    }
     if index != "?" {
         return Value::String(format!("{name} ({api} {index})"));
     }
@@ -644,6 +648,12 @@ mod tests {
             gpu_identity(Some(&sgpu("RTX 5080", None, None, None, None)), &json!({"device": 2})),
             json!("RTX 5080 (device param 2)")
         );
+        // kind gpu with an empty name, no PCI id and no index is as unresolved as no GPU at all.
+        assert_eq!(
+            gpu_identity(Some(&sgpu(" ", Some("garbage"), None, None, None)), &json!({"device": 3})),
+            json!("unresolved (device param 3)")
+        );
+        assert_eq!(id(&sgpu("", None, None, Some(1), None)), json!("unnamed GPU (Vulkan 1)"));
         assert_eq!(gpu_identity(None, &json!({"device": -1})), json!("unresolved (device param -1)"));
         assert_eq!(gpu_identity(None, &json!({})), json!("unresolved (device param absent)"));
     }
