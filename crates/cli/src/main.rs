@@ -1464,6 +1464,21 @@ mod tests {
         assert_eq!(take_hint_with(&f, None), None);
     }
 
+    #[test]
+    fn docs_list_every_builtin_workload() {
+        use workload_api::WorkloadFactory;
+        let doc = include_str!("../../../docs/workloads.md");
+        let all = workloads_cpu::factories()
+            .into_iter()
+            .chain(workloads_mem::factories())
+            .chain(workloads_gpu::factories())
+            .chain(workloads_storage::factories());
+        for f in all {
+            let id = f.descriptor().id;
+            assert!(doc.contains(&format!("`{id}`")), "docs/workloads.md does not mention `{id}`");
+        }
+    }
+
     fn desc() -> workload_api::Descriptor {
         workload_api::Descriptor {
             id: "cpu.sample.xorshift".into(),

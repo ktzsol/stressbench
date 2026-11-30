@@ -1,0 +1,399 @@
+# Command-line reference
+
+`stressbench.exe` is the command-line interface. It needs an elevated (administrator) terminal. Run
+`stressbench <command> --help` for the options of one command.
+
+```
+stressbench [--db <DB>] <command> [options]
+```
+
+Global options:
+
+| Flag | Value | Default | Meaning |
+|---|---|---|---|
+| `--db` | path | `%LOCALAPPDATA%\Stressbench\stressbench.db` | Path of the SQLite database. Every command accepts it. |
+| `-h`, `--help` | | | Print help. |
+| `-V`, `--version` | | | Print the version. |
+
+Commands: `list`, `describe`, `run`, `history`, `compare`, `regress`, `export`, `report`, `bundle`, `sysinfo`, `show`,
+`sensors`, `hw-errors`, `spd`, `nvme`. The `stressbench-gui` arguments are at the end.
+
+## Exit codes
+
+`stressbench run` exits with a code that reflects the run status. A command that fails with an error exits with 1.
+
+| Code | Meaning |
+|---|---|
+| 0 | Completed |
+| 2 | Completed with errors (for example verification failures) |
+| 3 | Failed |
+| 4 | Aborted (an abort limit was reached) |
+| 130 | Cancelled |
+| 1 | Command error (bad arguments, invalid parameters, and so on) |
+
+## list
+
+List the workloads: id, version, class and name. Plugins named with `--plugin` are included.
+
+| Flag | Value | Default | Meaning |
+|---|---|---|---|
+| `--plugin` | absolute path | | Load a workload plugin DLL (repeatable). |
+
+```
+stressbench list
+```
+
+## describe
+
+Print one workload descriptor as JSON: name, version, class, description, `ops_unit`, `default_params` and
+`params_schema`. See [workloads.md](workloads.md).
+
+| Flag | Value | Default | Meaning |
+|---|---|---|---|
+| `<ID>` | workload id | | Required. |
+| `--plugin` | absolute path | | Load a workload plugin DLL (repeatable). |
+
+```
+stressbench describe cpu.fft
+```
+
+## run
+
+Run a workload. The result is stored in the database unless `--no-store` is given.
+
+```
+stressbench run <ID> [options]
+```
+
+Workload and parameters:
+
+| Flag | Value | Default | Meaning |
+|---|---|---|---|
+| `<ID>` | workload id | | Required. |
+| `--mode` | `stress`, `bench` | `stress` | Run mode. |
+| `-p`, `--param` | `key=value` | | Parameter override (repeatable). |
+| `--params-file` | path | | JSON file with a params object. |
+| `--seed` | number | `24301` | Seed. |
+| `--verify-every` | N | `1` | Verify after every Nth iteration. |
+| `--stop-on-error` | `true`, `false` | `true` in stress mode, `false` in bench mode | Stop on the first error. |
+
+Duration and repeats:
+
+| Flag | Value | Default | Meaning |
+|---|---|---|---|
+| `--duration` | duration, e.g. `60s` | `60s` | Duration per repeat. |
+| `--iterations` | N | | Iteration cap per worker per repeat. |
+| `--repeats` | N | 3 in bench mode, 1 in stress mode | Number of repeats. |
+
+Threads and affinity:
+
+| Flag | Value | Default | Meaning |
+|---|---|---|---|
+| `--threads` | N | `0` | Worker threads (0 = all). |
+| `--pin` | `none`, `physical-first`, `cores`, `core-cycle` | `none` | Thread pinning policy. |
+| `--cores` | comma-separated core ids | all cores | Core ids for `--pin cores` and `--pin core-cycle`. Single core: `--pin cores --cores N`. |
+| `--dwell` | duration | `30s` | Time per core with `--pin core-cycle`. |
+
+Telemetry and hardware errors:
+
+| Flag | Value | Default | Meaning |
+|---|---|---|---|
+| `--telemetry` | `auto`, `pawnio`, `nvml`, `synthetic`, `none` | `auto` | Telemetry source. `auto` uses PawnIO and NVML, each best-effort. `pawnio` is AMD only, `nvml` is NVIDIA only, `synthetic` is fake data. |
+| `--no-telemetry` | | | Disable telemetry (same as `--telemetry none`). |
+| `--telemetry-interval` | duration | `500ms` | Telemetry sampling interval. |
+| `--pawnio-modules` | directory | | Directory holding the PawnIO module blobs. |
+| `--hw-errors` | `auto`, `whea`, `mca`, `none` | `auto` | Hardware error detection. `auto` uses WHEA and MCA, each if available. |
+
+Abort limits. See [safety.md](safety.md).
+
+| Flag | Value | Default | Meaning |
+|---|---|---|---|
+| `--abort-temp` | degrees C | | Abort when any temperature channel reaches this value. |
+| `--abort-power` | watts | | Abort when any measured power channel reaches this value (CPU and GPU alike). |
+| `--abort-channel` | `ID=MAX` | | Abort when the named telemetry channel reaches MAX, e.g. `nvml.gpu0_temp=85` (repeatable). |
+| `--abort-hw-errors` | N | | Abort once N hardware errors were detected. |
+| `--abort-stall` | duration | | Abort when one iteration of a worker runs longer than this, e.g. `30s`. |
+| `--abort-sustain` | N | `1` | Consecutive telemetry samples at or over a limit needed to abort. |
+
+Storage: `run` has no storage-specific flags. Storage workloads take their settings (`dir`, `file_mib`, `kernel`, and
+so on) through `-p`. See [workloads.md](workloads.md).
+
+Plugins:
+
+| Flag | Value | Default | Meaning |
+|---|---|---|---|
+| `--plugin` | absolute path | | Load a workload plugin DLL (repeatable). See [plugins.md](plugins.md). |
+
+Store and label:
+
+| Flag | Value | Default | Meaning |
+|---|---|---|---|
+| `--label` | text | | Configuration label. `compare` and `regress` group runs by label. |
+| `--no-store` | | | Do not store the run. |
+
+```
+stressbench run cpu.fft --duration 10s --no-store
+stressbench run cpu.fft --mode bench --label baseline
+stressbench run mem.bandwidth -p kernel=copy -p size_mib=512 --threads 4 --pin physical-first
+```
+
+## history
+
+Show recent runs.
+
+| Flag | Value | Default | Meaning |
+|---|---|---|---|
+| `--limit` | N | `20` | Maximum rows. |
+| `--label` | text | | Only runs with this label. |
+| `--workload` | id | | Only runs of this workload. |
+| `--mode` | `stress`, `bench` | | Only runs of this mode. |
+| `--json` | | | Print JSON instead of text. |
+
+```
+stressbench history --workload cpu.fft --limit 10
+```
+
+## compare
+
+Compare labelled configurations: mean, 95% confidence interval, change against a baseline and significance. Give run
+ids as arguments, or select runs with filters.
+
+| Flag | Value | Default | Meaning |
+|---|---|---|---|
+| `[RUN_IDS]...` | run ids | | Run ids to compare (omit to select by filters). |
+| `--workload` | id | | Only runs of this workload. |
+| `--label` | text | | Only runs with this label (repeatable; also sets the group order). |
+| `--mode` | `stress`, `bench` | | Only runs of this mode. |
+| `--baseline` | label | the first group | Label of the baseline configuration. |
+| `--include-failed` | | | Include failed and cancelled runs. |
+| `--allow-mixed` | | | Compare runs even if their mode, threads, pinning, cores or params differ. |
+| `--json` | | | Print JSON instead of a table. |
+
+```
+stressbench compare --label A --label B
+stressbench compare --workload cpu.fft --label A --label B --baseline A
+```
+
+## regress
+
+Find the peak before a throughput regression across labelled configurations, normalised by reference clock. The order
+of the `--label` flags is the progression order.
+
+| Flag | Value | Default | Meaning |
+|---|---|---|---|
+| `[RUN_IDS]...` | run ids | | Run ids to analyse (omit to select by filters). |
+| `--workload` | id | | Only runs of this workload. |
+| `--label` | text | | Only runs with this label (repeatable; the order is the progression order). |
+| `--mode` | `stress`, `bench` | | Only runs of this mode. |
+| `--include-failed` | | | Include failed and cancelled runs. |
+| `--allow-mixed` | | | Analyse runs even if their mode, threads, pinning, cores or params differ. |
+| `--drop-pct` | percent | `2` | A configuration regresses when ops/s is significantly lower than the running peak by at least this many percent. |
+| `--clock-tol-pct` | percent | `1` | The reference clock counts as held when it is at most this many percent below the peak's clock. |
+| `--json` | | | Print JSON instead of a table. |
+
+```
+stressbench regress --workload cpu.fft --label 4000 --label 4200 --label 4400
+```
+
+## export
+
+Export stored runs as JSON or CSV.
+
+| Flag | Value | Default | Meaning |
+|---|---|---|---|
+| `<RUN_IDS>...` | run ids | | Required. Runs to export. |
+| `--format` | `json`, `csv` | `json` | Output format. `json` is an array, `csv` has a header line. |
+| `--what` | `summary`, `repeats`, `iterations`, `telemetry` | `summary` | What to export: one row per run, repeat, iteration or telemetry reading. `iterations` and `telemetry` can be large. |
+| `--out` | path | stdout | Output file. |
+
+```
+stressbench export 1 2 3 --format csv --out runs.csv
+```
+
+## report
+
+Write an HTML or Markdown report. It has two subcommands. See [results.md](results.md).
+
+### report run
+
+Report for one stored run.
+
+| Flag | Value | Default | Meaning |
+|---|---|---|---|
+| `<RUN_ID>` | run id | | Required. |
+| `--format` | `md`, `html` | `html` | Report format. `html` is self-contained. |
+| `--out` | path or `-` | a new file in `%LOCALAPPDATA%\Stressbench\reports` | Output file (`-` = stdout). The path is printed. |
+
+```
+stressbench report run 12 --format md --out -
+```
+
+### report compare
+
+Comparison plus a clock-normalised regression report. It takes the selection and analysis options of `compare` and
+`regress`.
+
+| Flag | Value | Default | Meaning |
+|---|---|---|---|
+| `[RUN_IDS]...` | run ids | | Run ids to compare (omit to select by filters). |
+| `--workload` | id | | Only runs of this workload. |
+| `--label` | text | | Only runs with this label (repeatable; also sets the group order). |
+| `--mode` | `stress`, `bench` | | Only runs of this mode. |
+| `--baseline` | label | the first group | Label of the baseline configuration. |
+| `--include-failed` | | | Include failed and cancelled runs. |
+| `--allow-mixed` | | | Compare runs even if their mode, threads, pinning, cores or params differ. |
+| `--drop-pct` | percent | `2` | Regression threshold, as in `regress`. |
+| `--clock-tol-pct` | percent | `1` | Reference clock tolerance, as in `regress`. |
+| `--no-regress` | | | Leave the regression section out. |
+| `--format` | `md`, `html` | `html` | Report format. |
+| `--out` | path or `-` | a new file in `%LOCALAPPDATA%\Stressbench\reports` | Output file (`-` = stdout). The path is printed. |
+
+```
+stressbench report compare --label A --label B --format md --out compare.md
+```
+
+## bundle
+
+Export, import or inspect portable run bundles (`.sbrun`). Subcommands: `export`, `import`, `info`.
+
+### bundle export
+
+Write stored runs to a bundle. The bundle is redacted by default: redaction strips the storage `dir` parameter, the
+PawnIO library path and the user-profile part of paths in text. The label, GPU PCI/LUID and memory part numbers are
+kept.
+
+Known limitation: `compare` keeps the full resolved parameters of a run, so a redacted storage run
+(`dir = "<redacted>"`) is reported as a mixed configuration against local storage runs. Compare imported storage runs
+among themselves, use `--allow-mixed`, or export with `--no-redact`.
+
+| Flag | Value | Default | Meaning |
+|---|---|---|---|
+| `<RUN_IDS>...` | run ids | | Required. Ids of the runs to export. |
+| `-o`, `--out` | path | a new file in `%LOCALAPPDATA%\Stressbench\bundles` | Output file (must not exist). The path is printed. |
+| `--no-redact` | | | Keep paths and other redacted fields as stored. |
+
+```
+stressbench bundle export 1 2 3 --out my-runs.sbrun
+```
+
+### bundle import
+
+Import a bundle's runs into the database. Runs already present are skipped.
+
+| Flag | Value | Default | Meaning |
+|---|---|---|---|
+| `<PATH>` | file | | Required. Bundle file. |
+
+```
+stressbench bundle import my-runs.sbrun
+```
+
+### bundle info
+
+Show what a bundle holds.
+
+| Flag | Value | Default | Meaning |
+|---|---|---|---|
+| `<PATH>` | file | | Required. Bundle file. |
+| `--json` | | | Print JSON instead of text. |
+
+```
+stressbench bundle info my-runs.sbrun
+```
+
+## sysinfo
+
+Print system information as JSON. It has no options besides `--db`.
+
+```
+stressbench sysinfo
+```
+
+## show
+
+Show one stored run as JSON.
+
+| Flag | Value | Default | Meaning |
+|---|---|---|---|
+| `<RUN_ID>` | run id | | Required. |
+
+```
+stressbench show 12
+```
+
+## sensors
+
+Sample the hardware sensors (AMD through PawnIO, NVIDIA through NVML) a few times and print them. It does not run a
+workload.
+
+| Flag | Value | Default | Meaning |
+|---|---|---|---|
+| `--pawnio-modules` | directory | | Directory holding the PawnIO module blobs. |
+| `--interval` | duration | `1s` | Time between samples. |
+| `--count` | N | `3` | Number of printed samples (after one baseline sample). |
+
+```
+stressbench sensors --count 5 --interval 2s
+```
+
+## hw-errors
+
+Print recent WHEA-Logger events from the System log. It does not run a workload.
+
+| Flag | Value | Default | Meaning |
+|---|---|---|---|
+| `--max` | N | `20` | Maximum number of events. |
+| `--banks` | | | List the MCA bank kinds (IPID) instead of WHEA events. Needs PawnIO and elevation. |
+| `--pawnio-modules` | directory | | Directory with the PawnIO modules (with `--banks`). |
+
+```
+stressbench hw-errors --max 50
+```
+
+## spd
+
+Read and decode DIMM SPD over SMBus. It is read-only and needs PawnIO and elevation. Only allow-listed page-select
+writes are issued (SPD5118 MR11, EE1004 page 0/1) and page 0 is always restored. The PIIX4 port is never switched
+unless `--port` is given. Interrupting the command (Ctrl+C) in the middle of a scan can leave an SPD5118 on a non-zero
+page. The command then refuses to touch it (MR0/MR1 read 0) until a power cycle. The whole scan takes about 1-2
+seconds.
+
+| Flag | Value | Default | Meaning |
+|---|---|---|---|
+| `--pawnio-modules` | directory | | Directory holding the PawnIO module blobs. |
+| `--port` | 0 to 2 | leave the port alone | Select this PIIX4 SMBus port for the scan. It is restored afterwards. |
+| `--json` | | | Print JSON instead of text. |
+| `--raw` | | | Include a hex dump of the raw image (serial bytes masked unless `--serial`). |
+| `--serial` | | | Show the DIMM serial number. |
+
+```
+stressbench spd --json
+```
+
+## nvme
+
+Show NVMe SMART and health data for every physical drive (read-only).
+
+| Flag | Value | Default | Meaning |
+|---|---|---|---|
+| `--json` | | | Print JSON instead of text. |
+
+```
+stressbench nvme
+```
+
+## stressbench-gui
+
+`stressbench-gui.exe` starts the graphical interface. It also needs administrator rights. It takes two optional
+arguments, in any order:
+
+```
+stressbench-gui [--plugin <absolute path to dll>]... [--smoke <workload-id>]
+```
+
+| Flag | Value | Meaning |
+|---|---|---|
+| `--plugin` | absolute path to a DLL | Load a workload plugin (repeatable). |
+| `--smoke` | workload id | Start the GUI in its smoke mode for this workload. |
+
+Bad arguments without `--smoke` start the GUI normally with an "arguments ignored" notice.
