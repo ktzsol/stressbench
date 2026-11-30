@@ -971,7 +971,7 @@ mod tests {
         assert!(t.contains("a *"), "{t}");
         assert!(t.contains("Peak before regression: a ("), "{t}");
         assert!(t.contains("first regression: b — REGRESSION (clock held or rose)"), "{t}");
-        assert!(t.contains("run 3: no reference clock in 3/3 repeats (no active_clock telemetry)"), "{t}");
+        assert!(t.contains("run 3: no reference clock in 3/3 repeats (no clock telemetry channel)"), "{t}");
         assert!(!t.contains("run 1:"));
     }
 }

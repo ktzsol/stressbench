@@ -4,7 +4,8 @@
 //! The reference clock is `amd.core{N}_active_clock` of the cores the workload actually ran on. ALL knowledge of
 //! which channel is "the clock" lives in [`ref_clock_channel_core`] and [`reference_clock`]; they are the swap point
 //! for a future requested-clock (CPPC) channel. GPU runs (`gpu.*` workloads) bypass both: their reference clock is the
-//! stressed GPU's NVML `graphics_clock` channel, found via the run's `devices_json` ([`reference_clock_gpu`]).
+//! stressed GPU's NVML clock chosen by [`gpu_clock_suffix`] (`mem_clock` for gpu.vram, `graphics_clock` otherwise),
+//! found via the run's `devices_json` ([`reference_clock_gpu`]).
 
 use crate::compare::{CompareError, CompareNote, CompareRequest, Loaded};
 use crate::{RunId, Store, StoreError, is_gpu_workload, stressed_gpu_json};
@@ -23,7 +24,8 @@ pub enum NoClockReason {
     Unpinned,
     /// `runs.system_json` is NULL, or none of the repeat's LPs is found in `topology.cores[].lps`.
     NoTopology,
-    /// The run has no `amd.core*_active_clock` telemetry at all (synthetic / no PawnIO / non-AMD).
+    /// The run has no samples of its reference clock channel (`amd.core*_active_clock` for CPU; the mapped NVML
+    /// clock for GPU).
     NoClockChannel,
     /// Fewer than [`MIN_CLOCK_SAMPLES`] usable samples inside the repeat window.
     TooFewSamples,
@@ -229,7 +231,25 @@ fn reference_clock(
     })
 }
 
-/// Reference clock of one repeat of a GPU run: the mapped NVML `graphics_clock` channel over the repeat's ticks.
+/// NVML channel suffix of the reference clock for a `gpu.*` workload: `"mem_clock"` for exactly `"gpu.vram"`,
+/// `"graphics_clock"` for every other id (incl. plugin ids `gpu.<vendor>.<name>`).
+pub fn gpu_clock_suffix(workload_id: &str) -> &'static str {
+    if workload_id == "gpu.vram" { "mem_clock" } else { "graphics_clock" }
+}
+
+/// Human name of the reference clock for a workload id, for warnings: `"memory clock"` for `"gpu.vram"`,
+/// `"graphics clock"` for other `gpu.*` ids, `"effective clock"` otherwise.
+pub fn reference_clock_name(workload_id: &str) -> &'static str {
+    if workload_id == "gpu.vram" {
+        "memory clock"
+    } else if is_gpu_workload(workload_id) {
+        "graphics clock"
+    } else {
+        "effective clock"
+    }
+}
+
+/// Reference clock of one repeat of a GPU run: the mapped NVML reference clock channel over the repeat's ticks.
 /// `ch` is the channel id, or why the stressed GPU has none; `clock` holds that channel's samples by tick.
 fn reference_clock_gpu(
     w: &RepeatWindow,
@@ -268,7 +288,7 @@ pub fn reason_text(r: NoClockReason) -> &'static str {
         NoClockReason::NoIterations => "no iterations",
         NoClockReason::Unpinned => "unpinned or recorded before LP tracking",
         NoClockReason::NoTopology => "no topology",
-        NoClockReason::NoClockChannel => "no active_clock telemetry",
+        NoClockReason::NoClockChannel => "no clock telemetry channel",
         NoClockReason::TooFewSamples => "too few samples",
         NoClockReason::GpuUnmapped => "GPU not matched to an NVML device",
     }
@@ -418,7 +438,7 @@ impl Store {
         let gpu = is_gpu_workload(&detail.row.workload_id);
         let gpu_ch: Result<String, NoClockReason> = stressed_gpu_json(detail.devices_json.as_deref())
             .and_then(|g| g.telemetry_prefix)
-            .map(|p| format!("{p}graphics_clock"))
+            .map(|p| format!("{p}{}", gpu_clock_suffix(&detail.row.workload_id)))
             .ok_or(NoClockReason::GpuUnmapped);
         let mut ticks: Vec<i64> = Vec::new();
         let mut clocks: HashMap<u32, BTreeMap<i64, f64>> = HashMap::new();

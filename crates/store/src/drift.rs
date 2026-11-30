@@ -1,7 +1,7 @@
 //! Within-run repeat drift: throughput trend across the repeats of ONE run, classified against the per-repeat
 //! reference clock (see `regression`). Pure; recomputed on read, nothing is persisted.
 
-use crate::regression::{missing_clock_line, reason_text};
+use crate::regression::{missing_clock_line, reason_text, reference_clock_name};
 use crate::{RunPoints, is_gpu_workload};
 use analysis::drift::{DriftParams, DriftVerdict, Trend, classify, trend};
 use engine::{RunStatus, RunSummary};
@@ -38,6 +38,8 @@ pub struct RunDrift {
     pub clock_applicable: bool,
     /// The workload id starts with `gpu.`.
     pub gpu: bool,
+    /// Name of the reference clock used in warnings (`reference_clock_name(workload_id)`).
+    pub clock_name: &'static str,
     /// Workload id up to the first `.` (for the "no reference clock" text).
     pub workload_class: String,
     /// Some only when the throughput verdict is Down.
@@ -134,6 +136,7 @@ pub fn run_drift(workload_id: &str, summary: &RunSummary, points: Option<&RunPoi
         points_loaded,
         clock_applicable,
         gpu,
+        clock_name: reference_clock_name(workload_id),
         workload_class,
         kind,
     }
@@ -153,7 +156,7 @@ pub fn drift_warning(d: &RunDrift) -> Option<String> {
     let (tr, _) = d.throughput?;
     let x = tr.total_pct.abs();
     let n = d.usable.len();
-    let k = if d.gpu { "graphics clock" } else { "effective clock" };
+    let k = d.clock_name;
     let eff = d.efficiency.map(|e| format!("ops/MHz {:+.1}%", e.total_pct));
     let mut s = match (kind, d.clock) {
         (DriftKind::ClockDriven, Some(c)) => {
@@ -316,6 +319,14 @@ mod tests {
         let p = points(&HEAT, &[Some(1800.0); 5]);
         let d = run_drift("gpu.compute", &s, Some(&p), &dflt());
         assert!(drift_warning(&d).unwrap().contains("steady graphics clock"));
+    }
+
+    #[test]
+    fn gpu_vram_text_says_memory_clock() {
+        let s = summary(&HEAT);
+        let p = points(&HEAT, &[Some(14000.0); 5]);
+        let d = run_drift("gpu.vram", &s, Some(&p), &dflt());
+        assert!(drift_warning(&d).unwrap().contains("steady memory clock"));
     }
 
     #[test]

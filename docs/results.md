@@ -116,7 +116,10 @@ reference clock, throughput per MHz, the change in throughput and in clock again
 - **Reference clock.** For CPU workloads it is the active clock of the cores the workload ran on
   (`amd.core<N>_active_clock` telemetry, so AMD telemetry through PawnIO is required), averaged over each repeat. It
   needs a pinned run (`--pin` other than `none`), because the cores come from the recorded logical processor of each
-  iteration. For `gpu.*` workloads it is the NVML graphics clock of the stressed GPU.
+  iteration. For `gpu.*` workloads it is the NVML clock of the stressed GPU: the memory clock for `gpu.vram`, the
+  graphics clock for the other `gpu.*` workloads. A core-clock throttle that slows `gpu.vram` is not seen by its
+  memory-clock reference, so check the graphics clock and limit flags in the run's telemetry before trusting a
+  `gpu.vram` same-clock verdict.
 - **Clock held.** The clock counts as held when it is at most `--clock-tol-pct` percent below the peak's clock
   (default 1).
 

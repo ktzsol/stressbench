@@ -1,4 +1,4 @@
-use analysis::{RegressionParams, Verdict};
+use analysis::{RegressionKind, RegressionParams, Verdict};
 use engine::{IterationRecord, LogicalProcessor, RepeatSummary, RunEvent, RunSpec, RunStatus, RunSummary};
 use serde_json::json;
 use store::compare::{CompareNote, CompareRequest};
@@ -299,6 +299,66 @@ fn gpu_run_without_devices_is_unmapped() {
     let p = points(&store, id);
     assert!(p.repeats.iter().all(|r| r.clock == Err(NoClockReason::GpuUnmapped) && r.ops_per_mhz.is_none()));
     assert_eq!(NoClockReason::GpuUnmapped.key(), "gpu_unmapped");
+}
+
+#[test]
+fn gpu_vram_run_uses_mapped_nvml_memory_clock() {
+    let mut store = Store::open_in_memory().unwrap();
+    let mut ev = gpu_devices_events(Some("00000000:0A:00.0"));
+    ev.extend(ticks(
+        1000,
+        &[("nvml.gpu1_graphics_clock", 2500.0), ("nvml.gpu1_mem_clock", 14000.0), ("nvml.gpu0_mem_clock", 9000.0)],
+    ));
+    ev.extend(its(0, 0, 100, 800, None));
+    let id = record_as(&mut store, "gpu.vram", "g", engine::SystemInfo::default(), ev, &[7000.0]);
+    let c = points(&store, id).repeats[0].clone();
+    assert_eq!(c.clock.expect("clock").mean_mhz, 14000.0);
+    assert_eq!(c.ops_per_mhz, Some(7000.0 / 14000.0));
+}
+
+#[test]
+fn gpu_vram_without_mem_clock_has_no_clock_channel() {
+    let mut store = Store::open_in_memory().unwrap();
+    let mut ev = gpu_devices_events(Some("00000000:0A:00.0"));
+    ev.extend(ticks(1000, &[("nvml.gpu1_graphics_clock", 2500.0)]));
+    ev.extend(its(0, 0, 100, 800, None));
+    let id = record_as(&mut store, "gpu.vram", "g", engine::SystemInfo::default(), ev, &[7000.0]);
+    let c = points(&store, id).repeats[0].clone();
+    assert_eq!(c.clock, Err(NoClockReason::NoClockChannel));
+    assert!(c.ops_per_mhz.is_none());
+}
+
+fn gpu_vram_two_repeat_run(store: &mut Store, label: &str, mem_mhz: f64, ops: [f64; 2]) -> i64 {
+    let mut ev = gpu_devices_events(Some("00000000:0A:00.0"));
+    ev.extend(ticks(2000, &[("nvml.gpu1_mem_clock", mem_mhz)]));
+    ev.extend(its(0, 0, 100, 800, None));
+    ev.extend(its(1, 0, 1100, 1800, None));
+    record_as(store, "gpu.vram", label, engine::SystemInfo::default(), ev, &ops)
+}
+
+#[test]
+fn gpu_vram_same_clock_regression() {
+    let mut store = Store::open_in_memory().unwrap();
+    let a = gpu_vram_two_repeat_run(&mut store, "a", 14000.0, [100.0, 101.0]);
+    let b = gpu_vram_two_repeat_run(&mut store, "b", 14000.0, [90.0, 91.0]);
+    let req = CompareRequest { run_ids: vec![a, b], ..Default::default() };
+    let r = store.regression(&req, &RegressionParams::default()).unwrap();
+    let cfgs = &r.progression.configs;
+    assert_eq!(cfgs[1].verdict, Verdict::Regression(RegressionKind::SameClock));
+    assert_eq!(r.progression.first_regression, Some(1));
+    assert_eq!(cfgs[0].clock_coverage, (2, 2));
+    assert_eq!(cfgs[1].clock_coverage, (2, 2));
+    assert!(cfgs[1].clock_delta_pct.unwrap().abs() < 1e-9);
+}
+
+#[test]
+fn gpu_vram_clock_drop_regression() {
+    let mut store = Store::open_in_memory().unwrap();
+    let a = gpu_vram_two_repeat_run(&mut store, "a", 14000.0, [100.0, 101.0]);
+    let b = gpu_vram_two_repeat_run(&mut store, "b", 10000.0, [90.0, 91.0]);
+    let req = CompareRequest { run_ids: vec![a, b], ..Default::default() };
+    let r = store.regression(&req, &RegressionParams::default()).unwrap();
+    assert_eq!(r.progression.configs[1].verdict, Verdict::Regression(RegressionKind::ClockDrop));
 }
 
 #[test]
