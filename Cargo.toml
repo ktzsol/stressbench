@@ -47,6 +47,8 @@ workloads-gpu = { path = "crates/workloads-gpu" }
 workloads-storage = { path = "crates/workloads-storage" }
 platform = { path = "crates/platform" }
 pawnio = { path = "crates/pawnio" }
+plugin-abi = { path = "crates/plugin-abi" }
+plugin-host = { path = "crates/plugin-host" }
 reportgen = { path = "crates/reportgen" }
 eframe = { version = "0.37.0", default-features = false, features = ["glow", "default_fonts"] }
 egui_plot = "0.38.0"

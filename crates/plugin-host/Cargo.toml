@@ -1,0 +1,20 @@
+[package]
+name = "plugin-host"
+version.workspace = true
+license.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+
+[features]
+default = ["dynamic"]
+dynamic = ["dep:libloading"]
+
+[dependencies]
+plugin-abi.workspace = true
+workload-api.workspace = true
+serde_json.workspace = true
+thiserror.workspace = true
+libloading = { workspace = true, optional = true }
+
+[dev-dependencies]
+engine.workspace = true
