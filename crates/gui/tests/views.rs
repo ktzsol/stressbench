@@ -288,3 +288,108 @@ fn one_config_hint_for_single_label() {
     assert!(regression_view::one_config_hint(r).is_none());
     remove_db(&fx.path);
 }
+
+fn temp_bundles_dir() -> PathBuf {
+    std::env::temp_dir().join(format!("sb-gui-bundles-{}", uuid::Uuid::new_v4()))
+}
+
+#[test]
+fn history_save_and_import_bundle() {
+    let fx = fixture();
+    let tmp = temp_bundles_dir();
+    let mut h = HistoryView::new();
+    h.set_bundles_dir(tmp.clone());
+    h.save_bundle(&fx.path, &[fx.a1, fx.b]);
+    let path = h.bundle_result().cloned().unwrap().unwrap();
+    assert_eq!(path.file_name().unwrap().to_string_lossy(), format!("stressbench-runs-{}-{}.sbrun", fx.a1, fx.b));
+    assert!(path.exists());
+    assert_eq!(h.bundle_files().len(), 1);
+
+    let fresh = std::env::temp_dir().join(format!("sb-gui-views-{}.db", uuid::Uuid::new_v4()));
+    let mut h2 = HistoryView::new();
+    h2.set_bundles_dir(tmp.clone());
+    h2.import_paths(&fresh, std::slice::from_ref(&path));
+    assert_eq!(h2.import_results().len(), 1);
+    let ok = h2.import_results()[0].clone().unwrap();
+    assert!(ok.contains("imported 2 run(s) as #"), "{ok}");
+    frame(&mut |ui| {
+        h2.ui(ui, &fresh, &[]);
+    });
+    assert_eq!(h2.rows().len(), 2);
+
+    h2.import_paths(&fresh, std::slice::from_ref(&path));
+    let again = h2.import_results()[0].clone().unwrap();
+    assert!(again.contains("2 already in history") && again.contains("imported 0"), "{again}");
+
+    h2.set_import_blocked(true);
+    h2.import_paths(&fresh, std::slice::from_ref(&path));
+    assert_eq!(h2.import_results().len(), 1);
+    assert!(h2.import_results()[0].as_ref().unwrap_err().contains("while a run is in progress"));
+    h2.set_import_blocked(false);
+    h2.import_paths(&fresh, &[tmp.join("x.txt")]);
+    assert!(h2.import_results()[0].as_ref().unwrap_err().contains("not a .sbrun bundle"));
+
+    remove_db(&fresh);
+    let _ = std::fs::remove_dir_all(&tmp);
+}
+
+#[test]
+fn history_save_bundle_single_and_errors() {
+    let fx = fixture();
+    let tmp = temp_bundles_dir();
+    let mut h = HistoryView::new();
+    h.set_bundles_dir(tmp.clone());
+    h.save_bundle(&fx.path, &[fx.a1]);
+    let p1 = h.bundle_result().cloned().unwrap().unwrap();
+    assert_eq!(p1.file_name().unwrap().to_string_lossy(), format!("stressbench-run-{}.sbrun", fx.a1));
+    h.save_bundle(&fx.path, &[fx.a1]);
+    let p2 = h.bundle_result().cloned().unwrap().unwrap();
+    assert_eq!(p2.file_name().unwrap().to_string_lossy(), format!("stressbench-run-{}-2.sbrun", fx.a1));
+    h.save_bundle(&fx.path, &[9999]);
+    assert!(h.bundle_result().unwrap().as_ref().unwrap_err().starts_with("cannot save bundle:"));
+    let _ = std::fs::remove_dir_all(&tmp);
+}
+
+#[derive(Debug)]
+struct FakeDrop(PathBuf);
+
+impl egui::DroppedFile for FakeDrop {
+    fn path(&self) -> &Path {
+        &self.0
+    }
+
+    fn bytes(&self) -> Result<Vec<u8>, String> {
+        std::fs::read(&self.0).map_err(|e| e.to_string())
+    }
+}
+
+#[test]
+fn dropped_paths_feeds_import() {
+    let fx = fixture();
+    let tmp = temp_bundles_dir();
+    let mut h = HistoryView::new();
+    h.set_bundles_dir(tmp.clone());
+    h.save_bundle(&fx.path, &[fx.a1]);
+    let bundle = h.bundle_result().cloned().unwrap().unwrap();
+    let fresh = std::env::temp_dir().join(format!("sb-gui-views-{}.db", uuid::Uuid::new_v4()));
+    let screen = Some(egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(800.0, 600.0)));
+    let ctx = egui::Context::default();
+    let input = egui::RawInput {
+        dropped_files: vec![std::sync::Arc::new(FakeDrop(bundle.clone()))],
+        screen_rect: screen,
+        ..Default::default()
+    };
+    let mut got = Vec::new();
+    ctx.run_ui(input, |ui| {
+        got = gui::bundles::dropped_paths(ui.ctx());
+        h.import_paths(&fresh, &got);
+    })
+    .drop_without_applying_deltas();
+    assert_eq!(got, vec![bundle]);
+    assert!(h.import_results()[0].as_ref().unwrap().contains("imported"));
+    let empty = egui::RawInput { screen_rect: screen, ..Default::default() };
+    ctx.run_ui(empty, |ui| got = gui::bundles::dropped_paths(ui.ctx())).drop_without_applying_deltas();
+    assert!(got.is_empty());
+    remove_db(&fresh);
+    let _ = std::fs::remove_dir_all(&tmp);
+}

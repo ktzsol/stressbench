@@ -1066,10 +1066,16 @@ impl eframe::App for GuiApp {
             self.history.mark_stale();
         }
         self.was_running = running;
+        self.history.set_import_blocked(running);
         self.smoke_step(ctx);
     }
 
     fn ui(&mut self, ui: &mut egui::Ui, _frame: &mut eframe::Frame) {
+        let dropped = crate::bundles::dropped_paths(ui.ctx());
+        if !dropped.is_empty() {
+            self.history.import_paths(&self.db_path, &dropped);
+            self.view = View::History;
+        }
         egui::Panel::top("nav").show(ui, |ui| {
             ui.horizontal(|ui| {
                 let before = self.view;
@@ -1078,6 +1084,9 @@ impl eframe::App for GuiApp {
                 ui.selectable_value(&mut self.view, View::Compare, "Compare");
                 if self.view != before && self.view == View::History {
                     self.history.mark_stale();
+                }
+                if ui.ctx().input(|i| !i.raw.hovered_files.is_empty()) {
+                    ui.strong("Drop .sbrun to import into History");
                 }
                 if self.ctrl.is_running() {
                     ui.weak("● run in progress");

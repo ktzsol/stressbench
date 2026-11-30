@@ -30,18 +30,27 @@ pub fn write(stem: &str, fmt: Format, content: &str) -> Result<PathBuf, String> 
 }
 
 /// Opens `path` in Explorer. Explorer returns exit code 1 even on success, so the status is never looked at.
-fn explorer(path: &Path) {
+pub(crate) fn explorer(path: &Path) {
     let _ = Command::new("explorer").arg(path).spawn();
 }
 
 /// Shows the last result: the path with "Open" and "Open folder" buttons, or the error.
 pub fn result_ui(ui: &mut egui::Ui, last: &Option<Result<PathBuf, String>>) {
+    saved_ui(ui, last, true);
+}
+
+/// Like [`result_ui`] without the "Open" button (a bundle has no viewer).
+pub fn bundle_result_ui(ui: &mut egui::Ui, last: &Option<Result<PathBuf, String>>) {
+    saved_ui(ui, last, false);
+}
+
+fn saved_ui(ui: &mut egui::Ui, last: &Option<Result<PathBuf, String>>, open_file: bool) {
     match last {
         None => {}
         Some(Ok(path)) => {
             ui.horizontal_wrapped(|ui| {
                 ui.label(format!("Saved: {}", path.display()));
-                if ui.small_button("Open").clicked() {
+                if open_file && ui.small_button("Open").clicked() {
                     explorer(path);
                 }
                 if ui.small_button("Open folder").clicked()

@@ -1,5 +1,5 @@
 //! History view: filtered run table with mean ±CI, multi-select for Compare, and a run detail panel.
-use crate::{export, theme};
+use crate::{bundles, export, theme};
 use analysis::sample_stats;
 use eframe::egui;
 use engine::RepeatSummary;
@@ -197,7 +197,26 @@ pub struct HistoryView {
     filtered: bool,
     /// Outcome of the last report export of the selected run.
     export_result: Option<Result<PathBuf, String>>,
+    bundles_dir: PathBuf,
+    bundle_files: Vec<bundles::BundleFile>,
+    /// Outcome of the last Save bundle.
+    bundle_result: Option<Result<PathBuf, String>>,
+    import_path: String,
+    /// Outcome lines of the last import action.
+    import_results: Vec<Result<String, String>>,
+    /// A run is in progress.
+    import_blocked: bool,
 }
+
+/// Buttons clicked in the detail panel.
+#[derive(Default)]
+struct DetailClicks {
+    export: Option<reportgen::Format>,
+    bundle: bool,
+}
+
+const IMPORT_BLOCKED: &str = "Import is unavailable while a run is in progress.";
+const UNREDACTED_HINT: &str = " — unredacted export: CLI `bundle export --no-redact`";
 
 impl Default for HistoryView {
     fn default() -> Self {
@@ -221,6 +240,12 @@ impl HistoryView {
             stale: true,
             filtered: false,
             export_result: None,
+            bundles_dir: store::default_bundles_dir(),
+            bundle_files: Vec::new(),
+            bundle_result: None,
+            import_path: String::new(),
+            import_results: Vec::new(),
+            import_blocked: false,
         }
     }
 
@@ -256,6 +281,42 @@ impl HistoryView {
             }
             Err(e) => self.error = Some(e.to_string()),
         }
+        self.rescan_bundles();
+    }
+
+    fn rescan_bundles(&mut self) {
+        self.bundle_files = bundles::list_bundles(&self.bundles_dir);
+    }
+
+    /// Sets the bundles folder and rescans it.
+    pub fn set_bundles_dir(&mut self, dir: PathBuf) {
+        self.bundles_dir = dir;
+        self.rescan_bundles();
+    }
+
+    /// The bundles folder.
+    pub fn bundles_dir(&self) -> &Path {
+        &self.bundles_dir
+    }
+
+    /// The `.sbrun` files found at the last scan.
+    pub fn bundle_files(&self) -> &[bundles::BundleFile] {
+        &self.bundle_files
+    }
+
+    /// Blocks imports while a run is in progress.
+    pub fn set_import_blocked(&mut self, blocked: bool) {
+        self.import_blocked = blocked;
+    }
+
+    /// Outcome of the last Save bundle.
+    pub fn bundle_result(&self) -> Option<&Result<PathBuf, String>> {
+        self.bundle_result.as_ref()
+    }
+
+    /// Outcome lines of the last import action.
+    pub fn import_results(&self) -> &[Result<String, String>] {
+        &self.import_results
     }
 
     /// The rows of the last successful refresh, most recent first.
@@ -385,12 +446,16 @@ impl HistoryView {
         clicked
     }
 
-    /// Draws the detail panel; returns the export format when an export button was clicked.
-    fn detail_ui(&self, ui: &mut egui::Ui) -> Option<reportgen::Format> {
-        let (_, d) = self.detail.as_ref()?;
+    /// Draws the detail panel; returns which buttons were clicked.
+    fn detail_ui(&self, ui: &mut egui::Ui) -> DetailClicks {
+        let Some((_, d)) = self.detail.as_ref() else { return DetailClicks::default() };
         ui.separator();
         ui.strong(&d.header);
         let export = export::buttons(ui, true);
+        let bundle = ui
+            .add(egui::Button::new("Save bundle").small())
+            .on_hover_text(format!("Save this run as a .sbrun bundle (paths redacted){UNREDACTED_HINT}"))
+            .clicked();
         export::result_ui(ui, &self.export_result);
         ui.label(&d.stats);
         if !d.repeats.is_empty() {
@@ -423,7 +488,7 @@ impl HistoryView {
                 ui.monospace(text);
             });
         }
-        export
+        DetailClicks { export, bundle }
     }
 
     /// Exports the selected run's report (blocking, on the UI thread).
@@ -466,6 +531,9 @@ impl HistoryView {
                 ui.colored_label(theme::error(ui), e);
             }
         });
+        self.import_section(ui, db);
+        export::bundle_result_ui(ui, &self.bundle_result);
+        let mut save_ids: Option<Vec<i64>> = None;
         if let Some(h) = self.empty_hint() {
             ui.weak(h);
         } else {
@@ -490,13 +558,135 @@ impl HistoryView {
                 if ui.add_enabled(n >= 1, egui::Button::new(format!("Compare selected ({n})"))).clicked() {
                     action = HistoryAction::Compare(self.checked.iter().copied().collect());
                 }
+                let save = ui
+                    .add_enabled(n >= 1, egui::Button::new(format!("Save bundle ({n})")))
+                    .on_hover_text(format!(
+                        "Save the ticked runs as a .sbrun bundle (paths redacted) in the bundles folder{UNREDACTED_HINT}"
+                    ));
+                if save.clicked() {
+                    save_ids = Some(self.checked.iter().copied().collect());
+                }
             });
         }
-        let export = egui::ScrollArea::vertical().id_salt("history-detail-scroll").show(ui, |ui| self.detail_ui(ui)).inner;
-        if let Some(fmt) = export {
+        if let Some(ids) = save_ids {
+            self.save_bundle(db, &ids);
+        }
+        let clicks = egui::ScrollArea::vertical().id_salt("history-detail-scroll").show(ui, |ui| self.detail_ui(ui)).inner;
+        if let Some(fmt) = clicks.export {
             self.export_run(db, fmt);
         }
+        if clicks.bundle
+            && let Some((id, _)) = &self.detail
+        {
+            let id = *id;
+            self.save_bundle(db, &[id]);
+        }
         action
+    }
+
+    /// Saves the given runs as a redacted bundle in the bundles folder (blocking, on the UI thread).
+    pub fn save_bundle(&mut self, db: &Path, ids: &[i64]) {
+        let result = bundles::save_bundle_in(db, &self.bundles_dir, ids);
+        let ok = result.is_ok();
+        self.bundle_result = Some(result);
+        if ok {
+            self.rescan_bundles();
+        }
+    }
+
+    /// Imports each path in order; replaces `import_results` with one line per path.
+    pub fn import_paths(&mut self, db: &Path, paths: &[PathBuf]) {
+        if self.import_blocked {
+            self.import_results = vec![Err(IMPORT_BLOCKED.to_string())];
+            return;
+        }
+        self.import_results = paths.iter().map(|p| bundles::import_into(db, p)).collect();
+        if self.import_results.iter().any(Result::is_ok) {
+            self.stale = true;
+            self.rescan_bundles();
+        }
+    }
+
+    /// Draws the import results line(s) and the collapsed "Import bundle" section.
+    fn import_section(&mut self, ui: &mut egui::Ui, db: &Path) {
+        for r in &self.import_results {
+            match r {
+                Ok(t) => {
+                    ui.label(t);
+                }
+                Err(e) => {
+                    ui.colored_label(theme::error(ui), e);
+                }
+            }
+        }
+        let mut import: Option<Vec<PathBuf>> = None;
+        let mut clear_path = false;
+        let blocked = self.import_blocked;
+        egui::CollapsingHeader::new(format!("Import bundle ({} in folder)", self.bundle_files.len()))
+            .id_salt("history-import")
+            .default_open(false)
+            .show(ui, |ui| {
+                ui.weak(
+                    "Drop .sbrun files on this window, paste a path (Explorer: right-click → Copy as path), or pick one below. \
+                     Drag-and-drop from Explorer only works when Explorer also runs as administrator.",
+                );
+                ui.horizontal(|ui| {
+                    let r = ui.add(
+                        egui::TextEdit::singleline(&mut self.import_path)
+                            .desired_width(420.0)
+                            .hint_text("C:\\path\\to\\file.sbrun"),
+                    );
+                    let parsed = bundles::parse_pasted_path(&self.import_path);
+                    let enabled = !blocked && parsed.is_some();
+                    let enter = r.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter));
+                    if (ui.add_enabled(enabled, egui::Button::new("Import")).clicked() || enter)
+                        && enabled
+                        && let Some(p) = parsed
+                    {
+                        import = Some(vec![p]);
+                        clear_path = true;
+                    }
+                });
+                ui.horizontal_wrapped(|ui| {
+                    ui.label(format!("Bundles folder: {}", self.bundles_dir.display()));
+                    if ui.small_button("Open folder").clicked() {
+                        let _ = std::fs::create_dir_all(&self.bundles_dir);
+                        export::explorer(&self.bundles_dir);
+                    }
+                    if ui.small_button("Rescan").clicked() {
+                        self.bundle_files = bundles::list_bundles(&self.bundles_dir);
+                    }
+                });
+                if self.bundle_files.is_empty() {
+                    ui.weak("No .sbrun files in the bundles folder.");
+                } else {
+                    egui::ScrollArea::vertical()
+                        .id_salt("history-bundle-files-scroll")
+                        .max_height(110.0)
+                        .auto_shrink([false, true])
+                        .show(ui, |ui| {
+                        egui::Grid::new("history-bundle-files").striped(true).show(ui, |ui| {
+                            for f in &self.bundle_files {
+                                ui.add(egui::Label::new(&f.name).truncate());
+                                ui.label(bundles::size_text(f.size_bytes));
+                                if ui.add_enabled(!blocked, egui::Button::new("Import").small()).clicked() {
+                                    import = Some(vec![f.path.clone()]);
+                                }
+                                ui.end_row();
+                            }
+                        });
+                        });
+                }
+                if blocked {
+                    ui.colored_label(theme::warn(ui), IMPORT_BLOCKED);
+                }
+            });
+        if let Some(paths) = import {
+            self.import_paths(db, &paths);
+            if clear_path && matches!(self.import_results.as_slice(), [Ok(_)]) {
+                self.import_path.clear();
+            }
+        }
     }
 }
 
