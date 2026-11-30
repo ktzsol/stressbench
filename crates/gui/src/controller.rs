@@ -103,6 +103,63 @@ pub fn default_registry() -> Result<Registry, String> {
     Ok(r)
 }
 
+/// Registry after plugin discovery, with the discovery notices and per-workload provenance labels.
+pub struct PluginStartup {
+    /// Built-ins plus loaded plugin workloads.
+    pub registry: Registry,
+    /// Human-readable discovery problems (plugin_host notices + an explicit-plugin failure).
+    pub notices: Vec<String>,
+    /// Workload id -> "plugin {name} {version}, {path}" for every registered plugin workload.
+    pub labels: std::collections::BTreeMap<String, String>,
+}
+
+/// Provenance labels for every workload a loaded plugin registered.
+pub fn labels_from(report: &plugin_host::PluginReport) -> std::collections::BTreeMap<String, String> {
+    let mut m = std::collections::BTreeMap::new();
+    for l in &report.loaded {
+        for id in &l.registered {
+            m.insert(
+                id.clone(),
+                format!("plugin {} {}, {}", l.info.name, l.info.version, l.path.display()),
+            );
+        }
+    }
+    m
+}
+
+/// Built-ins + plugins (explicit paths, then `<exe dir>\plugins`). Err only when the built-in registry fails.
+pub fn startup_registry(plugins: &[PathBuf]) -> Result<PluginStartup, String> {
+    startup_registry_in(plugin_host::exe_plugins_dir().as_deref(), plugins)
+}
+
+/// Testable core: `plugins_dir` replaces the exe plugins folder.
+pub fn startup_registry_in(
+    plugins_dir: Option<&std::path::Path>,
+    plugins: &[PathBuf],
+) -> Result<PluginStartup, String> {
+    let mut registry = default_registry()?;
+    match plugin_host::load_into(&mut registry, plugins_dir, plugins) {
+        Ok(report) => {
+            let labels = labels_from(&report);
+            Ok(PluginStartup { registry, notices: report.notices, labels })
+        }
+        Err(e) => {
+            // An explicit plugin failed; the registry may hold a partial set, so start over with the scan only.
+            let mut registry = default_registry()?;
+            let mut notices = vec![format!("plugins: {e}; plugins named with --plugin were not loaded")];
+            let mut labels = std::collections::BTreeMap::new();
+            match plugin_host::load_into(&mut registry, plugins_dir, &[]) {
+                Ok(report) => {
+                    labels = labels_from(&report);
+                    notices.extend(report.notices);
+                }
+                Err(e2) => notices.push(format!("plugins: {e2}")),
+            }
+            Ok(PluginStartup { registry, notices, labels })
+        }
+    }
+}
+
 fn is_finished(ev: &RunEvent) -> bool {
     matches!(ev, RunEvent::Finished(_))
 }
@@ -409,5 +466,52 @@ impl RunController {
                 g.apply(&RunEvent::Finished(summary));
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod plugin_startup_tests {
+    use super::*;
+
+    fn ids(r: &Registry) -> Vec<String> {
+        r.list().into_iter().map(|d| d.id).collect()
+    }
+
+    #[test]
+    fn labels_from_report() {
+        let report = plugin_host::PluginReport {
+            loaded: vec![plugin_host::PluginLoad {
+                path: PathBuf::from(r"C:\p\x.dll"),
+                source: plugin_host::PluginSource::Explicit,
+                info: plugin_host::PluginInfo {
+                    name: "demo".into(),
+                    version: "1.2".into(),
+                    file_name: "x.dll".into(),
+                    workload_ids: vec!["cpu.v.a".into(), "cpu.v.b".into()],
+                },
+                registered: vec!["cpu.v.a".into()],
+            }],
+            notices: vec![],
+        };
+        let m = labels_from(&report);
+        assert_eq!(m.len(), 1);
+        assert_eq!(m["cpu.v.a"], r"plugin demo 1.2, C:\p\x.dll");
+    }
+
+    #[test]
+    fn startup_without_plugins_matches_builtins() {
+        let st = startup_registry_in(None, &[]).unwrap();
+        assert_eq!(ids(&st.registry), ids(&default_registry().unwrap()));
+        assert!(st.notices.is_empty());
+        assert!(st.labels.is_empty());
+    }
+
+    #[test]
+    fn startup_with_bad_explicit_plugin_falls_back() {
+        let st = startup_registry_in(None, &[PathBuf::from("rel.dll")]).unwrap();
+        assert_eq!(st.notices.len(), 1);
+        assert!(st.notices[0].contains("not loaded"), "{:?}", st.notices);
+        assert_eq!(ids(&st.registry), ids(&default_registry().unwrap()));
+        assert!(st.labels.is_empty());
     }
 }

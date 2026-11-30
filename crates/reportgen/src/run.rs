@@ -226,7 +226,8 @@ pub(crate) fn run_blocks(r: &RunReport, meta: &Meta) -> (String, Vec<Block>) {
         let mem = if s.hw_memory_errors > 0 { format!(" ({} memory)", s.hw_memory_errors) } else { String::new() };
         kv.push(("Hardware errors".into(), format!("{}{mem}{src}", s.hw_errors)));
     }
-    if let Some(g) = store::stressed_gpu_json(r.detail.devices_json.as_deref()) {
+    // A plugin may report kind gpu without a name; show no device line rather than a blank one.
+    if let Some(g) = store::stressed_gpu_json(r.detail.devices_json.as_deref()).filter(|g| !g.name.trim().is_empty()) {
         let (api, idx) = g.api_and_index();
         let tele = match (&g.telemetry_prefix, g.matched_by) {
             (Some(p), Some(by)) => format!("{} (matched by {by})", p.trim_end_matches('_')),

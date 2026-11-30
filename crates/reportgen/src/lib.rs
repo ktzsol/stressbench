@@ -334,6 +334,22 @@ mod tests {
     }
 
     #[test]
+    fn run_report_skips_nameless_gpu_and_plugin_only_workload_info() {
+        let store = seeded_store();
+        let mut r = gather_run(&store, 1).unwrap();
+        for w in [
+            serde_json::json!({"kind": "gpu", "name": ""}),
+            serde_json::json!({"kind": "gpu"}),
+            serde_json::json!({"plugin": {"name": "p", "version": "1"}}),
+        ] {
+            r.detail.devices_json = Some(serde_json::json!({"telemetry": [], "workload": w}).to_string());
+            for fmt in [Format::Markdown, Format::Html] {
+                assert!(!render_run(&r, fmt, &meta()).contains("Stressed GPU"));
+            }
+        }
+    }
+
+    #[test]
     fn run_report_without_system_info_and_unfinished() {
         let mut store = store::Store::open_in_memory().unwrap();
         let mut rec = store.recorder();

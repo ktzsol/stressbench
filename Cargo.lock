@@ -1076,6 +1076,7 @@ dependencies = [
  "engine",
  "jsonschema",
  "platform",
+ "plugin-host",
  "reportgen",
  "serde",
  "serde_json",

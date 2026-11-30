@@ -2,6 +2,7 @@
 #![forbid(unsafe_code)]
 
 pub mod app;
+pub mod args;
 pub mod bundles;
 pub mod compare_view;
 pub mod controller;

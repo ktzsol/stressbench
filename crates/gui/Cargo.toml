@@ -19,6 +19,7 @@ workloads-gpu.workspace = true
 workloads-storage.workspace = true
 telemetry.workspace = true
 store.workspace = true
+plugin-host.workspace = true
 reportgen.workspace = true
 serde.workspace = true
 serde_json.workspace = true

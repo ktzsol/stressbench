@@ -11,7 +11,7 @@ use crate::theme::{self, ThemeChoice};
 use eframe::egui;
 use egui_plot::{Legend, Line, Plot, PlotBounds, PlotPoint, PlotPoints};
 use engine::{Pinning, RunSpec};
-use std::collections::HashMap;
+use std::collections::{BTreeMap, HashMap};
 use std::sync::atomic::{AtomicI32, Ordering};
 use std::time::{Duration, Instant};
 use telemetry::{ChannelDesc, ChannelKind};
@@ -27,6 +27,7 @@ const PLOT_HEIGHT: f32 = 170.0;
 const MAX_LEGEND_SERIES: usize = 12;
 const SETTINGS_DEBOUNCE: Duration = Duration::from_secs(1);
 const SETTINGS_ERROR_CHARS: usize = 60;
+const PLUGIN_NOTICE_CHARS: usize = 32;
 
 /// `s` cut to at most `max_chars` characters, ending in "…" when cut; never splits a character.
 fn ellipsize(s: &str, max_chars: usize) -> std::borrow::Cow<'_, str> {
@@ -124,6 +125,9 @@ pub struct GuiApp {
     theme: ThemeChoice,
     settings_error: Option<String>,
     default_module_dir: String,
+    plugin_notices: Vec<String>,
+    plugin_labels: BTreeMap<String, String>,
+    form_errors: HashMap<String, String>,
 }
 
 impl GuiApp {
@@ -132,12 +136,16 @@ impl GuiApp {
         let descriptors = ctrl.descriptors();
         let mut forms = HashMap::new();
         let mut last_error = None;
+        let mut form_errors = HashMap::new();
         for d in &descriptors {
             match FormState::from_descriptor(d) {
                 Ok(f) => {
                     forms.insert(d.id.clone(), f);
                 }
-                Err(e) => last_error = Some(format!("{}: {e}", d.id)),
+                Err(e) => {
+                    last_error = Some(format!("{}: {e}", d.id));
+                    form_errors.insert(d.id.clone(), e.to_string());
+                }
             }
         }
         let max_threads =
@@ -192,6 +200,9 @@ impl GuiApp {
             theme: ThemeChoice::System,
             settings_error: None,
             default_module_dir,
+            plugin_notices: Vec::new(),
+            plugin_labels: BTreeMap::new(),
+            form_errors,
         }
     }
 
@@ -226,6 +237,22 @@ impl GuiApp {
     pub fn with_settings_error(mut self, msg: String) -> Self {
         self.settings_error = Some(msg);
         self
+    }
+
+    /// Plugin discovery notices (shown in the nav bar) and provenance labels per plugin workload id.
+    pub fn with_plugins(mut self, notices: Vec<String>, labels: BTreeMap<String, String>) -> Self {
+        self.plugin_notices = notices;
+        self.plugin_labels = labels;
+        self
+    }
+
+    /// Name shown in the workload picker: plugin workloads get a " (plugin)" suffix.
+    fn workload_label(&self, d: &Descriptor) -> String {
+        if self.plugin_labels.contains_key(&d.id) {
+            format!("{} (plugin)", d.name)
+        } else {
+            d.name.clone()
+        }
     }
 
     fn settings_snapshot(&self) -> GuiSettings {
@@ -584,14 +611,18 @@ impl GuiApp {
             ui.label("No workloads registered.");
             return;
         };
+        let names: Vec<String> = self.descriptors.iter().map(|d| self.workload_label(d)).collect();
         egui::ComboBox::from_label("Workload")
-            .selected_text(&cur.name)
+            .selected_text(self.workload_label(&cur))
             .show_ui(ui, |ui| {
-                for (i, d) in self.descriptors.iter().enumerate() {
-                    ui.selectable_value(&mut self.selected, i, &d.name);
+                for (i, n) in names.iter().enumerate() {
+                    ui.selectable_value(&mut self.selected, i, n.as_str());
                 }
             });
         ui.add(egui::Label::new(egui::RichText::new(&cur.description).weak()).wrap());
+        if let Some(label) = self.plugin_labels.get(&cur.id) {
+            ui.label(egui::RichText::new(format!("From {label}")).weak());
+        }
         ui.label(format!("Unit: {}", cur.ops_unit));
         ui.separator();
         ui.horizontal(|ui| {
@@ -794,6 +825,12 @@ impl GuiApp {
             if ui.button("Reset to defaults").clicked() {
                 form.reset();
             }
+        } else {
+            let why = self.form_errors.get(&cur.id).map_or("no form", String::as_str);
+            ui.colored_label(
+                theme::error(ui),
+                format!("This workload's parameters could not be shown: {why}"),
+            );
         }
     }
 }
@@ -1100,6 +1137,17 @@ impl eframe::App for GuiApp {
                             self.settings_error = None;
                         }
                     }
+                    if let Some(first) = self.plugin_notices.first() {
+                        let clear = ui.small_button("✕").clicked();
+                        let mut text = ellipsize(first, PLUGIN_NOTICE_CHARS).into_owned();
+                        if self.plugin_notices.len() > 1 {
+                            text.push_str(&format!(" (+{} more)", self.plugin_notices.len() - 1));
+                        }
+                        ui.colored_label(theme::warn(ui), text).on_hover_text(self.plugin_notices.join("\n"));
+                        if clear {
+                            self.plugin_notices.clear();
+                        }
+                    }
                 });
             });
         });
@@ -1136,7 +1184,10 @@ mod tests {
     use super::{GuiApp, SETTINGS_ERROR_CHARS, chart_groups, cycle_shortfall, ellipsize, selected_core_ids};
     use crate::controller::{RunController, default_registry};
     use crate::settings::GuiSettings;
+    use eframe::egui;
     use std::borrow::Cow;
+    use std::collections::BTreeMap;
+    use workload_api::Descriptor;
     use telemetry::{ChannelDesc, ChannelKind};
 
     fn ch(id: &str, unit: &str, kind: ChannelKind) -> ChannelDesc {
@@ -1248,6 +1299,50 @@ mod tests {
         let mut d = app();
         assert!(d.build_spec().unwrap().abort.is_empty());
         d.ctrl.shutdown();
+    }
+
+    fn desc(template: &Descriptor, id: &str, name: &str) -> Descriptor {
+        let mut d = template.clone();
+        d.id = id.into();
+        d.name = name.into();
+        d
+    }
+
+    #[test]
+    fn with_plugins_stores_and_labels_only_plugin_ids() {
+        let mut labels = BTreeMap::new();
+        labels.insert("cpu.v.x".to_string(), "plugin p 1, C:/p.dll".to_string());
+        let mut a = app().with_plugins(vec!["plugins: n".into()], labels);
+        let t = a.descriptors[0].clone();
+        assert_eq!(a.plugin_notices, vec!["plugins: n".to_string()]);
+        assert_eq!(a.workload_label(&desc(&t, "cpu.v.x", "X")), "X (plugin)");
+        assert_eq!(a.workload_label(&desc(&t, "cpu.fp32", "Fp")), "Fp");
+        a.ctrl.shutdown();
+    }
+
+    fn render(a: &mut GuiApp, size: egui::Vec2) {
+        let ctx = egui::Context::default();
+        let input = egui::RawInput {
+            screen_rect: Some(egui::Rect::from_min_size(egui::Pos2::ZERO, size)),
+            ..Default::default()
+        };
+        for _ in 0..2 {
+            ctx.run_ui(input.clone(), |ui| a.setup_form(ui)).drop_without_applying_deltas();
+        }
+    }
+
+    #[test]
+    fn missing_form_renders_without_panic_and_cannot_start() {
+        let a = app();
+        let id = a.descriptors[0].id.clone();
+        let mut labels = BTreeMap::new();
+        labels.insert(id.clone(), "plugin p 1, x".to_string());
+        let mut a = a.with_plugins(vec!["a".into(), "b".into()], labels);
+        a.forms.remove(&id);
+        a.form_errors.insert(id, "bad schema".into());
+        render(&mut a, egui::vec2(960.0, 600.0));
+        assert!(a.build_spec().is_none());
+        a.ctrl.shutdown();
     }
 
     #[test]
