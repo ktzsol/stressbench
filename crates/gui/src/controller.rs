@@ -236,8 +236,13 @@ impl RunController {
                             ));
                             providers.push(Box::new(p));
                         }
-                        Err(e) if !auto => return Err(format!("telemetry: PawnIO unavailable: {e}")),
-                        Err(e) => notes.push(format!("telemetry: PawnIO unavailable ({e})")),
+                        Err(e) => {
+                            let hint = e.hint().map(|h| format!(" \u{2014} {h}")).unwrap_or_default();
+                            if !auto {
+                                return Err(format!("telemetry: PawnIO unavailable: {e}{hint}"));
+                            }
+                            notes.push(format!("telemetry: PawnIO unavailable ({e}){hint}"));
+                        }
                     }
                 }
                 if auto || opts.telemetry == TelemetryChoice::Nvml {

@@ -509,9 +509,41 @@ fn cmd_show(db: &std::path::Path, id: i64) -> Result<u8, String> {
     Ok(0)
 }
 
+/// Failure to open the AMD provider: the message plus an optional PawnIO install hint (printed after the message).
+struct AmdOpenError {
+    msg: String,
+    hint: Option<&'static str>,
+}
+
+impl std::fmt::Display for AmdOpenError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(&self.msg)
+    }
+}
+
+impl AmdOpenError {
+    /// Print the install hint on its own stderr line, if there is one.
+    fn print_hint(&self) {
+        if let Some(h) = self.hint {
+            eprintln!("{h}");
+        }
+    }
+}
+
+impl From<AmdOpenError> for String {
+    /// Used by `?` where the error becomes the command's final message: the hint follows on its own line.
+    fn from(e: AmdOpenError) -> String {
+        match e.hint {
+            Some(h) => format!("{}\n{h}", e.msg),
+            None => e.msg,
+        }
+    }
+}
+
 /// Open the AMD provider and print its success line.
-fn open_amd(modules: Option<&Path>) -> Result<Box<dyn TelemetryProvider>, String> {
-    let p = AmdZenProvider::open(&resolve_module_dir(modules)).map_err(|e| e.to_string())?;
+fn open_amd(modules: Option<&Path>) -> Result<Box<dyn TelemetryProvider>, AmdOpenError> {
+    let p = AmdZenProvider::open(&resolve_module_dir(modules))
+        .map_err(|e| AmdOpenError { msg: e.to_string(), hint: e.hint() })?;
     let i = p.info();
     eprintln!(
         "telemetry: amd via PawnIO ({} cores, P0 {} MHz, tctl {})",
@@ -539,6 +571,7 @@ fn cmd_sensors(modules: Option<&std::path::Path>, interval: Duration, count: u32
         Ok(p) => providers.push(p),
         Err(e) => {
             eprintln!("note: amd unavailable: {e}");
+            e.print_hint();
             errors.push(format!("amd: {e}"));
         }
     }
@@ -573,6 +606,9 @@ fn cmd_hw_banks(pawnio_modules: Option<&Path>) -> Result<u8, String> {
         Ok(p) => p,
         Err(e) => {
             println!("{e}");
+            if let Some(h) = e.hint() {
+                eprintln!("{h}");
+            }
             return Ok(1);
         }
     };
@@ -837,6 +873,11 @@ fn cmd_spd(modules: Option<&Path>, port: Option<u8>, as_json: bool, raw: bool, s
         Ok(b) => b,
         Err(e) => {
             println!("{e}");
+            if let telemetry::spd::SpdError::Pawnio(p) = &e
+                && let Some(h) = p.hint()
+            {
+                eprintln!("{h}");
+            }
             return Ok(1);
         }
     };
@@ -1013,7 +1054,10 @@ fn cmd_run(a: RunArgs, db: &std::path::Path) -> Result<u8, String> {
         TelemetryArg::Auto => {
             match open_amd(a.pawnio_modules.as_deref()) {
                 Ok(p) => providers.push(p),
-                Err(e) => eprintln!("telemetry: PawnIO unavailable ({e})"),
+                Err(e) => {
+                    eprintln!("telemetry: PawnIO unavailable ({e})");
+                    e.print_hint();
+                }
             }
             match open_nvml() {
                 Ok(p) => providers.push(p),
@@ -1033,8 +1077,18 @@ fn cmd_run(a: RunArgs, db: &std::path::Path) -> Result<u8, String> {
     if matches!(a.hw_errors, HwErrorsArg::Auto | HwErrorsArg::Mca) {
         match McaPoller::open(&resolve_module_dir(a.pawnio_modules.as_deref())) {
             Ok(m) => mca = Some(m),
-            Err(e) if matches!(a.hw_errors, HwErrorsArg::Mca) => return Err(e.to_string()),
-            Err(e) => eprintln!("hw-errors: MCA polling unavailable ({e})"),
+            Err(e) if matches!(a.hw_errors, HwErrorsArg::Mca) => {
+                return Err(match e.hint() {
+                    Some(h) => format!("{e}\n{h}"),
+                    None => e.to_string(),
+                });
+            }
+            Err(e) => {
+                eprintln!("hw-errors: MCA polling unavailable ({e})");
+                if let Some(h) = e.hint() {
+                    eprintln!("{h}");
+                }
+            }
         }
     }
     if matches!(a.hw_errors, HwErrorsArg::Auto | HwErrorsArg::Whea) {

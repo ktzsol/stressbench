@@ -51,7 +51,7 @@ impl fmt::Debug for Library {
 }
 
 /// Decoded library API version.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
 pub struct Version {
     /// Major.
     pub major: u32,
@@ -73,6 +73,13 @@ impl fmt::Display for Version {
         write!(f, "{}.{}.{}", self.major, self.minor, self.patch)
     }
 }
+
+/// Oldest PawnIOLib API version we accept (`pawnio_version`; PawnIO 2.2.0 reports 2.0.0).
+pub const MIN_LIB_VERSION: Version = Version { major: 2, minor: 0, patch: 0 };
+
+/// One line shown with every "PawnIO unavailable" message.
+pub const INSTALL_HINT: &str =
+    "hint: hardware telemetry needs the PawnIO driver (2.2.0 or newer): install it from https://pawnio.eu/ or re-run the Stressbench installer";
 
 /// Errors from PawnIO.
 #[derive(Debug, thiserror::Error)]
@@ -105,6 +112,30 @@ pub enum Error {
     /// No module is loaded.
     #[error("no module loaded")]
     NoModule,
+    /// PawnIOLib is older than `MIN_LIB_VERSION`.
+    #[error("PawnIO library API {found} is too old (need {required} or newer)")]
+    TooOld {
+        /// Reported version.
+        found: Version,
+        /// Minimum accepted version.
+        required: Version,
+    },
+}
+
+impl Error {
+    /// `INSTALL_HINT` for NotInstalled, MissingSymbol, TooOld and a failed `pawnio_open` (driver not installed or
+    /// not running); `None` otherwise.
+    pub fn hint(&self) -> Option<&'static str> {
+        match self {
+            Error::NotInstalled { .. } | Error::MissingSymbol(_) | Error::TooOld { .. } => Some(INSTALL_HINT),
+            Error::Hresult { call: "pawnio_open", .. } => Some(INSTALL_HINT),
+            _ => None,
+        }
+    }
+}
+
+fn check_min(found: Version) -> Result<(), Error> {
+    if found < MIN_LIB_VERSION { Err(Error::TooOld { found, required: MIN_LIB_VERSION }) } else { Ok(()) }
 }
 
 fn check(call: &'static str, hr: Hresult) -> Result<(), Error> {
@@ -174,6 +205,7 @@ impl Library {
 
     /// Open a driver handle (`pawnio_open`).
     pub fn open(&self) -> Result<Executor, Error> {
+        check_min(self.version()?)?;
         let mut handle: *mut c_void = std::ptr::null_mut();
         // SAFETY: `handle` is a valid out pointer for the duration of the call.
         let hr = unsafe { (self.inner.open)(&mut handle) };
@@ -319,6 +351,38 @@ mod tests {
         assert!(check("x", 0).is_ok());
         assert!(check("x", 1).is_ok());
         assert!(matches!(check("x", 0x8000_4005u32 as i32), Err(Error::Hresult { hr: 0x8000_4005, .. })));
+    }
+
+    #[test]
+    fn version_ordering() {
+        let v = |major, minor, patch| Version { major, minor, patch };
+        assert!(v(2, 0, 0) < v(2, 0, 1));
+        assert!(v(2, 0, 1) < v(2, 1, 0));
+        assert!(v(2, 1, 0) < v(3, 0, 0));
+        assert_eq!(Version::decode(0x0002_0000), MIN_LIB_VERSION);
+    }
+
+    #[test]
+    fn min_version_check() {
+        assert!(check_min(MIN_LIB_VERSION).is_ok());
+        assert!(check_min(Version { major: 2, minor: 2, patch: 0 }).is_ok());
+        let e = check_min(Version { major: 1, minor: 9, patch: 9 }).unwrap_err();
+        assert!(matches!(e, Error::TooOld { .. }));
+        assert_eq!(e.to_string(), "PawnIO library API 1.9.9 is too old (need 2.0.0 or newer)");
+    }
+
+    #[test]
+    fn hint_per_variant() {
+        let some = |e: Error| e.hint() == Some(INSTALL_HINT);
+        assert!(some(Error::NotInstalled { path: PathBuf::from("x"), reason: "r".into() }));
+        assert!(some(Error::MissingSymbol("pawnio_open")));
+        assert!(some(Error::TooOld { found: Version::decode(0x0001_0000), required: MIN_LIB_VERSION }));
+        assert!(some(Error::Hresult { call: "pawnio_open", hr: 0x8007_0002 }));
+        assert!(Error::Hresult { call: "pawnio_load", hr: 1 }.hint().is_none());
+        assert!(Error::Hresult { call: "pawnio_version", hr: 1 }.hint().is_none());
+        assert!(Error::InvalidName.hint().is_none());
+        assert!(Error::AlreadyLoaded.hint().is_none());
+        assert!(Error::NoModule.hint().is_none());
     }
 
     #[test]

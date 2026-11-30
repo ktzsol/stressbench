@@ -198,6 +198,18 @@ fn construction_failures() {
 }
 
 #[test]
+fn zen_error_hint() {
+    let missing = pawnio::Error::MissingSymbol("pawnio_open");
+    assert_eq!(ZenError::Pawnio(missing).hint(), Some(pawnio::INSTALL_HINT));
+    assert!(ZenError::Pawnio(pawnio::Error::NoModule).hint().is_none());
+    assert!(ZenError::Unsupported { vendor: "GenuineIntel".into(), family: 6 }.hint().is_none());
+    assert!(ZenError::Busy.hint().is_none());
+    assert!(ZenError::Probe("x".into()).hint().is_none());
+    let io = std::io::Error::from(std::io::ErrorKind::NotFound);
+    assert!(ZenError::ModuleMissing { path: PathBuf::from("x"), source: io }.hint().is_none());
+}
+
+#[test]
 fn module_dir_resolution() {
     assert_eq!(resolve_module_dir(Some(Path::new("X:\\m"))), PathBuf::from("X:\\m"));
 }

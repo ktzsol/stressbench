@@ -89,6 +89,16 @@ pub enum ZenError {
     Probe(String),
 }
 
+impl ZenError {
+    /// Install hint for PawnIO failures; `None` for every other variant (unsupported CPU, module-file errors, ...).
+    pub fn hint(&self) -> Option<&'static str> {
+        match self {
+            ZenError::Pawnio(e) => e.hint(),
+            _ => None,
+        }
+    }
+}
+
 /// What the provider found at construction.
 #[derive(Debug, Clone, Serialize)]
 pub struct ZenInfo {

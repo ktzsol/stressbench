@@ -1,0 +1,22 @@
+Stressbench third-party notices
+===============================
+
+Stressbench
+  Licensed under the GNU General Public License, version 3 or later (see LICENSE.txt).
+  Source code: <STRESSBENCH_SOURCE_URL>
+
+PawnIO modules (bundled, unmodified)
+  Files: pawnio-modules\AMDFamily17.bin, pawnio-modules\SmbusPIIX4.bin, pawnio-modules\SmbusI801.bin
+  Origin: PawnIO.Modules release 0.2.12
+  Licence: as stated in pawnio-modules\COPYING.txt (GNU Lesser General Public License, version 2.1)
+  Source: https://github.com/namazso/PawnIO.Modules/tree/0.2.12
+
+PawnIO driver (NOT included)
+  The PawnIO driver is not part of this package. The Stressbench installer downloads the official PawnIO setup
+  (version 2.2.0) from https://github.com/namazso/PawnIO.Setup at install time and verifies its SHA-256 before running it.
+  Driver source: https://github.com/namazso/PawnIO (GPL-2.0). The portable zip does not contain or install it;
+  see https://pawnio.eu/.
+
+Rust libraries
+  Stressbench statically links Rust crates, each under its own licence. The exact list is in the Cargo.lock file of
+  the source repository: <STRESSBENCH_SOURCE_URL>
