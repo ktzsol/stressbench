@@ -29,7 +29,9 @@ pub use memory::{
 };
 pub use mutex::{NamedMutex, NamedMutexGuard};
 pub use numa::{Residency, numa_node_count, numa_node_of};
-pub use process::{ProcessMemory, process_memory};
+pub use process::{
+    Liveness, ProcessIdentity, ProcessMemory, boot_time_filetime, current_process_identity, process_liveness, process_memory,
+};
 pub use smbios::parse_smbios;
 #[cfg(windows)]
 pub use storage::{IoFile, IoKind, IoQueue, IoReq, IoStats, OpenOpts, StorageError, VolumeInfo, volume_info};

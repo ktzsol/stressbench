@@ -1,0 +1,270 @@
+//! Interrupted-run bookkeeping: crash reports, process probes and the startup sweep.
+use crate::{RunId, Store, StoreError};
+use chrono::{DateTime, Utc};
+use rusqlite::params;
+use serde::{Deserialize, Serialize};
+
+/// Status string of a run that never reached `Finished`.
+pub const INTERRUPTED: &str = "interrupted";
+
+/// Why a run ended up interrupted.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum InterruptCause {
+    /// A panic unwound through the recorder.
+    Panic,
+    /// Storing the run failed.
+    StorageError,
+    /// The recorder was finished without a `Finished` event.
+    RecorderClosed,
+    /// The recorder was dropped without a `Finished` event.
+    RecorderDropped,
+    /// The owning process is gone.
+    ProcessExit,
+    /// The system restarted since the run started.
+    SystemRestart,
+    /// Unknown cause (written by a newer build).
+    #[serde(other)]
+    Unknown,
+}
+
+/// One event-log finding (filled by the post-mortem step; empty for now).
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, Default)]
+pub struct PostMortemEvent {
+    /// Event id.
+    #[serde(default)]
+    pub event_id: u32,
+    /// Creation time as reported by the log.
+    #[serde(default)]
+    pub time_created: Option<String>,
+    /// Rendered detail.
+    #[serde(default)]
+    pub detail: String,
+}
+
+/// Structured reason stored in `runs.crash_json`.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct CrashReport {
+    /// Why the run was interrupted.
+    pub cause: InterruptCause,
+    /// Panic message or storage error text.
+    #[serde(default)]
+    pub detail: Option<String>,
+    /// RFC3339 time the interruption was detected.
+    pub detected_at: String,
+    /// `runs.heartbeat_at` at marking time.
+    #[serde(default)]
+    pub last_activity_at: Option<String>,
+    /// RFC3339 approximate boot time (sweep only).
+    #[serde(default)]
+    pub boot_time: Option<String>,
+    /// WHEA fatal events (post-mortem; empty for now).
+    #[serde(default)]
+    pub whea_fatal: Vec<PostMortemEvent>,
+    /// Kernel-Power 41 events (post-mortem).
+    #[serde(default)]
+    pub kernel_power_41: Vec<PostMortemEvent>,
+    /// Unexpected-shutdown events (post-mortem).
+    #[serde(default)]
+    pub unexpected_shutdown: Vec<PostMortemEvent>,
+    /// Event-log query error (post-mortem).
+    #[serde(default)]
+    pub event_log_error: Option<String>,
+}
+
+impl CrashReport {
+    fn new(cause: InterruptCause, detail: Option<String>, last_activity_at: Option<String>) -> Self {
+        Self {
+            cause,
+            detail,
+            detected_at: Utc::now().to_rfc3339(),
+            last_activity_at,
+            boot_time: None,
+            whea_fatal: Vec::new(),
+            kernel_power_41: Vec::new(),
+            unexpected_shutdown: Vec::new(),
+            event_log_error: None,
+        }
+    }
+
+    /// One line for CLI/GUI.
+    pub fn summary_line(&self) -> String {
+        let d = self.detail.as_deref().unwrap_or("unknown");
+        let mut s = match self.cause {
+            InterruptCause::Panic => format!("panic: {d}"),
+            InterruptCause::StorageError => format!("storage error: {d}"),
+            InterruptCause::RecorderClosed => "run recorder closed before the run finished".to_string(),
+            InterruptCause::RecorderDropped => "run recorder dropped before the run finished".to_string(),
+            InterruptCause::ProcessExit => "process ended without finishing the run".to_string(),
+            InterruptCause::SystemRestart => "did not finish; the system has restarted since".to_string(),
+            InterruptCause::Unknown => "interrupted for an unknown reason".to_string(),
+        };
+        if let Some(t) = &self.last_activity_at {
+            s.push_str(&format!(" (last data {t})"));
+        }
+        s
+    }
+}
+
+/// OS queries the sweep needs; fakeable in tests.
+pub trait CrashProbe {
+    /// Liveness of the process that owns a run.
+    fn liveness(&self, owner: &platform::ProcessIdentity) -> platform::Liveness;
+    /// Approximate boot time of the machine.
+    fn boot_time(&self) -> Option<DateTime<Utc>>;
+}
+
+/// Real probe backed by the platform layer.
+pub struct OsProbe;
+
+impl CrashProbe for OsProbe {
+    fn liveness(&self, owner: &platform::ProcessIdentity) -> platform::Liveness {
+        platform::process_liveness(owner)
+    }
+
+    fn boot_time(&self) -> Option<DateTime<Utc>> {
+        platform::boot_time_filetime().and_then(filetime_to_utc)
+    }
+}
+
+/// FILETIME (100 ns since 1601-01-01 UTC) to UTC; None if out of chrono range.
+pub fn filetime_to_utc(ft: u64) -> Option<DateTime<Utc>> {
+    let secs = i64::try_from(ft / 10_000_000).ok()?.checked_sub(11_644_473_600)?;
+    let nanos = u32::try_from(ft % 10_000_000).ok()? * 100;
+    DateTime::from_timestamp(secs, nanos)
+}
+
+/// A run the sweep marked interrupted.
+#[derive(Debug, Clone, PartialEq)]
+pub struct InterruptedRun {
+    /// Row id.
+    pub id: RunId,
+    /// Workload id.
+    pub workload_id: String,
+    /// RFC3339 start time.
+    pub started_at: String,
+    /// What was stored.
+    pub report: CrashReport,
+}
+
+/// Mark run `id` interrupted unless it already has a status; returns whether a row changed.
+pub(crate) fn mark_row(
+    conn: &rusqlite::Connection,
+    id: RunId,
+    cause: InterruptCause,
+    detail: Option<String>,
+) -> Result<bool, StoreError> {
+    let last: Option<String> =
+        conn.query_row("SELECT heartbeat_at FROM runs WHERE id = ?1", params![id], |r| r.get(0)).unwrap_or(None);
+    let report = CrashReport::new(cause, detail, last);
+    mark_with_report(conn, id, &report)
+}
+
+fn mark_with_report(conn: &rusqlite::Connection, id: RunId, report: &CrashReport) -> Result<bool, StoreError> {
+    let n = conn.execute(
+        "UPDATE runs SET status = ?1, crash_json = ?2 WHERE id = ?3 AND status IS NULL",
+        params![INTERRUPTED, serde_json::to_string(report)?, id],
+    )?;
+    Ok(n == 1)
+}
+
+impl Store {
+    /// Startup sweep: mark unfinished runs whose owning process is provably gone as interrupted. Idempotent and safe
+    /// to run from two processes at once; each row is reported by exactly one sweep.
+    pub fn reconcile_interrupted(&mut self, probe: &dyn CrashProbe) -> Result<Vec<InterruptedRun>, StoreError> {
+        let boot = probe.boot_time();
+        // Boot time = now - uptime shifts when the wall clock is stepped, so it only picks a cause or breaks an
+        // Unknown tie; it never overrides Alive.
+        let predates_boot = |t: Option<DateTime<Utc>>| match (boot, t) {
+            (Some(b), Some(t)) => t < b - chrono::Duration::seconds(2),
+            _ => false,
+        };
+        type Row = (RunId, String, String, Option<i64>, Option<i64>, Option<String>);
+        let rows: Vec<Row> = {
+            let mut st = self.conn.prepare(
+                "SELECT id, workload_id, started_at, owner_pid, owner_created, heartbeat_at FROM runs WHERE status IS NULL",
+            )?;
+            let it = st.query_map([], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?, r.get(5)?)))?;
+            it.collect::<Result<_, _>>()?
+        };
+        let mut out = Vec::new();
+        for (id, workload_id, started_at, pid, created, heartbeat) in rows {
+            let owner = match (pid.and_then(|p| u32::try_from(p).ok()), created) {
+                (Some(pid), Some(c)) => Some(platform::ProcessIdentity { pid, created: c as u64 }),
+                _ => None,
+            };
+            let cause = match owner {
+                Some(o) => {
+                    if Some(o) == self.owner {
+                        continue;
+                    }
+                    let created_utc = filetime_to_utc(o.created);
+                    match probe.liveness(&o) {
+                        platform::Liveness::Alive => continue,
+                        platform::Liveness::Dead if predates_boot(created_utc) => InterruptCause::SystemRestart,
+                        platform::Liveness::Dead => InterruptCause::ProcessExit,
+                        platform::Liveness::Unknown if predates_boot(created_utc) => InterruptCause::SystemRestart,
+                        platform::Liveness::Unknown => continue,
+                    }
+                }
+                None => {
+                    let started = DateTime::parse_from_rfc3339(&started_at).ok().map(|d| d.with_timezone(&Utc));
+                    if predates_boot(started) {
+                        InterruptCause::SystemRestart
+                    } else {
+                        continue;
+                    }
+                }
+            };
+            let mut report = CrashReport::new(cause, None, heartbeat);
+            report.boot_time = boot.map(|b| b.to_rfc3339());
+            if mark_with_report(&self.conn, id, &report)? {
+                out.push(InterruptedRun { id, workload_id, started_at, report });
+            }
+        }
+        Ok(out)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn report(cause: InterruptCause, detail: Option<&str>, last: Option<&str>) -> CrashReport {
+        CrashReport::new(cause, detail.map(str::to_string), last.map(str::to_string))
+    }
+
+    #[test]
+    fn serde_round_trip_and_unknown_cause() {
+        let r = report(InterruptCause::StorageError, Some("disk full"), Some("2026-11-29T10:11:12Z"));
+        let back: CrashReport = serde_json::from_str(&serde_json::to_string(&r).unwrap()).unwrap();
+        assert_eq!(back, r);
+        let j = r#"{"cause":"from_the_future","detected_at":"x"}"#;
+        let u: CrashReport = serde_json::from_str(j).unwrap();
+        assert_eq!(u.cause, InterruptCause::Unknown);
+        assert!(u.whea_fatal.is_empty() && u.detail.is_none());
+    }
+
+    #[test]
+    fn filetime_known_value() {
+        let t = filetime_to_utc(116_444_736_000_000_000).unwrap();
+        assert_eq!(t.to_rfc3339(), "1970-01-01T00:00:00+00:00");
+    }
+
+    #[test]
+    fn summary_lines() {
+        let l = Some("2026-11-29T10:11:12Z");
+        let cases = [
+            (InterruptCause::Panic, Some("boom"), "panic: boom"),
+            (InterruptCause::StorageError, Some("disk full"), "storage error: disk full"),
+            (InterruptCause::RecorderClosed, None, "run recorder closed before the run finished"),
+            (InterruptCause::RecorderDropped, None, "run recorder dropped before the run finished"),
+            (InterruptCause::ProcessExit, None, "process ended without finishing the run"),
+            (InterruptCause::SystemRestart, None, "did not finish; the system has restarted since"),
+        ];
+        for (c, d, want) in cases {
+            assert_eq!(report(c, d, None).summary_line(), want);
+            assert_eq!(report(c, d, l).summary_line(), format!("{want} (last data 2026-11-29T10:11:12Z)"));
+        }
+    }
+}

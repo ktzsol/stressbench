@@ -3,7 +3,7 @@
 
 use eframe::egui;
 use gui::app::{GuiApp, SMOKE_EXIT, SmokeOpts};
-use gui::controller::{RunController, default_registry};
+use gui::controller::{self, RunController, default_registry};
 use gui::settings::{self, GuiSettings};
 use gui::theme;
 use std::sync::atomic::Ordering;
@@ -22,6 +22,16 @@ fn main() {
             std::process::exit(2);
         }
     };
+    let db_path = controller::default_db_path();
+    engine::panic_log::install(db_path.parent().map(|p| p.join("panic.log")));
+    // Mark runs left behind by dead processes; never create the database just for this.
+    if smoke.is_none() && db_path.exists() {
+        let _ = std::thread::Builder::new().name("interrupted-sweep".into()).spawn(move || {
+            if let Ok(mut s) = store::Store::open(&db_path) {
+                let _ = s.reconcile_interrupted(&store::OsProbe);
+            }
+        });
+    }
     let registry = match default_registry() {
         Ok(r) => r,
         Err(e) => {

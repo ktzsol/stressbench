@@ -2,8 +2,10 @@
 #![forbid(unsafe_code)]
 
 pub mod compare;
+mod crash;
 pub mod devices;
 mod regression;
+pub use crash::{CrashProbe, CrashReport, InterruptCause, InterruptedRun, OsProbe, PostMortemEvent, INTERRUPTED};
 pub use devices::{StressedGpu, is_gpu_workload, stressed_gpu, stressed_gpu_json};
 pub use regression::*;
 mod schema;
@@ -62,6 +64,7 @@ fn enum_str<T: Serialize>(v: &T) -> Result<String, StoreError> {
 /// A SQLite-backed run store.
 pub struct Store {
     conn: Connection,
+    owner: Option<platform::ProcessIdentity>,
 }
 
 impl Store {
@@ -77,7 +80,7 @@ impl Store {
         conn.query_row("PRAGMA journal_mode=WAL", [], |r| r.get::<_, String>(0))?;
         conn.pragma_update(None, "foreign_keys", true)?;
         schema::migrate(&mut conn)?;
-        Ok(Self { conn })
+        Ok(Self { conn, owner: platform::current_process_identity() })
     }
 
     /// Open a private in-memory database.
@@ -85,13 +88,20 @@ impl Store {
         let mut conn = Connection::open_in_memory()?;
         conn.pragma_update(None, "foreign_keys", true)?;
         schema::migrate(&mut conn)?;
-        Ok(Self { conn })
+        Ok(Self { conn, owner: platform::current_process_identity() })
+    }
+
+    /// Override the owner identity written into new runs (tests).
+    pub fn set_owner(&mut self, owner: Option<platform::ProcessIdentity>) {
+        self.owner = owner;
     }
 
     /// Create a recorder that consumes one run's events.
     pub fn recorder(&mut self) -> Recorder<'_> {
         Recorder {
             conn: &mut self.conn,
+            owner: self.owner,
+            closed: false,
             run_id: None,
             iters: Vec::new(),
             tele: Vec::new(),
@@ -121,7 +131,7 @@ impl Store {
             }
         }
         if f.finished_only {
-            sql.push_str(" AND status IS NOT NULL");
+            sql.push_str(" AND status IS NOT NULL AND status <> 'interrupted'");
         }
         sql.push_str(" ORDER BY id DESC");
         if f.limit > 0 {
@@ -291,7 +301,7 @@ impl Store {
         let found = self
             .conn
             .query_row(
-                "SELECT id, uuid, workload_id, mode, label, started_at, status, summary_json, spec_json, resolved_params_json, system_json, affinity_json, channels_json, devices_json FROM runs WHERE id = ?1",
+                "SELECT id, uuid, workload_id, mode, label, started_at, status, summary_json, spec_json, resolved_params_json, system_json, affinity_json, channels_json, devices_json, crash_json FROM runs WHERE id = ?1",
                 params![id],
                 |r| {
                     Ok((
@@ -303,11 +313,12 @@ impl Store {
                         r.get::<_, Option<String>>(11)?,
                         r.get::<_, String>(12)?,
                         r.get::<_, Option<String>>(13)?,
+                        r.get::<_, Option<String>>(14)?,
                     ))
                 },
             )
             .optional()?;
-        let Some((row, spec_json, resolved_params_json, summary_json, system_json, affinity_json, channels_json, devices_json)) = found else {
+        let Some((row, spec_json, resolved_params_json, summary_json, system_json, affinity_json, channels_json, devices_json, crash_json)) = found else {
             return Err(StoreError::NotFound(id));
         };
         let count = |sql: &str| -> Result<i64, StoreError> { Ok(self.conn.query_row(sql, params![id], |r| r.get(0))?) };
@@ -320,6 +331,7 @@ impl Store {
             affinity_json,
             channels_json,
             devices_json,
+            crash: crash_json.as_deref().and_then(|j| serde_json::from_str(j).ok()),
             iteration_count: count("SELECT COUNT(*) FROM iterations WHERE run_id = ?1")?,
             telemetry_count: count("SELECT COUNT(*) FROM telemetry WHERE run_id = ?1")?,
             event_count: count("SELECT COUNT(*) FROM events WHERE run_id = ?1")?,
@@ -365,7 +377,7 @@ pub struct RunFilter {
     pub workload_id: Option<String>,
     /// "stress" or "bench".
     pub mode: Option<String>,
-    /// Only runs that have a final status.
+    /// Only runs that have a final status (interrupted runs have none).
     pub finished_only: bool,
     /// Maximum rows; 0 = no limit.
     pub limit: u32,
@@ -462,6 +474,8 @@ pub struct RunDetail {
     pub channels_json: String,
     /// Devices the run used: {"telemetry": [TelemetryDevice..], "workload": {..}} (None for runs recorded before schema v4).
     pub devices_json: Option<String>,
+    /// Why the run was interrupted (None for runs that finished; invalid stored JSON also gives None).
+    pub crash: Option<CrashReport>,
     /// Stored iteration rows.
     pub iteration_count: i64,
     /// Stored telemetry rows.
@@ -490,6 +504,9 @@ struct IterRow {
 /// every 500 rows or 250 ms, and always on RepeatFinished/Finished.
 pub struct Recorder<'a> {
     conn: &'a mut Connection,
+    owner: Option<platform::ProcessIdentity>,
+    /// True once Finished was recorded or the run was finalized (finish/abandon/drop).
+    closed: bool,
     run_id: Option<RunId>,
     iters: Vec<IterRow>,
     tele: Vec<(u64, String, f64)>,
@@ -508,8 +525,8 @@ impl Recorder<'_> {
                 return Err(StoreError::Protocol("duplicate Started event".into()));
             }
             self.conn.execute(
-                "INSERT INTO runs(uuid, workload_id, workload_version, contract_version, mode, label, threads, spec_json, resolved_params_json, channels_json, started_at, system_json, affinity_json)
-                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13)",
+                "INSERT INTO runs(uuid, workload_id, workload_version, contract_version, mode, label, threads, spec_json, resolved_params_json, channels_json, started_at, system_json, affinity_json, owner_pid, owner_created, heartbeat_at)
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?11)",
                 params![
                     run_id.to_string(),
                     descriptor.id,
@@ -524,6 +541,8 @@ impl Recorder<'_> {
                     started_at.to_rfc3339(),
                     serde_json::to_string(system)?,
                     serde_json::to_string(affinity)?,
+                    self.owner.map(|o| i64::from(o.pid)),
+                    self.owner.map(|o| o.created as i64),
                 ],
             )?;
             let id = self.conn.last_insert_rowid();
@@ -582,9 +601,10 @@ impl Recorder<'_> {
             RunEvent::Finished(summary) => {
                 self.flush()?;
                 self.conn.execute(
-                    "UPDATE runs SET finished_at = ?1, status = ?2, summary_json = ?3 WHERE id = ?4",
+                    "UPDATE runs SET finished_at = ?1, status = ?2, summary_json = ?3, crash_json = NULL WHERE id = ?4",
                     params![chrono::Utc::now().to_rfc3339(), enum_str(&summary.status)?, serde_json::to_string(summary)?, run_id],
                 )?;
+                self.closed = true;
                 return Ok(None);
             }
         }
@@ -632,6 +652,7 @@ impl Recorder<'_> {
                 ins.execute(params![run_id, clamp(*t), k, d])?;
             }
         }
+        tx.execute("UPDATE runs SET heartbeat_at = ?1 WHERE id = ?2", params![chrono::Utc::now().to_rfc3339(), run_id])?;
         tx.commit()?;
         self.iters.clear();
         self.tele.clear();
@@ -640,9 +661,42 @@ impl Recorder<'_> {
         Ok(())
     }
 
-    /// Flush any buffered rows.
+    /// Mark the run interrupted unless it already has a status; no-op without a stored run or once closed.
+    fn mark_interrupted(&mut self, cause: InterruptCause, detail: Option<String>) -> Result<(), StoreError> {
+        let Some(run_id) = self.run_id else { return Ok(()) };
+        if self.closed {
+            return Ok(());
+        }
+        self.closed = true;
+        crash::mark_row(self.conn, run_id, cause, detail).map(|_| ())
+    }
+
+    /// Flush any buffered rows; a run that was Started but never Finished is marked interrupted
+    /// (cause `RecorderClosed`).
     pub fn finish(mut self) -> Result<(), StoreError> {
-        self.flush()
+        let r = self.flush();
+        let m = self.mark_interrupted(InterruptCause::RecorderClosed, None);
+        r.and(m)
+    }
+
+    /// Best-effort: flush, then mark the run interrupted with cause `StorageError` and `reason` as detail.
+    pub fn abandon(mut self, reason: &str) {
+        let _ = self.flush();
+        let _ = self.mark_interrupted(InterruptCause::StorageError, Some(reason.to_string()));
+    }
+}
+
+impl Drop for Recorder<'_> {
+    fn drop(&mut self) {
+        if self.closed || self.run_id.is_none() {
+            return;
+        }
+        let _ = self.flush();
+        if std::thread::panicking() {
+            let _ = self.mark_interrupted(InterruptCause::Panic, engine::panic_log::last_panic());
+        } else {
+            let _ = self.mark_interrupted(InterruptCause::RecorderDropped, None);
+        }
     }
 }
 

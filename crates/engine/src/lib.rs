@@ -5,6 +5,7 @@
 #![forbid(unsafe_code)]
 
 mod abort;
+pub mod panic_log;
 mod registry;
 mod run;
 

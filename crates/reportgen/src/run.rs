@@ -215,6 +215,9 @@ pub(crate) fn run_blocks(r: &RunReport, meta: &Meta) -> (String, Vec<Block>) {
         ("Started".to_string(), row.started_at.clone()),
         ("UUID".to_string(), row.uuid.clone()),
     ];
+    if let Some(c) = &r.detail.crash {
+        kv.push(("Interrupted".into(), c.summary_line()));
+    }
     if let Some(s) = &r.summary {
         kv.push(("Wall time".into(), format!("{:.1} s", s.wall_ns as f64 / 1e9)));
         kv.push(("Iterations".into(), s.iterations.to_string()));

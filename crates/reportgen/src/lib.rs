@@ -338,7 +338,7 @@ mod tests {
         let mut store = store::Store::open_in_memory().unwrap();
         let mut rec = store.recorder();
         rec.record(&started("open", engine::SystemInfo::default())).unwrap();
-        rec.finish().unwrap();
+        std::mem::forget(rec); // finish()/drop would mark the run interrupted; this models a killed process
         let mut r = gather_run(&store, 1).unwrap();
         r.detail.system_json = None;
         for fmt in [Format::Markdown, Format::Html] {

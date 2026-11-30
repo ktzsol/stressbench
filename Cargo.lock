@@ -2512,6 +2512,7 @@ dependencies = [
  "analysis",
  "chrono",
  "engine",
+ "platform",
  "rusqlite",
  "serde",
  "serde_json",

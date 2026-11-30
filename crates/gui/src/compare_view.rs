@@ -210,7 +210,7 @@ impl CompareView {
             if self.baseline != before {
                 self.stale = true;
             }
-            if ui.checkbox(&mut self.include_failed, "Include failed/cancelled").changed() {
+            if ui.checkbox(&mut self.include_failed, "Include failed/cancelled/aborted").changed() {
                 self.stale = true;
             }
             if ui.checkbox(&mut self.allow_mixed, "Allow mixed configs").changed() {
@@ -223,7 +223,7 @@ impl CompareView {
         for n in &self.notes {
             let mut t = format!("note: {n}");
             if matches!(n, CompareNote::DroppedStatus { .. }) {
-                t.push_str(" — tick 'Include failed/cancelled' to keep it");
+                t.push_str(" — tick 'Include failed/cancelled/aborted' to keep it");
             }
             ui.weak(t);
         }

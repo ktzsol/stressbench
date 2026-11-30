@@ -3,7 +3,7 @@ use crate::StoreError;
 use rusqlite::Connection;
 
 /// Highest schema version this build understands.
-pub const SCHEMA_VERSION: i64 = 4;
+pub const SCHEMA_VERSION: i64 = 5;
 
 const V1: &str = "
 CREATE TABLE runs(
@@ -84,6 +84,15 @@ pub fn migrate(conn: &mut Connection) -> Result<(), StoreError> {
         tx.pragma_update(None, "user_version", 4)?;
         tx.commit()?;
     }
+    if v < 5 {
+        let tx = conn.transaction()?;
+        tx.execute_batch(
+            "ALTER TABLE runs ADD COLUMN owner_pid INTEGER; ALTER TABLE runs ADD COLUMN owner_created INTEGER; \
+             ALTER TABLE runs ADD COLUMN heartbeat_at TEXT; ALTER TABLE runs ADD COLUMN crash_json TEXT;",
+        )?;
+        tx.pragma_update(None, "user_version", 5)?;
+        tx.commit()?;
+    }
     Ok(())
 }
 
@@ -99,8 +108,16 @@ mod tests {
             .collect()
     }
 
+    fn assert_v5_columns(conn: &Connection) {
+        let mut st = conn.prepare("PRAGMA table_info(runs)").unwrap();
+        let cols: Vec<String> = st.query_map([], |r| r.get::<_, String>(1)).unwrap().map(Result::unwrap).collect();
+        for c in ["owner_pid", "owner_created", "heartbeat_at", "crash_json"] {
+            assert!(cols.contains(&c.to_string()), "missing column {c}");
+        }
+    }
+
     #[test]
-    fn migrates_v1_to_v4() {
+    fn migrates_v1_to_v5() {
         let mut conn = Connection::open_in_memory().unwrap();
         conn.execute_batch(V1).unwrap();
         conn.pragma_update(None, "user_version", 1).unwrap();
@@ -108,20 +125,22 @@ mod tests {
         let v: i64 = conn
             .query_row("PRAGMA user_version", [], |r| r.get(0))
             .unwrap();
-        assert_eq!(v, 4);
+        assert_eq!(v, 5);
+        assert_v5_columns(&conn);
         let cols = iter_columns(&conn);
         assert!(cols.contains(&"lp_group".to_string()));
         assert!(cols.contains(&"lp_number".to_string()));
     }
 
     #[test]
-    fn fresh_db_migrates_to_v4() {
+    fn fresh_db_migrates_to_v5() {
         let mut conn = Connection::open_in_memory().unwrap();
         migrate(&mut conn).unwrap();
         let v: i64 = conn
             .query_row("PRAGMA user_version", [], |r| r.get(0))
             .unwrap();
-        assert_eq!(v, 4);
+        assert_eq!(v, 5);
+        assert_v5_columns(&conn);
         assert!(iter_columns(&conn).contains(&"lp_number".to_string()));
     }
 }

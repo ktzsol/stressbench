@@ -109,13 +109,23 @@ fn event_before_started_is_protocol_error() {
 }
 
 #[test]
-fn reopening_file_db_keeps_schema_v4() {
+fn reopening_file_db_keeps_schema_v5() {
     let path = std::env::temp_dir().join(format!("stressbench-test-{}.db", uuid::Uuid::new_v4()));
     for _ in 0..2 {
         drop(Store::open(&path).expect("open"));
         let c = rusqlite::Connection::open(&path).expect("raw open");
         let v: i64 = c.query_row("PRAGMA user_version", [], |r| r.get(0)).expect("version");
-        assert_eq!(v, 4);
+        assert_eq!(v, 5);
+        let cols: Vec<String> = c
+            .prepare("PRAGMA table_info(runs)")
+            .expect("prepare")
+            .query_map([], |r| r.get::<_, String>(1))
+            .expect("cols")
+            .map(|c| c.expect("col"))
+            .collect();
+        for want in ["owner_pid", "owner_created", "heartbeat_at", "crash_json"] {
+            assert!(cols.iter().any(|c| c == want), "missing column {want}");
+        }
     }
     for suffix in ["", "-wal", "-shm"] {
         let mut p = path.clone().into_os_string();
@@ -125,7 +135,7 @@ fn reopening_file_db_keeps_schema_v4() {
 }
 
 #[test]
-fn v1_database_migrates_to_v4() {
+fn v1_database_migrates_to_v5() {
     let path = std::env::temp_dir().join(format!("stressbench-test-{}.db", uuid::Uuid::new_v4()));
     {
         let c = rusqlite::Connection::open(&path).expect("raw open");
@@ -155,7 +165,7 @@ fn v1_database_migrates_to_v4() {
     drop(store);
     let c = rusqlite::Connection::open(&path).expect("raw open");
     let v: i64 = c.query_row("PRAGMA user_version", [], |r| r.get(0)).expect("version");
-    assert_eq!(v, 4);
+    assert_eq!(v, 5);
     drop(c);
     for suffix in ["", "-wal", "-shm"] {
         let mut p = path.clone().into_os_string();
@@ -374,7 +384,7 @@ fn streaming_reads() {
     assert!(matches!(store.events(999), Err(store::StoreError::NotFound(999))));
 }
 
-/// Records a Started event only, leaving the run unfinished; returns its id.
+/// Records a Started event only, leaving the run unfinished (status NULL, as after a hard kill); returns its id.
 fn record_unfinished(store: &mut Store) -> i64 {
     let mut rec = store.recorder();
     let id = rec
@@ -391,7 +401,8 @@ fn record_unfinished(store: &mut Store) -> i64 {
             cycle: Vec::new(),
         })
         .expect("started");
-    rec.finish().expect("finish");
+    // finish() or drop would mark the row interrupted; a killed process runs neither.
+    std::mem::forget(rec);
     id.expect("id")
 }
 

@@ -297,9 +297,30 @@ fn registry() -> Result<Registry, String> {
     Ok(r)
 }
 
+/// Open the store and mark runs left behind by dead processes as interrupted, noting each on stderr.
+fn open_store(db: &Path) -> Result<Store, store::StoreError> {
+    let mut store = Store::open(db)?;
+    match store.reconcile_interrupted(&store::OsProbe) {
+        Ok(runs) => {
+            for r in runs {
+                eprintln!(
+                    "note: run {} ({}, started {}) was interrupted: {}",
+                    r.id,
+                    r.workload_id,
+                    r.started_at,
+                    r.report.summary_line()
+                );
+            }
+        }
+        Err(e) => eprintln!("warning: interrupted-run check failed: {e}"),
+    }
+    Ok(store)
+}
+
 fn main() -> ExitCode {
     let cli = Cli::parse();
     let db = cli.db.unwrap_or_else(default_db);
+    engine::panic_log::install(db.parent().map(|p| p.join("panic.log")));
     let res = match cli.cmd {
         Cmd::List => cmd_list(),
         Cmd::Describe { id } => cmd_describe(&id),
@@ -357,7 +378,7 @@ fn cmd_history(
     mode: Option<ModeArg>,
     as_json: bool,
 ) -> Result<u8, String> {
-    let store = Store::open(db).map_err(|e| e.to_string())?;
+    let store = open_store(db).map_err(|e| e.to_string())?;
     let filter = store::RunFilter { label, workload_id: workload, mode: mode.map(|m| m.as_str().to_string()), finished_only: false, limit };
     let runs = store.list_runs_filtered(&filter).map_err(|e| e.to_string())?;
     if as_json {
@@ -389,25 +410,25 @@ fn cmd_history(
 }
 
 fn cmd_compare(db: &std::path::Path, a: &report::CompareArgs) -> Result<u8, String> {
-    let store = Store::open(db).map_err(|e| e.to_string())?;
+    let store = open_store(db).map_err(|e| e.to_string())?;
     report::run_compare(&store, a).map_err(|e| e.to_string())?;
     Ok(0)
 }
 
 fn cmd_regress(db: &std::path::Path, a: &report::RegressArgs) -> Result<u8, String> {
-    let store = Store::open(db).map_err(|e| e.to_string())?;
+    let store = open_store(db).map_err(|e| e.to_string())?;
     report::run_regress(&store, a).map_err(|e| e.to_string())?;
     Ok(0)
 }
 
 fn cmd_export(db: &std::path::Path, a: &report::ExportArgs) -> Result<u8, String> {
-    let store = Store::open(db).map_err(|e| e.to_string())?;
+    let store = open_store(db).map_err(|e| e.to_string())?;
     report::run_export(&store, a).map_err(|e| e.to_string())?;
     Ok(0)
 }
 
 fn cmd_report(db: &std::path::Path, c: &report_cmd::ReportCmd) -> Result<u8, String> {
-    let store = Store::open(db).map_err(|e| e.to_string())?;
+    let store = open_store(db).map_err(|e| e.to_string())?;
     report_cmd::run_report(&store, c).map_err(|e| e.to_string())?;
     Ok(0)
 }
@@ -419,9 +440,13 @@ fn cmd_sysinfo() -> Result<u8, String> {
 }
 
 fn cmd_show(db: &std::path::Path, id: i64) -> Result<u8, String> {
-    let store = Store::open(db).map_err(|e| e.to_string())?;
+    let store = open_store(db).map_err(|e| e.to_string())?;
     let d = store.get_run(id).map_err(|e| e.to_string())?;
     println!("{}", pretty(&report::run_json(&d)));
+    if let Some(c) = &d.crash {
+        // stderr keeps stdout valid JSON.
+        eprintln!("interrupted: {}", c.summary_line());
+    }
     Ok(0)
 }
 
@@ -998,7 +1023,7 @@ fn cmd_run(a: RunArgs, db: &std::path::Path) -> Result<u8, String> {
 
     let mut store = None;
     if !a.no_store {
-        match Store::open(db) {
+        match open_store(db) {
             Ok(s) => store = Some(s),
             Err(e) => eprintln!("warning: store disabled: {e}"),
         }
@@ -1017,7 +1042,9 @@ fn cmd_run(a: RunArgs, db: &std::path::Path) -> Result<u8, String> {
                         Ok(None) => {}
                         Err(e) => {
                             eprintln!("warning: store error, storing disabled: {e}");
-                            rec = None;
+                            if let Some(r) = rec.take() {
+                                r.abandon(&e.to_string());
+                            }
                         }
                     }
                 }
@@ -1032,12 +1059,18 @@ fn cmd_run(a: RunArgs, db: &std::path::Path) -> Result<u8, String> {
         }
         ui.tick();
     }
-    if let Some(r) = rec
-        && let Err(e) = r.finish()
-    {
-        eprintln!("warning: store error: {e}");
-    }
     let final_summary = handle.join();
+    if let Some(mut r) = rec.take() {
+        if summary.is_none() && stored_id.is_some() {
+            // No Finished arrived (coordinator panic): store the synthesized summary as a real run end.
+            if let Err(e) = r.record(&RunEvent::Finished(final_summary.clone())) {
+                eprintln!("warning: store error: {e}");
+            }
+        }
+        if let Err(e) = r.finish() {
+            eprintln!("warning: store error: {e}");
+        }
+    }
     let summary = summary.unwrap_or(final_summary);
     ui.print_summary(&summary, stored_id);
     Ok(exit_code(summary.status))

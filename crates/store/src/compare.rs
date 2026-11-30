@@ -77,7 +77,7 @@ pub struct CompareRequest {
 /// Something worth telling the user about the selection.
 #[derive(Debug, Clone, PartialEq)]
 pub enum CompareNote {
-    /// The run has no final status.
+    /// The run has no final status or was interrupted (it has no summary; never usable, even with `include_failed`).
     Unfinished(RunId),
     /// The run failed or was cancelled and `include_failed` is off.
     DroppedStatus {
@@ -312,13 +312,14 @@ fn select(store: &Store, req: &CompareRequest) -> Result<Vec<RunRow>, StoreError
     Ok(rows)
 }
 
-/// Drops unfinished runs and (unless `include_failed`) failed/cancelled/aborted ones, with one note per dropped run.
+/// Drops unfinished and interrupted runs (always) and, unless `include_failed`, failed/cancelled/aborted ones, with one
+/// note per dropped run.
 fn drop_unusable(rows: Vec<RunRow>, include_failed: bool) -> (Vec<RunRow>, Vec<CompareNote>) {
     let mut kept = Vec::new();
     let mut notes = Vec::new();
     for r in rows {
         match r.status.as_deref() {
-            None => notes.push(CompareNote::Unfinished(r.id)),
+            None | Some(crate::INTERRUPTED) => notes.push(CompareNote::Unfinished(r.id)),
             Some(s @ ("failed" | "cancelled" | "aborted")) if !include_failed => {
                 notes.push(CompareNote::DroppedStatus { run_id: r.id, status: s.to_string() });
             }

@@ -75,6 +75,7 @@ pub fn run_json(d: &RunDetail) -> Value {
         "spec": parse_or_string(&d.spec_json),
         "resolved_params": parse_or_string(&d.resolved_params_json),
         "summary": d.summary_json.as_deref().map(parse_or_string),
+        "crash": d.crash,
         "system": d.system_json.as_deref().map(parse_or_string),
         "affinity": d.affinity_json.as_deref().map(parse_or_string),
         "iteration_count": d.iteration_count,
@@ -801,7 +802,7 @@ mod tests {
             // unfinished, no data
             let mut rec = store.recorder();
             rec.record(&started("open")).unwrap();
-            rec.finish().unwrap();
+            std::mem::forget(rec); // finish()/drop would mark the run interrupted; this models a killed process
         }
         store
     }

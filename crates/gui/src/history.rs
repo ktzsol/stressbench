@@ -128,6 +128,9 @@ fn load_detail(db: &Path, id: i64) -> Result<Detail, store::StoreError> {
         }
         None => (Vec::new(), None),
     };
+    if let Some(c) = &d.crash {
+        warnings.push(format!("Interrupted: {}", c.summary_line()));
+    }
     Ok(Detail {
         header,
         stats,

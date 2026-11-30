@@ -250,7 +250,20 @@ impl RunController {
         let mut store: Option<Store> = None;
         if let Some(path) = &opts.store_path {
             match Store::open(path) {
-                Ok(s) => {
+                Ok(mut s) => {
+                    match s.reconcile_interrupted(&store::OsProbe) {
+                        Ok(runs) => {
+                            for r in runs {
+                                notes.push(format!(
+                                    "previous run {} ({}) was interrupted: {}",
+                                    r.id,
+                                    r.workload_id,
+                                    r.report.summary_line()
+                                ));
+                            }
+                        }
+                        Err(e) => notes.push(format!("interrupted-run check failed: {e}")),
+                    }
                     notes.push(format!("store: {}", path.display()));
                     store_status = StoreStatus::Pending;
                     store = Some(s);
@@ -300,7 +313,9 @@ impl RunController {
                                         id: stored_id,
                                         error: e.to_string(),
                                     });
-                                    rec = None;
+                                    if let Some(r) = rec.take() {
+                                        r.abandon(&e.to_string());
+                                    }
                                     break;
                                 }
                             }
