@@ -52,47 +52,47 @@ CREATE TABLE events(
 
 /// Bring the database to the current schema version, or fail if it is newer than known.
 pub fn migrate(conn: &mut Connection) -> Result<(), StoreError> {
+    let newer = |v: i64| {
+        StoreError::Schema(format!("database schema version {v} is newer than supported {SCHEMA_VERSION}"))
+    };
     let v: i64 = conn.query_row("PRAGMA user_version", [], |r| r.get(0))?;
     if v > SCHEMA_VERSION {
-        return Err(StoreError::Schema(format!("database schema version {v} is newer than supported {SCHEMA_VERSION}")));
+        return Err(newer(v));
+    }
+    if v == SCHEMA_VERSION {
+        return Ok(());
+    }
+    // One write transaction for every step so two connections cannot interleave a half-migrated database.
+    let tx = conn.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
+    let v: i64 = tx.query_row("PRAGMA user_version", [], |r| r.get(0))?;
+    if v > SCHEMA_VERSION {
+        return Err(newer(v));
+    }
+    if v == SCHEMA_VERSION {
+        return Ok(());
     }
     if v < 1 {
-        let tx = conn.transaction()?;
         tx.execute_batch(V1)?;
-        tx.pragma_update(None, "user_version", 1)?;
-        tx.commit()?;
     }
     if v < 2 {
-        let tx = conn.transaction()?;
-        tx.execute_batch(
-            "ALTER TABLE runs ADD COLUMN system_json TEXT; ALTER TABLE runs ADD COLUMN affinity_json TEXT;",
-        )?;
-        tx.pragma_update(None, "user_version", 2)?;
-        tx.commit()?;
+        tx.execute_batch("ALTER TABLE runs ADD COLUMN system_json TEXT; ALTER TABLE runs ADD COLUMN affinity_json TEXT;")?;
     }
     if v < 3 {
-        let tx = conn.transaction()?;
         tx.execute_batch(
             "ALTER TABLE iterations ADD COLUMN lp_group INTEGER; ALTER TABLE iterations ADD COLUMN lp_number INTEGER;",
         )?;
-        tx.pragma_update(None, "user_version", 3)?;
-        tx.commit()?;
     }
     if v < 4 {
-        let tx = conn.transaction()?;
         tx.execute_batch("ALTER TABLE runs ADD COLUMN devices_json TEXT;")?;
-        tx.pragma_update(None, "user_version", 4)?;
-        tx.commit()?;
     }
     if v < 5 {
-        let tx = conn.transaction()?;
         tx.execute_batch(
             "ALTER TABLE runs ADD COLUMN owner_pid INTEGER; ALTER TABLE runs ADD COLUMN owner_created INTEGER; \
              ALTER TABLE runs ADD COLUMN heartbeat_at TEXT; ALTER TABLE runs ADD COLUMN crash_json TEXT;",
         )?;
-        tx.pragma_update(None, "user_version", 5)?;
-        tx.commit()?;
     }
+    tx.pragma_update(None, "user_version", SCHEMA_VERSION)?;
+    tx.commit()?;
     Ok(())
 }
 
@@ -130,6 +130,89 @@ mod tests {
         let cols = iter_columns(&conn);
         assert!(cols.contains(&"lp_group".to_string()));
         assert!(cols.contains(&"lp_number".to_string()));
+    }
+
+    #[test]
+    fn concurrent_opens_both_migrate() {
+        use std::sync::atomic::{AtomicU32, Ordering};
+        static N: AtomicU32 = AtomicU32::new(0);
+        for _ in 0..20 {
+            let nanos = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |d| d.as_nanos());
+            let path = std::env::temp_dir()
+                .join(format!("stressbench-mig-{}-{}-{nanos}.db", std::process::id(), N.fetch_add(1, Ordering::SeqCst)));
+            let barrier = std::sync::Barrier::new(2);
+            let results: Vec<Result<(), String>> = std::thread::scope(|s| {
+                let hs: Vec<_> = (0..2)
+                    .map(|_| {
+                        s.spawn(|| {
+                            barrier.wait();
+                            crate::Store::open(&path).map(drop).map_err(|e| e.to_string())
+                        })
+                    })
+                    .collect();
+                hs.into_iter().map(|h| h.join().unwrap()).collect()
+            });
+            let v: Option<i64> = Connection::open(&path)
+                .and_then(|c| c.query_row("PRAGMA user_version", [], |r| r.get(0)))
+                .ok();
+            for suffix in ["", "-wal", "-shm"] {
+                let mut p = path.clone().into_os_string();
+                p.push(suffix);
+                let _ = std::fs::remove_file(p);
+            }
+            assert_eq!(results, vec![Ok(()), Ok(())]);
+            assert_eq!(v, Some(SCHEMA_VERSION));
+        }
+    }
+
+    #[test]
+    fn concurrent_opens_upgrade_v4_wal_db() {
+        use std::sync::atomic::{AtomicU32, Ordering};
+        static N: AtomicU32 = AtomicU32::new(0);
+        for _ in 0..20 {
+            let nanos = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |d| d.as_nanos());
+            let path = std::env::temp_dir()
+                .join(format!("stressbench-mig4-{}-{}-{nanos}.db", std::process::id(), N.fetch_add(1, Ordering::SeqCst)));
+            {
+                let conn = Connection::open(&path).unwrap();
+                conn.query_row("PRAGMA journal_mode=WAL", [], |r| r.get::<_, String>(0)).unwrap();
+                conn.execute_batch(V1).unwrap();
+                conn.execute_batch("ALTER TABLE runs ADD COLUMN system_json TEXT; ALTER TABLE runs ADD COLUMN affinity_json TEXT;")
+                    .unwrap();
+                conn.execute_batch(
+                    "ALTER TABLE iterations ADD COLUMN lp_group INTEGER; ALTER TABLE iterations ADD COLUMN lp_number INTEGER;",
+                )
+                .unwrap();
+                conn.execute_batch("ALTER TABLE runs ADD COLUMN devices_json TEXT;").unwrap();
+                conn.pragma_update(None, "user_version", 4).unwrap();
+            }
+            let barrier = std::sync::Barrier::new(2);
+            let results: Vec<Result<(), String>> = std::thread::scope(|s| {
+                let hs: Vec<_> = (0..2)
+                    .map(|_| {
+                        s.spawn(|| {
+                            barrier.wait();
+                            crate::Store::open(&path).map(drop).map_err(|e| e.to_string())
+                        })
+                    })
+                    .collect();
+                hs.into_iter().map(|h| h.join().unwrap()).collect()
+            });
+            let conn = Connection::open(&path).unwrap();
+            let v: i64 = conn.query_row("PRAGMA user_version", [], |r| r.get(0)).unwrap();
+            let mode: String = conn.query_row("PRAGMA journal_mode", [], |r| r.get(0)).unwrap();
+            let cols_ok = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| assert_v5_columns(&conn)));
+            drop(conn);
+            for suffix in ["", "-wal", "-shm"] {
+                let mut p = path.clone().into_os_string();
+                p.push(suffix);
+                let _ = std::fs::remove_file(p);
+            }
+            assert_eq!(results, vec![Ok(()), Ok(())]);
+            assert_eq!(v, SCHEMA_VERSION);
+            assert!(mode.eq_ignore_ascii_case("wal"), "journal_mode {mode}");
+            assert!(cols_ok.is_ok());
+        }
     }
 
     #[test]

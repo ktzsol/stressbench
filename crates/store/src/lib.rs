@@ -5,7 +5,7 @@ pub mod compare;
 mod crash;
 pub mod devices;
 mod regression;
-pub use crash::{CrashProbe, CrashReport, InterruptCause, InterruptedRun, OsProbe, PostMortemEvent, INTERRUPTED};
+pub use crash::{CrashProbe, CrashReport, InterruptCause, InterruptedRun, OsProbe, PostMortem, PostMortemEvent, INTERRUPTED};
 pub use devices::{StressedGpu, is_gpu_workload, stressed_gpu, stressed_gpu_json};
 pub use regression::*;
 mod schema;
@@ -61,6 +61,28 @@ fn enum_str<T: Serialize>(v: &T) -> Result<String, StoreError> {
     }
 }
 
+/// Switch to WAL; SQLite skips the busy handler for this lock upgrade, so this is the one bounded retry.
+fn enable_wal(conn: &Connection) -> Result<(), StoreError> {
+    let start = Instant::now();
+    loop {
+        match conn.query_row("PRAGMA journal_mode=WAL", [], |r| r.get::<_, String>(0)) {
+            Ok(mode) => {
+                if mode.eq_ignore_ascii_case("wal") {
+                    return Ok(());
+                }
+                return Err(StoreError::Schema(format!("cannot enable WAL journal mode (got {mode})")));
+            }
+            Err(rusqlite::Error::SqliteFailure(e, _))
+                if matches!(e.code, rusqlite::ErrorCode::DatabaseBusy | rusqlite::ErrorCode::DatabaseLocked)
+                    && start.elapsed() < std::time::Duration::from_secs(5) =>
+            {
+                std::thread::sleep(std::time::Duration::from_millis(20));
+            }
+            Err(e) => return Err(e.into()),
+        }
+    }
+}
+
 /// A SQLite-backed run store.
 pub struct Store {
     conn: Connection,
@@ -77,7 +99,11 @@ impl Store {
                 .map_err(|e| StoreError::Schema(format!("cannot create {}: {e}", parent.display())))?;
         }
         let mut conn = Connection::open(path)?;
-        conn.query_row("PRAGMA journal_mode=WAL", [], |r| r.get::<_, String>(0))?;
+        conn.busy_timeout(std::time::Duration::from_secs(5))?;
+        let mode: String = conn.query_row("PRAGMA journal_mode", [], |r| r.get(0))?;
+        if !mode.eq_ignore_ascii_case("wal") {
+            enable_wal(&conn)?;
+        }
         conn.pragma_update(None, "foreign_keys", true)?;
         schema::migrate(&mut conn)?;
         Ok(Self { conn, owner: platform::current_process_identity() })

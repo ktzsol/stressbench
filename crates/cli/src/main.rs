@@ -300,19 +300,27 @@ fn registry() -> Result<Registry, String> {
 /// Open the store and mark runs left behind by dead processes as interrupted, noting each on stderr.
 fn open_store(db: &Path) -> Result<Store, store::StoreError> {
     let mut store = Store::open(db)?;
-    match store.reconcile_interrupted(&store::OsProbe) {
-        Ok(runs) => {
-            for r in runs {
-                eprintln!(
-                    "note: run {} ({}, started {}) was interrupted: {}",
-                    r.id,
-                    r.workload_id,
-                    r.started_at,
-                    r.report.summary_line()
-                );
-            }
+    let marked = match store.reconcile_interrupted(&store::OsProbe) {
+        Ok(runs) => runs,
+        Err(e) => {
+            eprintln!("warning: interrupted-run check failed: {e}");
+            Vec::new()
         }
-        Err(e) => eprintln!("warning: interrupted-run check failed: {e}"),
+    };
+    // Event-log queries: callers must not hold a measured run window open around this.
+    let filled = store.fill_post_mortem(&store::OsProbe, 20).unwrap_or_else(|e| {
+        eprintln!("warning: post-mortem check failed: {e}");
+        Vec::new()
+    });
+    for r in marked {
+        let report = filled.iter().find(|(id, _)| *id == r.id).map_or(&r.report, |(_, rep)| rep);
+        eprintln!(
+            "note: run {} ({}, started {}) was interrupted: {}",
+            r.id,
+            r.workload_id,
+            r.started_at,
+            report.summary_line()
+        );
     }
     Ok(store)
 }
@@ -1006,6 +1014,15 @@ fn cmd_run(a: RunArgs, db: &std::path::Path) -> Result<u8, String> {
         );
     }
 
+    // Open the store (and run its event-log post-mortem sweep) before the run starts, never inside the measured window.
+    let mut store = None;
+    if !a.no_store {
+        match open_store(db) {
+            Ok(s) => store = Some(s),
+            Err(e) => eprintln!("warning: store disabled: {e}"),
+        }
+    }
+
     let handle = engine.start_with(spec, providers, hw).map_err(|e| e.to_string())?;
 
     let token = handle.cancel_token();
@@ -1021,13 +1038,6 @@ fn cmd_run(a: RunArgs, db: &std::path::Path) -> Result<u8, String> {
         eprintln!("warning: cannot install Ctrl+C handler: {e}");
     }
 
-    let mut store = None;
-    if !a.no_store {
-        match open_store(db) {
-            Ok(s) => store = Some(s),
-            Err(e) => eprintln!("warning: store disabled: {e}"),
-        }
-    }
     let mut rec: Option<Recorder<'_>> = store.as_mut().map(Store::recorder);
     let mut stored_id = None;
 

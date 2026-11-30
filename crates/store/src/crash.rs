@@ -70,6 +70,22 @@ pub struct CrashReport {
     /// Event-log query error (post-mortem).
     #[serde(default)]
     pub event_log_error: Option<String>,
+    /// The post-mortem step ran for this report (the fields above are final). Additive.
+    #[serde(default)]
+    pub post_mortem_checked: bool,
+}
+
+/// Post-mortem findings from a probe.
+#[derive(Debug, Clone, Default, PartialEq)]
+pub struct PostMortem {
+    /// Fatal WHEA events.
+    pub whea_fatal: Vec<PostMortemEvent>,
+    /// Kernel-Power 41 events.
+    pub kernel_power_41: Vec<PostMortemEvent>,
+    /// Unexpected-shutdown (6008) events.
+    pub unexpected_shutdown: Vec<PostMortemEvent>,
+    /// Query failures, joined.
+    pub error: Option<String>,
 }
 
 impl CrashReport {
@@ -84,6 +100,7 @@ impl CrashReport {
             kernel_power_41: Vec::new(),
             unexpected_shutdown: Vec::new(),
             event_log_error: None,
+            post_mortem_checked: false,
         }
     }
 
@@ -102,6 +119,25 @@ impl CrashReport {
         if let Some(t) = &self.last_activity_at {
             s.push_str(&format!(" (last data {t})"));
         }
+        if let Some(first) = self.whea_fatal.first() {
+            let n = self.whea_fatal.len();
+            s.push_str(&format!("; {n} fatal WHEA error{}: {}", if n > 1 { "s" } else { "" }, first.detail));
+        }
+        if let Some(first) = self.kernel_power_41.first() {
+            s.push_str(&format!("; Kernel-Power 41: {}", first.detail));
+            if self.kernel_power_41.len() > 1 {
+                s.push_str(&format!(" (+{} more)", self.kernel_power_41.len() - 1));
+            }
+        } else if !self.unexpected_shutdown.is_empty() {
+            s.push_str("; unexpected shutdown logged");
+        }
+        let none_found = self.whea_fatal.is_empty() && self.kernel_power_41.is_empty() && self.unexpected_shutdown.is_empty();
+        if self.post_mortem_checked && none_found && self.event_log_error.is_none() {
+            s.push_str("; no crash events in the System log");
+        }
+        if let Some(e) = &self.event_log_error {
+            s.push_str(&format!("; event log: {e}"));
+        }
         s
     }
 }
@@ -112,6 +148,10 @@ pub trait CrashProbe {
     fn liveness(&self, owner: &platform::ProcessIdentity) -> platform::Liveness;
     /// Approximate boot time of the machine.
     fn boot_time(&self) -> Option<DateTime<Utc>>;
+    /// Crash evidence logged in [since, until]. None = this probe cannot look (the row stays unchecked).
+    fn post_mortem(&self, _since: DateTime<Utc>, _until: DateTime<Utc>) -> Option<PostMortem> {
+        None
+    }
 }
 
 /// Real probe backed by the platform layer.
@@ -124,6 +164,26 @@ impl CrashProbe for OsProbe {
 
     fn boot_time(&self) -> Option<DateTime<Utc>> {
         platform::boot_time_filetime().and_then(filetime_to_utc)
+    }
+
+    #[cfg(windows)]
+    fn post_mortem(&self, since: DateTime<Utc>, until: DateTime<Utc>) -> Option<PostMortem> {
+        use telemetry::hwerr::postmortem::{PostMortemKind, query};
+        let fmt = |t: DateTime<Utc>| t.format("%Y-%m-%dT%H:%M:%S%.3fZ").to_string();
+        let q = query(&fmt(since), &fmt(until), 8);
+        let mut pm = PostMortem::default();
+        for r in q.records {
+            let ev = PostMortemEvent { event_id: r.event_id, time_created: r.time_created, detail: r.detail };
+            match r.kind {
+                PostMortemKind::WheaFatal => pm.whea_fatal.push(ev),
+                PostMortemKind::KernelPower41 => pm.kernel_power_41.push(ev),
+                PostMortemKind::UnexpectedShutdown => pm.unexpected_shutdown.push(ev),
+            }
+        }
+        if !q.errors.is_empty() {
+            pm.error = Some(q.errors.join("; "));
+        }
+        Some(pm)
     }
 }
 
@@ -224,6 +284,67 @@ impl Store {
         }
         Ok(out)
     }
+
+    /// Fill post-mortem fields of up to `max_rows` (newest first) interrupted SystemRestart runs not yet checked.
+    /// Returns the reports this call wrote. Does event-log I/O: never call inside a run or on a UI thread.
+    pub fn fill_post_mortem(
+        &mut self,
+        probe: &dyn CrashProbe,
+        max_rows: usize,
+    ) -> Result<Vec<(RunId, CrashReport)>, StoreError> {
+        let rows: Vec<(RunId, String, String)> = {
+            let mut st = self.conn.prepare(
+                "SELECT id, started_at, crash_json FROM runs WHERE status = ?1 AND crash_json IS NOT NULL ORDER BY id DESC",
+            )?;
+            let it = st.query_map(params![INTERRUPTED], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))?;
+            it.collect::<Result<_, _>>()?
+        };
+        let rfc = |t: Option<&str>| t.and_then(|t| DateTime::parse_from_rfc3339(t).ok()).map(|d| d.with_timezone(&Utc));
+        let mut out = Vec::new();
+        let mut seen = 0;
+        for (id, started_at, json) in rows {
+            if seen >= max_rows {
+                break;
+            }
+            let Some(mut report) = serde_json::from_str::<CrashReport>(&json).ok() else { continue };
+            if report.cause != InterruptCause::SystemRestart || report.post_mortem_checked {
+                continue;
+            }
+            seen += 1;
+            // Crash events are written early in the next boot.
+            let until = rfc(report.boot_time.as_deref()).map(|b| b + chrono::Duration::minutes(15));
+            let since = rfc(report.last_activity_at.as_deref())
+                .or_else(|| rfc(Some(&started_at)))
+                .map(|s| s - chrono::Duration::seconds(2));
+            let found = match (until, &report.last_activity_at, since) {
+                (None, _, _) => Err("boot time unknown"),
+                (_, None, _) => Err("no heartbeat recorded; event log not searched"),
+                (_, _, None) => Err("run start time unknown"),
+                (Some(u), _, Some(s)) => match probe.post_mortem(s, u) {
+                    None => break,
+                    Some(pm) => Ok(pm),
+                },
+            };
+            match found {
+                Ok(pm) => {
+                    report.whea_fatal = pm.whea_fatal;
+                    report.kernel_power_41 = pm.kernel_power_41;
+                    report.unexpected_shutdown = pm.unexpected_shutdown;
+                    report.event_log_error = pm.error;
+                }
+                Err(msg) => report.event_log_error = Some(msg.to_string()),
+            }
+            report.post_mortem_checked = true;
+            let n = self.conn.execute(
+                "UPDATE runs SET crash_json = ?1 WHERE id = ?2 AND status = ?3 AND crash_json = ?4",
+                params![serde_json::to_string(&report)?, id, INTERRUPTED, json],
+            )?;
+            if n == 1 {
+                out.push((id, report));
+            }
+        }
+        Ok(out)
+    }
 }
 
 #[cfg(test)]
@@ -242,7 +363,39 @@ mod tests {
         let j = r#"{"cause":"from_the_future","detected_at":"x"}"#;
         let u: CrashReport = serde_json::from_str(j).unwrap();
         assert_eq!(u.cause, InterruptCause::Unknown);
-        assert!(u.whea_fatal.is_empty() && u.detail.is_none());
+        assert!(u.whea_fatal.is_empty() && u.detail.is_none() && !u.post_mortem_checked);
+    }
+
+    fn ev(detail: &str) -> PostMortemEvent {
+        PostMortemEvent { event_id: 1, time_created: None, detail: detail.to_string() }
+    }
+
+    #[test]
+    fn summary_line_post_mortem() {
+        let base = "did not finish; the system has restarted since";
+        let mut r = report(InterruptCause::SystemRestart, None, None);
+        r.post_mortem_checked = true;
+        assert_eq!(r.summary_line(), format!("{base}; no crash events in the System log"));
+        r.event_log_error = Some("boom".into());
+        assert_eq!(r.summary_line(), format!("{base}; event log: boom"));
+        r.event_log_error = None;
+        r.unexpected_shutdown = vec![ev("u")];
+        assert_eq!(r.summary_line(), format!("{base}; unexpected shutdown logged"));
+        r.whea_fatal = vec![ev("w1"), ev("w2")];
+        r.kernel_power_41 = vec![ev("k1"), ev("k2")];
+        assert_eq!(r.summary_line(), format!("{base}; 2 fatal WHEA errors: w1; Kernel-Power 41: k1 (+1 more)"));
+        r.whea_fatal.truncate(1);
+        r.kernel_power_41.truncate(1);
+        assert_eq!(r.summary_line(), format!("{base}; 1 fatal WHEA error: w1; Kernel-Power 41: k1"));
+    }
+
+    #[cfg(windows)]
+    #[test]
+    #[ignore = "queries the live System event log"]
+    fn live_os_probe_post_mortem() {
+        let now = Utc::now();
+        let pm = OsProbe.post_mortem(now - chrono::Duration::days(30), now).expect("windows probe looks");
+        assert_eq!(pm.error, None);
     }
 
     #[test]

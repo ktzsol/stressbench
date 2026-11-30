@@ -251,6 +251,7 @@ impl RunController {
         if let Some(path) = &opts.store_path {
             match Store::open(path) {
                 Ok(mut s) => {
+                    // Post-mortem event-log queries run on the startup sweep thread / CLI only, never on this (UI) path.
                     match s.reconcile_interrupted(&store::OsProbe) {
                         Ok(runs) => {
                             for r in runs {

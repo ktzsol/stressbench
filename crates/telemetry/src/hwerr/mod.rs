@@ -1,5 +1,6 @@
 //! Hardware error detection: WHEA event log subscription and AMD SMCA MCA polling.
 pub mod mca;
+pub mod postmortem;
 #[cfg(test)]
 mod tests;
 pub mod whea;
