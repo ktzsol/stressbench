@@ -41,7 +41,25 @@ fn ms(base: Instant, k: u64) -> Instant {
 fn fake(base: Instant, pstate: u64) -> FakeBackend {
     let mut msr = MsrScript::new();
     msr.push_back(Ok((vec![UNIT_REG, pstate], base)));
+    msr.push_back(Err(ZenError::Probe("no hw pstate".into())));
     FakeBackend { msr, smn: VecDeque::from([Ok(TCTL_RAW)]) }
+}
+
+fn fake_hwps(base: Instant, pstate: u64, hwps_probe: u64) -> FakeBackend {
+    let mut msr = MsrScript::new();
+    msr.push_back(Ok((vec![UNIT_REG, pstate], base)));
+    msr.push_back(Ok((vec![hwps_probe], base)));
+    FakeBackend { msr, smn: VecDeque::from([Ok(TCTL_RAW)]) }
+}
+
+const HWPS: u64 = (225 << 14) | 1030;
+
+fn core0h(t: Instant, mperf: u64, aperf: u64, e: u64, hwps: u64, pkg: u64) -> Result<(Vec<u64>, Instant), ZenError> {
+    Ok((vec![mperf, aperf, e, hwps, pkg], t))
+}
+
+fn core1h(t: Instant, mperf: u64, aperf: u64, e: u64, hwps: u64) -> Result<(Vec<u64>, Instant), ZenError> {
+    Ok((vec![mperf, aperf, e, hwps], t))
 }
 
 fn two_cores() -> Vec<(u32, LogicalProcessor)> {
@@ -177,6 +195,103 @@ fn channels_are_stable_and_cover_readings() {
     b.msr.push_back(core1(ms(base, 0), 0, 0, 0));
     b.msr.push_back(core0(ms(base, 500), 1000, 1000, 100, 100));
     b.msr.push_back(core1(ms(base, 500), 1000, 1000, 100));
+    b.smn.push_back(Ok(TCTL_RAW));
+    b.smn.push_back(Ok(TCTL_RAW));
+    let mut p = AmdZenProvider::with_backend(b, 0x1A, two_cores()).unwrap();
+    let c1: Vec<String> = p.channels().into_iter().map(|c| c.id).collect();
+    let c2: Vec<String> = p.channels().into_iter().map(|c| c.id).collect();
+    assert_eq!(c1, c2);
+    p.sample();
+    for r in p.sample() {
+        assert!(c1.contains(&r.channel), "{}", r.channel);
+    }
+}
+
+#[test]
+fn hw_pstate_channels_and_readings() {
+    let base = Instant::now();
+    let mut b = fake_hwps(base, PSTATE, HWPS);
+    b.msr.push_back(core0h(ms(base, 0), 1000, 2000, 0xFFFF_0000, HWPS, 0xFFFF_0000));
+    b.msr.push_back(core1h(ms(base, 0), 1000, 2000, 0xFFFF_0000, HWPS));
+    b.msr.push_back(core0h(ms(base, 500), 1000 + 2_150_000_000, 2000 + 2_500_000_000, 0x0000_F000, HWPS, 0x0000_F000));
+    b.msr.push_back(core1h(ms(base, 500), 1000 + 2_150_000_000, 2000 + 2_500_000_000, 0x0000_F000, HWPS));
+    b.smn.push_back(Ok(TCTL_RAW));
+    b.smn.push_back(Ok(TCTL_RAW));
+    let mut p = AmdZenProvider::with_backend(b, 0x1A, two_cores()).unwrap();
+    assert!(p.info().hw_pstate);
+    let chans = p.channels();
+    for id in [0, 1] {
+        let req = chans.iter().find(|c| c.id == format!("amd.core{id}_req_clock")).unwrap();
+        assert_eq!((req.unit.as_str(), req.kind), ("MHz", ChannelKind::ClockMhz));
+        let vid = chans.iter().find(|c| c.id == format!("amd.core{id}_vid")).unwrap();
+        assert_eq!((vid.unit.as_str(), vid.kind), ("V", ChannelKind::VoltageV));
+    }
+    let r1 = p.sample();
+    assert!(r1.iter().all(|x| !x.channel.ends_with("_req_clock") && !x.channel.ends_with("_vid")));
+    let r = p.sample();
+    let eps = 1e-6;
+    for c in ["amd.core0", "amd.core1"] {
+        assert_eq!(find(&r, &format!("{c}_req_clock")), Some(5150.0));
+        assert!((find(&r, &format!("{c}_vid")).unwrap() - 1.370).abs() < 1e-9);
+        assert!((find(&r, &format!("{c}_eff_clock")).unwrap() - 5000.0).abs() < eps);
+        assert!((find(&r, &format!("{c}_active_clock")).unwrap() - 5000.0).abs() < eps);
+        assert!((find(&r, &format!("{c}_power")).unwrap() - 3.875).abs() < eps);
+    }
+    assert!((find(&r, "amd.package_power").unwrap() - 3.875).abs() < eps);
+}
+
+#[test]
+fn hw_pstate_probe_failure_disables() {
+    let base = Instant::now();
+    let p = AmdZenProvider::with_backend(fake(base, PSTATE), 0x1A, two_cores()).unwrap();
+    assert!(!p.info().hw_pstate);
+    assert!(p.channels().iter().all(|c| !c.id.ends_with("_req_clock") && !c.id.ends_with("_vid")));
+    let p = AmdZenProvider::with_backend(fake_hwps(base, PSTATE, 0), 0x1A, two_cores()).unwrap();
+    assert!(!p.info().hw_pstate);
+    assert!(p.channels().iter().all(|c| !c.id.ends_with("_req_clock") && !c.id.ends_with("_vid")));
+}
+
+#[test]
+fn hw_pstate_not_probed_on_zen4() {
+    let base = Instant::now();
+    let mut msr = MsrScript::new();
+    msr.push_back(Ok((vec![UNIT_REG, (1 << 63) | (8 << 8) | 0x90], base)));
+    msr.push_back(core0(ms(base, 0), 0, 0, 0, 0));
+    msr.push_back(core1(ms(base, 0), 0, 0, 0));
+    let b = FakeBackend { msr, smn: VecDeque::from([Ok(TCTL_RAW), Ok(TCTL_RAW)]) };
+    let mut p = AmdZenProvider::with_backend(b, 0x19, two_cores()).unwrap();
+    assert!(!p.info().hw_pstate);
+    assert_eq!(p.info().p0_mhz, Some(3600.0));
+    let r = p.sample();
+    assert!(find(&r, "amd.sample_ms").is_some());
+}
+
+#[test]
+fn hw_pstate_out_of_range_skipped() {
+    let base = Instant::now();
+    let bad = 50u64; // fid12 = 50 (250 MHz), vid = 0
+    let mut b = fake_hwps(base, PSTATE, HWPS);
+    b.msr.push_back(core0h(ms(base, 0), 0, 0, 0, bad, 0));
+    b.msr.push_back(core1h(ms(base, 0), 0, 0, 0, bad));
+    b.msr.push_back(core0h(ms(base, 500), 1000, 1000, 0, bad, 0));
+    b.msr.push_back(core1h(ms(base, 500), 1000, 1000, 0, bad));
+    b.smn.push_back(Ok(TCTL_RAW));
+    b.smn.push_back(Ok(TCTL_RAW));
+    let mut p = AmdZenProvider::with_backend(b, 0x1A, two_cores()).unwrap();
+    p.sample();
+    let r = p.sample();
+    assert!(find(&r, "amd.core0_eff_clock").is_some());
+    assert!(r.iter().all(|x| !x.channel.ends_with("_req_clock") && !x.channel.ends_with("_vid")));
+}
+
+#[test]
+fn channels_are_stable_and_cover_readings_hwps() {
+    let base = Instant::now();
+    let mut b = fake_hwps(base, PSTATE, HWPS);
+    b.msr.push_back(core0h(ms(base, 0), 0, 0, 0, HWPS, 0));
+    b.msr.push_back(core1h(ms(base, 0), 0, 0, 0, HWPS));
+    b.msr.push_back(core0h(ms(base, 500), 1000, 1000, 100, HWPS, 100));
+    b.msr.push_back(core1h(ms(base, 500), 1000, 1000, 100, HWPS));
     b.smn.push_back(Ok(TCTL_RAW));
     b.smn.push_back(Ok(TCTL_RAW));
     let mut p = AmdZenProvider::with_backend(b, 0x1A, two_cores()).unwrap();

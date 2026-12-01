@@ -5,7 +5,9 @@ mod decode;
 mod tests;
 
 pub use backend::{PawnioBackend, ZenBackend};
-pub use decode::{decode_pstate_mhz, decode_tctl, energy_delta, energy_unit_joules};
+pub use decode::{
+    decode_hw_pstate_mhz, decode_hw_pstate_volts, decode_pstate_mhz, decode_tctl, energy_delta, energy_unit_joules,
+};
 
 use crate::{ChannelDesc, ChannelKind, Reading, TelemetryProvider};
 use platform::LogicalProcessor;
@@ -31,6 +33,8 @@ pub const MSR_PWR_UNIT: u32 = 0xC001_0299;
 pub const MSR_CORE_ENERGY_STAT: u32 = 0xC001_029A;
 /// Package energy counter.
 pub const MSR_PKG_ENERGY_STAT: u32 = 0xC001_029B;
+/// Hardware P-state status (current FID / VID), read-only.
+pub const MSR_HW_PSTATE_STATUS: u32 = 0xC001_0293;
 /// SMN address of THM_TCON_CUR_TMP.
 pub const SMN_THM_TCON_CUR_TMP: u32 = 0x0005_9800;
 
@@ -112,6 +116,8 @@ pub struct ZenInfo {
     pub energy_unit_j: f64,
     /// Whether Tctl is available.
     pub tctl: bool,
+    /// Whether per-core requested clock + VID channels are available (family 0x1A, probe read Ok and its clock plausible).
+    pub hw_pstate: bool,
 }
 
 #[derive(Clone, Copy)]
@@ -127,6 +133,8 @@ struct CoreState {
     eff_id: String,
     active_id: String,
     power_id: String,
+    req_id: String,
+    vid_id: String,
     prev: Option<Prev>,
 }
 
@@ -176,6 +184,11 @@ impl<B: ZenBackend> AmdZenProvider<B> {
             return Err(ZenError::Probe(format!("implausible energy unit from PWR_UNIT {:#x}", buf[0])));
         }
         let p0_mhz = decode_pstate_mhz(family, buf[1]);
+        let hw_pstate = family == 0x1A && {
+            let mut hb = [0u64; 1];
+            backend.read_msrs_on(first_lp, &[MSR_HW_PSTATE_STATUS], &mut hb).is_ok()
+                && decode_hw_pstate_mhz(family, hb[0]).is_some()
+        };
         let tctl = match backend.read_smn(SMN_THM_TCON_CUR_TMP) {
             Ok(raw) => TCTL_RANGE.contains(&decode_tctl(raw)),
             Err(ZenError::Busy) => true,
@@ -193,7 +206,13 @@ impl<B: ZenBackend> AmdZenProvider<B> {
                 channels.push(desc(&active_id, format!("Core {id} active clock (thread 0)"), "MHz", ChannelKind::ClockMhz));
             }
             channels.push(desc(&power_id, format!("Core {id} power"), "W", ChannelKind::PowerW));
-            states.push(CoreState { lp, eff_id, active_id, power_id, prev: None });
+            let req_id = format!("amd.core{id}_req_clock");
+            let vid_id = format!("amd.core{id}_vid");
+            if hw_pstate {
+                channels.push(desc(&req_id, format!("Core {id} requested clock (HW P-state)"), "MHz", ChannelKind::ClockMhz));
+                channels.push(desc(&vid_id, format!("Core {id} requested voltage (VID)"), "V", ChannelKind::VoltageV));
+            }
+            states.push(CoreState { lp, eff_id, active_id, power_id, req_id, vid_id, prev: None });
         }
         channels.push(desc("amd.package_power", "Package power".into(), "W", ChannelKind::PowerW));
         if tctl {
@@ -201,7 +220,7 @@ impl<B: ZenBackend> AmdZenProvider<B> {
         }
         channels.push(desc("amd.sample_ms", "Sample time".into(), "ms", ChannelKind::Other));
 
-        let info = ZenInfo { family, cores: cores.len(), p0_mhz, energy_unit_j, tctl };
+        let info = ZenInfo { family, cores: cores.len(), p0_mhz, energy_unit_j, tctl, hw_pstate };
         Ok(Self { backend, cores: states, info, channels, pkg_prev: None })
     }
 
@@ -231,10 +250,23 @@ impl<B: ZenBackend> TelemetryProvider for AmdZenProvider<B> {
         let mut out = Vec::new();
         let unit = self.info.energy_unit_j;
         let p0 = self.info.p0_mhz;
+        let family = self.info.family;
+        let hw_pstate = self.info.hw_pstate;
         for (i, core) in self.cores.iter_mut().enumerate() {
-            let msrs = [MSR_MPERF_RO, MSR_APERF_RO, MSR_CORE_ENERGY_STAT, MSR_PKG_ENERGY_STAT];
-            let n = if i == 0 { 4 } else { 3 };
-            let mut buf = [0u64; 4];
+            let mut msrs = [MSR_MPERF_RO, MSR_APERF_RO, MSR_CORE_ENERGY_STAT, 0, 0];
+            let mut n = 3;
+            let mut hwps_idx = None;
+            if hw_pstate {
+                msrs[n] = MSR_HW_PSTATE_STATUS;
+                hwps_idx = Some(n);
+                n += 1;
+            }
+            let pkg_idx = n;
+            if i == 0 {
+                msrs[n] = MSR_PKG_ENERGY_STAT;
+                n += 1;
+            }
+            let mut buf = [0u64; 5];
             let t = match self.backend.read_msrs_on(core.lp, &msrs[..n], &mut buf[..n]) {
                 Ok(t) => t,
                 Err(_) => {
@@ -261,12 +293,20 @@ impl<B: ZenBackend> TelemetryProvider for AmdZenProvider<B> {
                         }
                         let joules = energy_delta(p.energy, cur.energy) as f64 * unit;
                         push(&mut out, &core.power_id, joules / dt.as_secs_f64(), true);
+                        if let Some(h) = hwps_idx {
+                            if let Some(mhz) = decode_hw_pstate_mhz(family, buf[h]) {
+                                push(&mut out, &core.req_id, mhz, true);
+                            }
+                            if let Some(v) = decode_hw_pstate_volts(family, buf[h]) {
+                                push(&mut out, &core.vid_id, v, true);
+                            }
+                        }
                         core.prev = Some(cur);
                     }
                 }
             }
             if i == 0 {
-                let pkg = buf[3];
+                let pkg = buf[pkg_idx];
                 match self.pkg_prev {
                     None => self.pkg_prev = Some((t, pkg)),
                     Some((pt, pe)) => {

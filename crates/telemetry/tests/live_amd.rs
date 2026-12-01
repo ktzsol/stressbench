@@ -87,6 +87,20 @@ fn provider_samples_sane() {
         }
     }
     assert!(eff > 0, "no eff_clock readings");
+    if p.info().family == 0x1A {
+        assert!(p.info().hw_pstate, "hw_pstate must be available on Zen5");
+        let (mut req, mut vid) = (0, 0);
+        for r in &last {
+            if r.channel.ends_with("_req_clock") {
+                req += 1;
+                assert!((400.0..=7000.0).contains(&r.value), "{} = {}", r.channel, r.value);
+            } else if r.channel.ends_with("_vid") {
+                vid += 1;
+                assert!((0.5..=1.6).contains(&r.value), "{} = {}", r.channel, r.value);
+            }
+        }
+        assert!(req > 0 && vid > 0, "missing req_clock ({req}) or vid ({vid}) readings");
+    }
     let get = |id: &str| last.iter().find(|r| r.channel == id).unwrap_or_else(|| panic!("missing {id}")).value;
     assert!((3.0..=400.0).contains(&get("amd.package_power")));
     assert!((15.0..=110.0).contains(&get("amd.tctl")));
