@@ -3,6 +3,11 @@
 
 mod bundle;
 pub mod compare;
+mod core_map;
+pub use core_map::{
+    CORE_TICK_COVER, ChannelStats, CoreMap, CoreQuality, CoreVerdict, MIN_CORE_SAMPLES, STRETCH_FLAG_PCT, Unattributed,
+    core_suspect_text, core_verdict_text,
+};
 mod crash;
 pub mod devices;
 pub mod drift;

@@ -426,15 +426,7 @@ impl Store {
             return Ok(points);
         }
         // LP -> core id; every LP of a core (SMT siblings included) maps to it.
-        let mut lp_core: HashMap<(u16, u8), u32> = HashMap::new();
-        if let Some(j) = &detail.system_json {
-            let sys: engine::SystemInfo = serde_json::from_str(j)?;
-            for c in &sys.topology.cores {
-                for lp in &c.lps {
-                    lp_core.insert((lp.group, lp.number), c.id);
-                }
-            }
-        }
+        let lp_core = crate::core_map::lp_core_map(crate::core_map::parse_system(detail.system_json.as_deref())?.as_ref());
         let gpu = is_gpu_workload(&detail.row.workload_id);
         let gpu_ch: Result<String, NoClockReason> = stressed_gpu_json(detail.devices_json.as_deref())
             .and_then(|g| g.telemetry_prefix)

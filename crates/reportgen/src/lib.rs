@@ -60,6 +60,8 @@ pub struct RunReport {
     pub summary: Option<engine::RunSummary>,
     /// Per-repeat clock points (None if they could not be loaded).
     pub points: Option<store::RunPoints>,
+    /// Per-core quality map (None for unpinned or non-cpu runs, or when it could not be loaded).
+    pub core_map: Option<store::CoreMap>,
 }
 
 /// Loads a run. `get_run` and the summary are fatal on error; the repeat points are optional.
@@ -67,7 +69,8 @@ pub fn gather_run(store: &store::Store, id: RunId) -> Result<RunReport, store::S
     let detail = store.get_run(id)?;
     let summary = store.summary(id)?;
     let points = store.repeat_points(id).ok();
-    Ok(RunReport { detail, summary, points })
+    let core_map = store.core_map(id).ok().flatten();
+    Ok(RunReport { detail, summary, points, core_map })
 }
 
 fn render(title: &str, blocks: &[doc::Block], fmt: Format) -> String {
@@ -376,6 +379,105 @@ mod tests {
             for fmt in [Format::Markdown, Format::Html] {
                 assert!(!render_run(&r, fmt, &meta()).contains("Stressed GPU"));
             }
+        }
+    }
+
+    /// Core 0 = LPs 0,1; core 1 = LPs 2,3.
+    fn core_system() -> engine::SystemInfo {
+        let core = |id: u32, a: u8| serde_json::json!({"id": id, "lps": [{"group": 0, "number": a}, {"group": 0, "number": a + 1}]});
+        serde_json::from_value(serde_json::json!({"topology": {"cores": [core(0, 0), core(1, 2)]}})).unwrap()
+    }
+
+    /// A core-cycle run: core 0 for 0-300 ms, core 1 for 350-700 ms (core 1 runs 4 % below its requested clock).
+    fn record_core_cycle(store: &mut store::Store, finish: bool) -> RunId {
+        let mut ev = started("cc", core_system());
+        if let RunEvent::Started { spec, descriptor, .. } = &mut ev {
+            spec.workload_id = "cpu.t".into();
+            descriptor.id = "cpu.t".into();
+            spec.pinning = engine::Pinning::CoreCycle;
+        }
+        let mut rec = store.recorder();
+        let id = rec.record(&ev).unwrap().unwrap();
+        for k in 0..=7u64 {
+            let readings: Vec<_> = [
+                ("amd.core0_active_clock", 5000.0),
+                ("amd.core0_req_clock", 5000.0),
+                ("amd.core1_active_clock", 4800.0),
+                ("amd.core1_req_clock", 5000.0),
+            ]
+            .iter()
+            .map(|(c, v)| serde_json::from_value(serde_json::json!({"channel": c, "value": v})).unwrap())
+            .collect();
+            rec.record(&RunEvent::Telemetry { t_ns: k * 100_000_000, readings }).unwrap();
+        }
+        let it = |t_ms: u64, n: u8| {
+            RunEvent::Iteration(engine::IterationRecord {
+                repeat: 0,
+                worker: 0,
+                index: t_ms / 10,
+                t_start_ns: t_ms * 1_000_000,
+                duration_ns: 10_000_000,
+                ops: 1,
+                bytes: 0,
+                extra: Vec::new(),
+                lp: Some(engine::LogicalProcessor { group: 0, number: n }),
+            })
+        };
+        for t in (0..300).step_by(10) {
+            rec.record(&it(t, 0)).unwrap();
+        }
+        for t in (350..700).step_by(10) {
+            rec.record(&it(t, 2)).unwrap();
+        }
+        if finish {
+            rec.record(&RunEvent::Finished(RunSummary {
+                status: RunStatus::Completed,
+                wall_ns: 700_000_000,
+                iterations: 65,
+                errors: 0,
+                repeats: vec![repeat(0, 100.0)],
+                failure: None,
+                hw_errors: 0,
+                hw_memory_errors: 0,
+                hw_sources: Vec::new(),
+                abort: None,
+                abandoned_workers: 0,
+            }))
+            .unwrap();
+        }
+        // Without a Finished event, finish() marks the run interrupted (cause RecorderClosed).
+        rec.finish().unwrap();
+        id
+    }
+
+    #[test]
+    fn run_report_has_per_core_quality_section() {
+        let mut store = store::Store::open_in_memory().unwrap();
+        let id = record_core_cycle(&mut store, true);
+        let r = gather_run(&store, id).unwrap();
+        assert!(r.core_map.is_some());
+        for fmt in [Format::Markdown, Format::Html] {
+            let out = render_run(&r, fmt, &meta());
+            assert!(out.contains("Per-core quality"), "{out}");
+            assert!(out.contains("stretched") && out.contains("clean"), "{out}");
+            assert!(!out.contains("suspect core"), "{out}");
+        }
+        // no core map -> no section
+        let mut r = r;
+        r.core_map = None;
+        assert!(!render_run(&r, Format::Markdown, &meta()).contains("Per-core quality"));
+    }
+
+    #[test]
+    fn interrupted_core_cycle_report_names_the_suspect_core() {
+        let mut store = store::Store::open_in_memory().unwrap();
+        let id = record_core_cycle(&mut store, false);
+        let r = gather_run(&store, id).unwrap();
+        let m = r.core_map.as_ref().expect("core map");
+        assert!(m.interrupted, "{:?}", r.detail.row.status);
+        for fmt in [Format::Markdown, Format::Html] {
+            let out = render_run(&r, fmt, &meta());
+            assert!(out.contains("suspect core 1: the run was interrupted while this core was loaded"), "{out}");
         }
     }
 

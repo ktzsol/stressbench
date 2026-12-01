@@ -90,6 +90,11 @@ enum Cmd {
         /// Run id.
         run_id: i64,
     },
+    /// Per-core quality map of a stored pinned cpu.* run (errors, WHEA/MCA, clock stretch, VID).
+    Cores {
+        /// Run id.
+        run_id: i64,
+    },
     /// Sample the hardware sensors (AMD via PawnIO, NVIDIA via NVML) a few times and print them.
     Sensors {
         /// Directory holding the PawnIO module blobs.
@@ -359,6 +364,7 @@ fn main() -> ExitCode {
         Cmd::Bundle(c) => cmd_bundle(&db, &c),
         Cmd::Sysinfo => cmd_sysinfo(),
         Cmd::Show { run_id } => cmd_show(&db, run_id),
+        Cmd::Cores { run_id } => cmd_cores(&db, run_id),
         Cmd::Sensors { pawnio_modules, interval, count } => cmd_sensors(pawnio_modules.as_deref(), interval, count),
         Cmd::HwErrors { banks: true, pawnio_modules, .. } => cmd_hw_banks(pawnio_modules.as_deref()),
         Cmd::HwErrors { max, .. } => cmd_hw_errors(max),
@@ -505,6 +511,15 @@ fn cmd_show(db: &std::path::Path, id: i64) -> Result<u8, String> {
     if let Some(c) = &d.crash {
         // stderr keeps stdout valid JSON.
         eprintln!("interrupted: {}", c.summary_line());
+    }
+    Ok(0)
+}
+
+fn cmd_cores(db: &std::path::Path, id: i64) -> Result<u8, String> {
+    let store = open_store(db).map_err(|e| e.to_string())?;
+    match store.core_map(id).map_err(|e| e.to_string())? {
+        Some(m) => print!("{}", report::core_map_text(&m)),
+        None => println!("run {id}: no per-core map (needs a stored cpu.* run pinned with --pin cores or --pin core-cycle)"),
     }
     Ok(0)
 }
@@ -1481,7 +1496,6 @@ mod tests {
 
     #[test]
     fn docs_list_every_builtin_workload() {
-        use workload_api::WorkloadFactory;
         let doc = include_str!("../../../docs/workloads.md");
         let all = workloads_cpu::factories()
             .into_iter()

@@ -328,8 +328,72 @@ pub(crate) fn run_blocks(r: &RunReport, meta: &Meta) -> (String, Vec<Block>) {
             }
         }
     }
+    if let Some(m) = &r.core_map {
+        b.extend(core_quality_blocks(m));
+    }
     b.push(footer(meta));
     (title, b)
+}
+
+/// "Per-core quality" section: one table row per topology core plus the notes under it.
+fn core_quality_blocks(m: &store::CoreMap) -> Vec<Block> {
+    let head: Vec<String> = [
+        "Core", "L3", "Verdict", "Iterations", "Busy s", "Ops/s", "Verify", "Workload err", "HW err", "Active MHz",
+        "Req MHz", "Stretch %", "VID V", "Power W", "Samples",
+    ]
+    .iter()
+    .map(|s| (*s).to_string())
+    .collect();
+    let opt = |v: Option<String>| v.unwrap_or_else(|| "-".into());
+    let rows: Vec<Vec<String>> = m
+        .cores
+        .iter()
+        .map(|c| {
+            let tested = c.tested();
+            let cnt = |n: u64| if tested || n > 0 { n.to_string() } else { "-".into() };
+            vec![
+                c.core.to_string(),
+                opt(c.l3.map(|l| l.to_string())),
+                store::core_verdict_text(c.verdict()).to_string(),
+                opt(tested.then(|| c.iterations.to_string())),
+                opt(tested.then(|| format!("{:.1}", c.busy_ns as f64 / 1e9))),
+                opt(c.ops_per_sec.map(|v| format!("{v:.4e}"))),
+                cnt(c.verify_errors),
+                cnt(c.workload_errors),
+                cnt(c.hw_errors),
+                opt(c.active_clock.as_ref().map(|s| format!("{:.0}", s.mean))),
+                opt(c.req_clock.as_ref().map(|s| format!("{:.0}", s.mean))),
+                opt(c.stretch_pct.map(|v| format!("{v:+.1}"))),
+                opt(c.vid.as_ref().map(|s| format!("{:.3}", s.mean))),
+                opt(c.power.as_ref().map(|s| format!("{:.1}", s.mean))),
+                opt(c.active_clock.as_ref().map(|s| s.samples.to_string())),
+            ]
+        })
+        .collect();
+    let mut b = vec![Block::Heading("Per-core quality".into()), Block::Table { head, rows, numeric_from: 3 }];
+    if let Some(t) = store::core_suspect_text(&m.suspect_cores) {
+        b.push(Block::Warn(t));
+    }
+    if m.skipped_events > 0 {
+        b.push(Block::Para(format!("{} error events could not be read and are not counted", m.skipped_events)));
+    }
+    let u = &m.unattributed;
+    if u.verify_errors + u.workload_errors + u.hw_errors > 0 {
+        b.push(Block::Para(format!(
+            "unattributed: verify {} · workload {} · hardware {} (memory/uncore or no core)",
+            u.verify_errors, u.workload_errors, u.hw_errors
+        )));
+    }
+    if !m.has_req_clock {
+        b.push(Block::Para(
+            "stretch n/a: no requested-clock telemetry (needs AMD Zen5 telemetry through PawnIO)".into(),
+        ));
+    }
+    b.push(Block::Para(format!(
+        "stretch = active clock below the requested (HW P-state) clock; flagged at >= {:.1} %",
+        store::STRETCH_FLAG_PCT
+    )));
+    b
 }
 
 #[cfg(test)]

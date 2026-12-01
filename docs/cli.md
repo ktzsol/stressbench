@@ -15,7 +15,7 @@ Global options:
 | `-h`, `--help` | | | Print help. |
 | `-V`, `--version` | | | Print the version. |
 
-Commands: `list`, `describe`, `run`, `history`, `compare`, `regress`, `export`, `report`, `bundle`, `sysinfo`, `show`,
+Commands: `list`, `describe`, `run`, `history`, `compare`, `regress`, `export`, `report`, `bundle`, `sysinfo`, `show`, `cores`,
 `sensors`, `hw-errors`, `spd`, `nvme`. The `stressbench-gui` arguments are at the end.
 
 ## Exit codes
@@ -321,6 +321,20 @@ Show one stored run as JSON.
 
 ```
 stressbench show 12
+```
+
+## cores
+
+Per-core quality map of a stored pinned `cpu.*` run: errors, WHEA/MCA hardware errors, clock stretch and VID per core.
+Prints a notice and exits 0 when the run has no map (unpinned or not a CPU workload). Details in
+[results.md](results.md#per-core-quality-map).
+
+| Flag | Value | Default | Meaning |
+|---|---|---|---|
+| `<RUN_ID>` | run id | | Required. |
+
+```
+stressbench cores 12
 ```
 
 ## sensors

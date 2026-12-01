@@ -1,0 +1,396 @@
+use engine::{IterationRecord, LogicalProcessor, Pinning, RunEvent, RunSpec, RunStatus, RunSummary};
+use serde_json::json;
+use store::{CoreMap, CoreVerdict, Store};
+use telemetry::Reading;
+use workload_api::{CONTRACT_VERSION, Descriptor, ErrorKind, Mode, Requirements, WlError, WorkloadClass};
+
+const MS: u64 = 1_000_000;
+
+fn descriptor(id: &str) -> Descriptor {
+    Descriptor {
+        id: id.into(),
+        version: "1".into(),
+        class: WorkloadClass::Cpu,
+        name: "mock".into(),
+        description: "mock".into(),
+        params_schema: json!({"type": "object"}),
+        default_params: json!({}),
+        ops_unit: "ops".into(),
+        requirements: Requirements::default(),
+        contract_version: CONTRACT_VERSION,
+    }
+}
+
+/// Core 0 = LPs 0,1; core 1 = LPs 2,3; core 2 = LPs 4,5.
+fn system() -> engine::SystemInfo {
+    let core = |id: u32, a: u8| json!({"id": id, "lps": [{"group": 0, "number": a}, {"group": 0, "number": a + 1}]});
+    serde_json::from_value(json!({"topology": {"cores": [core(0, 0), core(1, 2), core(2, 4)]}})).expect("system")
+}
+
+fn lp(n: u8) -> Option<LogicalProcessor> {
+    Some(LogicalProcessor { group: 0, number: n })
+}
+
+/// 10 ms iterations of one worker from `from_ms` to `to_ms`.
+fn its(from_ms: u64, to_ms: u64, lp: Option<LogicalProcessor>) -> Vec<RunEvent> {
+    (from_ms..to_ms)
+        .step_by(10)
+        .map(|t| {
+            RunEvent::Iteration(IterationRecord {
+                repeat: 0,
+                worker: 0,
+                index: t / 10,
+                t_start_ns: t * MS,
+                duration_ns: 10 * MS,
+                ops: 1,
+                bytes: 0,
+                extra: Vec::new(),
+                lp,
+            })
+        })
+        .collect()
+}
+
+/// Telemetry every 100 ms from 0 to `to_ms` inclusive with the given constant channel values.
+fn ticks(to_ms: u64, chans: &[(&str, f64)]) -> Vec<RunEvent> {
+    (0..=to_ms / 100)
+        .map(|k| RunEvent::Telemetry {
+            t_ns: k * 100 * MS,
+            readings: chans.iter().map(|(c, v)| Reading { channel: (*c).into(), value: *v }).collect(),
+        })
+        .collect()
+}
+
+struct Rec<'a> {
+    workload: &'a str,
+    pinning: Pinning,
+    system: engine::SystemInfo,
+    events: Vec<RunEvent>,
+    hw_errors: u64,
+    finish: bool,
+    cores: Vec<u32>,
+    dwell_ms: Option<u64>,
+}
+
+impl<'a> Rec<'a> {
+    fn new(events: Vec<RunEvent>) -> Self {
+        Rec {
+            workload: "cpu.mock",
+            pinning: Pinning::CoreCycle,
+            system: system(),
+            events,
+            hw_errors: 0,
+            finish: true,
+            cores: Vec::new(),
+            dwell_ms: None,
+        }
+    }
+}
+
+fn record(store: &mut Store, r: Rec) -> i64 {
+    let mut spec = RunSpec::new(r.workload, Mode::Bench);
+    spec.pinning = r.pinning;
+    spec.cores = r.cores.clone();
+    if let Some(d) = r.dwell_ms {
+        spec.cycle_dwell = std::time::Duration::from_millis(d);
+    }
+    let mut rec = store.recorder();
+    let id = rec
+        .record(&RunEvent::Started {
+            run_id: uuid::Uuid::new_v4(),
+            started_at: chrono::Utc::now(),
+            spec,
+            descriptor: descriptor(r.workload),
+            resolved_params: json!({}),
+            threads: 1,
+            channels: Vec::new(),
+            system: r.system,
+            affinity: Vec::new(),
+            cycle: Vec::new(),
+        })
+        .expect("started")
+        .expect("id");
+    for ev in &r.events {
+        rec.record(ev).expect("event");
+    }
+    if r.finish {
+        rec.record(&RunEvent::Finished(RunSummary {
+            status: RunStatus::Completed,
+            wall_ns: 1,
+            iterations: 1,
+            errors: 0,
+            repeats: Vec::new(),
+            failure: None,
+            hw_errors: r.hw_errors,
+            hw_memory_errors: 0,
+            hw_sources: Vec::new(),
+            abort: None,
+            abandoned_workers: 0,
+        }))
+        .expect("finished");
+    }
+    rec.finish().expect("finish");
+    id
+}
+
+fn map(store: &Store, id: i64) -> CoreMap {
+    store.core_map(id).expect("core_map").expect("some map")
+}
+
+fn rec_map(store: &mut Store, r: Rec) -> CoreMap {
+    let id = record(store, r);
+    map(store, id)
+}
+
+const CH: [(&str, f64); 4] = [
+    ("amd.core0_active_clock", 5000.0),
+    ("amd.core0_req_clock", 5000.0),
+    ("amd.core0_vid", 1.3),
+    ("amd.core0_power", 10.0),
+];
+
+fn chans_both() -> Vec<(&'static str, f64)> {
+    let mut v = CH.to_vec();
+    v.extend([
+        ("amd.core1_active_clock", 4800.0),
+        ("amd.core1_req_clock", 5000.0),
+        ("amd.core1_vid", 1.35),
+        ("amd.core1_power", 11.0),
+    ]);
+    v
+}
+
+#[test]
+fn core_cycle_stretch_and_coverage() {
+    let mut store = Store::open_in_memory().unwrap();
+    let mut ev = ticks(2000, &chans_both());
+    ev.extend(its(0, 1000, lp(0)));
+    ev.extend(its(1050, 2000, lp(2)));
+    let id = record(&mut store, Rec::new(ev));
+    let m = map(&store, id);
+    assert_eq!(m.pinning.as_deref(), Some("core_cycle"));
+    assert_eq!(m.cores.len(), 3);
+    assert!(m.has_req_clock);
+    assert!(!m.interrupted);
+    let (c0, c1, c2) = (&m.cores[0], &m.cores[1], &m.cores[2]);
+    // core0 covers ticks 100..=1000 (10); core1 covers 1200..=2000 (9): (1000,1100] is half covered by core1 only.
+    assert_eq!(c0.active_clock.as_ref().unwrap().samples, 10);
+    assert_eq!(c1.active_clock.as_ref().unwrap().samples, 9);
+    assert!(c0.stretch_pct.unwrap().abs() < 1e-9);
+    assert_eq!(c0.verdict(), CoreVerdict::Clean);
+    assert!((c1.stretch_pct.unwrap() - 4.0).abs() < 1e-9);
+    assert_eq!(c1.verdict(), CoreVerdict::Stretched);
+    assert!((c1.vid.as_ref().unwrap().mean - 1.35).abs() < 1e-9);
+    assert!((c1.power.as_ref().unwrap().mean - 11.0).abs() < 1e-9);
+    assert!((c0.req_clock.as_ref().unwrap().mean - 5000.0).abs() < 1e-9);
+    assert_eq!(c0.iterations, 100);
+    assert_eq!(c0.busy_ns, 1000 * MS);
+    assert!((c0.ops_per_sec.unwrap() - 100.0).abs() < 1e-6);
+    assert_eq!(c2.verdict(), CoreVerdict::NotTested);
+    assert!(c2.active_clock.is_none() && c2.req_clock.is_none() && c2.vid.is_none() && c2.power.is_none());
+    assert!(c2.stretch_pct.is_none() && c2.ops_per_sec.is_none());
+    assert!(m.suspect_cores.is_empty());
+}
+
+fn hw(component: &str, severity: &str, lp: Option<u8>, preexisting: bool) -> RunEvent {
+    let error = serde_json::from_value(json!({
+        "origin": "whea",
+        "severity": severity,
+        "component": component,
+        "lp": lp.map(|n| json!({"group": 0, "number": n})),
+        "preexisting": preexisting,
+        "detail": "x",
+    }))
+    .expect("hw error");
+    RunEvent::HardwareError { t_ns: 500 * MS, error }
+}
+
+#[test]
+fn error_attribution_and_reconciliation() {
+    let mut store = Store::open_in_memory().unwrap();
+    let vf = |errors: u64, lp: Option<LogicalProcessor>| RunEvent::VerifyFailed {
+        repeat: 0,
+        worker: 0,
+        index: 1,
+        t_ns: 400 * MS,
+        errors,
+        detail: "bad".into(),
+        lp,
+    };
+    let mut ev = its(0, 200, lp(0));
+    ev.extend(its(200, 400, lp(2)));
+    ev.push(vf(3, lp(2)));
+    ev.push(vf(1, lp(3)));
+    ev.push(vf(2, None));
+    let wl = |lp| RunEvent::WorkloadError {
+        repeat: 0,
+        worker: 0,
+        t_ns: 410 * MS,
+        error: WlError::new(ErrorKind::Internal, "boom"),
+        lp,
+    };
+    ev.push(wl(lp(0)));
+    ev.push(wl(None));
+    ev.push(hw("processor_core", "corrected", Some(4), false)); // core2, untested
+    ev.push(hw("memory", "corrected", Some(0), false)); // counted, not a core error
+    ev.push(hw("processor_core", "corrected", Some(0), true)); // preexisting
+    ev.push(hw("processor_core", "info", Some(0), false)); // info
+    let mut r = Rec::new(ev);
+    r.hw_errors = 2;
+    let id = record(&mut store, r);
+    let m = map(&store, id);
+    assert_eq!((m.cores[1].verify_errors, m.cores[1].verify_failures), (4, 2));
+    assert_eq!((m.cores[0].verify_errors, m.cores[0].verify_failures), (0, 0));
+    assert_eq!(m.unattributed.verify_errors, 2);
+    assert_eq!(m.cores[0].workload_errors, 1);
+    assert_eq!(m.unattributed.workload_errors, 1);
+    assert_eq!(m.cores[2].hw_errors, 1);
+    assert!(!m.cores[2].tested());
+    assert_eq!(m.cores[2].verdict(), CoreVerdict::Errors);
+    assert_eq!(m.unattributed.hw_errors, 1);
+    assert_eq!(m.cores[0].hw_errors + m.cores[1].hw_errors, 0);
+    assert_eq!(m.cores[0].verdict(), CoreVerdict::Errors);
+    assert_eq!(m.skipped_events, 0);
+    let verify: u64 = m.cores.iter().map(|c| c.verify_errors).sum::<u64>() + m.unattributed.verify_errors;
+    assert_eq!(verify, 6);
+    let hw_sum: u64 = m.cores.iter().map(|c| c.hw_errors).sum::<u64>() + m.unattributed.hw_errors;
+    assert_eq!(hw_sum, store.summary(id).unwrap().unwrap().hw_errors);
+}
+
+#[test]
+fn smt_sibling_has_iterations_but_no_thread0_coverage() {
+    let mut store = Store::open_in_memory().unwrap();
+    let mut ev = ticks(1000, &CH);
+    ev.extend(its(0, 1000, lp(1)));
+    let id = record(&mut store, Rec::new(ev));
+    let m = map(&store, id);
+    assert!(m.cores[0].iterations > 0);
+    assert!(m.cores[0].active_clock.is_none());
+    assert!(m.cores[0].stretch_pct.is_none());
+    assert_eq!(m.cores[0].verdict(), CoreVerdict::Clean);
+}
+
+#[test]
+fn suspect_core_only_for_interrupted_core_cycle() {
+    let events = || {
+        let mut ev = ticks(700, &chans_both());
+        ev.extend(its(0, 300, lp(0)));
+        ev.extend(its(350, 700, lp(2)));
+        ev
+    };
+    let mut store = Store::open_in_memory().unwrap();
+    let mut r = Rec::new(events());
+    r.finish = false;
+    let m = rec_map(&mut store, r);
+    assert!(m.interrupted);
+    assert_eq!(m.suspect_cores, vec![1]);
+    assert!(m.cores[1].suspect && !m.cores[0].suspect);
+    assert_eq!(m.cores[1].verdict(), CoreVerdict::Suspect);
+
+    let mut r = Rec::new(events());
+    r.finish = false;
+    r.pinning = Pinning::Cores;
+    let m = rec_map(&mut store, r);
+    assert!(m.interrupted);
+    assert!(m.suspect_cores.is_empty());
+    assert!(m.cores.iter().all(|c| !c.suspect));
+
+    let m = rec_map(&mut store, Rec::new(events()));
+    assert!(!m.interrupted);
+    assert!(m.suspect_cores.is_empty());
+}
+
+fn interrupted_cycle(cores: Vec<u32>, ev: Vec<RunEvent>) -> CoreMap {
+    let mut store = Store::open_in_memory().unwrap();
+    let mut r = Rec::new(ev);
+    r.finish = false;
+    r.cores = cores;
+    r.dwell_ms = Some(1000);
+    rec_map(&mut store, r)
+}
+
+#[test]
+fn suspect_includes_next_core_when_dwell_completed() {
+    // Full dwell on core 0 as the last slot: the run was probably already on core 1.
+    let m = interrupted_cycle(vec![0, 1, 2], its(0, 1000, lp(0)));
+    assert_eq!(m.suspect_cores, vec![0, 1]);
+    assert_eq!(m.cores[0].verdict(), CoreVerdict::Suspect);
+    assert_eq!(m.cores[1].verdict(), CoreVerdict::Suspect);
+    assert_eq!(m.cores[2].verdict(), CoreVerdict::NotTested);
+
+    // Only 400 ms of the 1000 ms dwell: core 0 alone.
+    let m = interrupted_cycle(vec![0, 1, 2], its(0, 400, lp(0)));
+    assert_eq!(m.suspect_cores, vec![0]);
+    assert!(!m.cores[1].suspect);
+
+    // Given order [2, 0] wraps: after 0 comes 2.
+    let m = interrupted_cycle(vec![2, 0], its(0, 1000, lp(0)));
+    assert_eq!(m.suspect_cores, vec![0, 2]);
+
+    // No explicit list: topology order; the last core wraps to the first.
+    let mut ev = its(0, 1000, lp(0));
+    ev.extend(its(1000, 2000, lp(2)));
+    ev.extend(its(2000, 3000, lp(4)));
+    let m = interrupted_cycle(Vec::new(), ev);
+    assert_eq!(m.suspect_cores, vec![2, 0]);
+}
+
+#[test]
+fn no_req_clock_channel_means_no_stretch() {
+    let mut store = Store::open_in_memory().unwrap();
+    let mut ev = ticks(1000, &[("amd.core0_active_clock", 5000.0), ("amd.core0_vid", 1.2)]);
+    ev.extend(its(0, 1000, lp(0)));
+    let m = rec_map(&mut store, Rec::new(ev));
+    assert!(!m.has_req_clock);
+    assert!(m.cores[0].stretch_pct.is_none());
+    assert!(m.cores[0].req_clock.is_none());
+    assert!(m.cores[0].active_clock.is_some());
+}
+
+#[test]
+fn unpinned_non_cpu_and_no_topology_have_no_map() {
+    let mut store = Store::open_in_memory().unwrap();
+    // pinning none (even with LPs present).
+    let mut r = Rec::new(its(0, 300, lp(0)));
+    r.pinning = Pinning::None;
+    let id = record(&mut store, r);
+    assert!(store.core_map(id).unwrap().is_none());
+    // core_cycle but no LP on any iteration.
+    let id = record(&mut store, Rec::new(its(0, 300, None)));
+    assert!(store.core_map(id).unwrap().is_none());
+    // non-cpu workload.
+    let mut r = Rec::new(its(0, 300, lp(0)));
+    r.workload = "mem.x";
+    let id = record(&mut store, r);
+    assert!(store.core_map(id).unwrap().is_none());
+    // no topology in the stored system info.
+    let mut r = Rec::new(its(0, 300, lp(0)));
+    r.system = engine::SystemInfo::default();
+    let id = record(&mut store, r);
+    assert!(store.core_map(id).unwrap().is_none());
+}
+
+#[test]
+fn gap_fill_core_switch_and_partial_start() {
+    let mut store = Store::open_in_memory().unwrap();
+    // A 30 ms gap (verify) between two iterations of the same worker/LP keeps the tick covered.
+    let mut ev = ticks(300, &CH);
+    ev.extend(its(0, 100, lp(0)));
+    ev.extend(its(130, 300, lp(0)));
+    let m = rec_map(&mut store, Rec::new(ev));
+    assert_eq!(m.cores[0].active_clock.as_ref().unwrap().samples, 3);
+
+    // A core switch with a 50 ms hole: the straddling tick (300,400] counts for neither core.
+    let mut ev = ticks(700, &chans_both());
+    ev.extend(its(0, 300, lp(0)));
+    ev.extend(its(350, 700, lp(2)));
+    let m = rec_map(&mut store, Rec::new(ev));
+    assert_eq!(m.cores[0].active_clock.as_ref().unwrap().samples, 3);
+    assert_eq!(m.cores[1].active_clock.as_ref().unwrap().samples, 3);
+
+    // The first iteration starts 20 ms into the first interval: 80 % coverage is not enough.
+    let mut ev = ticks(500, &CH);
+    ev.extend(its(20, 500, lp(0)));
+    let m = rec_map(&mut store, Rec::new(ev));
+    assert_eq!(m.cores[0].active_clock.as_ref().unwrap().samples, 4);
+}

@@ -140,6 +140,50 @@ The line under the table names the peak and the first regression, or says that n
 without a reference clock and the reason (for example "unpinned or recorded before LP tracking"). Flags and defaults
 are in [cli.md](cli.md). The GUI Compare view uses the same analysis.
 
+## Per-core quality map
+
+```
+stressbench cores 12
+```
+
+For a stored `cpu.*` run pinned with `--pin cores` or `--pin core-cycle`, `stressbench cores <id>` prints one row per
+topology core: iterations, busy time, ops/s, verify errors, workload errors, hardware errors (WHEA/MCA), mean active
+and requested clock, clock stretch, VID and power. The run report ("Per-core quality" section, HTML and Markdown) shows
+the same table. The map is computed from the stored run when asked for; unpinned runs and non-CPU workloads have none.
+It is meant for Curve Optimizer and per-core overclock tuning. Use `--pin core-cycle` with a dwell of several telemetry
+intervals so each core covers enough intervals to be measured.
+
+Verdicts, in order of precedence:
+
+| Verdict | Meaning |
+|---|---|
+| errors | Any verify failure, workload error or counted hardware error is attributed to the core. |
+| suspect | The run was interrupted while this core was loaded (see below). |
+| not tested | No iteration ran on the core. |
+| stretched | Clock stretch is at or above 1.0 % (a heuristic threshold). |
+| clean | Tested with none of the above. |
+
+A telemetry interval counts for a core only when that core's first logical processor ran iterations for at least 90 %
+of it, so intervals that straddle a core switch are left out. A channel mean is shown after at least 3 such
+intervals. Stretch is `(1 - active / requested) * 100`, using the ratio of means over the covered intervals that carry
+both values: how far the active clock sits below the clock the hardware P-state requested. It is measured on AMD Zen5
+with PawnIO telemetry and shows `n/a` elsewhere (never 0). A negative value means the active clock was above the
+requested one.
+
+Hardware errors are attributed to a core only when they are processor-core errors with a known logical processor.
+Memory, uncore and unlocated errors are listed on an "unattributed" line. A fault seen by both WHEA and MCA counts
+twice, the same as the run's hardware error total. Verify errors carry the logical processor of the worker that found
+them, including SMT siblings.
+
+When a `core_cycle` run is interrupted (crash, power loss, killed process), the core that was loaded last is marked
+suspect. The engine re-pins to the next core before the first iteration on it is stored, and on a hard crash the last
+250 ms or so of iterations may be lost, so when the last stored core had (nearly) completed its dwell the run may
+already have been on the next core in the cycle: both are then marked ("suspect core A or B"). Other pinned runs have
+no single last-loaded core and mark none.
+
+New telemetry channels on Zen5: `amd.core<N>_req_clock` (requested clock, MHz) and `amd.core<N>_vid` (voltage ID in
+volts, decoded from the 8-bit SVI3 field).
+
 ## Reports
 
 ```

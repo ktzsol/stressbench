@@ -1,0 +1,450 @@
+//! Per-core quality map of one pinned `cpu.*` run, computed on read from the stored iterations, telemetry and events.
+use crate::{RunId, Store, StoreError};
+use engine::RunEvent;
+use serde::Serialize;
+use std::collections::{BTreeMap, HashMap};
+use telemetry::hwerr::HwComponent;
+
+/// Minimum covered telemetry ticks before a per-core channel mean (and stretch) is reported.
+pub const MIN_CORE_SAMPLES: u32 = 3;
+/// A telemetry interval counts for a core when that core's thread-0 iterations cover at least this fraction of it.
+pub const CORE_TICK_COVER: f64 = 0.9;
+/// Stretch at or above this percentage marks a core `Stretched` (heuristic; tune after live data).
+pub const STRETCH_FLAG_PCT: f64 = 1.0;
+
+/// Mean/min/max of one per-core channel over the covered ticks.
+#[derive(Debug, Clone, Serialize)]
+pub struct ChannelStats {
+    /// Mean.
+    pub mean: f64,
+    /// Minimum.
+    pub min: f64,
+    /// Maximum.
+    pub max: f64,
+    /// Number of covered ticks that carried a value.
+    pub samples: u32,
+}
+
+/// Overall judgement of one core.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+pub enum CoreVerdict {
+    /// Verify, workload or hardware errors attributed to the core.
+    Errors,
+    /// The run was interrupted while this core was loaded.
+    Suspect,
+    /// Active clock below the requested clock by at least [`STRETCH_FLAG_PCT`].
+    Stretched,
+    /// Tested without findings.
+    Clean,
+    /// No iterations ran on the core.
+    NotTested,
+}
+
+/// Quality figures of one topology core.
+#[derive(Debug, Clone, Serialize)]
+pub struct CoreQuality {
+    /// `platform::Core::id`.
+    pub core: u32,
+    /// Cache-domain id (CCD/CCX proxy).
+    pub l3: Option<u32>,
+    /// Iterations on any LP of this core.
+    pub iterations: u64,
+    /// Sum of the iteration durations.
+    pub busy_ns: u64,
+    /// Operations performed.
+    pub ops: u64,
+    /// Operations per busy second; None when `busy_ns == 0`.
+    pub ops_per_sec: Option<f64>,
+    /// Sum of `VerifyFailed.errors` with an LP on this core.
+    pub verify_errors: u64,
+    /// Count of those `VerifyFailed` events.
+    pub verify_failures: u64,
+    /// Count of `WorkloadError` events with an LP on this core.
+    pub workload_errors: u64,
+    /// Counted core hardware errors with an LP on this core.
+    pub hw_errors: u64,
+    /// `amd.core{N}_active_clock` over covered ticks.
+    pub active_clock: Option<ChannelStats>,
+    /// `amd.core{N}_req_clock` over covered ticks.
+    pub req_clock: Option<ChannelStats>,
+    /// `(1 - active/requested) * 100` over covered ticks carrying both; None when not computable.
+    pub stretch_pct: Option<f64>,
+    /// `amd.core{N}_vid` (V).
+    pub vid: Option<ChannelStats>,
+    /// `amd.core{N}_power` (W).
+    pub power: Option<ChannelStats>,
+    /// The run was interrupted while this core was loaded.
+    pub suspect: bool,
+}
+
+impl CoreQuality {
+    /// True when any iteration ran on the core.
+    pub fn tested(&self) -> bool {
+        self.iterations > 0
+    }
+
+    /// Errors (any verify/workload/hw error) > Suspect > NotTested (no iterations) > Stretched > Clean.
+    pub fn verdict(&self) -> CoreVerdict {
+        if self.verify_errors > 0 || self.verify_failures > 0 || self.workload_errors > 0 || self.hw_errors > 0 {
+            CoreVerdict::Errors
+        } else if self.suspect {
+            CoreVerdict::Suspect
+        } else if !self.tested() {
+            CoreVerdict::NotTested
+        } else if self.stretch_pct.is_some_and(|s| s >= STRETCH_FLAG_PCT) {
+            CoreVerdict::Stretched
+        } else {
+            CoreVerdict::Clean
+        }
+    }
+}
+
+/// Errors that could not be attributed to a core.
+#[derive(Debug, Clone, Default, Serialize)]
+pub struct Unattributed {
+    /// Verify errors without a core.
+    pub verify_errors: u64,
+    /// Workload errors without a core.
+    pub workload_errors: u64,
+    /// Counted hardware errors that are not core errors with a known LP (memory, uncore, unknown LP).
+    pub hw_errors: u64,
+}
+
+/// Per-core quality map of one run.
+#[derive(Debug, Clone, Serialize)]
+pub struct CoreMap {
+    /// Run id.
+    pub run_id: RunId,
+    /// Workload id.
+    pub workload_id: String,
+    /// `pinning` of the stored spec (e.g. "core_cycle"), None if absent.
+    pub pinning: Option<String>,
+    /// The run status is `interrupted`.
+    pub interrupted: bool,
+    /// Every topology core, ascending id.
+    pub cores: Vec<CoreQuality>,
+    /// Errors without a core.
+    pub unattributed: Unattributed,
+    /// Suspect cores of an interrupted core-cycle run (empty, 1 or 2): the core loaded last and, when its dwell had
+    /// completed, the next core in the cycle. Every listed core has `suspect = true`.
+    pub suspect_cores: Vec<u32>,
+    /// Any `amd.core*_req_clock` telemetry row exists in the run.
+    pub has_req_clock: bool,
+    /// Error events whose stored JSON could not be read (not counted).
+    pub skipped_events: u64,
+}
+
+/// Verdict label used by the CLI and the report.
+pub fn core_verdict_text(v: CoreVerdict) -> &'static str {
+    match v {
+        CoreVerdict::Errors => "errors",
+        CoreVerdict::Suspect => "suspect",
+        CoreVerdict::Stretched => "stretched",
+        CoreVerdict::Clean => "clean",
+        CoreVerdict::NotTested => "not tested",
+    }
+}
+
+/// Warning text for the suspect cores; None when empty.
+pub fn core_suspect_text(cores: &[u32]) -> Option<String> {
+    match cores {
+        [] => None,
+        [a] => Some(format!("suspect core {a}: the run was interrupted while this core was loaded")),
+        [a, b, ..] => {
+            Some(format!("suspect core {a} or {b}: the run stopped at a core switch (core {a} had completed its dwell)"))
+        }
+    }
+}
+
+/// Parses the stored system JSON. None → no system; bad JSON → Err.
+pub(crate) fn parse_system(system_json: Option<&str>) -> Result<Option<engine::SystemInfo>, StoreError> {
+    match system_json {
+        Some(j) => Ok(Some(serde_json::from_str(j)?)),
+        None => Ok(None),
+    }
+}
+
+/// LP → core id; every LP of a core (SMT siblings included) maps to it.
+pub(crate) fn lp_core_map(sys: Option<&engine::SystemInfo>) -> HashMap<(u16, u8), u32> {
+    let mut m = HashMap::new();
+    if let Some(sys) = sys {
+        for c in &sys.topology.cores {
+            for lp in &c.lps {
+                m.insert((lp.group, lp.number), c.id);
+            }
+        }
+    }
+    m
+}
+
+#[derive(Clone, Copy, PartialEq, Eq, Hash)]
+enum Kind {
+    Active,
+    Req,
+    Vid,
+    Power,
+}
+
+/// `amd.core{N}_{active_clock|req_clock|vid|power}` → (N, kind).
+fn core_channel(id: &str) -> Option<(u32, Kind)> {
+    let rest = id.strip_prefix("amd.core")?;
+    let (n, suffix) = rest.split_once('_')?;
+    let kind = match suffix {
+        "active_clock" => Kind::Active,
+        "req_clock" => Kind::Req,
+        "vid" => Kind::Vid,
+        "power" => Kind::Power,
+        _ => return None,
+    };
+    Some((n.parse().ok()?, kind))
+}
+
+fn stats(vals: Option<&BTreeMap<i64, f64>>, covered: &[i64]) -> Option<ChannelStats> {
+    let vals = vals?;
+    let xs: Vec<f64> = covered.iter().filter_map(|t| vals.get(t).copied()).collect();
+    let n = u32::try_from(xs.len()).ok()?;
+    if n < MIN_CORE_SAMPLES {
+        return None;
+    }
+    let sum: f64 = xs.iter().sum();
+    let min = xs.iter().copied().fold(f64::INFINITY, f64::min);
+    let max = xs.iter().copied().fold(f64::NEG_INFINITY, f64::max);
+    Some(ChannelStats { mean: sum / f64::from(n), min, max, samples: n })
+}
+
+/// `(1 - mean(active)/mean(req)) * 100` over covered ticks where both are present.
+fn stretch(active: Option<&BTreeMap<i64, f64>>, req: Option<&BTreeMap<i64, f64>>, covered: &[i64]) -> Option<f64> {
+    let (a, r) = (active?, req?);
+    let pairs: Vec<(f64, f64)> = covered.iter().filter_map(|t| Some((*a.get(t)?, *r.get(t)?))).collect();
+    if pairs.len() < MIN_CORE_SAMPLES as usize {
+        return None;
+    }
+    let n = pairs.len() as f64;
+    let ma = pairs.iter().map(|p| p.0).sum::<f64>() / n;
+    let mr = pairs.iter().map(|p| p.1).sum::<f64>() / n;
+    (mr > 0.0).then(|| (1.0 - ma / mr) * 100.0)
+}
+
+impl Store {
+    /// Per-core quality map of a stored pinned `cpu.*` run. `Ok(None)` when the run is not a `cpu.*` workload, has no
+    /// system topology, or no iteration carries an LP that maps to a topology core (unpinned run).
+    pub fn core_map(&self, id: RunId) -> Result<Option<CoreMap>, StoreError> {
+        let detail = self.get_run(id)?;
+        if !detail.row.workload_id.starts_with("cpu.") {
+            return Ok(None);
+        }
+        let Some(sys) = parse_system(detail.system_json.as_deref())? else { return Ok(None) };
+        let pinning = serde_json::from_str::<serde_json::Value>(&detail.spec_json)
+            .ok()
+            .and_then(|v| v["pinning"].as_str().map(str::to_owned));
+        if pinning.as_deref() == Some("none") {
+            return Ok(None);
+        }
+        let interrupted = detail.row.status.as_deref() == Some(crate::INTERRUPTED);
+        let lp_core = lp_core_map(Some(&sys));
+        let mut topo: Vec<&platform::Core> = sys.topology.cores.iter().collect();
+        topo.sort_by_key(|c| c.id);
+        let mut cores: Vec<CoreQuality> = topo
+            .iter()
+            .map(|c| CoreQuality {
+                core: c.id,
+                l3: c.l3,
+                iterations: 0,
+                busy_ns: 0,
+                ops: 0,
+                ops_per_sec: None,
+                verify_errors: 0,
+                verify_failures: 0,
+                workload_errors: 0,
+                hw_errors: 0,
+                active_clock: None,
+                req_clock: None,
+                stretch_pct: None,
+                vid: None,
+                power: None,
+                suspect: false,
+            })
+            .collect();
+        let idx_of: HashMap<u32, usize> = cores.iter().enumerate().map(|(i, c)| (c.core, i)).collect();
+        let thread0: HashMap<(u16, u8), u32> =
+            topo.iter().filter_map(|c| c.lps.first().map(|lp| ((lp.group, lp.number), c.id))).collect();
+
+        // Telemetry pass.
+        let mut ticks: Vec<i64> = Vec::new();
+        let mut vals: HashMap<(u32, Kind), BTreeMap<i64, f64>> = HashMap::new();
+        let mut has_req_clock = false;
+        self.for_each_telemetry::<StoreError>(id, |r| {
+            if ticks.last() != Some(&r.t_ns) {
+                ticks.push(r.t_ns);
+            }
+            if let Some((n, kind)) = core_channel(&r.channel) {
+                has_req_clock |= kind == Kind::Req;
+                if r.value.is_finite() {
+                    vals.entry((n, kind)).or_default().insert(r.t_ns, r.value);
+                }
+            }
+            Ok(())
+        })?;
+
+        // Iteration pass.
+        let mut cover: Vec<Vec<(u32, i64)>> = vec![Vec::new(); ticks.len()];
+        let mut any_mapped = false;
+        // Current same-LP segment per (repeat, worker): (core, seg_start, seg_end, lp).
+        type Seg = (u32, i64, i64, (u16, u8));
+        let mut segs: HashMap<(i64, i64), Seg> = HashMap::new();
+        // (repeat, worker, lp, end) of the previous row.
+        type LpKey = Option<(i64, i64)>;
+        let mut prev: Option<(i64, i64, LpKey, i64)> = None;
+        self.for_each_iteration::<StoreError>(id, |it| {
+            let end = it.t_start_ns.saturating_add(it.duration_ns.max(0));
+            let lp_key = it.lp_group.zip(it.lp_number);
+            let span_start = match prev {
+                Some((r, w, l, pe)) if r == it.repeat && w == it.worker && l == lp_key => pe.min(it.t_start_ns),
+                _ => it.t_start_ns,
+            };
+            prev = Some((it.repeat, it.worker, lp_key, end));
+            let Some(key) = lp_key.and_then(|(g, n)| Some((u16::try_from(g).ok()?, u8::try_from(n).ok()?))) else {
+                return Ok(());
+            };
+            let Some(&core) = lp_core.get(&key) else { return Ok(()) };
+            any_mapped = true;
+            if let Some(&i) = idx_of.get(&core) {
+                let c = &mut cores[i];
+                c.iterations += 1;
+                c.busy_ns += it.duration_ns.max(0) as u64;
+                c.ops += it.ops.max(0) as u64;
+            }
+            match segs.get_mut(&(it.repeat, it.worker)) {
+                Some(seg) if seg.3 == key => seg.2 = seg.2.max(end),
+                _ => {
+                    segs.insert((it.repeat, it.worker), (core, it.t_start_ns, end, key));
+                }
+            }
+            if thread0.contains_key(&key) && !ticks.is_empty() {
+                let first = ticks.partition_point(|t| *t <= span_start).max(1);
+                for k in first..ticks.len() {
+                    let lo = ticks[k - 1];
+                    if lo >= end {
+                        break;
+                    }
+                    let overlap = end.min(ticks[k]) - span_start.max(lo);
+                    if overlap > 0 {
+                        match cover[k].iter_mut().find(|e| e.0 == core) {
+                            Some(e) => e.1 += overlap,
+                            None => cover[k].push((core, overlap)),
+                        }
+                    }
+                }
+            }
+            Ok(())
+        })?;
+        if !any_mapped {
+            return Ok(None);
+        }
+
+        // Channel stats over covered ticks.
+        for c in &mut cores {
+            let covered: Vec<i64> = (1..ticks.len())
+                .filter(|&k| {
+                    let len = (ticks[k] - ticks[k - 1]) as f64;
+                    cover[k].iter().any(|e| e.0 == c.core && e.1 as f64 >= CORE_TICK_COVER * len)
+                })
+                .map(|k| ticks[k])
+                .collect();
+            let get = |kind| vals.get(&(c.core, kind));
+            c.active_clock = stats(get(Kind::Active), &covered);
+            c.req_clock = stats(get(Kind::Req), &covered);
+            c.vid = stats(get(Kind::Vid), &covered);
+            c.power = stats(get(Kind::Power), &covered);
+            c.stretch_pct = stretch(get(Kind::Active), get(Kind::Req), &covered);
+            c.ops_per_sec = (c.busy_ns > 0).then(|| c.ops as f64 / (c.busy_ns as f64 / 1e9));
+        }
+
+        // Events pass.
+        let mut unattributed = Unattributed::default();
+        let mut skipped_events = 0u64;
+        let core_of = |lp: Option<platform::LogicalProcessor>| {
+            lp.and_then(|l| lp_core.get(&(l.group, l.number)).and_then(|c| idx_of.get(c)).copied())
+        };
+        for ev in self.events(id)? {
+            if !matches!(ev.kind.as_str(), "verify_failed" | "workload_error" | "hardware_error") {
+                continue;
+            }
+            let Ok(parsed) = serde_json::from_str::<RunEvent>(&ev.detail_json) else {
+                skipped_events += 1;
+                continue;
+            };
+            match (ev.kind.as_str(), parsed) {
+                ("verify_failed", RunEvent::VerifyFailed { errors, lp, .. }) => match core_of(lp) {
+                    Some(i) => {
+                        cores[i].verify_errors += errors;
+                        cores[i].verify_failures += 1;
+                    }
+                    None => unattributed.verify_errors += errors,
+                },
+                ("workload_error", RunEvent::WorkloadError { lp, .. }) => match core_of(lp) {
+                    Some(i) => cores[i].workload_errors += 1,
+                    None => unattributed.workload_errors += 1,
+                },
+                ("hardware_error", RunEvent::HardwareError { error, .. }) => {
+                    if !error.counts() {
+                        continue;
+                    }
+                    let i = (error.component == HwComponent::ProcessorCore).then(|| core_of(error.lp)).flatten();
+                    match i {
+                        Some(i) => cores[i].hw_errors += 1,
+                        None => unattributed.hw_errors += 1,
+                    }
+                }
+                _ => skipped_events += 1,
+            }
+        }
+
+        // Suspect cores: the engine re-pins before the first iteration on a new core is stored, so a crash right
+        // after a switch leaves the previous core as the last stored one.
+        let mut suspect_cores: Vec<u32> = Vec::new();
+        if interrupted
+            && pinning.as_deref() == Some("core_cycle")
+            && let Some(&(a, seg_start, seg_end, _)) = segs.values().max_by_key(|s| s.2)
+        {
+            suspect_cores.push(a);
+            let spec: serde_json::Value = serde_json::from_str(&detail.spec_json).unwrap_or_default();
+            let dwell_ms = spec["cycle_dwell"].as_u64().filter(|&d| d > 0).unwrap_or(30_000);
+            let dwell_ns = i64::try_from(dwell_ms.saturating_mul(1_000_000)).unwrap_or(i64::MAX);
+            let slack = (dwell_ns / 10).max(500_000_000);
+            let mut order: Vec<u32> = spec["cores"]
+                .as_array()
+                .map(|v| v.iter().filter_map(|c| c.as_u64().and_then(|c| u32::try_from(c).ok())).collect())
+                .unwrap_or_default();
+            if order.is_empty() {
+                // Engine select_cores: topology order of cores that have LPs.
+                order = sys.topology.cores.iter().filter(|c| !c.lps.is_empty()).map(|c| c.id).collect();
+            }
+            if seg_end - seg_start >= dwell_ns - slack
+                && let Some(pos) = order.iter().position(|&c| c == a)
+            {
+                let b = order[(pos + 1) % order.len()];
+                if b != a {
+                    suspect_cores.push(b);
+                }
+            }
+            for c in &suspect_cores {
+                if let Some(&i) = idx_of.get(c) {
+                    cores[i].suspect = true;
+                }
+            }
+        }
+
+        Ok(Some(CoreMap {
+            run_id: id,
+            workload_id: detail.row.workload_id,
+            pinning,
+            interrupted,
+            cores,
+            unattributed,
+            suspect_cores,
+            has_req_clock,
+            skipped_events,
+        }))
+    }
+}

@@ -660,6 +660,90 @@ pub fn run_export(store: &Store, a: &ExportArgs) -> Result<(), ReportError> {
     Ok(())
 }
 
+/// Plain-text per-core quality map (`stressbench cores`).
+pub fn core_map_text(m: &store::CoreMap) -> String {
+    use std::fmt::Write as _;
+    let mut out = format!("run {} · {} · pinning {}", m.run_id, m.workload_id, m.pinning.as_deref().unwrap_or("-"));
+    if m.interrupted {
+        out.push_str(" · interrupted");
+    }
+    out.push('\n');
+    let head = [
+        "core", "L3", "verdict", "iters", "busy s", "ops/s", "verify", "wl err", "hw err", "active MHz", "req MHz",
+        "stretch %", "VID V", "power W", "samples",
+    ];
+    let opt = |v: Option<String>| v.unwrap_or_else(|| "-".into());
+    let rows: Vec<Vec<String>> = m
+        .cores
+        .iter()
+        .map(|c| {
+            let tested = c.tested();
+            let cnt = |n: u64| if tested || n > 0 { n.to_string() } else { "-".into() };
+            vec![
+                c.core.to_string(),
+                opt(c.l3.map(|l| l.to_string())),
+                store::core_verdict_text(c.verdict()).to_string(),
+                opt(tested.then(|| c.iterations.to_string())),
+                opt(tested.then(|| format!("{:.1}", c.busy_ns as f64 / 1e9))),
+                opt(c.ops_per_sec.map(|v| format!("{v:.4e}"))),
+                cnt(c.verify_errors),
+                cnt(c.workload_errors),
+                cnt(c.hw_errors),
+                opt(c.active_clock.as_ref().map(|s| format!("{:.0}", s.mean))),
+                opt(c.req_clock.as_ref().map(|s| format!("{:.0}", s.mean))),
+                opt(c.stretch_pct.map(|v| format!("{v:+.1}"))),
+                opt(c.vid.as_ref().map(|s| format!("{:.3}", s.mean))),
+                opt(c.power.as_ref().map(|s| format!("{:.1}", s.mean))),
+                opt(c.active_clock.as_ref().map(|s| s.samples.to_string())),
+            ]
+        })
+        .collect();
+    let widths: Vec<usize> =
+        (0..head.len()).map(|i| rows.iter().map(|r| r[i].chars().count()).chain([head[i].len()]).max().unwrap_or(0)).collect();
+    let line = |cells: Vec<&str>| {
+        let mut l = String::new();
+        for (i, c) in cells.iter().enumerate() {
+            if i > 0 {
+                l.push_str("  ");
+            }
+            let pad = widths[i].saturating_sub(c.chars().count());
+            if i == 2 {
+                let _ = write!(l, "{c}{}", " ".repeat(pad));
+            } else {
+                let _ = write!(l, "{}{c}", " ".repeat(pad));
+            }
+        }
+        l.trim_end().to_string() + "\n"
+    };
+    out.push_str(&line(head.to_vec()));
+    for r in &rows {
+        out.push_str(&line(r.iter().map(String::as_str).collect()));
+    }
+    if m.skipped_events > 0 {
+        let _ = writeln!(out, "{} error events could not be read and are not counted", m.skipped_events);
+    }
+    let u = &m.unattributed;
+    if u.verify_errors + u.workload_errors + u.hw_errors > 0 {
+        let _ = writeln!(
+            out,
+            "unattributed: verify {} · workload {} · hardware {} (memory/uncore or no core)",
+            u.verify_errors, u.workload_errors, u.hw_errors
+        );
+    }
+    if let Some(t) = store::core_suspect_text(&m.suspect_cores) {
+        let _ = writeln!(out, "{t}");
+    }
+    if !m.has_req_clock {
+        out.push_str("stretch n/a: no requested-clock telemetry (needs AMD Zen5 telemetry through PawnIO)\n");
+    }
+    let _ = writeln!(
+        out,
+        "stretch = active clock below the requested (HW P-state) clock; flagged at >= {:.1} %",
+        store::STRETCH_FLAG_PCT
+    );
+    out
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -973,5 +1057,89 @@ mod tests {
         assert!(t.contains("first regression: b — REGRESSION (clock held or rose)"), "{t}");
         assert!(t.contains("run 3: no reference clock in 3/3 repeats (no clock telemetry channel)"), "{t}");
         assert!(!t.contains("run 1:"));
+    }
+
+    fn stats(mean: f64, samples: u32) -> store::ChannelStats {
+        store::ChannelStats { mean, min: mean, max: mean, samples }
+    }
+
+    fn quality(core: u32, iterations: u64) -> store::CoreQuality {
+        store::CoreQuality {
+            core,
+            l3: Some(0),
+            iterations,
+            busy_ns: iterations * 1_000_000_000,
+            ops: iterations * 10,
+            ops_per_sec: (iterations > 0).then_some(10.0),
+            verify_errors: 0,
+            verify_failures: 0,
+            workload_errors: 0,
+            hw_errors: 0,
+            active_clock: None,
+            req_clock: None,
+            stretch_pct: None,
+            vid: None,
+            power: None,
+            suspect: false,
+        }
+    }
+
+    fn core_map_fixture() -> store::CoreMap {
+        let mut errs = quality(0, 5);
+        errs.verify_errors = 3;
+        errs.verify_failures = 1;
+        let mut stretched = quality(1, 5);
+        stretched.active_clock = Some(stats(4800.0, 9));
+        stretched.req_clock = Some(stats(5000.0, 9));
+        stretched.stretch_pct = Some(4.0);
+        stretched.vid = Some(stats(1.35, 9));
+        stretched.power = Some(stats(11.0, 9));
+        store::CoreMap {
+            run_id: 7,
+            workload_id: "cpu.mock".into(),
+            pinning: Some("core_cycle".into()),
+            interrupted: false,
+            cores: vec![errs, stretched, quality(2, 0)],
+            unattributed: store::Unattributed::default(),
+            suspect_cores: Vec::new(),
+            has_req_clock: true,
+            skipped_events: 0,
+        }
+    }
+
+    fn row_of<'a>(t: &'a str, core: &str) -> &'a str {
+        t.lines().find(|l| l.split_whitespace().next() == Some(core)).unwrap_or_else(|| panic!("no row {core}: {t}"))
+    }
+
+    #[test]
+    fn core_map_text_rows() {
+        let t = core_map_text(&core_map_fixture());
+        assert!(t.starts_with("run 7 · cpu.mock · pinning core_cycle\n"), "{t}");
+        assert!(t.contains("core  L3  verdict"), "{t}");
+        assert!(row_of(&t, "0").contains("errors"), "{t}");
+        let s = row_of(&t, "1");
+        assert!(s.contains("stretched") && s.contains("+4.0") && s.contains("1.350") && s.contains("11.0"), "{s}");
+        let n = row_of(&t, "2");
+        assert!(n.contains("not tested") && !n.contains("0.0"), "{n}");
+        assert!(!t.contains("unattributed") && !t.contains("suspect core") && !t.contains("stretch n/a"), "{t}");
+        assert!(t.contains("flagged at >= 1.0 %"), "{t}");
+    }
+
+    #[test]
+    fn core_map_text_notes() {
+        let mut m = core_map_fixture();
+        m.interrupted = true;
+        m.suspect_cores = vec![1];
+        m.cores[1].suspect = true;
+        m.has_req_clock = false;
+        m.unattributed = store::Unattributed { verify_errors: 2, workload_errors: 1, hw_errors: 4 };
+        m.skipped_events = 2;
+        let t = core_map_text(&m);
+        assert!(t.lines().next().unwrap().ends_with(" · interrupted"), "{t}");
+        assert!(t.contains("suspect core 1: the run was interrupted while this core was loaded"), "{t}");
+        assert!(t.contains("unattributed: verify 2 · workload 1 · hardware 4 (memory/uncore or no core)"), "{t}");
+        assert!(t.contains("stretch n/a: no requested-clock telemetry"), "{t}");
+        assert!(t.contains("2 error events could not be read and are not counted"), "{t}");
+        assert!(row_of(&t, "1").contains("suspect"), "{t}");
     }
 }
