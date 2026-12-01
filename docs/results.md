@@ -149,7 +149,8 @@ stressbench cores 12
 For a stored `cpu.*` run pinned with `--pin cores` or `--pin core-cycle`, `stressbench cores <id>` prints one row per
 topology core: iterations, busy time, ops/s, verify errors, workload errors, hardware errors (WHEA/MCA), mean active
 and requested clock, clock stretch, VID and power. The run report ("Per-core quality" section, HTML and Markdown) shows
-the same table. The map is computed from the stored run when asked for; unpinned runs and non-CPU workloads have none.
+the same table. In the GUI, the History run detail has a "Per-core quality" section: a grid of cores grouped by L3,
+coloured by verdict, with the row's values on hover. The map is computed from the stored run when asked for; unpinned runs and non-CPU workloads have none.
 It is meant for Curve Optimizer and per-core overclock tuning. Use `--pin core-cycle` with a dwell of several telemetry
 intervals so each core covers enough intervals to be measured.
 

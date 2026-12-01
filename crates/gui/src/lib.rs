@@ -6,6 +6,7 @@ pub mod args;
 pub mod bundles;
 pub mod compare_view;
 pub mod controller;
+pub mod core_grid;
 pub mod export;
 pub mod form;
 pub mod history;

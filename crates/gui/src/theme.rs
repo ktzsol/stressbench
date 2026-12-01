@@ -59,6 +59,20 @@ pub fn muted(ui: &egui::Ui) -> egui::Color32 {
     ui.visuals().weak_text_color()
 }
 
+/// Fill colour of a per-core grid cell for a verdict.
+pub fn core_verdict(ui: &egui::Ui, v: store::CoreVerdict) -> egui::Color32 {
+    let dark = ui.visuals().dark_mode;
+    match v {
+        store::CoreVerdict::Errors => error(ui),
+        store::CoreVerdict::Suspect => warn(ui),
+        store::CoreVerdict::Stretched if dark => egui::Color32::from_rgb(205, 185, 60),
+        store::CoreVerdict::Stretched => egui::Color32::from_rgb(150, 120, 0),
+        store::CoreVerdict::Clean if dark => egui::Color32::from_rgb(70, 160, 90),
+        store::CoreVerdict::Clean => egui::Color32::from_rgb(40, 140, 70),
+        store::CoreVerdict::NotTested => ui.visuals().widgets.noninteractive.bg_fill,
+    }
+}
+
 /// Number of distinct series colours.
 pub const SERIES_LEN: usize = 6;
 

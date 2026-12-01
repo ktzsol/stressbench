@@ -1,5 +1,5 @@
 //! History view: filtered run table with mean ±CI, multi-select for Compare, and a run detail panel.
-use crate::{bundles, export, theme};
+use crate::{bundles, core_grid, export, theme};
 use analysis::sample_stats;
 use eframe::egui;
 use engine::RepeatSummary;
@@ -78,6 +78,10 @@ struct Detail {
     hw: Option<String>,
     failure: Option<String>,
     warnings: Vec<String>,
+    /// Per-core quality map of a pinned `cpu.*` run.
+    core_map: Option<store::CoreMap>,
+    /// Why there is no map (cpu runs only).
+    core_hint: Option<String>,
     params: String,
     spec: String,
     system: String,
@@ -146,6 +150,23 @@ fn load_detail(db: &Path, id: i64) -> Result<Detail, store::StoreError> {
     if let Some(c) = &d.crash {
         warnings.push(format!("Interrupted: {}", c.summary_line()));
     }
+    let (mut core_map, mut core_hint) = (None, None);
+    if r.workload_id.starts_with("cpu.") {
+        match store.core_map(id) {
+            Ok(Some(m)) => core_map = Some(m),
+            Ok(None) => {
+                let pinning = serde_json::from_str::<serde_json::Value>(&d.spec_json)
+                    .ok()
+                    .and_then(|v| v.get("pinning").and_then(|p| p.as_str().map(str::to_string)));
+                core_hint = Some(if pinning.as_deref() == Some("none") {
+                    "Per-core quality map: pin the run to cores (Pinning: cores or core cycle) to get one.".into()
+                } else {
+                    "Per-core quality map: no per-core data stored for this run.".into()
+                });
+            }
+            Err(e) => warnings.push(format!("Per-core quality map unavailable: {e}")),
+        }
+    }
     Ok(Detail {
         header,
         stats,
@@ -154,6 +175,8 @@ fn load_detail(db: &Path, id: i64) -> Result<Detail, store::StoreError> {
         hw,
         failure,
         warnings,
+        core_map,
+        core_hint,
         params: pretty(&d.resolved_params_json),
         spec: pretty(&d.spec_json),
         system: d.system_json.as_deref().map(pretty).unwrap_or_else(|| "(not recorded)".to_string()),
@@ -502,6 +525,14 @@ impl HistoryView {
         for w in &d.warnings {
             ui.colored_label(theme::warn(ui), w);
         }
+        if let Some(m) = &d.core_map {
+            egui::CollapsingHeader::new("Per-core quality")
+                .id_salt(("history-detail", "Per-core quality"))
+                .default_open(true)
+                .show(ui, |ui| core_grid::ui(ui, m));
+        } else if let Some(hint) = &d.core_hint {
+            ui.weak(hint);
+        }
         for (title, text) in [("Params", &d.params), ("Spec", &d.spec), ("System", &d.system)] {
             egui::CollapsingHeader::new(title).id_salt(("history-detail", title)).show(ui, |ui| {
                 ui.monospace(text);
@@ -734,5 +765,84 @@ mod tests {
         assert_eq!(ops_ci_text(&row(&[6.682e8])), "6.682e8");
         let t = ops_ci_text(&row(&[100.0, 110.0, 90.0]));
         assert!(t.starts_with("1.000e2 ±") && t.ends_with('%'), "{t}");
+    }
+
+    fn temp_db() -> PathBuf {
+        std::env::temp_dir().join(format!("stressbench-gui-{}.db", uuid::Uuid::new_v4()))
+    }
+
+    /// Records a run with an optional Finished event; returns its id.
+    fn record(db: &Path, workload: &str, pinning: engine::Pinning, finish: bool) -> i64 {
+        use engine::{RunEvent, RunSpec, RunStatus, RunSummary};
+        use serde_json::json;
+        let mut store = Store::open(db).unwrap();
+        let mut spec = RunSpec::new(workload, Mode::Bench);
+        spec.pinning = pinning;
+        let core = |id: u32, a: u8| json!({"id": id, "lps": [{"group": 0, "number": a}]});
+        let system = serde_json::from_value(json!({"topology": {"cores": [core(0, 0), core(1, 1)]}})).unwrap();
+        let descriptor = workload_api::Descriptor {
+            id: workload.into(),
+            version: "1".into(),
+            class: workload_api::WorkloadClass::Cpu,
+            name: "mock".into(),
+            description: "mock".into(),
+            params_schema: json!({"type": "object"}),
+            default_params: json!({}),
+            ops_unit: "ops".into(),
+            requirements: workload_api::Requirements::default(),
+            contract_version: workload_api::CONTRACT_VERSION,
+        };
+        let mut rec = store.recorder();
+        let id = rec
+            .record(&RunEvent::Started {
+                run_id: uuid::Uuid::new_v4(),
+                started_at: chrono::Utc::now(),
+                spec,
+                descriptor,
+                resolved_params: json!({}),
+                threads: 1,
+                channels: Vec::new(),
+                system,
+                affinity: Vec::new(),
+                cycle: Vec::new(),
+            })
+            .unwrap()
+            .unwrap();
+        if finish {
+            rec.record(&RunEvent::Finished(RunSummary {
+                status: RunStatus::Completed,
+                wall_ns: 1,
+                iterations: 1,
+                errors: 0,
+                repeats: Vec::new(),
+                failure: None,
+                hw_errors: 0,
+                hw_memory_errors: 0,
+                hw_sources: Vec::new(),
+                abort: None,
+                abandoned_workers: 0,
+            }))
+            .unwrap();
+        }
+        rec.finish().unwrap();
+        id
+    }
+
+    #[test]
+    fn load_detail_core_map_cases() {
+        let db = temp_db();
+        let interrupted = record(&db, "cpu.mock", engine::Pinning::CoreCycle, false);
+        let non_cpu = record(&db, "mem.mock", engine::Pinning::CoreCycle, true);
+        let unpinned = record(&db, "cpu.mock", engine::Pinning::None, true);
+        let (a, b, c) = (load_detail(&db, interrupted), load_detail(&db, non_cpu), load_detail(&db, unpinned));
+        let _ = std::fs::remove_file(&db);
+        let a = a.unwrap();
+        let m = a.core_map.expect("interrupted cycle run has a map");
+        assert_eq!(m.suspect_cores.len(), 1);
+        let b = b.unwrap();
+        assert!(b.core_map.is_none() && b.core_hint.is_none());
+        let c = c.unwrap();
+        assert!(c.core_map.is_none());
+        assert!(c.core_hint.as_deref().is_some_and(|h| h.contains("pin the run")), "{:?}", c.core_hint);
     }
 }
