@@ -457,4 +457,40 @@ mod tests {
             assert_eq!(config_rows(j), flatten(j));
         }
     }
+
+    #[test]
+    fn core_quality_blocks_zero_tested_shows_suspect() {
+        let q = |core: u32, suspect: bool| store::CoreQuality {
+            core,
+            l3: Some(0),
+            iterations: 0,
+            busy_ns: 0,
+            ops: 0,
+            ops_per_sec: None,
+            verify_errors: 0,
+            verify_failures: 0,
+            workload_errors: 0,
+            hw_errors: 0,
+            active_clock: None,
+            req_clock: None,
+            stretch_pct: None,
+            vid: None,
+            power: None,
+            suspect,
+        };
+        let m = store::CoreMap {
+            run_id: 1,
+            workload_id: "cpu.mock".into(),
+            pinning: Some("core_cycle".into()),
+            interrupted: true,
+            cores: vec![q(0, true), q(1, false)],
+            unattributed: store::Unattributed::default(),
+            suspect_cores: vec![0],
+            has_req_clock: false,
+            skipped_events: 0,
+        };
+        let want = store::core_suspect_text(&[0]).unwrap();
+        let blocks = core_quality_blocks(&m);
+        assert!(blocks.iter().any(|b| matches!(b, Block::Warn(t) if *t == want)), "{blocks:?}");
+    }
 }

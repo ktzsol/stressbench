@@ -519,7 +519,10 @@ fn cmd_cores(db: &std::path::Path, id: i64) -> Result<u8, String> {
     let store = open_store(db).map_err(|e| e.to_string())?;
     match store.core_map(id).map_err(|e| e.to_string())? {
         Some(m) => print!("{}", report::core_map_text(&m)),
-        None => println!("run {id}: no per-core map (needs a stored cpu.* run pinned with --pin cores or --pin core-cycle)"),
+        None => println!(
+            "run {id}: no per-core map (needs a stored cpu.* run pinned with --pin cores or --pin core-cycle that \
+             stored pinned iterations)"
+        ),
     }
     Ok(0)
 }

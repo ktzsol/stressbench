@@ -31,13 +31,18 @@ fn lp(n: u8) -> Option<LogicalProcessor> {
     Some(LogicalProcessor { group: 0, number: n })
 }
 
-/// 10 ms iterations of one worker from `from_ms` to `to_ms`.
+/// 10 ms iterations of one worker from `from_ms` to `to_ms` (repeat 0).
 fn its(from_ms: u64, to_ms: u64, lp: Option<LogicalProcessor>) -> Vec<RunEvent> {
+    its_r(0, from_ms, to_ms, lp)
+}
+
+/// 10 ms iterations of one worker in `repeat` from `from_ms` to `to_ms`.
+fn its_r(repeat: u32, from_ms: u64, to_ms: u64, lp: Option<LogicalProcessor>) -> Vec<RunEvent> {
     (from_ms..to_ms)
         .step_by(10)
         .map(|t| {
             RunEvent::Iteration(IterationRecord {
-                repeat: 0,
+                repeat,
                 worker: 0,
                 index: t / 10,
                 t_start_ns: t * MS,
@@ -49,6 +54,10 @@ fn its(from_ms: u64, to_ms: u64, lp: Option<LogicalProcessor>) -> Vec<RunEvent> 
             })
         })
         .collect()
+}
+
+fn repeat_started(repeat: u32, t_ms: u64) -> RunEvent {
+    RunEvent::RepeatStarted { repeat, t_ns: t_ms * MS }
 }
 
 /// Telemetry every 100 ms from 0 to `to_ms` inclusive with the given constant channel values.
@@ -70,6 +79,7 @@ struct Rec<'a> {
     finish: bool,
     cores: Vec<u32>,
     dwell_ms: Option<u64>,
+    affinity: Vec<LogicalProcessor>,
 }
 
 impl<'a> Rec<'a> {
@@ -83,6 +93,7 @@ impl<'a> Rec<'a> {
             finish: true,
             cores: Vec::new(),
             dwell_ms: None,
+            affinity: Vec::new(),
         }
     }
 }
@@ -105,7 +116,7 @@ fn record(store: &mut Store, r: Rec) -> i64 {
             threads: 1,
             channels: Vec::new(),
             system: r.system,
-            affinity: Vec::new(),
+            affinity: r.affinity,
             cycle: Vec::new(),
         })
         .expect("started")
@@ -333,6 +344,109 @@ fn suspect_includes_next_core_when_dwell_completed() {
     ev.extend(its(2000, 3000, lp(4)));
     let m = interrupted_cycle(Vec::new(), ev);
     assert_eq!(m.suspect_cores, vec![2, 0]);
+}
+
+fn interrupted_rec(cores: Vec<u32>, affinity: Vec<LogicalProcessor>, ev: Vec<RunEvent>) -> Option<CoreMap> {
+    let mut store = Store::open_in_memory().unwrap();
+    let mut r = Rec::new(ev);
+    r.finish = false;
+    r.cores = cores;
+    r.affinity = affinity;
+    r.dwell_ms = Some(1000);
+    let id = record(&mut store, r);
+    store.core_map(id).unwrap()
+}
+
+#[test]
+fn zero_iterations_interrupted_cycle_marks_first_core() {
+    let aff = || vec![lp(2).unwrap()];
+    let m = interrupted_rec(Vec::new(), aff(), Vec::new()).expect("map");
+    assert_eq!(m.suspect_cores, vec![1]);
+    assert_eq!(m.cores[1].verdict(), CoreVerdict::Suspect);
+    assert_eq!(m.cores[0].verdict(), CoreVerdict::NotTested);
+    assert_eq!(m.cores[2].verdict(), CoreVerdict::NotTested);
+    // Without a stored affinity: the first of the explicit list, else the first topology core.
+    let m = interrupted_rec(vec![2, 0], Vec::new(), Vec::new()).expect("map");
+    assert_eq!(m.suspect_cores, vec![2]);
+    let m = interrupted_rec(Vec::new(), Vec::new(), Vec::new()).expect("map");
+    assert_eq!(m.suspect_cores, vec![0]);
+    // A RepeatStarted marker alone changes nothing.
+    let m = interrupted_rec(Vec::new(), aff(), vec![repeat_started(0, 0)]).expect("map");
+    assert_eq!(m.suspect_cores, vec![1]);
+}
+
+#[test]
+fn zero_iterations_otherwise_none() {
+    let mut store = Store::open_in_memory().unwrap();
+    let id = record(&mut store, Rec::new(Vec::new()));
+    assert!(store.core_map(id).unwrap().is_none());
+    let mut r = Rec::new(Vec::new());
+    r.finish = false;
+    r.pinning = Pinning::Cores;
+    let id = record(&mut store, r);
+    assert!(store.core_map(id).unwrap().is_none());
+}
+
+#[test]
+fn new_repeat_without_iterations_blames_first_core() {
+    let repeat0 = || {
+        let mut ev = vec![repeat_started(0, 0)];
+        ev.extend(its(0, 1000, lp(0)));
+        ev.extend(its(1000, 2000, lp(2)));
+        ev
+    };
+    let mut ev = repeat0();
+    ev.push(repeat_started(1, 2000));
+    let m = interrupted_rec(vec![0, 1, 2], Vec::new(), ev).expect("map");
+    assert_eq!(m.suspect_cores, vec![0]);
+    let m = interrupted_rec(vec![0, 1, 2], Vec::new(), repeat0()).expect("map");
+    assert_eq!(m.suspect_cores, vec![1, 2]);
+    let mut ev = repeat0();
+    ev.push(repeat_started(1, 2000));
+    ev.extend(its_r(1, 2000, 2400, lp(0)));
+    let m = interrupted_rec(vec![0, 1, 2], Vec::new(), ev).expect("map");
+    assert_eq!(m.suspect_cores, vec![0]);
+}
+
+#[test]
+fn repeat_started_of_current_repeat_keeps_existing_rule() {
+    let mut ev = vec![repeat_started(0, 0)];
+    ev.extend(its(0, 1000, lp(0)));
+    let m = interrupted_rec(vec![0, 1, 2], Vec::new(), ev).expect("map");
+    assert_eq!(m.suspect_cores, vec![0, 1]);
+    let mut ev = vec![repeat_started(0, 0)];
+    ev.extend(its(0, 400, lp(0)));
+    let m = interrupted_rec(vec![0, 1, 2], Vec::new(), ev).expect("map");
+    assert_eq!(m.suspect_cores, vec![0]);
+}
+
+#[test]
+fn repeat_started_is_flushed_immediately() {
+    let path = std::env::temp_dir().join(format!("stressbench-rs-{}.db", uuid::Uuid::new_v4()));
+    let mut a = Store::open(&path).unwrap();
+    let b = Store::open(&path).unwrap();
+    let mut rec = a.recorder();
+    let id = rec
+        .record(&RunEvent::Started {
+            run_id: uuid::Uuid::new_v4(),
+            started_at: chrono::Utc::now(),
+            spec: RunSpec::new("cpu.mock", Mode::Bench),
+            descriptor: descriptor("cpu.mock"),
+            resolved_params: json!({}),
+            threads: 1,
+            channels: Vec::new(),
+            system: system(),
+            affinity: Vec::new(),
+            cycle: Vec::new(),
+        })
+        .expect("started")
+        .expect("id");
+    rec.record(&repeat_started(0, 0)).expect("repeat started");
+    // The recorder is still live and nothing else forced a flush.
+    assert!(b.events(id).unwrap().iter().any(|e| e.kind == "repeat_started"));
+    drop(rec);
+    drop((a, b));
+    let _ = std::fs::remove_file(&path);
 }
 
 #[test]

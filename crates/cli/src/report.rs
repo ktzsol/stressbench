@@ -1142,4 +1142,16 @@ mod tests {
         assert!(t.contains("2 error events could not be read and are not counted"), "{t}");
         assert!(row_of(&t, "1").contains("suspect"), "{t}");
     }
+
+    #[test]
+    fn core_map_text_zero_tested_suspect() {
+        let mut m = core_map_fixture();
+        m.interrupted = true;
+        m.cores = vec![quality(0, 0), quality(1, 0)];
+        m.cores[0].suspect = true;
+        m.suspect_cores = vec![0];
+        let t = core_map_text(&m);
+        assert!(t.contains(&store::core_suspect_text(&[0]).unwrap()), "{t}");
+        assert!(row_of(&t, "0").contains("suspect") && row_of(&t, "1").contains("not tested"), "{t}");
+    }
 }

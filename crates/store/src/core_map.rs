@@ -225,22 +225,44 @@ fn stretch(active: Option<&BTreeMap<i64, f64>>, req: Option<&BTreeMap<i64, f64>>
     (mr > 0.0).then(|| (1.0 - ma / mr) * 100.0)
 }
 
+/// Core order of a `core_cycle` run: spec "cores", else (engine `select_cores`) topology order of cores with LPs.
+fn cycle_order(spec: &serde_json::Value, sys: &engine::SystemInfo) -> Vec<u32> {
+    let mut order: Vec<u32> = spec["cores"]
+        .as_array()
+        .map(|v| v.iter().filter_map(|c| c.as_u64().and_then(|c| u32::try_from(c).ok())).collect())
+        .unwrap_or_default();
+    if order.is_empty() {
+        order = sys.topology.cores.iter().filter(|c| !c.lps.is_empty()).map(|c| c.id).collect();
+    }
+    order
+}
+
+/// First core of the cycle: the stored initial affinity (`[cycle[0]]`) when it maps to a core, else the order's first.
+fn first_cycle_core(affinity_json: Option<&str>, lp_core: &HashMap<(u16, u8), u32>, order: &[u32]) -> Option<u32> {
+    affinity_json
+        .and_then(|j| serde_json::from_str::<Vec<platform::LogicalProcessor>>(j).ok())
+        .and_then(|v| v.first().and_then(|lp| lp_core.get(&(lp.group, lp.number)).copied()))
+        .or_else(|| order.first().copied())
+}
+
 impl Store {
     /// Per-core quality map of a stored pinned `cpu.*` run. `Ok(None)` when the run is not a `cpu.*` workload, has no
-    /// system topology, or no iteration carries an LP that maps to a topology core (unpinned run).
+    /// system topology, or no iteration carries an LP that maps to a topology core (unpinned run). Interrupted
+    /// `core_cycle` runs are excluded from that last case: they always get a map (possibly with no tested core and
+    /// only a suspect first core).
     pub fn core_map(&self, id: RunId) -> Result<Option<CoreMap>, StoreError> {
         let detail = self.get_run(id)?;
         if !detail.row.workload_id.starts_with("cpu.") {
             return Ok(None);
         }
         let Some(sys) = parse_system(detail.system_json.as_deref())? else { return Ok(None) };
-        let pinning = serde_json::from_str::<serde_json::Value>(&detail.spec_json)
-            .ok()
-            .and_then(|v| v["pinning"].as_str().map(str::to_owned));
+        let spec: serde_json::Value = serde_json::from_str(&detail.spec_json).unwrap_or_default();
+        let pinning = spec["pinning"].as_str().map(str::to_owned);
         if pinning.as_deref() == Some("none") {
             return Ok(None);
         }
         let interrupted = detail.row.status.as_deref() == Some(crate::INTERRUPTED);
+        let cycle_interrupted = interrupted && pinning.as_deref() == Some("core_cycle");
         let lp_core = lp_core_map(Some(&sys));
         let mut topo: Vec<&platform::Core> = sys.topology.cores.iter().collect();
         topo.sort_by_key(|c| c.id);
@@ -338,7 +360,7 @@ impl Store {
             }
             Ok(())
         })?;
-        if !any_mapped {
+        if !any_mapped && !cycle_interrupted {
             return Ok(None);
         }
 
@@ -366,7 +388,14 @@ impl Store {
         let core_of = |lp: Option<platform::LogicalProcessor>| {
             lp.and_then(|l| lp_core.get(&(l.group, l.number)).and_then(|c| idx_of.get(c)).copied())
         };
+        let mut last_repeat_started: Option<u32> = None;
         for ev in self.events(id)? {
+            if ev.kind == "repeat_started" {
+                if let Ok(RunEvent::RepeatStarted { repeat, .. }) = serde_json::from_str::<RunEvent>(&ev.detail_json) {
+                    last_repeat_started = last_repeat_started.max(Some(repeat));
+                }
+                continue;
+            }
             if !matches!(ev.kind.as_str(), "verify_failed" | "workload_error" | "hardware_error") {
                 continue;
             }
@@ -401,31 +430,32 @@ impl Store {
         }
 
         // Suspect cores: the engine re-pins before the first iteration on a new core is stored, so a crash right
-        // after a switch leaves the previous core as the last stored one.
+        // after a switch leaves the previous core as the last stored one. Every repeat restarts the cycle at its
+        // first core, so a crash after a new repeat started but before any of its iterations were stored blames
+        // that first core, not the tail of the previous repeat.
         let mut suspect_cores: Vec<u32> = Vec::new();
-        if interrupted
-            && pinning.as_deref() == Some("core_cycle")
-            && let Some(&(a, seg_start, seg_end, _)) = segs.values().max_by_key(|s| s.2)
-        {
-            suspect_cores.push(a);
-            let spec: serde_json::Value = serde_json::from_str(&detail.spec_json).unwrap_or_default();
-            let dwell_ms = spec["cycle_dwell"].as_u64().filter(|&d| d > 0).unwrap_or(30_000);
-            let dwell_ns = i64::try_from(dwell_ms.saturating_mul(1_000_000)).unwrap_or(i64::MAX);
-            let slack = (dwell_ns / 10).max(500_000_000);
-            let mut order: Vec<u32> = spec["cores"]
-                .as_array()
-                .map(|v| v.iter().filter_map(|c| c.as_u64().and_then(|c| u32::try_from(c).ok())).collect())
-                .unwrap_or_default();
-            if order.is_empty() {
-                // Engine select_cores: topology order of cores that have LPs.
-                order = sys.topology.cores.iter().filter(|c| !c.lps.is_empty()).map(|c| c.id).collect();
-            }
-            if seg_end - seg_start >= dwell_ns - slack
-                && let Some(pos) = order.iter().position(|&c| c == a)
-            {
-                let b = order[(pos + 1) % order.len()];
-                if b != a {
-                    suspect_cores.push(b);
+        if cycle_interrupted {
+            let order = cycle_order(&spec, &sys);
+            let first = first_cycle_core(detail.affinity_json.as_deref(), &lp_core, &order);
+            let last = segs.iter().max_by_key(|(_, s)| s.2);
+            match last {
+                None => suspect_cores.extend(first),
+                Some((&(last_repeat, _), _)) if last_repeat_started.is_some_and(|r| i64::from(r) > last_repeat) => {
+                    suspect_cores.extend(first)
+                }
+                Some((_, &(a, seg_start, seg_end, _))) => {
+                    suspect_cores.push(a);
+                    let dwell_ms = spec["cycle_dwell"].as_u64().filter(|&d| d > 0).unwrap_or(30_000);
+                    let dwell_ns = i64::try_from(dwell_ms.saturating_mul(1_000_000)).unwrap_or(i64::MAX);
+                    let slack = (dwell_ns / 10).max(500_000_000);
+                    if seg_end - seg_start >= dwell_ns - slack
+                        && let Some(pos) = order.iter().position(|&c| c == a)
+                    {
+                        let b = order[(pos + 1) % order.len()];
+                        if b != a {
+                            suspect_cores.push(b);
+                        }
+                    }
                 }
             }
             for c in &suspect_cores {

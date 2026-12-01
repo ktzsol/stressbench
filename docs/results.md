@@ -178,8 +178,11 @@ them, including SMT siblings.
 When a `core_cycle` run is interrupted (crash, power loss, killed process), the core that was loaded last is marked
 suspect. The engine re-pins to the next core before the first iteration on it is stored, and on a hard crash the last
 250 ms or so of iterations may be lost, so when the last stored core had (nearly) completed its dwell the run may
-already have been on the next core in the cycle: both are then marked ("suspect core A or B"). Other pinned runs have
-no single last-loaded core and mark none.
+already have been on the next core in the cycle: both are then marked ("suspect core A or B"). Every repeat restarts
+the cycle at its first core, so a run interrupted before any iteration was stored, or right after a new repeat started
+but before any of its iterations were stored, marks the first core of the cycle instead. The recorder flushes when a
+repeat starts, but a crash within the ~250 ms flush window can still lose the last iterations. Other pinned runs have no
+single last-loaded core and mark none.
 
 New telemetry channels on Zen5: `amd.core<N>_req_clock` (requested clock, MHz) and `amd.core<N>_vid` (voltage ID in
 volts, decoded from the 8-bit SVI3 field).
