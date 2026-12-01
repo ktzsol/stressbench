@@ -74,6 +74,8 @@ pub struct Series {
     pub overdue: bool,
     /// Why the clock is missing (all runs) or only partly present.
     pub clock_note: Option<String>,
+    /// The series' runs saw different PCIe links under load (LinkChange text), else None.
+    pub link_note: Option<String>,
 }
 
 /// Result of [`Store::track`].
@@ -269,6 +271,8 @@ impl Store {
         } else {
             None
         };
+        let ids: Vec<RunId> = items.iter().map(|it| it.id).collect();
+        let link_note = self.link_change(&ids).ok().flatten().map(|c| c.to_string());
         let age = ((req.now - last).num_milliseconds() as f64 / MS_PER_DAY).max(0.0);
         let series = Series {
             workload_id: workload_id.to_string(),
@@ -279,6 +283,7 @@ impl Store {
             last_run_age_days: age,
             overdue: false,
             clock_note,
+            link_note,
         };
         (series, last)
     }

@@ -176,6 +176,9 @@ stressbench compare --label A --label B
 stressbench compare --workload cpu.fft --label A --label B --baseline A
 ```
 
+`compare --json` includes a `notes` array of strings (as `regress --json` does). When the compared GPU or NVMe runs saw
+different PCIe links under load, one of the notes says so; `regress` and `track` add the same note.
+
 ## regress
 
 Find the peak before a throughput regression across labelled configurations, normalised by reference clock. The order

@@ -314,9 +314,90 @@ impl LinkHealth {
     }
 }
 
+/// Loaded link of one run, without the gpu.pcie throughput means (cheap; used by link_change).
+#[derive(Debug, Clone, PartialEq)]
+pub struct LoadedLink {
+    pub run_id: RunId,
+    pub subject: LinkSubject,
+    pub pcie_gen: Option<u32>,
+    pub width: Option<u32>,
+}
+
+/// Distinct PCIe links seen under load across a set of runs of ONE device (compare / regress / track note). Computed on read.
+#[derive(Debug, Clone, PartialEq, serde::Serialize)]
+pub struct LinkChange {
+    /// The judged device (same for every counted run).
+    pub subject: LinkSubject,
+    /// Distinct loaded links as link_text(gen, width), ordered by first appearance in ascending run id;
+    /// each with ALL ascending run ids that saw it (the cap applies to Display only). Always >= 2 entries.
+    pub links: Vec<(String, Vec<RunId>)>,
+}
+
+impl std::fmt::Display for LinkChange {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        let (who, hint) = match &self.subject {
+            LinkSubject::Gpu { name } => (name.clone(), "card seating, BIOS PCIe setting, riser"),
+            LinkSubject::Storage { drives: 1 } => {
+                ("NVMe drive".to_string(), "drive seating, BIOS PCIe setting, slot or adapter")
+            }
+            LinkSubject::Storage { drives } => {
+                (format!("{drives} NVMe drives"), "drive seating, BIOS PCIe setting, slot or adapter")
+            }
+        };
+        let entries: Vec<String> = self
+            .links
+            .iter()
+            .map(|(link, ids)| {
+                if ids.len() == 1 {
+                    format!("{link} (run {})", ids[0])
+                } else {
+                    let shown: Vec<String> = ids.iter().take(3).map(ToString::to_string).collect();
+                    let mut s = shown.join(", ");
+                    if ids.len() > 3 {
+                        s.push_str(&format!(", +{} more", ids.len() - 3));
+                    }
+                    format!("{link} (runs {s})")
+                }
+            })
+            .collect();
+        write!(
+            f,
+            "PCIe link under load differs between runs ({who}): {}; a throughput difference may come from the link ({hint}), not degradation",
+            entries.join(" · ")
+        )
+    }
+}
+
+/// Pure. `items` in any order; sorted by run id inside. Only items with BOTH gen and width Some are counted
+/// (not-recorded / partial links are ignored, never treated as a change). None when fewer than 2 distinct
+/// link_text values remain OR when the counted items' subjects are not all equal.
+pub fn link_change_of(items: &[LoadedLink]) -> Option<LinkChange> {
+    let mut kept: Vec<&LoadedLink> = items.iter().filter(|i| i.pcie_gen.is_some() && i.width.is_some()).collect();
+    kept.sort_by_key(|i| i.run_id);
+    let first = *kept.first()?;
+    if kept.iter().any(|i| i.subject != first.subject) {
+        return None;
+    }
+    let mut links: Vec<(String, Vec<RunId>)> = Vec::new();
+    for it in &kept {
+        let text = link_text(it.pcie_gen, it.width);
+        match links.iter_mut().find(|(t, _)| *t == text) {
+            Some((_, ids)) => ids.push(it.run_id),
+            None => links.push((text, vec![it.run_id])),
+        }
+    }
+    if links.len() < 2 {
+        return None;
+    }
+    Some(LinkChange { subject: first.subject.clone(), links })
+}
+
+/// Target plus normalised loaded gen / width.
+type LoadedParts = (LinkTarget, Option<u32>, Option<u32>);
+
 impl Store {
-    /// None when the run has no devices_json or `link_target` is None.
-    pub fn link_health(&self, id: RunId) -> Result<Option<LinkHealth>, StoreError> {
+    /// devices_json -> link_target -> max gen/width (normalised), no means query. Ok(None) exactly when link_health would.
+    fn loaded_link(&self, id: RunId) -> Result<Option<LoadedParts>, StoreError> {
         let Some(json) = self.run_devices_json(id)? else { return Ok(None) };
         let Ok(v) = serde_json::from_str::<Value>(&json) else { return Ok(None) };
         let Some(target) = link_target(&v) else { return Ok(None) };
@@ -352,6 +433,26 @@ impl Store {
             }
             LoadedSource::Unavailable => (None, None),
         };
+        Ok(Some((target, norm(gen_max), norm(width_max))))
+    }
+
+    /// loaded_link for each id (Ok(None) skipped) -> link_change_of. Err only on a store error.
+    pub fn link_change(&self, ids: &[RunId]) -> Result<Option<LinkChange>, StoreError> {
+        if ids.len() < 2 {
+            return Ok(None);
+        }
+        let mut v = Vec::new();
+        for &id in ids {
+            if let Some((t, g, w)) = self.loaded_link(id)? {
+                v.push(LoadedLink { run_id: id, subject: t.subject, pcie_gen: g, width: w });
+            }
+        }
+        Ok(link_change_of(&v))
+    }
+
+    /// None when the run has no devices_json or `link_target` is None.
+    pub fn link_health(&self, id: RunId) -> Result<Option<LinkHealth>, StoreError> {
+        let Some((target, g, w)) = self.loaded_link(id)? else { return Ok(None) };
         let mut means = Vec::new();
         if matches!(target.subject, LinkSubject::Gpu { .. }) {
             let mut stmt = self.conn.prepare(
@@ -371,7 +472,7 @@ impl Store {
                 }
             }
         }
-        Ok(Some(assess(&target, gen_max, width_max, &means)))
+        Ok(Some(assess(&target, g.map(f64::from), w.map(f64::from), &means)))
     }
 }
 
@@ -417,5 +518,56 @@ mod tests {
         let h = assess(&target(LinkCaps::default()), Some(f64::NAN), Some(0.0), &[]);
         assert_eq!(h.verdict, LinkVerdict::NotRecorded);
         assert_eq!((h.loaded_gen, h.loaded_width), (None, None));
+    }
+
+    fn ll(id: RunId, subject: &LinkSubject, g: Option<u32>, w: Option<u32>) -> LoadedLink {
+        LoadedLink { run_id: id, subject: subject.clone(), pcie_gen: g, width: w }
+    }
+
+    fn gpu(name: &str) -> LinkSubject {
+        LinkSubject::Gpu { name: name.into() }
+    }
+
+    #[test]
+    fn link_change_order_and_wording() {
+        let s = gpu("RTX 5080");
+        let items = [ll(9, &s, Some(4), Some(16)), ll(5, &s, Some(5), Some(16)), ll(3, &s, Some(5), Some(16))];
+        let c = link_change_of(&items).unwrap();
+        assert_eq!(c.links, vec![("Gen5 x16".to_string(), vec![3, 5]), ("Gen4 x16".to_string(), vec![9])]);
+        let text = c.to_string();
+        assert!(text.contains("Gen5 x16 (runs 3, 5) · Gen4 x16 (run 9)"), "{text}");
+    }
+
+    #[test]
+    fn link_change_full_display() {
+        let s = gpu("RTX 5080");
+        let mut items: Vec<LoadedLink> = [3, 5, 7, 11, 13].iter().map(|&i| ll(i, &s, Some(5), Some(16))).collect();
+        items.push(ll(9, &s, Some(4), Some(16)));
+        let c = link_change_of(&items).unwrap();
+        assert_eq!(c.links[0].1, vec![3, 5, 7, 11, 13]);
+        assert_eq!(
+            c.to_string(),
+            "PCIe link under load differs between runs (RTX 5080): Gen5 x16 (runs 3, 5, 7, +2 more) · Gen4 x16 (run 9); a throughput difference may come from the link (card seating, BIOS PCIe setting, riser), not degradation"
+        );
+    }
+
+    #[test]
+    fn link_change_none_cases() {
+        let s = gpu("RTX");
+        assert!(link_change_of(&[ll(1, &s, Some(5), Some(16)), ll(2, &s, Some(5), Some(16))]).is_none());
+        assert!(link_change_of(&[ll(1, &s, Some(5), Some(16)), ll(2, &s, None, None)]).is_none());
+        assert!(link_change_of(&[ll(1, &s, Some(5), Some(16)), ll(2, &s, None, Some(8))]).is_none());
+        assert!(link_change_of(&[ll(1, &gpu("A"), Some(5), Some(16)), ll(2, &gpu("B"), Some(4), Some(16))]).is_none());
+        assert!(link_change_of(&[]).is_none());
+    }
+
+    #[test]
+    fn link_change_storage_wording() {
+        let two = LinkSubject::Storage { drives: 2 };
+        let t = link_change_of(&[ll(1, &two, Some(4), Some(4)), ll(2, &two, Some(3), Some(4))]).unwrap().to_string();
+        assert!(t.contains("(2 NVMe drives)") && t.contains("drive seating, BIOS PCIe setting, slot or adapter"), "{t}");
+        let one = LinkSubject::Storage { drives: 1 };
+        let t = link_change_of(&[ll(1, &one, Some(4), Some(4)), ll(2, &one, Some(3), Some(4))]).unwrap().to_string();
+        assert!(t.contains("(NVMe drive)"), "{t}");
     }
 }

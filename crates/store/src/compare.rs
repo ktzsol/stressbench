@@ -88,6 +88,8 @@ pub enum CompareNote {
     },
     /// A requested label matched no run.
     NoRunsForLabel(String),
+    /// Runs in the selection saw different PCIe links under load (informational).
+    LinkChanged(crate::link_health::LinkChange),
 }
 
 impl std::fmt::Display for CompareNote {
@@ -96,6 +98,7 @@ impl std::fmt::Display for CompareNote {
             Self::Unfinished(id) => write!(f, "run {id} dropped: unfinished"),
             Self::DroppedStatus { run_id, status } => write!(f, "run {run_id} dropped: status {status}"),
             Self::NoRunsForLabel(l) => write!(f, "no runs for label {l}"),
+            Self::LinkChanged(c) => write!(f, "{c}"),
         }
     }
 }
@@ -519,6 +522,12 @@ impl Store {
         let (workload_id, baseline, groups, label_notes) = build_report(&rows, &req.labels, req.baseline.as_deref())
             .map_err(|e| CompareError { error: e, notes: notes.clone() })?;
         notes.extend(label_notes);
+        let mut ids: Vec<RunId> = groups.iter().flat_map(|g| g.group.run_ids.iter().copied()).collect();
+        ids.sort_unstable();
+        ids.dedup();
+        if let Ok(Some(c)) = self.link_change(&ids) {
+            notes.push(CompareNote::LinkChanged(c));
+        }
         Ok(CompareReport { workload_id, baseline, groups, notes, mixed })
     }
 }

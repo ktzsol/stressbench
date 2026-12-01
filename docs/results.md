@@ -152,6 +152,8 @@ For a run of a `gpu.*` or NVMe `storage.*` workload, Stressbench judges the PCIe
 
 For `gpu.pcie` the report also shows each direction's mean GB/s as a percentage of the loaded link's theoretical rate. The theoretical rate uses approximate per-lane rates after line encoding, so real transfers reach about 80-90 % of it. The bidirectional figure is compared against one direction, because both copies share one queue and serialize.
 
+`compare`, `regress` and `track` add an informational note when the runs they cover saw different PCIe links under load. The note lists each link with its runs, because a throughput difference may then come from the link (seating, BIOS setting, riser) and not from degradation. Runs without a recorded link are ignored. The link is not part of a configuration: the note never splits a `track` series, marks configurations as mixed or fails a command.
+
 ## Per-core quality map
 
 ```

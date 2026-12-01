@@ -177,6 +177,7 @@ fn render_json(r: &CompareReport) -> Value {
         "baseline": r.groups[r.baseline].group.label,
         "mixed_configs": r.mixed.is_some(),
         "groups": groups,
+        "notes": r.notes.iter().map(ToString::to_string).collect::<Vec<_>>(),
     })
 }
 
@@ -491,6 +492,9 @@ fn track_text(r: &store::TrackReport, max_age_days: Option<f64>) -> String {
             s.push_str(&format!("  => {}\n", analysis::longitudinal::long_verdict_text(v)));
         }
         if let Some(n) = &se.clock_note {
+            s.push_str(&format!("  note: {n}\n"));
+        }
+        if let Some(n) = &se.link_note {
             s.push_str(&format!("  note: {n}\n"));
         }
         if se.overdue {
@@ -1343,6 +1347,7 @@ mod tests {
             last_run_age_days: 12.34,
             overdue,
             clock_note: None,
+            link_note: None,
         }
     }
 

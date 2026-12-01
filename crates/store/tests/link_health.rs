@@ -2,7 +2,8 @@
 use engine::{IterationRecord, RepeatSummary, RunEvent, RunSpec, RunStatus, RunSummary};
 use serde_json::{Value, json};
 use store::link_health::{LinkSubject, LinkVerdict};
-use store::{Store, StoreError};
+use store::compare::{CompareNote, CompareRequest};
+use store::{DEFAULT_TRACK_LABEL, Store, StoreError, TrackRequest};
 use telemetry::{PcieCaps, Reading, TelemetryDevice};
 use workload_api::{CONTRACT_VERSION, Descriptor, Metric, Mode, Requirements, WorkloadClass};
 
@@ -25,12 +26,18 @@ fn descriptor(id: &str) -> Descriptor {
 }
 
 fn record_as(store: &mut Store, workload_id: &str, events: Vec<RunEvent>, finish: bool) -> i64 {
+    record_labelled(store, workload_id, None, events, finish)
+}
+
+fn record_labelled(store: &mut Store, workload_id: &str, label: Option<&str>, events: Vec<RunEvent>, finish: bool) -> i64 {
+    let mut spec = RunSpec::new(workload_id, Mode::Bench);
+    spec.label = label.map(Into::into);
     let mut rec = store.recorder();
     let id = rec
         .record(&RunEvent::Started {
             run_id: uuid::Uuid::new_v4(),
             started_at: chrono::Utc::now(),
-            spec: RunSpec::new(workload_id, Mode::Bench),
+            spec,
             descriptor: descriptor(workload_id),
             resolved_params: json!({}),
             threads: 2,
@@ -289,4 +296,102 @@ fn interrupted_gpu_run_still_has_link_health() {
 fn missing_run_is_not_found() {
     let store = Store::open_in_memory().unwrap();
     assert!(matches!(store.link_health(999), Err(StoreError::NotFound(_))));
+}
+
+fn gpu_run(store: &mut Store, workload: &str, label: &str, pcie_gen: Option<f64>) -> i64 {
+    let mut ev = gpu_events(Some(caps((5, 16), (5, 16))), Some(PCI));
+    if let Some(g) = pcie_gen {
+        ev.extend(link_ticks(&[g], 16.0));
+    }
+    record_labelled(store, workload, Some(label), ev, true)
+}
+
+fn cmp_req(a: i64, b: i64) -> CompareRequest {
+    CompareRequest {
+        run_ids: vec![a, b],
+        workload_id: None,
+        labels: Vec::new(),
+        mode: None,
+        baseline: None,
+        include_failed: false,
+        allow_mixed: true,
+    }
+}
+
+fn link_notes(notes: &[CompareNote]) -> Vec<&store::link_health::LinkChange> {
+    notes
+        .iter()
+        .filter_map(|n| match n {
+            CompareNote::LinkChanged(c) => Some(c),
+            _ => None,
+        })
+        .collect()
+}
+
+#[test]
+fn compare_notes_a_link_change() {
+    let mut store = Store::open_in_memory().unwrap();
+    let a = gpu_run(&mut store, "gpu.fp32", "A", Some(5.0));
+    let b = gpu_run(&mut store, "gpu.fp32", "B", Some(4.0));
+    let r = store.compare(&cmp_req(a, b)).expect("compare");
+    let n = link_notes(&r.notes);
+    assert_eq!(n.len(), 1, "{:?}", r.notes);
+    assert_eq!(n[0].links, vec![("Gen5 x16".to_string(), vec![a]), ("Gen4 x16".to_string(), vec![b])]);
+}
+
+#[test]
+fn compare_without_a_change_has_no_note() {
+    let mut store = Store::open_in_memory().unwrap();
+    let a = gpu_run(&mut store, "gpu.fp32", "A", Some(5.0));
+    let b = gpu_run(&mut store, "gpu.fp32", "B", Some(5.0));
+    assert!(link_notes(&store.compare(&cmp_req(a, b)).expect("compare").notes).is_empty());
+    let c = gpu_run(&mut store, "gpu.fp32", "B", None);
+    assert!(link_notes(&store.compare(&cmp_req(a, c)).expect("compare").notes).is_empty());
+}
+
+#[test]
+fn regression_notes_a_link_change() {
+    let mut store = Store::open_in_memory().unwrap();
+    let a = gpu_run(&mut store, "gpu.fp32", "A", Some(5.0));
+    let b = gpu_run(&mut store, "gpu.fp32", "B", Some(4.0));
+    let r = store.regression(&cmp_req(a, b), &Default::default()).expect("regression");
+    assert_eq!(link_notes(&r.notes).len(), 1, "{:?}", r.notes);
+}
+
+#[test]
+fn track_notes_a_link_change() {
+    let mut store = Store::open_in_memory().unwrap();
+    gpu_run(&mut store, "gpu.fp32", DEFAULT_TRACK_LABEL, Some(5.0));
+    gpu_run(&mut store, "gpu.fp32", DEFAULT_TRACK_LABEL, Some(4.0));
+    let r = track(&store);
+    assert_eq!(r.series.len(), 1);
+    let note = r.series[0].link_note.as_deref().expect("note");
+    assert!(note.starts_with("PCIe link under load differs between runs"), "{note}");
+    let mut store = Store::open_in_memory().unwrap();
+    gpu_run(&mut store, "gpu.fp32", DEFAULT_TRACK_LABEL, Some(5.0));
+    gpu_run(&mut store, "gpu.fp32", DEFAULT_TRACK_LABEL, Some(5.0));
+    let r = track(&store);
+    assert_eq!(r.series.len(), 1);
+    assert_eq!(r.series[0].link_note, None);
+}
+
+fn track(store: &Store) -> store::TrackReport {
+    let req = TrackRequest {
+        label: DEFAULT_TRACK_LABEL.into(),
+        workload_id: None,
+        mode: None,
+        include_failed: false,
+        last: 0,
+        max_age_days: None,
+        now: chrono::Utc::now() + chrono::Duration::days(1),
+    };
+    store.track(&req, &analysis::longitudinal::LongParams::default()).expect("track")
+}
+
+#[test]
+fn cpu_compare_has_no_link_note() {
+    let mut store = Store::open_in_memory().unwrap();
+    let a = record_labelled(&mut store, "cpu.int", Some("A"), Vec::new(), true);
+    let b = record_labelled(&mut store, "cpu.int", Some("B"), Vec::new(), true);
+    assert!(link_notes(&store.compare(&cmp_req(a, b)).expect("compare").notes).is_empty());
 }

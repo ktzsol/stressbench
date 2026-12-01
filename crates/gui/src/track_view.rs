@@ -416,6 +416,9 @@ fn series_ui(ui: &mut egui::Ui, se: &Series, ordinal: usize, n_series: usize, in
         if let Some(note) = &se.clock_note {
             ui.colored_label(theme::muted(ui), note);
         }
+        if let Some(note) = &se.link_note {
+            ui.colored_label(theme::warn(ui), note);
+        }
         if se.overdue {
             ui.colored_label(
                 theme::warn(ui),
@@ -491,6 +494,7 @@ mod tests {
             last_run_age_days: 10.0,
             overdue,
             clock_note: None,
+            link_note: None,
         }
     }
 

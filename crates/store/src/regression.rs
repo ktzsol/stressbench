@@ -492,10 +492,14 @@ impl Store {
 
     /// Selects runs like [`Store::compare`] (`req.baseline` is ignored) and loads their per-repeat points.
     pub fn regression_input(&self, req: &CompareRequest) -> Result<RegressionInput, CompareError> {
-        let Loaded { rows, notes, workload_id, mixed } = self.load_rows(req)?;
+        let Loaded { rows, mut notes, workload_id, mixed } = self.load_rows(req)?;
         let mut runs = Vec::with_capacity(rows.len());
         for r in &rows {
             runs.push(self.repeat_points(r.id).map_err(|e| CompareError { error: e, notes: notes.clone() })?);
+        }
+        let ids: Vec<RunId> = runs.iter().map(|r| r.run_id).collect();
+        if let Ok(Some(c)) = self.link_change(&ids) {
+            notes.push(CompareNote::LinkChanged(c));
         }
         Ok(RegressionInput { workload_id, labels: req.labels.clone(), runs, notes, mixed })
     }
