@@ -9,8 +9,49 @@ mod tests;
 
 pub use backend::{GpuDevice, GpuMetric, NvmlBackend, ReadError, WrapperBackend};
 
-use crate::{ChannelDesc, ChannelKind, Reading, TelemetryDevice, TelemetryProvider};
+use crate::{ChannelDesc, ChannelKind, PcieCaps, Reading, TelemetryDevice, TelemetryProvider};
 use std::time::Instant;
+
+/// One NVML GPU's PCIe link: current state and the best link its slot allows.
+#[derive(Debug, Clone, Default, PartialEq)]
+pub struct NvmlPcieLink {
+    /// NVML device index.
+    pub index: u32,
+    /// Marketing name.
+    pub name: String,
+    /// PCI bus id, e.g. "00000000:0A:00.0".
+    pub pci_bus_id: String,
+    /// Current link generation.
+    pub cur_gen: Option<u32>,
+    /// Current link width.
+    pub cur_width: Option<u32>,
+    /// Best generation reachable in this slot.
+    pub max_gen: Option<u32>,
+    /// Best width reachable in this slot.
+    pub max_width: Option<u32>,
+}
+
+/// One entry per NVML GPU; empty when NVML is absent or init fails (never panics, never errors).
+pub fn pcie_links() -> Vec<NvmlPcieLink> {
+    match WrapperBackend::open() {
+        Ok(b) => b.pcie_links(),
+        Err(_) => Vec::new(),
+    }
+}
+
+/// "00000000:0A:00.0" (hex, any case, any domain width) -> (domain, bus, device, function).
+fn parse_bus_id(s: &str) -> Option<(u32, u32, u32, u32)> {
+    let (rest, function) = s.trim().rsplit_once('.')?;
+    let (rest, device) = rest.rsplit_once(':')?;
+    let (domain, bus) = rest.rsplit_once(':')?;
+    let hex = |t: &str| if t.is_empty() { None } else { u32::from_str_radix(t, 16).ok() };
+    Some((hex(domain)?, hex(bus)?, hex(device)?, hex(function)?))
+}
+
+/// Same as [`parse_bus_id`] without the domain, for matching against PnP addresses.
+pub fn parse_bus_id_bdf(s: &str) -> Option<(u32, u32, u32)> {
+    parse_bus_id(s).map(|(_, b, d, f)| (b, d, f))
+}
 
 // Clock-event reason bits (nvmlClocksEventReason values).
 /// nvmlClocksEventReasonGpuIdle
@@ -278,6 +319,13 @@ impl<B: NvmlBackend> TelemetryProvider for NvmlProvider<B> {
                 channel_prefix: format!("nvml.gpu{}_", d.index),
                 name: d.name.clone(),
                 pci_bus_id: Some(d.pci_bus_id.clone()).filter(|s| !s.is_empty()),
+                pcie: Some(PcieCaps {
+                    max_gen: d.pcie_max_gen,
+                    max_width: d.pcie_max_width,
+                    device_max_gen: d.pcie_device_max_gen,
+                    device_max_width: d.pcie_device_max_width,
+                })
+                .filter(|c| *c != PcieCaps::default()),
             })
             .collect()
     }

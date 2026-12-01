@@ -9,11 +9,26 @@ struct FakeBackend {
     values: HashMap<(u32, GpuMetric), Result<f64, ReadError>>,
     /// Devices whose `read()` fails outright.
     outer_fail: HashSet<u32>,
+    /// Per-index (max_gen, max_width, device_max_gen, device_max_width); missing = all None.
+    caps: HashMap<u32, Caps>,
 }
+
+type Caps = (Option<u32>, Option<u32>, Option<u32>, Option<u32>);
 
 impl FakeBackend {
     fn new(count: u32) -> Self {
-        Self { count: Ok(count), bad_devices: HashSet::new(), values: HashMap::new(), outer_fail: HashSet::new() }
+        Self {
+            count: Ok(count),
+            bad_devices: HashSet::new(),
+            values: HashMap::new(),
+            outer_fail: HashSet::new(),
+            caps: HashMap::new(),
+        }
+    }
+
+    fn with_caps(mut self, index: u32, caps: Caps) -> Self {
+        self.caps.insert(index, caps);
+        self
     }
 
     fn with(mut self, index: u32, metric: GpuMetric, v: f64) -> Self {
@@ -31,7 +46,16 @@ impl NvmlBackend for FakeBackend {
         if self.bad_devices.contains(&index) {
             return Err(NvmlOpenError::Call(format!("device {index} gone")));
         }
-        Ok(GpuDevice { index, name: format!("Fake GPU {index}"), pci_bus_id: format!("0000:0{index}:00.0") })
+        let mut d = GpuDevice {
+            index,
+            name: format!("Fake GPU {index}"),
+            pci_bus_id: format!("0000:0{index}:00.0"),
+            ..Default::default()
+        };
+        if let Some(&(g, w, dg, dw)) = self.caps.get(&index) {
+            (d.pcie_max_gen, d.pcie_max_width, d.pcie_device_max_gen, d.pcie_device_max_width) = (g, w, dg, dw);
+        }
+        Ok(d)
     }
 
     fn read(&mut self, index: u32, metrics: &[GpuMetric]) -> Result<Vec<Result<f64, ReadError>>, ReadError> {
@@ -198,8 +222,38 @@ fn devices_report_prefix_name_and_pci() {
             channel_prefix: "nvml.gpu1_".into(),
             name: "Fake GPU 1".into(),
             pci_bus_id: Some("0000:01:00.0".into()),
+            pcie: None,
         }
     );
     assert_eq!(d[0].channel_prefix, "nvml.gpu0_");
     assert_eq!(d[0].pci_bus_id.as_deref(), Some("0000:00:00.0"));
+}
+
+#[test]
+fn devices_map_pcie_caps() {
+    let b = basic(1, basic(0, FakeBackend::new(2))).with_caps(0, (Some(4), Some(16), Some(5), Some(16)));
+    let d = NvmlProvider::with_backend(b).unwrap().devices();
+    assert_eq!(
+        d[0].pcie,
+        Some(PcieCaps { max_gen: Some(4), max_width: Some(16), device_max_gen: Some(5), device_max_width: Some(16) })
+    );
+    assert_eq!(d[1].pcie, None);
+}
+
+#[test]
+fn parse_bus_id_forms() {
+    assert_eq!(parse_bus_id("00000000:0A:00.0"), Some((0, 10, 0, 0)));
+    assert_eq!(parse_bus_id("0000:01:00.0"), Some((0, 1, 0, 0)));
+    assert_eq!(parse_bus_id("00000000:ff:1b.3"), Some((0, 255, 27, 3)));
+    assert_eq!(parse_bus_id("garbage"), None);
+    assert_eq!(parse_bus_id(""), None);
+    assert_eq!(parse_bus_id("0000:zz:00.0"), None);
+    assert_eq!(parse_bus_id_bdf("00000000:0A:00.0"), Some((10, 0, 0)));
+}
+
+#[test]
+#[ignore]
+fn live_pcie_links_reports_gpu() {
+    let links = pcie_links();
+    assert!(links.iter().any(|l| l.max_gen.is_some()), "{links:?}");
 }

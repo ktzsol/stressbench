@@ -84,6 +84,7 @@ fn gpu_devices_events(workload_pci: Option<&str>, vulkan_index: u32) -> Vec<RunE
         channel_prefix: format!("nvml.gpu{i}_"),
         name: "RTX".into(),
         pci_bus_id: Some(pci.into()),
+        ..Default::default()
     };
     vec![
         RunEvent::TelemetryDevices { t_ns: 0, devices: vec![tele(0, "00000000:01:00.0"), tele(1, "00000000:0A:00.0")] },

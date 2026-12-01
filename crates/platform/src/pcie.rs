@@ -139,6 +139,23 @@ pub fn speed_gts(raw: u32) -> Option<f64> {
     }
 }
 
+/// PCIe generation of a raw DEVPKEY link-speed enum: 1..=6 -> Some(same number), else None.
+pub fn gen_of(raw_speed: u32) -> Option<u32> {
+    (1..=6).contains(&raw_speed).then_some(raw_speed)
+}
+
+/// "Gen5 x16"; unknown parts print "?": (Some(5), None) -> "Gen5 x?", (None, Some(4)) -> "Gen? x4", (None, None) -> "unknown".
+pub fn link_text(generation: Option<u32>, width: Option<u32>) -> String {
+    match (generation, width) {
+        (None, None) => "unknown".to_string(),
+        (g, w) => {
+            let g = g.map_or("?".to_string(), |v| v.to_string());
+            let w = w.map_or("?".to_string(), |v| v.to_string());
+            format!("Gen{g} x{w}")
+        }
+    }
+}
+
 /// DEVPROP_TYPE_UINT32 (0x7) with exactly 4 bytes -> LE u32; UINT16 (0x5)/2 bytes and BYTE (0x3)/1 byte are widened;
 /// anything else -> None.
 pub fn prop_as_u32(p: &RawProp) -> Option<u32> {
@@ -299,6 +316,13 @@ pub fn enumerate_pci() -> Result<Vec<PciDevice>, PcieError> {
 /// Link state of the devnode with this instance id.
 pub fn link_for_instance(instance_id: &str) -> Result<PcieLink, PcieError> {
     Ok(read_link(locate(instance_id)?).0)
+}
+
+/// First present PCI device whose bus/device/function equal the arguments.
+pub fn find_by_bdf(bus: u32, device: u32, function: u32) -> Result<Option<PciDevice>, PcieError> {
+    Ok(enumerate_pci()?
+        .into_iter()
+        .find(|d| d.bus == Some(bus) && d.device == Some(device) && d.function == Some(function)))
 }
 
 /// Instance ids from `instance_id`'s parent up to (excluding) the root devnode, nearest first.
@@ -490,6 +514,34 @@ mod tests {
         let mut b = [0u8; 12];
         b[4..8].copy_from_slice(&7u32.to_le_bytes());
         assert_eq!(parse_device_number(&b), Some(7));
+    }
+
+    #[test]
+    fn pcie_gen_of() {
+        assert_eq!(gen_of(0), None);
+        assert_eq!(gen_of(1), Some(1));
+        assert_eq!(gen_of(5), Some(5));
+        assert_eq!(gen_of(6), Some(6));
+        assert_eq!(gen_of(7), None);
+    }
+
+    #[test]
+    fn pcie_link_text() {
+        assert_eq!(link_text(Some(5), Some(16)), "Gen5 x16");
+        assert_eq!(link_text(Some(5), None), "Gen5 x?");
+        assert_eq!(link_text(None, Some(4)), "Gen? x4");
+        assert_eq!(link_text(None, None), "unknown");
+    }
+
+    #[test]
+    #[ignore]
+    fn live_find_by_bdf_matches_enumerated() {
+        let devs = enumerate_pci().unwrap();
+        let Some(d) = devs.iter().find(|d| d.bus.is_some() && d.device.is_some() && d.function.is_some()) else {
+            return;
+        };
+        let found = find_by_bdf(d.bus.unwrap(), d.device.unwrap(), d.function.unwrap()).unwrap().expect("device");
+        assert_eq!(found.instance_id, d.instance_id);
     }
 
     #[test]

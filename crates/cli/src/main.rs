@@ -150,6 +150,12 @@ enum Cmd {
         #[arg(long)]
         json: bool,
     },
+    /// Show PCIe link state for GPUs and NVMe drives (read-only).
+    Pcie {
+        /// Print JSON instead of text.
+        #[arg(long)]
+        json: bool,
+    },
 }
 
 #[derive(Clone, Copy, ValueEnum)]
@@ -373,6 +379,7 @@ fn main() -> ExitCode {
         Cmd::HwErrors { max, .. } => cmd_hw_errors(max),
         Cmd::Spd { pawnio_modules, port, json, raw, serial } => cmd_spd(pawnio_modules.as_deref(), port, json, raw, serial),
         Cmd::Nvme { json } => cmd_nvme(json),
+        Cmd::Pcie { json } => cmd_pcie(json),
     };
     match res {
         Ok(code) => ExitCode::from(code),
@@ -901,6 +908,192 @@ fn cmd_nvme(as_json: bool) -> Result<u8, String> {
     }
     if as_json {
         println!("{}", pretty(&Value::Array(out)));
+    }
+    Ok(0)
+}
+
+/// One PCIe device row of `stressbench pcie`. Never carries instance ids or serials.
+#[derive(Debug, Clone, Default, PartialEq)]
+struct PcieRow {
+    /// "gpu" or "nvme".
+    kind: &'static str,
+    name: String,
+    bus: Option<u32>,
+    device: Option<u32>,
+    function: Option<u32>,
+    cur_gen: Option<u32>,
+    cur_width: Option<u32>,
+    device_max_gen: Option<u32>,
+    device_max_width: Option<u32>,
+    /// Best link the slot allows (NVML GPUs only).
+    slot_max_gen: Option<u32>,
+    slot_max_width: Option<u32>,
+    /// True when NVML supplied slot data for this row.
+    has_slot: bool,
+}
+
+fn pcie_slot_matches(n: &telemetry::nvml::NvmlPcieLink, bus: Option<u32>, dev: Option<u32>, func: Option<u32>) -> bool {
+    match (telemetry::nvml::parse_bus_id_bdf(&n.pci_bus_id), bus, dev, func) {
+        (Some((b, d, f)), Some(rb), Some(rd), Some(rf)) => (b, d, f) == (rb, rd, rf),
+        _ => false,
+    }
+}
+
+/// Pure: GPUs (PnP rows merged with NVML) followed by NVMe rows.
+fn build_rows(
+    gpus: &[platform::GpuInfo],
+    pci: &[platform::pcie::PciDevice],
+    nvml: &[telemetry::nvml::NvmlPcieLink],
+    nvme: Vec<(String, Option<platform::pcie::PcieLink>)>,
+) -> Vec<PcieRow> {
+    use platform::pcie::gen_of;
+    let mut rows = Vec::new();
+    let mut seen: Vec<&str> = Vec::new();
+    let mut used = vec![false; nvml.len()];
+    for g in gpus {
+        let prefix = format!("PCI\\VEN_{:04X}&DEV_{:04X}", g.vendor_id, g.device_id);
+        for p in pci {
+            let id = p.instance_id.as_str();
+            if id.len() < prefix.len() || !id[..prefix.len()].eq_ignore_ascii_case(&prefix) || seen.contains(&id) {
+                continue;
+            }
+            seen.push(id);
+            let slot = nvml.iter().enumerate().find(|(_, n)| pcie_slot_matches(n, p.bus, p.device, p.function));
+            let mut row = PcieRow {
+                kind: "gpu",
+                name: g.name.clone(),
+                bus: p.bus,
+                device: p.device,
+                function: p.function,
+                cur_gen: p.link.cur_speed.and_then(gen_of),
+                cur_width: p.link.cur_width,
+                device_max_gen: p.link.max_speed.and_then(gen_of),
+                device_max_width: p.link.max_width,
+                ..PcieRow::default()
+            };
+            if let Some((i, n)) = slot {
+                used[i] = true;
+                row.cur_gen = n.cur_gen.or(row.cur_gen);
+                row.cur_width = n.cur_width.or(row.cur_width);
+                row.slot_max_gen = n.max_gen;
+                row.slot_max_width = n.max_width;
+                row.has_slot = true;
+            }
+            rows.push(row);
+        }
+    }
+    for (n, _) in nvml.iter().zip(&used).filter(|(_, u)| !**u) {
+        let bdf = telemetry::nvml::parse_bus_id_bdf(&n.pci_bus_id);
+        rows.push(PcieRow {
+            kind: "gpu",
+            name: n.name.clone(),
+            bus: bdf.map(|v| v.0),
+            device: bdf.map(|v| v.1),
+            function: bdf.map(|v| v.2),
+            cur_gen: n.cur_gen,
+            cur_width: n.cur_width,
+            slot_max_gen: n.max_gen,
+            slot_max_width: n.max_width,
+            has_slot: true,
+            ..PcieRow::default()
+        });
+    }
+    for (name, link) in nvme {
+        let l = link.unwrap_or_default();
+        rows.push(PcieRow {
+            kind: "nvme",
+            name,
+            cur_gen: l.cur_speed.and_then(gen_of),
+            cur_width: l.cur_width,
+            device_max_gen: l.max_speed.and_then(gen_of),
+            device_max_width: l.max_width,
+            ..PcieRow::default()
+        });
+    }
+    rows
+}
+
+/// True when `a` is known and below `b` in generation or width.
+fn pcie_below(a: (Option<u32>, Option<u32>), b: (Option<u32>, Option<u32>)) -> bool {
+    matches!((a.0, b.0), (Some(x), Some(y)) if x < y) || matches!((a.1, b.1), (Some(x), Some(y)) if x < y)
+}
+
+/// Pure: the text lines for one row.
+fn pcie_row_lines(row: &PcieRow) -> Vec<String> {
+    use platform::pcie::link_text;
+    let mut head = format!(
+        "{}  current {}  device max {}",
+        row.name,
+        link_text(row.cur_gen, row.cur_width),
+        link_text(row.device_max_gen, row.device_max_width)
+    );
+    if row.has_slot {
+        head.push_str(&format!("  slot max {}", link_text(row.slot_max_gen, row.slot_max_width)));
+    }
+    let mut out = vec![head];
+    let dev_max = (row.device_max_gen, row.device_max_width);
+    let (best, label) = if row.has_slot {
+        ((row.slot_max_gen.or(row.device_max_gen), row.slot_max_width.or(row.device_max_width)), "the best link this slot allows")
+    } else {
+        (dev_max, "device max")
+    };
+    if pcie_below((row.cur_gen, row.cur_width), best) {
+        let tail = if row.kind == "nvme" { " (the slot may be the limit)" } else { "" };
+        out.push(format!(
+            "  note: below {label} \u{2014} links drop speed at idle to save power; recheck under load (any gpu.* / storage.* run records the loaded link){tail}"
+        ));
+    }
+    if row.has_slot && pcie_below((row.slot_max_gen, row.slot_max_width), dev_max) {
+        out.push(format!(
+            "  note: the slot/host limits this GPU to {}",
+            link_text(row.slot_max_gen, row.slot_max_width)
+        ));
+    }
+    out
+}
+
+fn pcie_row_json(r: &PcieRow) -> Value {
+    let slot = |v: Option<u32>| if r.kind == "gpu" { serde_json::json!(v) } else { Value::Null };
+    serde_json::json!({
+        "kind": r.kind, "name": r.name, "bus": r.bus, "device": r.device, "function": r.function,
+        "cur_gen": r.cur_gen, "cur_width": r.cur_width,
+        "device_max_gen": r.device_max_gen, "device_max_width": r.device_max_width,
+        "slot_max_gen": slot(r.slot_max_gen), "slot_max_width": slot(r.slot_max_width),
+    })
+}
+
+fn cmd_pcie(as_json: bool) -> Result<u8, String> {
+    let gpus = SystemInfo::collect().gpus;
+    let pci = platform::pcie::enumerate_pci().unwrap_or_else(|e| {
+        let msg = format!("PCI enumeration failed: {e}");
+        if as_json { eprintln!("{msg}") } else { println!("{msg}") }
+        Vec::new()
+    });
+    let nvml = telemetry::nvml::pcie_links();
+    let nvme: Vec<_> = platform::nvme::list_drives()
+        .iter()
+        .filter(|d| d.is_nvme())
+        .map(|d| {
+            let link = platform::pcie::pci_controller_for_disk(d.index)
+                .ok()
+                .flatten()
+                .and_then(|c| platform::pcie::link_for_instance(&c).ok());
+            (format!("PhysicalDrive{} {}", d.index, d.model), link)
+        })
+        .collect();
+    let rows = build_rows(&gpus, &pci, &nvml, nvme);
+    if rows.is_empty() {
+        if as_json {
+            println!("[]");
+        } else {
+            println!("no PCIe GPUs or NVMe drives found");
+        }
+        return Ok(1);
+    }
+    if as_json {
+        println!("{}", pretty(&Value::Array(rows.iter().map(pcie_row_json).collect())));
+    } else {
+        rows.iter().flat_map(pcie_row_lines).for_each(|l| println!("{l}"));
     }
     Ok(0)
 }
@@ -1490,8 +1683,8 @@ impl Live {
 #[cfg(test)]
 mod tests {
     use super::{
-        Cli, Cmd, describe_json, exit_code, list_row, nvme_health_lines, parse_channel_limit, spd_port_note,
-        take_hint_with,
+        Cli, Cmd, PcieRow, build_rows, describe_json, exit_code, list_row, nvme_health_lines, parse_channel_limit,
+        pcie_row_lines, spd_port_note, take_hint_with,
     };
     use clap::Parser;
     use std::sync::atomic::AtomicBool;
@@ -1655,5 +1848,164 @@ mod tests {
         assert_eq!(spd_port_note(Some(1), "SmbusPIIX4", Some(1)), None);
         assert_eq!(spd_port_note(Some(0), "SmbusPIIX4", Some(0)), None);
         assert_eq!(spd_port_note(None, "SmbusPIIX4", None), None);
+    }
+
+    fn gpu(name: &str) -> platform::GpuInfo {
+        platform::GpuInfo { name: name.into(), vendor_id: 0x10DE, device_id: 0x2C02, dedicated_vram_bytes: 0 }
+    }
+
+    fn pnp(id: &str, bus: u32, cur: (u32, u32), max: (u32, u32)) -> platform::pcie::PciDevice {
+        platform::pcie::PciDevice {
+            instance_id: id.into(),
+            bus: Some(bus),
+            device: Some(0),
+            function: Some(0),
+            location: None,
+            link: platform::pcie::PcieLink {
+                cur_speed: Some(cur.0),
+                cur_width: Some(cur.1),
+                max_speed: Some(max.0),
+                max_width: Some(max.1),
+                spec_version: None,
+            },
+            undecoded: vec![],
+        }
+    }
+
+    fn nvml_link(bus: &str, cur: (u32, u32), max: (u32, u32)) -> telemetry::nvml::NvmlPcieLink {
+        telemetry::nvml::NvmlPcieLink {
+            index: 0,
+            name: "NV".into(),
+            pci_bus_id: format!("00000000:{bus}:00.0"),
+            cur_gen: Some(cur.0),
+            cur_width: Some(cur.1),
+            max_gen: Some(max.0),
+            max_width: Some(max.1),
+        }
+    }
+
+    #[test]
+    fn pcie_rows_dual_identical_gpus() {
+        let pci = vec![
+            pnp("PCI\\VEN_10DE&DEV_2C02&SUBSYS_1&REV_A1\\4&1", 1, (1, 16), (5, 16)),
+            pnp("pci\\ven_10de&dev_2c02&SUBSYS_1&REV_A1\\4&2", 10, (1, 16), (5, 16)),
+            pnp("PCI\\VEN_10DE&DEV_22E8&SUBSYS_1&REV_A1\\4&3", 1, (1, 16), (5, 16)),
+        ];
+        let rows = build_rows(&[gpu("RTX"), gpu("RTX")], &pci, &[], vec![]);
+        assert_eq!(rows.len(), 2);
+        assert!(rows.iter().all(|r| r.kind == "gpu" && r.name == "RTX" && !r.has_slot));
+        assert_eq!((rows[0].bus, rows[1].bus), (Some(1), Some(10)));
+    }
+
+    #[test]
+    fn pcie_rows_nvml_merge_and_nvml_only() {
+        let pci = vec![pnp("PCI\\VEN_10DE&DEV_2C02&X", 10, (1, 16), (5, 16))];
+        let nv = vec![nvml_link("0A", (5, 16), (4, 16)), nvml_link("0B", (3, 8), (3, 8))];
+        let rows = build_rows(&[gpu("RTX")], &pci, &nv, vec![]);
+        assert_eq!(rows.len(), 2);
+        assert_eq!((rows[0].cur_gen, rows[0].slot_max_gen, rows[0].device_max_gen), (Some(5), Some(4), Some(5)));
+        assert!(rows[0].has_slot);
+        assert_eq!(rows[1].name, "NV");
+        assert_eq!((rows[1].bus, rows[1].device_max_gen, rows[1].cur_width), (Some(11), None, Some(8)));
+    }
+
+    #[test]
+    fn pcie_rows_without_nvml_use_pnp_current() {
+        let pci = vec![pnp("PCI\\VEN_10DE&DEV_2C02&X", 1, (1, 16), (5, 16))];
+        let rows = build_rows(&[gpu("RTX")], &pci, &[], vec![]);
+        assert_eq!((rows[0].cur_gen, rows[0].slot_max_gen, rows[0].has_slot), (Some(1), None, false));
+    }
+
+    #[test]
+    fn pcie_rows_nvme() {
+        let link = platform::pcie::PcieLink { cur_speed: Some(4), cur_width: Some(4), max_speed: Some(4), max_width: Some(4), spec_version: None };
+        let rows = build_rows(&[], &[], &[], vec![("PhysicalDrive0 M".into(), Some(link)), ("PhysicalDrive1 N".into(), None)]);
+        assert_eq!(rows.len(), 2);
+        assert_eq!((rows[0].kind, rows[0].cur_gen, rows[0].device_max_width), ("nvme", Some(4), Some(4)));
+        assert_eq!(rows[1].cur_gen, None);
+    }
+
+    #[test]
+    fn pcie_lines_notes() {
+        let mut r = PcieRow {
+            kind: "gpu",
+            name: "RTX".into(),
+            cur_gen: Some(1),
+            cur_width: Some(16),
+            device_max_gen: Some(5),
+            device_max_width: Some(16),
+            slot_max_gen: Some(4),
+            slot_max_width: Some(16),
+            has_slot: true,
+            ..PcieRow::default()
+        };
+        let l = pcie_row_lines(&r);
+        assert_eq!(l[0], "RTX  current Gen1 x16  device max Gen5 x16  slot max Gen4 x16");
+        assert!(l[1].contains("below the best link this slot allows") && l[1].contains("recheck under load"), "{l:?}");
+        assert_eq!(l[2], "  note: the slot/host limits this GPU to Gen4 x16");
+        r.cur_gen = Some(4);
+        r.slot_max_gen = Some(5);
+        assert_eq!(pcie_row_lines(&r).len(), 2);
+        r.cur_gen = Some(5);
+        assert_eq!(pcie_row_lines(&r).len(), 1);
+    }
+
+    #[test]
+    fn pcie_lines_at_slot_max_no_idle_note() {
+        let r = PcieRow {
+            kind: "gpu",
+            name: "RTX".into(),
+            cur_gen: Some(4),
+            cur_width: Some(16),
+            device_max_gen: Some(5),
+            device_max_width: Some(16),
+            slot_max_gen: Some(4),
+            slot_max_width: Some(16),
+            has_slot: true,
+            ..PcieRow::default()
+        };
+        let l = pcie_row_lines(&r);
+        assert_eq!(l.len(), 2, "{l:?}");
+        assert_eq!(l[1], "  note: the slot/host limits this GPU to Gen4 x16");
+        assert!(!l.iter().any(|s| s.contains("recheck under load")));
+    }
+
+    #[test]
+    fn pcie_lines_nvml_only_idle_note() {
+        let r = PcieRow {
+            kind: "gpu",
+            name: "NV".into(),
+            cur_gen: Some(3),
+            cur_width: Some(16),
+            slot_max_gen: Some(5),
+            slot_max_width: Some(16),
+            has_slot: true,
+            ..PcieRow::default()
+        };
+        let l = pcie_row_lines(&r);
+        assert!(l.iter().any(|s| s.contains("below the best link this slot allows")), "{l:?}");
+    }
+
+    #[test]
+    fn pcie_lines_nvme_and_unknown() {
+        let r = PcieRow {
+            kind: "nvme",
+            name: "PhysicalDrive0 M".into(),
+            cur_gen: Some(1),
+            cur_width: Some(4),
+            device_max_gen: Some(4),
+            device_max_width: Some(4),
+            ..PcieRow::default()
+        };
+        let l = pcie_row_lines(&r);
+        assert_eq!(l[0], "PhysicalDrive0 M  current Gen1 x4  device max Gen4 x4");
+        assert!(l[1].ends_with("(the slot may be the limit)"), "{l:?}");
+        assert_eq!(l.len(), 2);
+        let u = PcieRow { kind: "gpu", name: "G".into(), cur_gen: Some(3), ..PcieRow::default() };
+        assert_eq!(pcie_row_lines(&u), vec!["G  current Gen3 x?  device max unknown".to_string()]);
+        let v = PcieRow { kind: "gpu", name: "G".into(), device_max_width: Some(8), ..PcieRow::default() };
+        assert!(pcie_row_lines(&v)[0].contains("current unknown  device max Gen? x8"));
+        let w = PcieRow { kind: "gpu", name: "G".into(), cur_width: Some(4), ..PcieRow::default() };
+        assert!(pcie_row_lines(&w)[0].contains("current Gen? x4"));
     }
 }

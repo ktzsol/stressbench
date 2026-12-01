@@ -53,7 +53,7 @@ pub enum ReadError {
 }
 
 /// A GPU as the provider sees it. Never carries a UUID, serial or board part number.
-#[derive(Debug, Clone, PartialEq)]
+#[derive(Debug, Clone, Default, PartialEq)]
 pub struct GpuDevice {
     /// NVML device index.
     pub index: u32,
@@ -61,6 +61,14 @@ pub struct GpuDevice {
     pub name: String,
     /// PCI bus id (empty when unavailable).
     pub pci_bus_id: String,
+    /// Best link generation reachable in this slot (NVML max_pcie_link_gen).
+    pub pcie_max_gen: Option<u32>,
+    /// Best link width reachable in this slot.
+    pub pcie_max_width: Option<u32>,
+    /// The device's own maximum generation (PnP), when resolvable.
+    pub pcie_device_max_gen: Option<u32>,
+    /// The device's own maximum width (PnP), when resolvable.
+    pub pcie_device_max_width: Option<u32>,
 }
 
 /// What the provider needs from NVML.
@@ -114,6 +122,28 @@ impl WrapperBackend {
             Some(e) => NvmlOpenError::Init(e),
             None => NvmlOpenError::NotInstalled,
         })
+    }
+}
+
+impl WrapperBackend {
+    /// One entry per NVML GPU with current and slot-max link; a device that fails to open is skipped.
+    pub(super) fn pcie_links(&self) -> Vec<super::NvmlPcieLink> {
+        let Ok(count) = self.nvml.device_count() else { return Vec::new() };
+        let mut out = Vec::new();
+        for index in 0..count {
+            let Ok(dev) = self.nvml.device_by_index(index) else { continue };
+            let Ok(name) = dev.name() else { continue };
+            out.push(super::NvmlPcieLink {
+                index,
+                name,
+                pci_bus_id: dev.pci_info().map(|p| p.bus_id).unwrap_or_default(),
+                cur_gen: dev.current_pcie_link_gen().ok(),
+                cur_width: dev.current_pcie_link_width().ok(),
+                max_gen: dev.max_pcie_link_gen().ok(),
+                max_width: dev.max_pcie_link_width().ok(),
+            });
+        }
+        out
     }
 }
 
@@ -177,6 +207,22 @@ fn read_one(dev: &nvml_wrapper::Device<'_>, metric: GpuMetric) -> Result<f64, Re
     }
 }
 
+/// The device's own max link (gen, width) from PnP, matched by bus/device/function (PnP has no domain). Any error or
+/// no match -> (None, None).
+#[cfg(windows)]
+fn pnp_device_max(pci_bus_id: &str) -> (Option<u32>, Option<u32>) {
+    let Some((_, bus, device, function)) = super::parse_bus_id(pci_bus_id) else { return (None, None) };
+    match platform::pcie::find_by_bdf(bus, device, function) {
+        Ok(Some(d)) => (d.link.max_speed.and_then(platform::pcie::gen_of), d.link.max_width),
+        _ => (None, None),
+    }
+}
+
+#[cfg(not(windows))]
+fn pnp_device_max(_pci_bus_id: &str) -> (Option<u32>, Option<u32>) {
+    (None, None)
+}
+
 impl NvmlBackend for WrapperBackend {
     fn device_count(&mut self) -> Result<u32, NvmlOpenError> {
         self.nvml.device_count().map_err(|e| NvmlOpenError::Call(e.to_string()))
@@ -187,7 +233,18 @@ impl NvmlBackend for WrapperBackend {
         let dev = self.nvml.device_by_index(index).map_err(call)?;
         let name = dev.name().map_err(call)?;
         let pci_bus_id = dev.pci_info().map(|p| p.bus_id).unwrap_or_default();
-        Ok(GpuDevice { index, name, pci_bus_id })
+        let pcie_max_gen = dev.max_pcie_link_gen().ok();
+        let pcie_max_width = dev.max_pcie_link_width().ok();
+        let (pcie_device_max_gen, pcie_device_max_width) = pnp_device_max(&pci_bus_id);
+        Ok(GpuDevice {
+            index,
+            name,
+            pci_bus_id,
+            pcie_max_gen,
+            pcie_max_width,
+            pcie_device_max_gen,
+            pcie_device_max_width,
+        })
     }
 
     fn read(&mut self, index: u32, metrics: &[GpuMetric]) -> Result<Vec<Result<f64, ReadError>>, ReadError> {

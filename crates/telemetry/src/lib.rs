@@ -65,6 +65,22 @@ pub struct TelemetryDevice {
     pub name: String,
     /// PCI address as the provider reports it (NVML: busId "00000000:01:00.0"); None if unknown.
     pub pci_bus_id: Option<String>,
+    /// PCIe link capability; None when the provider knows none of it.
+    pub pcie: Option<PcieCaps>,
+}
+
+/// PCIe link capability of a telemetry device. All fields optional; None = unknown.
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct PcieCaps {
+    /// Best link generation reachable in this slot (NVML max_pcie_link_gen = min(device, host)).
+    pub max_gen: Option<u32>,
+    /// Best link width reachable in this slot.
+    pub max_width: Option<u32>,
+    /// The device's own maximum generation (PnP DEVPKEY_PciDevice_MaxLinkSpeed).
+    pub device_max_gen: Option<u32>,
+    /// The device's own maximum width (PnP DEVPKEY_PciDevice_MaxLinkWidth).
+    pub device_max_width: Option<u32>,
 }
 
 /// A source of telemetry samples.
@@ -79,4 +95,18 @@ pub trait TelemetryProvider: Send {
     }
     /// Called on the sampler thread at the configured interval. Must not block for longer than ~10 ms.
     fn sample(&mut self) -> Vec<Reading>;
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn telemetry_device_without_pcie_deserializes() {
+        let d: TelemetryDevice =
+            serde_json::from_str(r#"{"provider":"nvml","channel_prefix":"nvml.gpu0_","name":"X","pci_bus_id":null}"#)
+                .unwrap();
+        assert_eq!(d.pcie, None);
+        assert_eq!(d.name, "X");
+    }
 }

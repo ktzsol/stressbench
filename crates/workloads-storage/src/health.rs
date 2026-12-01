@@ -1,11 +1,35 @@
 //! NVMe health monitoring for the drive(s) backing the test volume: a baseline at open, throttled per-iteration
 //! temperature / error-counter metrics, and a verify check that fails when the media error count rises.
 use platform::nvme::NvmeHealth;
+use platform::pcie::{PcieLink, gen_of};
 use serde_json::{Value, json};
 use std::time::{Duration, Instant};
 use workload_api::{Metric, VerifyOutcome};
 
 pub(crate) type QueryFn = Box<dyn FnMut(u32) -> Result<NvmeHealth, String> + Send>;
+
+/// PCIe link of a drive's controller (PnP): current and device-max generation / width; None = unknown.
+#[derive(Debug, Clone, Copy, Default, PartialEq)]
+pub(crate) struct LinkState {
+    cur_gen: Option<u32>,
+    cur_width: Option<u32>,
+    max_gen: Option<u32>,
+    max_width: Option<u32>,
+}
+
+impl From<PcieLink> for LinkState {
+    fn from(l: PcieLink) -> Self {
+        LinkState {
+            cur_gen: l.cur_speed.and_then(gen_of),
+            cur_width: l.cur_width,
+            max_gen: l.max_speed.and_then(gen_of),
+            max_width: l.max_width,
+        }
+    }
+}
+
+/// Link of the controller with this PCI instance id; None when nothing is known.
+pub(crate) type LinkFn = Box<dyn FnMut(&str) -> Option<LinkState> + Send>;
 
 struct Monitored {
     index: u32,
@@ -14,12 +38,17 @@ struct Monitored {
     baseline: NvmeHealth,
     /// media_errors as of the last verify (starts at the baseline).
     checked_media_errors: u64,
+    /// PCI instance id of the storage controller (never put into describe/metrics).
+    controller: Option<String>,
+    /// Link as of open.
+    link_open: Option<LinkState>,
 }
 
 pub(crate) struct HealthMon {
     drives: Vec<Monitored>,
     notes: Vec<String>,
     query: QueryFn,
+    link_query: Option<LinkFn>,
     min_interval: Duration,
     last_sample: Option<Instant>,
     cached: Vec<Metric>,
@@ -35,7 +64,12 @@ impl HealthMon {
     /// Production: map volume to disks to NVMe drives; never fails (problems become notes).
     pub fn start(volume_root: &str) -> HealthMon {
         let mut drives = Vec::new();
+        let mut links: Vec<(Option<String>, Option<LinkState>)> = Vec::new();
         let mut notes = Vec::new();
+        let mut link_fn: LinkFn = Box::new(|id| {
+            let l = LinkState::from(platform::pcie::link_for_instance(id).ok()?);
+            (l != LinkState::default()).then_some(l)
+        });
         match platform::nvme::disks_for_volume(volume_root) {
             Err(e) => notes.push(format!("volume to disk mapping failed: {e}")),
             Ok(disks) => {
@@ -52,14 +86,32 @@ impl HealthMon {
                         continue;
                     }
                     match platform::nvme::query_health(i) {
-                        Ok(h) => drives.push((i, info.model, info.firmware, h)),
+                        Ok(h) => {
+                            let controller = platform::pcie::pci_controller_for_disk(i).ok().flatten();
+                            let link_open = controller.as_deref().and_then(&mut link_fn);
+                            if controller.is_none() || link_open.is_none() {
+                                notes.push(format!("PhysicalDrive{i}: PCIe link unavailable"));
+                            }
+                            links.push((controller, link_open));
+                            drives.push((i, info.model, info.firmware, h));
+                        }
                         Err(e) => notes.push(format!("PhysicalDrive{i} ({}): health unavailable: {e}", info.model)),
                     }
                 }
             }
         }
         let query: QueryFn = Box::new(|i| platform::nvme::query_health(i).map_err(|e| e.to_string()));
-        HealthMon::with_drives(drives, notes, query, Self::SAMPLE_INTERVAL)
+        HealthMon::with_drives(drives, notes, query, Self::SAMPLE_INTERVAL).with_links(links, link_fn)
+    }
+
+    /// Attach per-drive (controller, link at open) in drive order and the live link query.
+    pub(crate) fn with_links(mut self, links: Vec<(Option<String>, Option<LinkState>)>, query: LinkFn) -> Self {
+        for (d, (controller, link_open)) in self.drives.iter_mut().zip(links) {
+            d.controller = controller;
+            d.link_open = link_open;
+        }
+        self.link_query = Some(query);
+        self
     }
 
     /// Test/inner constructor. `drives` = (disk index, model, firmware, baseline).
@@ -77,9 +129,11 @@ impl HealthMon {
                 firmware,
                 checked_media_errors: baseline.media_errors,
                 baseline,
+                controller: None,
+                link_open: None,
             })
             .collect();
-        HealthMon { drives, notes, query, min_interval, last_sample: None, cached: Vec::new() }
+        HealthMon { drives, notes, query, link_query: None, min_interval, last_sample: None, cached: Vec::new() }
     }
 
     /// describe() fragment (baseline only).
@@ -99,6 +153,12 @@ impl HealthMon {
                     "media_errors": d.baseline.media_errors,
                     "error_log_entries": d.baseline.error_log_entries,
                     "power_on_hours": d.baseline.power_on_hours,
+                    "pcie": d.link_open.map(|l| json!({
+                        "cur_gen": l.cur_gen,
+                        "cur_width": l.cur_width,
+                        "max_gen": l.max_gen,
+                        "max_width": l.max_width,
+                    })),
                 })
             })
             .collect();
@@ -129,6 +189,15 @@ impl HealthMon {
             log += h.error_log_entries.saturating_sub(d.baseline.error_log_entries);
             warn |= h.critical_warning;
         }
+        // Worst link of a spanned volume: the minimum loaded generation / width over the drives that answered.
+        let (mut min_gen, mut min_width): (Option<u32>, Option<u32>) = (None, None);
+        if let Some(q) = self.link_query.as_mut() {
+            for d in &self.drives {
+                let Some(l) = d.controller.as_deref().and_then(&mut *q) else { continue };
+                min_gen = l.cur_gen.map_or(min_gen, |g| Some(min_gen.map_or(g, |m| m.min(g))));
+                min_width = l.cur_width.map_or(min_width, |w| Some(min_width.map_or(w, |m| m.min(w))));
+            }
+        }
         self.cached = if answered {
             let mut v = Vec::new();
             if let Some(t) = temp {
@@ -141,6 +210,12 @@ impl HealthMon {
         } else {
             Vec::new()
         };
+        if let Some(g) = min_gen {
+            self.cached.push(metric("pcie_gen", "", f64::from(g)));
+        }
+        if let Some(w) = min_width {
+            self.cached.push(metric("pcie_width", "lanes", f64::from(w)));
+        }
         self.cached.clone()
     }
 
@@ -297,6 +372,73 @@ mod tests {
         let (mut m, shared, _) = mon(vec![h(Some(40.0), 0, 0)], Duration::ZERO);
         shared.lock().unwrap()[0] = Err("gone".into());
         assert_eq!(m.check(), VerifyOutcome::Pass);
+    }
+
+    fn link(g: u32, w: u32) -> LinkState {
+        LinkState { cur_gen: Some(g), cur_width: Some(w), max_gen: Some(4), max_width: Some(4) }
+    }
+
+    /// Link fake answering from a queue (None once empty), counting calls.
+    fn link_fake(answers: Vec<Option<LinkState>>, calls: &Arc<Mutex<u32>>) -> LinkFn {
+        let (c, mut q) = (calls.clone(), answers.into_iter());
+        Box::new(move |_| {
+            *c.lock().unwrap() += 1;
+            q.next().flatten()
+        })
+    }
+
+    fn two_ctrl() -> Vec<(Option<String>, Option<LinkState>)> {
+        vec![(Some("PCI\\A".into()), Some(link(4, 4))), (Some("PCI\\B".into()), None)]
+    }
+
+    #[test]
+    fn pcie_takes_min_over_drives_and_is_throttled() {
+        let (m, _, _) = mon(vec![h(Some(40.0), 0, 0), h(Some(40.0), 0, 0)], Duration::from_secs(3600));
+        let lc = Arc::new(Mutex::new(0u32));
+        let mut m = m.with_links(two_ctrl(), link_fake(vec![Some(link(4, 4)), Some(link(3, 4))], &lc));
+        let a = m.sample();
+        assert_eq!(val(&a, "pcie_gen"), Some(3.0));
+        assert_eq!(val(&a, "pcie_width"), Some(4.0));
+        assert_eq!(a.iter().find(|x| x.name == "pcie_width").unwrap().unit, "lanes");
+        assert_eq!(*lc.lock().unwrap(), 2);
+        let b = m.sample();
+        assert_eq!(*lc.lock().unwrap(), 2);
+        assert_eq!(a.len(), b.len());
+        assert!(a.iter().zip(&b).all(|(x, y)| x.name == y.name && x.value == y.value));
+    }
+
+    #[test]
+    fn pcie_unknown_leaves_nvme_metrics() {
+        let (m, _, _) = mon(vec![h(Some(40.0), 0, 0)], Duration::ZERO);
+        let lc = Arc::new(Mutex::new(0u32));
+        let mut m = m.with_links(vec![(Some("PCI\\A".into()), None)], link_fake(vec![], &lc));
+        let a = m.sample();
+        assert_eq!(val(&a, "pcie_gen"), None);
+        assert_eq!(val(&a, "pcie_width"), None);
+        assert_eq!(val(&a, "nvme_temp_c"), Some(40.0));
+    }
+
+    #[test]
+    fn pcie_emitted_even_when_health_query_fails() {
+        let (m, shared, _) = mon(vec![h(Some(40.0), 0, 0)], Duration::ZERO);
+        shared.lock().unwrap()[0] = Err("gone".into());
+        let lc = Arc::new(Mutex::new(0u32));
+        let mut m = m.with_links(vec![(Some("PCI\\A".into()), None)], link_fake(vec![Some(link(2, 1))], &lc));
+        let a = m.sample();
+        assert_eq!(val(&a, "nvme_temp_c"), None);
+        assert_eq!(val(&a, "pcie_gen"), Some(2.0));
+        assert_eq!(val(&a, "pcie_width"), Some(1.0));
+    }
+
+    #[test]
+    fn describe_has_pcie_object_or_null() {
+        let (m, _, _) = mon(vec![h(None, 0, 0), h(None, 0, 0)], Duration::ZERO);
+        let lc = Arc::new(Mutex::new(0u32));
+        let m = m.with_links(two_ctrl(), link_fake(vec![], &lc));
+        let d = m.describe();
+        assert_eq!(d["drives"][0]["pcie"], json!({"cur_gen": 4, "cur_width": 4, "max_gen": 4, "max_width": 4}));
+        assert_eq!(d["drives"][1]["pcie"], Value::Null);
+        assert!(!d.to_string().contains("PCI\\\\"));
     }
 
     #[test]

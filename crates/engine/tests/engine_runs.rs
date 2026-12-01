@@ -1080,6 +1080,7 @@ impl TelemetryProvider for WithDevice {
             channel_prefix: "withdev.gpu0_".into(),
             name: "Dev".into(),
             pci_bus_id: None,
+            pcie: None,
         }]
     }
     fn sample(&mut self) -> Vec<telemetry::Reading> {

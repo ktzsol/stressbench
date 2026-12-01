@@ -12,3 +12,6 @@ pawnio.workspace = true
 platform.workspace = true
 roxmltree.workspace = true
 nvml-wrapper.workspace = true
+
+[dev-dependencies]
+serde_json.workspace = true

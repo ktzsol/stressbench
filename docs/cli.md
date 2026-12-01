@@ -16,7 +16,7 @@ Global options:
 | `-V`, `--version` | | | Print the version. |
 
 Commands: `list`, `describe`, `run`, `history`, `compare`, `regress`, `track`, `export`, `report`, `bundle`, `sysinfo`, `show`, `cores`,
-`sensors`, `hw-errors`, `spd`, `nvme`. The `stressbench-gui` arguments are at the end.
+`sensors`, `hw-errors`, `spd`, `nvme`, `pcie`. The `stressbench-gui` arguments are at the end.
 
 ## Exit codes
 
@@ -422,6 +422,29 @@ Show NVMe SMART and health data for every physical drive (read-only).
 ```
 stressbench nvme
 ```
+
+## pcie
+
+Show the PCIe link of every GPU and NVMe drive (read-only): the current link, the device's own maximum, and, for NVIDIA
+GPUs, the best link the slot allows (`slot max`, from NVML).
+
+| Flag | Value | Default | Meaning |
+|---|---|---|---|
+| `--json` | | | Print JSON instead of text. |
+
+```
+stressbench pcie
+```
+
+```
+NVIDIA GeForce RTX 5080  current Gen1 x16  device max Gen5 x16  slot max Gen5 x16
+  note: below the best link this slot allows — links drop speed at idle to save power; recheck under load (any gpu.* / storage.* run records the loaded link)
+PhysicalDrive0 Samsung SSD 990 PRO  current Gen4 x4  device max Gen4 x4
+```
+
+Links drop speed at idle, so a link below its maximum is normal on an idle machine. Any `gpu.*` or `storage.*` run records
+the link under load. For NVMe drives the host (slot) maximum is unknown, so a drive running below its device maximum may
+be limited by the slot. Bus, device and function numbers are in the `--json` output; instance ids and serials never are.
 
 ## stressbench-gui
 
