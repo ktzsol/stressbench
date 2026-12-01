@@ -322,6 +322,27 @@ Throughput unit: `MiB`.
 | `test` | string | `cycle` | `cycle`, `solid`, `checker`, `walking`, `random`, `address` | Pattern test to run; cycle = all five in turn |
 | `vram_pct` | integer | `80` | 1 to 95 | Share of the free VRAM budget (driver budget minus current usage) to test; ignored when size_mib > 0 |
 
+### `gpu.pcie` — PCIe copy bandwidth
+
+Measures host to device, device to host and simultaneous both-direction copy bandwidth (Vulkan) between system-memory
+staging buffers and VRAM, and verifies that the copied data arrives intact. The staging buffers are required to be
+system memory (not DEVICE_LOCAL), so every copy crosses the PCIe link; on an integrated/UMA GPU the workload fails
+with an Unsupported error because nothing would cross a bus. The bidirectional phase is one submission with both
+copies; the driver or copy engine may serialize them on a single queue. A degraded link (lower generation or width)
+shows up as a throughput drop. The headline MiB/s is the whole-iteration rate and includes the content check; the
+exact per-direction rates are in the iteration metrics `result.h2d_gbs`, `result.d2h_gbs` and `result.bidir_gbs`
+(GB/s). The check validates the final contents of each copy path, one sixteenth of the buffer per iteration
+(rotating slice), not every rep. To read the current link state use `stressbench pcie`. GPU workloads always run one
+worker.
+
+Throughput unit: `MiB`.
+
+| Parameter | Type | Default | Allowed values | Description |
+|---|---|---|---|---|
+| `device` | integer | `-1` | -1 to 15 | Vulkan device index in enumeration order (-1 = auto: first discrete GPU, else the first usable device) |
+| `reps` | integer | `16` | 1 to 64 | Timed rounds per iteration |
+| `size_mib` | integer | `256` | 16 to 2048 | Bytes per copy, in MiB |
+
 ## Storage
 
 Storage workloads create a test file in the directory given by the `dir` parameter. The default (empty) uses the

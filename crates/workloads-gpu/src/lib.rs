@@ -12,6 +12,7 @@ mod d3d12;
 mod fp16;
 mod fp32;
 mod int;
+mod pcie;
 mod power;
 mod raster;
 mod rt;
@@ -20,6 +21,7 @@ mod vk;
 mod vram;
 
 use chain::ChainFactory;
+use pcie::PcieFactory;
 use power::PowerFactory;
 use raster::RasterFactory;
 use rt::RtFactory;
@@ -36,6 +38,7 @@ pub fn factories() -> Vec<Arc<dyn WorkloadFactory>> {
         Arc::new(ChainFactory(&int::INT)),
         Arc::new(PowerFactory),
         Arc::new(VramFactory),
+        Arc::new(PcieFactory),
         Arc::new(RasterFactory),
         Arc::new(RtFactory),
     ];

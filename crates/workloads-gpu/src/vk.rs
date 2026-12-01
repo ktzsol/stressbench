@@ -105,9 +105,15 @@ pub(crate) struct Buffer {
     memory: vk::DeviceMemory,
     bytes: u64,
     kind: BufKind,
+    device_local: bool,
 }
 
 impl Buffer {
+    /// True when the chosen memory type is DEVICE_LOCAL.
+    pub(crate) fn device_local(&self) -> bool {
+        self.device_local
+    }
+
     /// Size the buffer was created with.
     pub(crate) fn bytes(&self) -> u64 {
         self.bytes
@@ -325,9 +331,16 @@ fn graphics_family(props: &[vk::QueueFamilyProperties]) -> Option<u32> {
         .and_then(|i| u32::try_from(i).ok())
 }
 
-fn pick_type(mem: &vk::PhysicalDeviceMemoryProperties, bits: u32, want: vk::MemoryPropertyFlags) -> Option<u32> {
+/// First memory type allowed by `bits` that has all of `want` and none of `avoid`.
+fn pick_type(
+    mem: &vk::PhysicalDeviceMemoryProperties,
+    bits: u32,
+    want: vk::MemoryPropertyFlags,
+    avoid: vk::MemoryPropertyFlags,
+) -> Option<u32> {
     (0..mem.memory_type_count).find(|&i| {
-        bits & (1 << i) != 0 && mem.memory_types[i as usize].property_flags.contains(want)
+        let f = mem.memory_types[i as usize].property_flags;
+        bits & (1 << i) != 0 && f.contains(want) && !f.intersects(avoid)
     })
 }
 
@@ -665,7 +678,7 @@ impl Gpu {
         if !self.info.memory_budget {
             return None;
         }
-        let t = pick_type(&self.mem, u32::MAX, vk::MemoryPropertyFlags::DEVICE_LOCAL)?;
+        let t = pick_type(&self.mem, u32::MAX, vk::MemoryPropertyFlags::DEVICE_LOCAL, vk::MemoryPropertyFlags::empty())?;
         let h = self.mem.memory_types[t as usize].heap_index as usize;
         let mut budget = vk::PhysicalDeviceMemoryBudgetPropertiesEXT::default();
         let mut mp2 = vk::PhysicalDeviceMemoryProperties2::default().push_next(&mut budget);
@@ -701,21 +714,34 @@ impl Gpu {
             BufKind::Readback => vk::BufferUsageFlags::TRANSFER_DST,
         };
         let host = vk::MemoryPropertyFlags::HOST_VISIBLE | vk::MemoryPropertyFlags::HOST_COHERENT;
-        let wants: &[vk::MemoryPropertyFlags] = match kind {
-            BufKind::Device => &[vk::MemoryPropertyFlags::DEVICE_LOCAL],
-            BufKind::Upload => &[host],
-            BufKind::Readback => &[host | vk::MemoryPropertyFlags::HOST_CACHED, host],
+        let dl = vk::MemoryPropertyFlags::DEVICE_LOCAL;
+        let none = vk::MemoryPropertyFlags::empty();
+        let cached = host | vk::MemoryPropertyFlags::HOST_CACHED;
+        // (want, avoid) pairs, first match wins. Staging buffers prefer memory that is not DEVICE_LOCAL (system
+        // memory) so host<->device copies really cross the bus; ReBAR/UMA-style types remain a fallback.
+        let wants: &[(vk::MemoryPropertyFlags, vk::MemoryPropertyFlags)] = match kind {
+            BufKind::Device => &[(dl, none)],
+            BufKind::Upload => &[(host, dl), (host, none)],
+            BufKind::Readback => &[(cached, dl), (host, dl), (cached, none), (host, none)],
         };
         let d = &self.ctx.device;
         let bi = vk::BufferCreateInfo::default().size(bytes).usage(usage).sharing_mode(vk::SharingMode::EXCLUSIVE);
         // SAFETY: valid device and create info.
         let handle = unsafe { d.create_buffer(&bi, None) }.map_err(|e| vk_err("vkCreateBuffer", e))?;
-        let mut buf = Buffer { ctx: self.ctx.clone(), buffer: handle, memory: vk::DeviceMemory::null(), bytes, kind };
+        let mut buf = Buffer {
+            ctx: self.ctx.clone(),
+            buffer: handle,
+            memory: vk::DeviceMemory::null(),
+            bytes,
+            kind,
+            device_local: false,
+        };
         // SAFETY: `handle` was just created on this device.
         let req = unsafe { d.get_buffer_memory_requirements(handle) };
-        let ty = wants.iter().find_map(|w| pick_type(&self.mem, req.memory_type_bits, *w)).ok_or_else(|| {
+        let ty = wants.iter().find_map(|&(w, a)| pick_type(&self.mem, req.memory_type_bits, w, a)).ok_or_else(|| {
             WlError::new(ErrorKind::Resource, format!("no suitable Vulkan memory type for a {kind:?} buffer"))
         })?;
+        buf.device_local = self.mem.memory_types[ty as usize].property_flags.contains(dl);
         let ai = vk::MemoryAllocateInfo::default().allocation_size(req.size).memory_type_index(ty);
         // SAFETY: valid device; size and type index come from the buffer's requirements.
         buf.memory = unsafe { d.allocate_memory(&ai, None) }.map_err(|e| vk_err("vkAllocateMemory", e))?;
@@ -923,9 +949,10 @@ impl Gpu {
         };
         // SAFETY: `handle` was just created on this device.
         let req = unsafe { d.get_image_memory_requirements(handle) };
-        let ty = pick_type(&self.mem, req.memory_type_bits, vk::MemoryPropertyFlags::DEVICE_LOCAL).ok_or_else(|| {
-            WlError::new(ErrorKind::Resource, format!("no suitable Vulkan memory type for a {kind:?} image"))
-        })?;
+        let ty = pick_type(&self.mem, req.memory_type_bits, vk::MemoryPropertyFlags::DEVICE_LOCAL, vk::MemoryPropertyFlags::empty())
+            .ok_or_else(|| {
+                WlError::new(ErrorKind::Resource, format!("no suitable Vulkan memory type for a {kind:?} image"))
+            })?;
         let ai = vk::MemoryAllocateInfo::default().allocation_size(req.size).memory_type_index(ty);
         // SAFETY: valid device; size and type index come from the image's requirements.
         img.memory = unsafe { d.allocate_memory(&ai, None) }.map_err(|e| vk_err("vkAllocateMemory", e))?;
@@ -1087,13 +1114,21 @@ impl Gpu {
             .sharing_mode(vk::SharingMode::EXCLUSIVE);
         // SAFETY: valid device and create info.
         let handle = unsafe { d.create_buffer(&bi, None) }.map_err(|e| vk_err("vkCreateBuffer", e))?;
-        let mut buf = Buffer { ctx: self.ctx.clone(), buffer: handle, memory: vk::DeviceMemory::null(), bytes, kind };
+        let mut buf = Buffer {
+            ctx: self.ctx.clone(),
+            buffer: handle,
+            memory: vk::DeviceMemory::null(),
+            bytes,
+            kind,
+            device_local: false,
+        };
         // SAFETY: `handle` was just created on this device.
         let req = unsafe { d.get_buffer_memory_requirements(handle) };
-        let ty = pick_type(&self.mem, req.memory_type_bits, want).ok_or_else(|| {
+        let ty = pick_type(&self.mem, req.memory_type_bits, want, vk::MemoryPropertyFlags::empty()).ok_or_else(|| {
             WlError::new(ErrorKind::Resource, "no suitable Vulkan memory type for an acceleration-structure buffer")
         })?;
         let mut flags = vk::MemoryAllocateFlagsInfo::default().flags(vk::MemoryAllocateFlags::DEVICE_ADDRESS);
+        buf.device_local = self.mem.memory_types[ty as usize].property_flags.contains(vk::MemoryPropertyFlags::DEVICE_LOCAL);
         let ai = vk::MemoryAllocateInfo::default().allocation_size(req.size).memory_type_index(ty).push_next(&mut flags);
         // SAFETY: valid device; size and type index come from the buffer's requirements; bufferDeviceAddress is
         // enabled (QueueNeed::RayQuery), which the DEVICE_ADDRESS allocate flag requires.
@@ -1352,6 +1387,53 @@ impl Gpu {
                 .map_memory(buf.memory, 0, vk::WHOLE_SIZE, vk::MemoryMapFlags::empty())
                 .map_err(|e| vk_err("vkMapMemory", e))?;
             std::ptr::copy_nonoverlapping(p.cast::<u8>(), out.as_mut_ptr().cast::<u8>(), bytes);
+            d.unmap_memory(buf.memory);
+        }
+        Ok(())
+    }
+
+    /// Copies `out.len()` words starting at word `word_offset` of a Readback buffer into `out`.
+    pub(crate) fn read_at(&self, buf: &Buffer, word_offset: u64, out: &mut [u32]) -> Result<(), WlError> {
+        self.check()?;
+        let bytes = std::mem::size_of_val(out) as u64;
+        let end = word_offset.checked_mul(4).and_then(|o| o.checked_add(bytes));
+        if buf.kind != BufKind::Readback || end.is_none_or(|e| e > buf.bytes) {
+            return Err(WlError::new(ErrorKind::Internal, "read_at: not a readback buffer or range out of bounds"));
+        }
+        let d = &self.ctx.device;
+        // SAFETY: the memory is host-visible/coherent (so no nonCoherentAtomSize alignment is needed) and not mapped;
+        // only the range [word_offset*4, +bytes), checked to lie inside the buffer, is mapped, and `out` is a distinct
+        // Rust allocation.
+        unsafe {
+            let p = d
+                .map_memory(buf.memory, word_offset * 4, bytes, vk::MemoryMapFlags::empty())
+                .map_err(|e| vk_err("vkMapMemory", e))?;
+            std::ptr::copy_nonoverlapping(p.cast::<u8>(), out.as_mut_ptr().cast::<u8>(), bytes as usize);
+            d.unmap_memory(buf.memory);
+        }
+        Ok(())
+    }
+
+    /// Host-fills `words` words starting at word `word_offset` with `value` in an Upload or Readback buffer.
+    pub(crate) fn fill_at(&self, buf: &Buffer, word_offset: u64, words: u64, value: u32) -> Result<(), WlError> {
+        self.check()?;
+        let end = word_offset.checked_add(words).and_then(|w| w.checked_mul(4));
+        if buf.kind == BufKind::Device || end.is_none_or(|e| e > buf.bytes) {
+            return Err(WlError::new(ErrorKind::Internal, "fill_at: device buffer or range out of bounds"));
+        }
+        let d = &self.ctx.device;
+        // SAFETY: the memory is host-visible/coherent (no nonCoherentAtomSize alignment needed) and not mapped; only
+        // the word range, checked to lie inside the buffer, is mapped. The returned pointer is aligned to
+        // minMemoryMapAlignment relative to offset 0 of the allocation, and the offset is a whole number of words,
+        // so the pointer is still 4-byte aligned for u32 writes.
+        unsafe {
+            let p = d
+                .map_memory(buf.memory, word_offset * 4, words * 4, vk::MemoryMapFlags::empty())
+                .map_err(|e| vk_err("vkMapMemory", e))?;
+            let dst = p.cast::<u32>();
+            for i in 0..words as usize {
+                dst.add(i).write(value);
+            }
             d.unmap_memory(buf.memory);
         }
         Ok(())
@@ -2067,6 +2149,33 @@ mod tests {
         let dev = gpu.buffer(data.len() as u64 * 4, BufKind::Device).unwrap();
         gpu.transfer(&[], &[BufCopy { src: &up, dst: &dev }], T).unwrap();
         dev
+    }
+
+    fn mem_props(types: &[vk::MemoryPropertyFlags]) -> vk::PhysicalDeviceMemoryProperties {
+        let mut m =
+            vk::PhysicalDeviceMemoryProperties { memory_type_count: types.len() as u32, ..Default::default() };
+        for (i, f) in types.iter().enumerate() {
+            m.memory_types[i].property_flags = *f;
+        }
+        m
+    }
+
+    #[test]
+    fn pick_type_avoid_and_fallback() {
+        let dl = vk::MemoryPropertyFlags::DEVICE_LOCAL;
+        let host = vk::MemoryPropertyFlags::HOST_VISIBLE | vk::MemoryPropertyFlags::HOST_COHERENT;
+        let none = vk::MemoryPropertyFlags::empty();
+        // (a) a ReBAR-style first type is skipped for staging buffers.
+        let m = mem_props(&[dl | host, host]);
+        assert_eq!(pick_type(&m, u32::MAX, host, dl), Some(1));
+        // (b) UMA: only a device-local host type exists; the no-avoid fallback picks it.
+        let m = mem_props(&[dl | host]);
+        assert_eq!(pick_type(&m, u32::MAX, host, dl), None);
+        assert_eq!(pick_type(&m, u32::MAX, host, none), Some(0));
+        // (c) empty avoid keeps first-match semantics; `bits` still masks types.
+        let m = mem_props(&[dl | host, host]);
+        assert_eq!(pick_type(&m, u32::MAX, host, none), Some(0));
+        assert_eq!(pick_type(&m, 0b10, host, none), Some(1));
     }
 
     #[test]

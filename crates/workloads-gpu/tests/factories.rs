@@ -8,7 +8,7 @@ fn all_descriptors_are_valid() {
     let factories = workloads_gpu::factories();
     let order: Vec<String> = factories.iter().map(|f| f.descriptor().id).collect();
     #[allow(unused_mut)] // pushed to on Windows only
-    let mut expected = vec!["gpu.fp32", "gpu.fp16", "gpu.int", "gpu.power", "gpu.vram", "gpu.raster", "gpu.rt"];
+    let mut expected = vec!["gpu.fp32", "gpu.fp16", "gpu.int", "gpu.power", "gpu.vram", "gpu.pcie", "gpu.raster", "gpu.rt"];
     #[cfg(windows)]
     expected.extend(["gpu.raster.d3d12", "gpu.rt.d3d12"]);
     assert_eq!(order, expected);

@@ -77,6 +77,7 @@ The built-in workloads are listed below. Details, parameters and defaults are in
 | GPU | `gpu.raster`, `gpu.raster.d3d12` | Offscreen rasterization of animated tori (Vulkan, D3D12). |
 | GPU | `gpu.rt`, `gpu.rt.d3d12` | Ray-tracing load with inline ray queries (Vulkan, D3D12). |
 | GPU | `gpu.vram` | VRAM pattern test. |
+| GPU | `gpu.pcie` | Host↔GPU copy bandwidth over PCIe (Vulkan). |
 | Storage | `storage.random` | Unbuffered random file I/O with verification. |
 | Storage | `storage.seq` | Unbuffered sequential file I/O with verification. |
 | Storage | `storage.slc` | Finds the SLC cache cliff of a drive. |
