@@ -208,7 +208,7 @@ impl Store {
                 let (s, _) = &mut built[newest];
                 s.overdue = s.last_run_age_days > max;
             }
-            built.sort_by(|a, b| b.1.cmp(&a.1));
+            built.sort_by_key(|b| std::cmp::Reverse(b.1));
             report.series.extend(built.into_iter().map(|(s, _)| s));
         }
         report.series.sort_by(|a, b| a.workload_id.cmp(&b.workload_id));

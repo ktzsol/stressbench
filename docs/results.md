@@ -212,6 +212,12 @@ The "baseline overdue" reminder appears for the newest series of each workload w
 `--max-age-days`. Older series (orphaned by a hardware or configuration change) never remind. The reminder is advisory
 only: there is no scheduler.
 
+In the GUI: the Track tab shows the same series as `stressbench track` (label, workload, include-failed, last and the
+thresholds are editable). Each series has a chart of ops/s, clock and ops/MHz as a percentage of its first run. "Remind
+after" (default 7 days, 0 = off) is saved in `gui-settings.json`. At startup, after each run, after a bundle import and
+when switching tabs, the nav bar shows "baseline overdue: …" when a workload's newest series with the label `baseline`
+is older than that. Clicking it opens Track; ✕ hides it until restart. It never schedules or starts runs.
+
 Limitations: storage runs are split by their `dir` parameter, so swapping the drive behind the same directory is not
 detected.
 

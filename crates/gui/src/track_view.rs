@@ -1,0 +1,595 @@
+//! Track view: longitudinal baseline series (the GUI side of `stressbench track`) and the nav-bar overdue reminder.
+use crate::theme;
+use analysis::longitudinal::{LongParams, LongVerdict, Metric, long_verdict_text};
+use chrono::{DateTime, Utc};
+use eframe::egui;
+use egui_plot::{HLine, Legend, Line, Plot, PlotPoints, Points};
+use std::path::Path;
+use store::compare::CompareNote;
+use store::{DEFAULT_TRACK_LABEL, Series, Store, TrackReport, TrackRequest};
+
+const CHART_HEIGHT: f32 = 160.0;
+const DEFAULT_LAST: usize = 30;
+const MAX_REMINDER_IDS: usize = 3;
+
+/// How a verdict is coloured.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Tone {
+    /// Degradation.
+    Bad,
+    /// Something to look at.
+    Warn,
+    /// Not enough data to say.
+    Muted,
+    /// Nothing wrong.
+    Good,
+}
+
+/// Colour class of a verdict.
+pub fn verdict_tone(v: &LongVerdict) -> Tone {
+    match v {
+        LongVerdict::SameClockDrop => Tone::Bad,
+        LongVerdict::ClockDrop
+        | LongVerdict::ClockUnknownDrop
+        | LongVerdict::EfficiencyDrop
+        | LongVerdict::StretchRising => Tone::Warn,
+        LongVerdict::Unconfirmed | LongVerdict::Insufficient { .. } | LongVerdict::ShortSpan { .. } => Tone::Muted,
+        LongVerdict::Improved | LongVerdict::Stable => Tone::Good,
+    }
+}
+
+/// Text of a metric's total change, e.g. "+1.23 %" / "-0.40 pp"; "n/a" without a trend. `negate` flips the sign
+/// (stretch: the trend is over 100 - stretch, so a falling trend = rising stretch).
+pub fn change_text(m: &Metric, unit: &str, negate: bool) -> String {
+    match &m.trend {
+        Some(t) => format!("{:+.2} {unit}", if negate { -t.total_pct } else { t.total_pct }),
+        None => "n/a".to_string(),
+    }
+}
+
+/// Normalized chart lines of a series: each metric as percent of its first present value, x = days.
+pub struct NormLines {
+    /// ops/s.
+    pub ops: Vec<[f64; 2]>,
+    /// Reference clock.
+    pub clock: Vec<[f64; 2]>,
+    /// ops/MHz.
+    pub ops_per_mhz: Vec<[f64; 2]>,
+}
+
+fn norm(values: impl Iterator<Item = (f64, Option<f64>)>) -> Vec<[f64; 2]> {
+    let mut base: Option<f64> = None;
+    let mut out = Vec::new();
+    for (days, v) in values {
+        let Some(v) = v.filter(|v| v.is_finite()) else { continue };
+        match base {
+            Some(b) => out.push([days, v / b * 100.0]),
+            None if v > 0.0 => {
+                base = Some(v);
+                out.push([days, 100.0]);
+            }
+            None => {}
+        }
+    }
+    out
+}
+
+/// Normalized lines of a series.
+pub fn norm_lines(series: &Series) -> NormLines {
+    let pts = || series.runs.iter().map(|r| &r.point);
+    NormLines {
+        ops: norm(pts().map(|p| (p.days, Some(p.ops_per_sec)))),
+        clock: norm(pts().map(|p| (p.days, p.clock_mhz))),
+        ops_per_mhz: norm(pts().map(|p| (p.days, p.ops_per_mhz))),
+    }
+}
+
+/// Nav-bar reminder text, None when no series is overdue.
+pub fn overdue_summary(r: &TrackReport) -> Option<String> {
+    let mut ids: Vec<&str> = Vec::new();
+    for se in r.series.iter().filter(|se| se.overdue) {
+        if !ids.contains(&se.workload_id.as_str()) {
+            ids.push(&se.workload_id);
+        }
+    }
+    if ids.is_empty() {
+        return None;
+    }
+    let shown = ids.iter().take(MAX_REMINDER_IDS).copied().collect::<Vec<_>>().join(", ");
+    let more = if ids.len() > MAX_REMINDER_IDS { format!(" (+{} more)", ids.len() - MAX_REMINDER_IDS) } else { String::new() };
+    Some(format!("{} overdue: {shown}{more}", r.label))
+}
+
+/// Whether a series' collapsing header starts open.
+pub fn default_open(se: &Series, n_series: usize) -> bool {
+    n_series == 1
+        || se.overdue
+        || se.analysis.verdicts.iter().any(|v| matches!(verdict_tone(v), Tone::Bad | Tone::Warn))
+}
+
+/// Reminder check used by the app: None if `max_age_days <= 0`, the db file does not exist, the store fails or
+/// nothing is overdue. Never creates the database.
+pub fn overdue_check(db: &Path, label: &str, max_age_days: f64, now: DateTime<Utc>) -> Option<String> {
+    if max_age_days.is_nan() || max_age_days <= 0.0 || !db.exists() {
+        return None;
+    }
+    let store = Store::open(db).ok()?;
+    let req = TrackRequest {
+        label: label.to_string(),
+        workload_id: None,
+        mode: None,
+        include_failed: false,
+        last: 1,
+        max_age_days: Some(max_age_days),
+        now,
+    };
+    let report = store.track(&req, &LongParams::default()).ok()?;
+    overdue_summary(&report)
+}
+
+/// What the Track tab asks of the app this frame.
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
+pub struct TrackAction {
+    /// The "Remind after" value was committed this frame.
+    pub reminder_days_committed: bool,
+}
+
+/// The Track view state.
+pub struct TrackView {
+    label: String,
+    workload: Option<String>,
+    include_failed: bool,
+    last: usize,
+    params: LongParams,
+    result: Option<Result<TrackReport, String>>,
+    queried_max_age: f64,
+    stale: bool,
+}
+
+impl Default for TrackView {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+fn date_of(started_at: &str) -> &str {
+    started_at.get(..10).unwrap_or(started_at)
+}
+
+impl TrackView {
+    /// Default filters, recomputed on the next `ui` call.
+    pub fn new() -> Self {
+        Self {
+            label: DEFAULT_TRACK_LABEL.to_string(),
+            workload: None,
+            include_failed: false,
+            last: DEFAULT_LAST,
+            params: LongParams::default(),
+            result: None,
+            queried_max_age: 0.0,
+            stale: true,
+        }
+    }
+
+    /// Recompute on the next `ui` call.
+    pub fn mark_stale(&mut self) {
+        self.stale = true;
+    }
+
+    /// The store request for the current filters; `max_age_days <= 0` means no overdue check.
+    pub fn request(&self, max_age_days: f64, now: DateTime<Utc>) -> TrackRequest {
+        TrackRequest {
+            label: self.label.trim().to_string(),
+            workload_id: self.workload.clone(),
+            mode: None,
+            include_failed: self.include_failed,
+            last: self.last,
+            max_age_days: (max_age_days > 0.0).then_some(max_age_days),
+            now,
+        }
+    }
+
+    /// Recomputes the report from the store.
+    pub fn recompute(&mut self, db: &Path, max_age_days: f64, now: DateTime<Utc>) {
+        self.stale = false;
+        self.queried_max_age = max_age_days;
+        let req = self.request(max_age_days, now);
+        self.result = Some(Store::open(db).and_then(|s| s.track(&req, &self.params)).map_err(|e| e.to_string()));
+    }
+
+    /// Draws the tab. The nav reminder is never written here; only a committed "Remind after" is reported.
+    pub fn ui(&mut self, ui: &mut egui::Ui, db: &Path, max_age_days: &mut f64, workloads: &[String]) -> TrackAction {
+        let mut action = TrackAction::default();
+        if self.stale {
+            self.recompute(db, *max_age_days, Utc::now());
+        }
+        ui.horizontal(|ui| {
+            ui.label("Label");
+            let resp = ui.add(egui::TextEdit::singleline(&mut self.label).desired_width(120.0));
+            if resp.lost_focus() {
+                self.stale = true;
+            }
+            ui.label("Workload");
+            let current = self.workload.clone();
+            egui::ComboBox::from_id_salt("track-workload")
+                .selected_text(current.as_deref().unwrap_or("All"))
+                .show_ui(ui, |ui| {
+                    if ui.selectable_label(current.is_none(), "All").clicked() && current.is_some() {
+                        self.workload = None;
+                        self.stale = true;
+                    }
+                    for w in workloads {
+                        if ui.selectable_label(current.as_deref() == Some(w.as_str()), w).clicked()
+                            && current.as_deref() != Some(w.as_str())
+                        {
+                            self.workload = Some(w.clone());
+                            self.stale = true;
+                        }
+                    }
+                });
+            if ui.checkbox(&mut self.include_failed, "Include failed").changed() {
+                self.stale = true;
+            }
+            ui.label("Last");
+            let resp = ui
+                .add(egui::DragValue::new(&mut self.last).range(0..=1000))
+                .on_hover_text("newest runs per series; 0 = all");
+            if resp.drag_stopped() || resp.lost_focus() {
+                self.stale = true;
+            }
+            if ui.button("Refresh").clicked() {
+                self.stale = true;
+            }
+        });
+        ui.horizontal(|ui| {
+            ui.label("Remind after");
+            let resp = ui
+                .add(egui::DragValue::new(max_age_days).range(0.0..=365.0).speed(0.5).suffix(" days"))
+                .on_hover_text(
+                    "a workload's newest baseline series counts as overdue after this many days; 0 = off",
+                );
+            if resp.drag_stopped() || resp.lost_focus() {
+                self.stale = true;
+                action.reminder_days_committed = true;
+            }
+            egui::CollapsingHeader::new("Thresholds").id_salt("track-thresholds").default_open(false).show(ui, |ui| {
+                ui.horizontal(|ui| {
+                    let p = &mut self.params;
+                    let mut changed = false;
+                    let mut drag = |ui: &mut egui::Ui, label: &str, v: &mut f64, lo: f64, hi: f64, suffix: &str, tip: &str| {
+                        ui.label(label);
+                        let r = ui
+                            .add(egui::DragValue::new(v).range(lo..=hi).speed(0.1).suffix(suffix))
+                            .on_hover_text(tip);
+                        changed |= r.drag_stopped() || r.lost_focus();
+                    };
+                    drag(
+                        ui,
+                        "Drop",
+                        &mut p.drop_pct,
+                        0.1,
+                        50.0,
+                        " %",
+                        "total throughput (and ops/MHz) change in percent that counts as drift",
+                    );
+                    drag(
+                        ui,
+                        "Clock tolerance",
+                        &mut p.clock_tol_pct,
+                        0.0,
+                        50.0,
+                        " %",
+                        "total reference-clock fall in percent above which a throughput drop is attributed to the clock",
+                    );
+                    drag(
+                        ui,
+                        "Stretch",
+                        &mut p.stretch_pp,
+                        0.1,
+                        50.0,
+                        " pp",
+                        "total rise of the clock stretch, in percentage points, that counts as drift",
+                    );
+                    drag(ui, "Min span", &mut p.min_span_days, 0.0, 365.0, " days", "minimum span of the series in days");
+                    if changed {
+                        self.stale = true;
+                    }
+                });
+            });
+        });
+        ui.separator();
+        egui::ScrollArea::vertical().id_salt("track-scroll").show(ui, |ui| match &self.result {
+            None => {}
+            Some(Err(e)) => {
+                ui.colored_label(theme::error(ui), e);
+            }
+            Some(Ok(report)) => show_report(ui, report, self.queried_max_age),
+        });
+        action
+    }
+}
+
+fn show_report(ui: &mut egui::Ui, report: &TrackReport, interval_days: f64) {
+    for note in &report.notes {
+        let note: &CompareNote = note;
+        ui.colored_label(theme::warn(ui), note.to_string());
+    }
+    if report.series.is_empty() {
+        let text = if report.skipped.is_empty() {
+            format!(
+                "No finished runs with label \"{}\". Store runs with that label (Run tab → Label) every few days to track them.",
+                report.label
+            )
+        } else {
+            format!("No usable runs with label \"{}\".", report.label)
+        };
+        ui.colored_label(theme::muted(ui), text);
+        for k in &report.skipped {
+            ui.colored_label(theme::muted(ui), k);
+        }
+        return;
+    }
+    let n = report.series.len();
+    let mut seen: Vec<(&Series, usize)> = Vec::new();
+    for se in &report.series {
+        let same = |o: &Series| {
+            o.workload_id == se.workload_id && o.config == se.config && o.hardware == se.hardware
+        };
+        let ordinal = report.series.iter().take_while(|o| !std::ptr::eq(*o, se)).filter(|o| same(o)).count();
+        seen.push((se, ordinal));
+    }
+    for (se, ordinal) in seen {
+        series_ui(ui, se, ordinal, n, interval_days);
+    }
+    if !report.skipped.is_empty() {
+        egui::CollapsingHeader::new(format!("Skipped runs ({})", report.skipped.len())).default_open(false).show(ui, |ui| {
+            for k in &report.skipped {
+                ui.colored_label(theme::muted(ui), k);
+            }
+        });
+    }
+}
+
+fn series_ui(ui: &mut egui::Ui, se: &Series, ordinal: usize, n_series: usize, interval_days: f64) {
+    let hw = &se.hardware;
+    let sid = egui::Id::unique((
+        "track-series",
+        &se.workload_id,
+        &se.config,
+        &hw.cpu,
+        &hw.bios,
+        &hw.board,
+        &hw.memory,
+        ordinal,
+    ));
+    let a = &se.analysis;
+    let mut header = format!("{} · {}", se.workload_id, se.config);
+    if !a.verdicts.is_empty() {
+        let texts: Vec<String> = a.verdicts.iter().map(long_verdict_text).collect();
+        header.push_str(" — ");
+        header.push_str(&texts.join("; "));
+    }
+    egui::CollapsingHeader::new(header).id_salt(sid).default_open(default_open(se, n_series)).show(ui, |ui| {
+        let mut parts = vec![hw.cpu.clone()];
+        parts.extend(hw.bios.as_ref().map(|b| format!("bios {b}")));
+        parts.extend(hw.board.as_ref().map(|b| format!("board {b}")));
+        parts.extend(hw.memory.as_ref().map(|m| format!("memory {m}")));
+        ui.colored_label(theme::muted(ui), format!("hardware: {}", parts.join(" · ")));
+        if let (Some(first), Some(last)) = (se.runs.first(), se.runs.last()) {
+            ui.label(format!(
+                "runs {} · {} → {} ({:.1} days) · last run {:.1} days ago",
+                se.runs.len(),
+                date_of(&first.started_at),
+                date_of(&last.started_at),
+                last.point.days,
+                se.last_run_age_days
+            ));
+        }
+        egui::Grid::new(sid.with("metrics")).striped(true).show(ui, |ui| {
+            for h in ["Metric", "n", "change", "trend"] {
+                ui.strong(h);
+            }
+            ui.end_row();
+            let rows: [(&str, &Metric, &str, bool); 4] = [
+                ("ops/s", &a.ops, "%", false),
+                ("clock MHz", &a.clock, "%", false),
+                ("ops/MHz", &a.ops_per_mhz, "%", false),
+                ("stretch", &a.stretch, "pp", true),
+            ];
+            for (name, m, unit, negate) in rows {
+                ui.label(name);
+                ui.label(m.n.to_string());
+                ui.label(change_text(m, unit, negate));
+                ui.label(m.verdict.map_or("n/a", |v| v.key()));
+                ui.end_row();
+            }
+        });
+        for v in &a.verdicts {
+            let colour = match verdict_tone(v) {
+                Tone::Bad => theme::error(ui),
+                Tone::Warn => theme::warn(ui),
+                Tone::Muted => theme::muted(ui),
+                Tone::Good => ui.visuals().text_color(),
+            };
+            ui.colored_label(colour, long_verdict_text(v));
+        }
+        if let Some(note) = &se.clock_note {
+            ui.colored_label(theme::muted(ui), note);
+        }
+        if se.overdue {
+            ui.colored_label(
+                theme::warn(ui),
+                format!(
+                    "baseline overdue: last run {:.1} days ago (interval {} days)",
+                    se.last_run_age_days, interval_days
+                ),
+            );
+        }
+        if se.runs.len() >= 2 {
+            chart(ui, se, sid);
+        }
+    });
+}
+
+fn chart(ui: &mut egui::Ui, se: &Series, sid: egui::Id) {
+    let dark = ui.visuals().dark_mode;
+    let muted = theme::muted(ui);
+    let lines = norm_lines(se);
+    Plot::new(sid.with("chart"))
+        .height(CHART_HEIGHT)
+        .allow_drag(false)
+        .allow_zoom(false)
+        .allow_scroll(false)
+        .allow_boxed_zoom(false)
+        .allow_double_click_reset(false)
+        .legend(Legend::default())
+        .x_axis_label("days")
+        .y_axis_label("% of first run")
+        .show(ui, |plot_ui| {
+            plot_ui.hline(HLine::new("100 %", 100.0).color(muted));
+            let named = [("ops/s", lines.ops), ("clock MHz", lines.clock), ("ops/MHz", lines.ops_per_mhz)];
+            for (k, (name, pts)) in named.into_iter().enumerate() {
+                if pts.is_empty() {
+                    continue;
+                }
+                let color = theme::series(k, dark);
+                plot_ui.line(Line::new(name, PlotPoints::new(pts.clone())).color(color));
+                plot_ui.points(Points::new(name, PlotPoints::new(pts)).color(color).radius(2.5));
+            }
+        });
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use analysis::drift::{DriftVerdict, Trend};
+    use analysis::longitudinal::{Point, analyze};
+    use store::{HardwareKey, SeriesRun};
+
+    fn point(id: i64, days: f64, ops: f64, clock: Option<f64>) -> Point {
+        Point {
+            run_id: id,
+            days,
+            ops_per_sec: ops,
+            clock_mhz: clock,
+            ops_per_mhz: clock.map(|c| ops / c),
+            stretch_pct: None,
+        }
+    }
+
+    fn series_of(workload: &str, pts: Vec<Point>, overdue: bool) -> Series {
+        let analysis = analyze(&pts, &LongParams::default());
+        Series {
+            workload_id: workload.into(),
+            config: "bench".into(),
+            hardware: HardwareKey { cpu: "CPU".into(), bios: None, board: None, memory: None },
+            runs: pts
+                .into_iter()
+                .map(|p| SeriesRun { run_id: p.run_id, started_at: "2026-01-01T00:00:00Z".into(), point: p })
+                .collect(),
+            analysis,
+            last_run_age_days: 10.0,
+            overdue,
+            clock_note: None,
+        }
+    }
+
+    fn two(workload: &str, overdue: bool) -> Series {
+        series_of(workload, vec![point(1, 0.0, 100.0, Some(4000.0)), point(2, 1.0, 100.0, Some(4000.0))], overdue)
+    }
+
+    fn report(series: Vec<Series>) -> TrackReport {
+        TrackReport { label: "baseline".into(), series, notes: Vec::new(), skipped: Vec::new() }
+    }
+
+    fn metric_with(total_pct: Option<f64>) -> Metric {
+        Metric {
+            n: 3,
+            trend: total_pct.map(|t| Trend { n: 3, slope: 0.0, slope_pct_per_step: 0.0, total_pct: t, t: 0.0, df: 1.0 }),
+            verdict: total_pct.map(|_| DriftVerdict::Stable),
+        }
+    }
+
+    #[test]
+    fn tones_cover_all_variants() {
+        use LongVerdict::*;
+        assert_eq!(verdict_tone(&SameClockDrop), Tone::Bad);
+        for v in [ClockDrop, ClockUnknownDrop, EfficiencyDrop, StretchRising] {
+            assert_eq!(verdict_tone(&v), Tone::Warn);
+        }
+        for v in [Unconfirmed, Insufficient { n: 1, need: 3 }, ShortSpan { days: 0.5, need_days: 1.0 }] {
+            assert_eq!(verdict_tone(&v), Tone::Muted);
+        }
+        for v in [Improved, Stable] {
+            assert_eq!(verdict_tone(&v), Tone::Good);
+        }
+    }
+
+    #[test]
+    fn change_text_formats() {
+        let m = metric_with(Some(1.234));
+        assert_eq!(change_text(&m, "%", false), "+1.23 %");
+        assert_eq!(change_text(&m, "pp", true), "-1.23 pp");
+        assert_eq!(change_text(&metric_with(None), "%", false), "n/a");
+    }
+
+    #[test]
+    fn norm_lines_use_first_present_positive_value() {
+        let se = series_of(
+            "w",
+            vec![point(1, 0.0, 0.0, None), point(2, 1.0, 50.0, Some(2000.0)), point(3, 2.0, 100.0, Some(1000.0))],
+            false,
+        );
+        let l = norm_lines(&se);
+        // ops base 0.0 is not usable: the line starts at the first positive value
+        assert_eq!(l.ops, vec![[1.0, 100.0], [2.0, 200.0]]);
+        // clock is absent on the 1st point: base is the 2nd
+        assert_eq!(l.clock, vec![[1.0, 100.0], [2.0, 50.0]]);
+        assert_eq!(l.ops_per_mhz.len(), 2);
+        assert!((l.ops_per_mhz[0][1] - 100.0).abs() < 1e-9);
+        let zero = series_of("w", vec![point(1, 0.0, 0.0, None), point(2, 1.0, 0.0, None)], false);
+        assert!(norm_lines(&zero).ops.is_empty());
+    }
+
+    #[test]
+    fn overdue_summary_dedups_and_truncates() {
+        assert_eq!(overdue_summary(&report(vec![two("a", false)])), None);
+        let r = report(vec![two("cpu.x", true), two("cpu.x", true), two("mem.y", true), two("z", false)]);
+        assert_eq!(overdue_summary(&r).as_deref(), Some("baseline overdue: cpu.x, mem.y"));
+        let five = report((1..=5).map(|i| two(&format!("w{i}"), true)).collect());
+        assert_eq!(overdue_summary(&five).as_deref(), Some("baseline overdue: w1, w2, w3 (+2 more)"));
+    }
+
+    #[test]
+    fn default_open_rules() {
+        let calm = two("a", false);
+        assert!(default_open(&calm, 1));
+        assert!(!default_open(&calm, 2));
+        assert!(default_open(&two("a", true), 2));
+        let mut rising = two("a", false);
+        rising.analysis.verdicts = vec![LongVerdict::StretchRising];
+        assert!(default_open(&rising, 2));
+    }
+
+    #[test]
+    fn overdue_check_never_creates_the_db() {
+        let dir = std::env::temp_dir().join(format!("sb-track-{}", std::process::id()));
+        let db = dir.join("none.db");
+        assert_eq!(overdue_check(&db, "baseline", 7.0, Utc::now()), None);
+        assert!(!db.exists());
+        assert!(!dir.exists());
+        assert_eq!(overdue_check(&db, "baseline", 0.0, Utc::now()), None);
+    }
+
+    #[test]
+    fn request_reflects_filters() {
+        let v = TrackView::new();
+        let now = Utc::now();
+        let r = v.request(0.0, now);
+        assert_eq!(r.max_age_days, None);
+        assert_eq!(r.label, "baseline");
+        assert_eq!(r.last, 30);
+        assert!(r.mode.is_none() && r.workload_id.is_none() && !r.include_failed);
+        assert_eq!(v.request(7.0, now).max_age_days, Some(7.0));
+    }
+}

@@ -8,6 +8,7 @@ use crate::history::{HistoryAction, HistoryView};
 use crate::live::{LiveRun, LiveStatus, StoreStatus};
 use crate::settings::{self, GuiSettings, WindowChoice};
 use crate::theme::{self, ThemeChoice};
+use crate::track_view::{self, TrackView};
 use eframe::egui;
 use egui_plot::{Legend, Line, Plot, PlotBounds, PlotPoint, PlotPoints};
 use engine::{Pinning, RunSpec};
@@ -86,6 +87,7 @@ enum View {
     Run,
     History,
     Compare,
+    Track,
 }
 
 /// The application.
@@ -118,6 +120,11 @@ pub struct GuiApp {
     view: View,
     history: HistoryView,
     compare: CompareView,
+    track: TrackView,
+    track_reminder_days: f64,
+    track_reminder: Option<String>,
+    reminder_dismissed: bool,
+    reminder_checked: bool,
     was_running: bool,
     settings_path: Option<std::path::PathBuf>,
     saved: Option<GuiSettings>,
@@ -193,6 +200,11 @@ impl GuiApp {
             view: View::Run,
             history: HistoryView::new(),
             compare: CompareView::new(),
+            track: TrackView::new(),
+            track_reminder_days: 7.0,
+            track_reminder: None,
+            reminder_dismissed: false,
+            reminder_checked: false,
             was_running: false,
             settings_path: None,
             saved: None,
@@ -228,6 +240,7 @@ impl GuiApp {
         self.store_enabled = s.store_enabled;
         self.window = s.window;
         self.theme = s.theme;
+        self.track_reminder_days = s.track_reminder_days;
         self.settings_path = Some(path);
         self.saved = Some(self.settings_snapshot());
         self
@@ -275,7 +288,22 @@ impl GuiApp {
             },
             store_enabled: self.store_enabled,
             window: self.window,
+            track_reminder_days: self.track_reminder_days,
         }
+    }
+
+    /// Recomputes the nav-bar "baseline overdue" reminder (default label only). No-op without a settings path (smoke
+    /// and test apps) and after the user dismissed it.
+    fn refresh_reminder(&mut self) {
+        if self.settings_path.is_none() || self.reminder_dismissed {
+            return;
+        }
+        self.track_reminder = track_view::overdue_check(
+            &self.db_path,
+            store::DEFAULT_TRACK_LABEL,
+            self.track_reminder_days,
+            chrono::Utc::now(),
+        );
     }
 
     /// Debounced save of changed settings (no-op without a settings path).
@@ -1106,8 +1134,14 @@ impl eframe::App for GuiApp {
         if running {
             ctx.request_repaint_after(Duration::from_millis(100));
         }
+        if !self.reminder_checked {
+            self.reminder_checked = true;
+            self.refresh_reminder();
+        }
         if self.was_running && !running {
             self.history.mark_stale();
+            self.track.mark_stale();
+            self.refresh_reminder();
         }
         self.was_running = running;
         self.history.set_import_blocked(running);
@@ -1119,6 +1153,7 @@ impl eframe::App for GuiApp {
         if !dropped.is_empty() {
             self.history.import_paths(&self.db_path, &dropped);
             self.view = View::History;
+            self.refresh_reminder();
         }
         egui::Panel::top("nav").show(ui, |ui| {
             ui.horizontal(|ui| {
@@ -1126,8 +1161,14 @@ impl eframe::App for GuiApp {
                 ui.selectable_value(&mut self.view, View::Run, "Run");
                 ui.selectable_value(&mut self.view, View::History, "History");
                 ui.selectable_value(&mut self.view, View::Compare, "Compare");
-                if self.view != before && self.view == View::History {
-                    self.history.mark_stale();
+                ui.selectable_value(&mut self.view, View::Track, "Track");
+                if self.view != before {
+                    match self.view {
+                        View::History => self.history.mark_stale(),
+                        View::Track => self.track.mark_stale(),
+                        _ => {}
+                    }
+                    self.refresh_reminder();
                 }
                 if ui.ctx().input(|i| !i.raw.hovered_files.is_empty()) {
                     ui.strong("Drop .sbrun to import into History");
@@ -1155,6 +1196,20 @@ impl eframe::App for GuiApp {
                             self.plugin_notices.clear();
                         }
                     }
+                    if let Some(msg) = self.track_reminder.clone() {
+                        if ui.small_button("✕").clicked() {
+                            self.track_reminder = None;
+                            self.reminder_dismissed = true;
+                        }
+                        let text = egui::RichText::new(ellipsize(&msg, PLUGIN_NOTICE_CHARS)).color(theme::warn(ui));
+                        let resp = ui
+                            .add(egui::Label::new(text).sense(egui::Sense::click()))
+                            .on_hover_text(format!("{msg}\nClick to open Track"));
+                        if resp.clicked() {
+                            self.view = View::Track;
+                            self.track.mark_stale();
+                        }
+                    }
                 });
             });
         });
@@ -1171,6 +1226,15 @@ impl eframe::App for GuiApp {
             }
             View::Compare => {
                 egui::CentralPanel::default().show(ui, |ui| self.compare.ui(ui, &self.db_path));
+            }
+            View::Track => {
+                let workloads: Vec<String> = self.descriptors.iter().map(|d| d.id.clone()).collect();
+                let act = egui::CentralPanel::default()
+                    .show(ui, |ui| self.track.ui(ui, &self.db_path, &mut self.track_reminder_days, &workloads))
+                    .inner;
+                if act.reminder_days_committed {
+                    self.refresh_reminder();
+                }
             }
         }
     }
@@ -1204,6 +1268,13 @@ mod tests {
     fn titles(descs: &[ChannelDesc]) -> Vec<String> {
         let refs: Vec<&ChannelDesc> = descs.iter().collect();
         chart_groups(&refs).into_iter().map(|g| g.title).collect()
+    }
+
+    #[test]
+    fn reminder_is_off_without_settings_path() {
+        let mut a = app();
+        a.refresh_reminder();
+        assert!(a.track_reminder.is_none());
     }
 
     #[test]

@@ -63,6 +63,8 @@ pub struct GuiSettings {
     pub window: WindowChoice,
     /// Abort limits.
     pub abort: AbortSettings,
+    /// Days after which the newest baseline series of a workload counts as overdue (Track tab and nav reminder); 0 = off.
+    pub track_reminder_days: f64,
 }
 
 /// User-set abort limits as edited in the setup form. Per-channel limits are CLI-only.
@@ -154,6 +156,7 @@ impl Default for GuiSettings {
             store_enabled: true,
             window: WindowChoice::Min1,
             abort: AbortSettings::default(),
+            track_reminder_days: 7.0,
         }
     }
 }
@@ -170,6 +173,11 @@ impl GuiSettings {
             self.cycle_dwell_secs.clamp(0.1, 3600.0)
         };
         self.abort = self.abort.sanitized();
+        self.track_reminder_days = if self.track_reminder_days.is_finite() {
+            self.track_reminder_days.clamp(0.0, 365.0)
+        } else {
+            7.0
+        };
         self
     }
 }
@@ -353,5 +361,20 @@ mod tests {
         assert_eq!(d.window, WindowChoice::Min1);
         assert_eq!(d.abort, AbortSettings::default());
         assert_eq!(d.abort.enabled_count(), 0);
+        assert_eq!(d.track_reminder_days, 7.0);
+    }
+
+    #[test]
+    fn old_file_without_reminder_days_gets_default() {
+        let s: GuiSettings = serde_json::from_str(r#"{"version":1,"repeats":5}"#).unwrap();
+        assert_eq!(s.track_reminder_days, 7.0);
+    }
+
+    #[test]
+    fn reminder_days_sanitized() {
+        let fix = |v: f64| GuiSettings { track_reminder_days: v, ..GuiSettings::default() }.sanitized(8).track_reminder_days;
+        assert_eq!(fix(f64::NAN), 7.0);
+        assert_eq!(fix(-3.0), 0.0);
+        assert_eq!(fix(1000.0), 365.0);
     }
 }

@@ -24,11 +24,11 @@ reportgen.workspace = true
 serde.workspace = true
 serde_json.workspace = true
 jsonschema.workspace = true
+chrono.workspace = true
 [build-dependencies]
 embed-manifest.workspace = true
 [dev-dependencies]
 uuid.workspace = true
-chrono.workspace = true
 [[bin]]
 name = "chart-soak"
 path = "src/bin/chart_soak.rs"

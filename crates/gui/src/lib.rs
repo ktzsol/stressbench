@@ -15,3 +15,4 @@ pub mod regression_view;
 pub mod ring;
 pub mod settings;
 pub mod theme;
+pub mod track_view;
