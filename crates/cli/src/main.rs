@@ -1449,6 +1449,12 @@ struct Live {
     device_noted: bool,
     /// Latest `result.*` metrics per (repeat, worker).
     results: BTreeMap<(u32, u32), Vec<workload_api::Metric>>,
+    /// First WorkloadInfo payload (input of the PCIe link health judgement).
+    workload_info: Option<serde_json::Value>,
+    /// Max over the run of the storage `pcie_gen` / `pcie_width` iteration extras.
+    extra_max: BTreeMap<String, f64>,
+    /// (sum, count) of the gpu.pcie `result.*_gbs` iteration extras.
+    result_acc: BTreeMap<String, (f64, u64)>,
 }
 
 #[derive(Clone, Copy)]
@@ -1508,6 +1514,7 @@ impl Live {
             RunEvent::TelemetryDevices { devices, .. } => self.tele_devices.clone_from(devices),
             RunEvent::WorkloadInfo { info, .. } => {
                 if !std::mem::replace(&mut self.device_noted, true) {
+                    self.workload_info = serde_json::to_value(info).ok();
                     let v = serde_json::json!({"telemetry": self.tele_devices, "workload": info});
                     // A plugin may report kind gpu without a name; print nothing rather than a blank device line.
                     if let Some(g) = store::stressed_gpu(&v)
@@ -1542,6 +1549,16 @@ impl Live {
                     it.extra.iter().filter(|m| m.name.starts_with("result.")).cloned().collect();
                 if !res.is_empty() {
                     self.results.insert((it.repeat, it.worker), res);
+                }
+                for m in it.extra.iter().filter(|m| m.value.is_finite()) {
+                    if m.name == store::link_health::PCIE_GEN_METRIC || m.name == store::link_health::PCIE_WIDTH_METRIC {
+                        let e = self.extra_max.entry(m.name.clone()).or_insert(m.value);
+                        *e = e.max(m.value);
+                    } else if store::link_health::PCIE_RESULT_METRICS.contains(&m.name.as_str()) {
+                        let e = self.result_acc.entry(m.name.clone()).or_insert((0.0, 0));
+                        e.0 += m.value;
+                        e.1 += 1;
+                    }
                 }
                 self.iterations += 1;
                 self.window.push_back((Instant::now(), it.ops));
@@ -1635,6 +1652,26 @@ impl Live {
         }
     }
 
+    /// PCIe link health of the stressed device from what was seen live; None for other workloads.
+    fn link_health(&self) -> Option<store::LinkHealth> {
+        let info = self.workload_info.as_ref()?;
+        let v = serde_json::json!({"telemetry": self.tele_devices, "workload": info});
+        let target = store::link_health::link_target(&v)?;
+        let (g, w) = match &target.source {
+            store::link_health::LoadedSource::Telemetry { gen_channel, width_channel } => {
+                (self.stats.get(gen_channel).map(|s| s.max), self.stats.get(width_channel).map(|s| s.max))
+            }
+            store::link_health::LoadedSource::Extras => (
+                self.extra_max.get(store::link_health::PCIE_GEN_METRIC).copied(),
+                self.extra_max.get(store::link_health::PCIE_WIDTH_METRIC).copied(),
+            ),
+            store::link_health::LoadedSource::Unavailable => (None, None),
+        };
+        let means: Vec<(String, f64)> =
+            self.result_acc.iter().map(|(n, (sum, count))| (n.clone(), sum / *count as f64)).collect();
+        Some(store::link_health::assess(&target, g, w, &means))
+    }
+
     fn print_summary(&self, s: &RunSummary, stored: Option<i64>, workload_id: &str, points: Option<&store::RunPoints>) {
         println!("status: {:?}", s.status);
         println!("wall: {:.2}s  iterations: {}  errors: {}", s.wall_ns as f64 / 1e9, s.iterations, s.errors);
@@ -1653,6 +1690,18 @@ impl Live {
             }
             if let Some(w) = store::drift::drift_warning(&d) {
                 println!("warning: {w}");
+            }
+        }
+        if let Some(h) = self.link_health() {
+            println!("{}", h.summary_line());
+            for l in h.throughput_lines() {
+                println!("  {l}");
+            }
+            if let Some(w) = h.warning() {
+                println!("warning: {w}");
+            }
+            for n in h.notes() {
+                println!("note: {n}");
             }
         }
         if !s.hw_sources.is_empty() {
@@ -2007,5 +2056,64 @@ mod tests {
         assert!(pcie_row_lines(&v)[0].contains("current unknown  device max Gen? x8"));
         let w = PcieRow { kind: "gpu", name: "G".into(), cur_width: Some(4), ..PcieRow::default() };
         assert!(pcie_row_lines(&w)[0].contains("current Gen? x4"));
+    }
+
+    #[test]
+    fn live_link_health_from_events() {
+        use engine::{IterationRecord, RunEvent};
+        use telemetry::{PcieCaps, Reading, TelemetryDevice};
+        use workload_api::Metric;
+        let mut live = super::Live::default();
+        let pci = "00000000:01:00.0";
+        live.on_event(&RunEvent::TelemetryDevices {
+            t_ns: 0,
+            devices: vec![TelemetryDevice {
+                provider: "nvml".into(),
+                channel_prefix: "nvml.gpu0_".into(),
+                name: "RTX".into(),
+                pci_bus_id: Some(pci.into()),
+                pcie: Some(PcieCaps {
+                    max_gen: Some(5),
+                    max_width: Some(16),
+                    device_max_gen: Some(5),
+                    device_max_width: Some(16),
+                }),
+            }],
+        });
+        live.on_event(&RunEvent::WorkloadInfo {
+            repeat: 0,
+            worker: 0,
+            t_ns: 1,
+            info: serde_json::json!({"kind": "gpu", "name": "RTX", "vulkan_index": 0, "pci_bus_id": pci, "luid": null}),
+        });
+        for (g, w) in [(1.0, 16.0), (5.0, 16.0)] {
+            live.on_event(&RunEvent::Telemetry {
+                t_ns: 2,
+                readings: vec![
+                    Reading { channel: "nvml.gpu0_pcie_gen".into(), value: g },
+                    Reading { channel: "nvml.gpu0_pcie_width".into(), value: w },
+                ],
+            });
+        }
+        for (i, v) in [50.0, 52.0].into_iter().enumerate() {
+            live.on_event(&RunEvent::Iteration(IterationRecord {
+                repeat: 0,
+                worker: 0,
+                index: i as u64,
+                t_start_ns: 0,
+                duration_ns: 1,
+                ops: 1,
+                bytes: 0,
+                extra: vec![Metric { name: "result.h2d_gbs".into(), unit: "GB/s".into(), value: v }],
+                lp: None,
+            }));
+        }
+        let h = live.link_health().expect("link health");
+        assert_eq!((h.loaded_gen, h.loaded_width), (Some(5), Some(16)));
+        assert_eq!(h.verdict, store::LinkVerdict::AtCapability);
+        let t = &h.throughput[0];
+        assert!((t.gbs - 51.0).abs() < 1e-9);
+        assert!((t.pct.unwrap() - 51.0 / 63.0154 * 100.0).abs() < 0.01, "{:?}", t.pct);
+        assert!(super::Live::default().link_health().is_none());
     }
 }

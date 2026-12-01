@@ -328,6 +328,18 @@ pub(crate) fn run_blocks(r: &RunReport, meta: &Meta) -> (String, Vec<Block>) {
             }
         }
     }
+    if let Some(h) = &r.link {
+        b.push(Block::Para(h.summary_line()));
+        for l in h.throughput_lines() {
+            b.push(Block::Para(l));
+        }
+        if let Some(w) = h.warning() {
+            b.push(Block::Warn(w));
+        }
+        for n in h.notes() {
+            b.push(Block::Para(n));
+        }
+    }
     if let Some(m) = &r.core_map {
         b.extend(core_quality_blocks(m));
     }

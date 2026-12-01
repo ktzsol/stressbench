@@ -140,6 +140,18 @@ The line under the table names the peak and the first regression, or says that n
 without a reference clock and the reason (for example "unpinned or recorded before LP tracking"). Flags and defaults
 are in [cli.md](cli.md). The GUI Compare view uses the same analysis.
 
+## PCIe link health
+
+For a run of a `gpu.*` or NVMe `storage.*` workload, Stressbench judges the PCIe link of the stressed device. Nothing is stored for it: the verdict is recomputed whenever you view the run, so older runs show it too wherever the data was recorded. It appears in the `run` summary, the run report and the GUI History detail.
+
+- **GPU.** The link seen under load (the highest generation and width the NVML telemetry reported during the run) is compared with the slot's best link (NVML, the lower of the GPU's and the host's capability). If the GPU supports more than the slot allows, a note says so.
+- **Storage.** The worst link seen across the drives during the iterations is compared with the drives' own maximum (the lowest maximum among the drives that report one). The slot's maximum is not known for NVMe, so a lower link may be a slot limit as well as a fault.
+- **Idle links drop speed.** Links save power by running slow at idle, so only the maximum seen under load counts, never the first sample.
+- **Below capability** is an informational warning. It never fails a run.
+- **"Not recorded" is not "ok".** When no link sample or capability was recorded the line says so, and no verdict is given.
+
+For `gpu.pcie` the report also shows each direction's mean GB/s as a percentage of the loaded link's theoretical rate. The theoretical rate uses approximate per-lane rates after line encoding, so real transfers reach about 80-90 % of it. The bidirectional figure is compared against one direction, because both copies share one queue and serialize.
+
 ## Per-core quality map
 
 ```

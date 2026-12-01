@@ -74,6 +74,8 @@ struct Detail {
     stats: String,
     /// Neutral within-run drift line (the warning, if any, is in `warnings`).
     drift: Option<String>,
+    /// PCIe link health lines (summary, throughput %, notes); the warning, if any, is in `warnings`.
+    link: Vec<String>,
     repeats: Vec<RepeatSummary>,
     hw: Option<String>,
     failure: Option<String>,
@@ -150,6 +152,15 @@ fn load_detail(db: &Path, id: i64) -> Result<Detail, store::StoreError> {
     if let Some(c) = &d.crash {
         warnings.push(format!("Interrupted: {}", c.summary_line()));
     }
+    let mut link = Vec::new();
+    if let Ok(Some(h)) = store.link_health(id) {
+        link.push(h.summary_line());
+        link.extend(h.throughput_lines());
+        link.extend(h.notes());
+        if let Some(w) = h.warning() {
+            warnings.push(w);
+        }
+    }
     let (mut core_map, mut core_hint) = (None, None);
     if r.workload_id.starts_with("cpu.") {
         match store.core_map(id) {
@@ -171,6 +182,7 @@ fn load_detail(db: &Path, id: i64) -> Result<Detail, store::StoreError> {
         header,
         stats,
         drift,
+        link,
         repeats,
         hw,
         failure,
@@ -499,6 +511,9 @@ impl HistoryView {
         ui.label(&d.stats);
         if let Some(line) = &d.drift {
             ui.weak(line);
+        }
+        for l in &d.link {
+            ui.weak(l);
         }
         if !d.repeats.is_empty() {
             egui::Grid::new("history-repeats").striped(true).show(ui, |ui| {
@@ -844,5 +859,79 @@ mod tests {
         let c = c.unwrap();
         assert!(c.core_map.is_none());
         assert!(c.core_hint.as_deref().is_some_and(|h| h.contains("pin the run")), "{:?}", c.core_hint);
+    }
+
+    #[test]
+    fn load_detail_link_health_cases() {
+        use engine::{RunEvent, RunSpec};
+        use serde_json::json;
+        let db = temp_db();
+        let gpu = {
+            let mut store = Store::open(&db).unwrap();
+            let descriptor = workload_api::Descriptor {
+                id: "gpu.fp32".into(),
+                version: "1".into(),
+                class: workload_api::WorkloadClass::Gpu,
+                name: "mock".into(),
+                description: "mock".into(),
+                params_schema: json!({"type": "object"}),
+                default_params: json!({}),
+                ops_unit: "ops".into(),
+                requirements: workload_api::Requirements::default(),
+                contract_version: workload_api::CONTRACT_VERSION,
+            };
+            let mut rec = store.recorder();
+            let id = rec
+                .record(&RunEvent::Started {
+                    run_id: uuid::Uuid::new_v4(),
+                    started_at: chrono::Utc::now(),
+                    spec: RunSpec::new("gpu.fp32", Mode::Bench),
+                    descriptor,
+                    resolved_params: json!({}),
+                    threads: 1,
+                    channels: Vec::new(),
+                    system: engine::SystemInfo::default(),
+                    affinity: Vec::new(),
+                    cycle: Vec::new(),
+                })
+                .unwrap()
+                .unwrap();
+            let dev = telemetry::TelemetryDevice {
+                provider: "nvml".into(),
+                channel_prefix: "nvml.gpu0_".into(),
+                name: "RTX".into(),
+                pci_bus_id: Some("00000000:01:00.0".into()),
+                pcie: Some(telemetry::PcieCaps {
+                    max_gen: Some(5),
+                    max_width: Some(16),
+                    device_max_gen: Some(5),
+                    device_max_width: Some(16),
+                }),
+            };
+            rec.record(&RunEvent::TelemetryDevices { t_ns: 0, devices: vec![dev] }).unwrap();
+            rec.record(&RunEvent::WorkloadInfo {
+                repeat: 0,
+                worker: 0,
+                t_ns: 1,
+                info: json!({"kind": "gpu", "name": "RTX", "vulkan_index": 0, "pci_bus_id": "00000000:01:00.0", "luid": null}),
+            })
+            .unwrap();
+            let readings = [("nvml.gpu0_pcie_gen", 3.0), ("nvml.gpu0_pcie_width", 16.0)]
+                .iter()
+                .map(|(c, v)| telemetry::Reading { channel: (*c).into(), value: *v })
+                .collect();
+            rec.record(&RunEvent::Telemetry { t_ns: 2, readings }).unwrap();
+            // Interrupted on purpose: link health must not depend on a summary.
+            rec.finish().unwrap();
+            id
+        };
+        let cpu = record(&db, "cpu.mock", engine::Pinning::None, true);
+        let (g, c) = (load_detail(&db, gpu), load_detail(&db, cpu));
+        let _ = std::fs::remove_file(&db);
+        let g = g.unwrap();
+        assert!(!g.link.is_empty());
+        assert!(g.link[0].contains("Gen3 x16 under load"), "{:?}", g.link);
+        assert!(g.warnings.iter().any(|w| w.contains("below the slot's capability")), "{:?}", g.warnings);
+        assert!(c.unwrap().link.is_empty());
     }
 }

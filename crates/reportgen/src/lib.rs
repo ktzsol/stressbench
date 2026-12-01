@@ -62,6 +62,8 @@ pub struct RunReport {
     pub points: Option<store::RunPoints>,
     /// Per-core quality map (None for unpinned or non-cpu runs, or when it could not be loaded).
     pub core_map: Option<store::CoreMap>,
+    /// PCIe link health of the stressed GPU / NVMe drives (None for other workloads or when unavailable).
+    pub link: Option<store::LinkHealth>,
 }
 
 /// Loads a run. `get_run` and the summary are fatal on error; the repeat points are optional.
@@ -70,7 +72,8 @@ pub fn gather_run(store: &store::Store, id: RunId) -> Result<RunReport, store::S
     let summary = store.summary(id)?;
     let points = store.repeat_points(id).ok();
     let core_map = store.core_map(id).ok().flatten();
-    Ok(RunReport { detail, summary, points, core_map })
+    let link = store.link_health(id).ok().flatten();
+    Ok(RunReport { detail, summary, points, core_map, link })
 }
 
 fn render(title: &str, blocks: &[doc::Block], fmt: Format) -> String {
@@ -380,6 +383,40 @@ mod tests {
                 assert!(!render_run(&r, fmt, &meta()).contains("Stressed GPU"));
             }
         }
+    }
+
+    #[test]
+    fn run_report_shows_pcie_link_health_for_gpu_runs_only() {
+        let mut store = store::Store::open_in_memory().unwrap();
+        let mut rec = store.recorder();
+        let id = rec.record(&started("g", engine::SystemInfo::default())).unwrap().unwrap();
+        let dev = serde_json::json!({
+            "provider": "nvml", "channel_prefix": "nvml.gpu0_", "name": "RTX", "pci_bus_id": "00000000:01:00.0",
+            "pcie": {"max_gen": 5, "max_width": 16, "device_max_gen": 5, "device_max_width": 16}
+        });
+        rec.record(&RunEvent::TelemetryDevices { t_ns: 0, devices: vec![serde_json::from_value(dev).unwrap()] }).unwrap();
+        rec.record(&RunEvent::WorkloadInfo {
+            repeat: 0,
+            worker: 0,
+            t_ns: 1,
+            info: serde_json::json!({"kind": "gpu", "name": "RTX", "vulkan_index": 0, "pci_bus_id": "00000000:01:00.0", "luid": null}),
+        })
+        .unwrap();
+        let readings = |g: f64| -> Vec<_> {
+            [("nvml.gpu0_pcie_gen", g), ("nvml.gpu0_pcie_width", 16.0)]
+                .iter()
+                .map(|(c, v)| serde_json::from_value(serde_json::json!({"channel": c, "value": v})).unwrap())
+                .collect()
+        };
+        rec.record(&RunEvent::Telemetry { t_ns: 2, readings: readings(1.0) }).unwrap();
+        rec.record(&RunEvent::Telemetry { t_ns: 3, readings: readings(3.0) }).unwrap();
+        rec.finish().unwrap();
+        let r = gather_run(&store, id).unwrap();
+        let out = render_run(&r, Format::Markdown, &meta());
+        assert!(out.contains("ran below the slot's capability"), "{out}");
+        assert!(out.contains("Gen3 x16 under load"), "{out}");
+        let cpu = gather_run(&seeded_store(), 1).unwrap();
+        assert!(!render_run(&cpu, Format::Markdown, &meta()).contains("PCIe link"));
     }
 
     /// Core 0 = LPs 0,1; core 1 = LPs 2,3.

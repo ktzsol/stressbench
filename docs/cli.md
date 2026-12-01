@@ -85,6 +85,8 @@ Duration and repeats:
 | `--iterations` | N | | Iteration cap per worker per repeat. |
 | `--repeats` | N | 3 in bench mode, 1 in stress mode | Number of repeats. |
 
+For GPU and NVMe storage runs the run summary also prints a `PCIe link ...` line (plus throughput as a percentage of the link for `gpu.pcie`); see [results.md](results.md#pcie-link-health).
+
 Threads and affinity:
 
 | Flag | Value | Default | Meaning |
