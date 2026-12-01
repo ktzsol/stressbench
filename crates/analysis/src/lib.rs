@@ -4,6 +4,7 @@
 use serde::Serialize;
 
 pub mod drift;
+pub mod longitudinal;
 mod progression;
 pub use progression::*;
 

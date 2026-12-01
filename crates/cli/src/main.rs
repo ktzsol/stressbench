@@ -75,6 +75,8 @@ enum Cmd {
     Compare(report::CompareArgs),
     /// Find the peak before a throughput regression across labelled configurations, normalised by reference clock.
     Regress(report::RegressArgs),
+    /// Track labelled baseline runs across days: per-series drift of throughput, clock, ops/MHz and clock stretch.
+    Track(report::TrackArgs),
     /// Export stored runs as JSON or CSV.
     Export(report::ExportArgs),
     /// Write an HTML or Markdown report of a run or a comparison.
@@ -359,6 +361,7 @@ fn main() -> ExitCode {
         Cmd::History { limit, label, workload, mode, json } => cmd_history(&db, limit, label, workload, mode, json),
         Cmd::Compare(a) => cmd_compare(&db, &a),
         Cmd::Regress(a) => cmd_regress(&db, &a),
+        Cmd::Track(a) => cmd_track(&db, &a),
         Cmd::Export(a) => cmd_export(&db, &a),
         Cmd::Report(c) => cmd_report(&db, &c),
         Cmd::Bundle(c) => cmd_bundle(&db, &c),
@@ -478,6 +481,12 @@ fn cmd_compare(db: &std::path::Path, a: &report::CompareArgs) -> Result<u8, Stri
 fn cmd_regress(db: &std::path::Path, a: &report::RegressArgs) -> Result<u8, String> {
     let store = open_store(db).map_err(|e| e.to_string())?;
     report::run_regress(&store, a).map_err(|e| e.to_string())?;
+    Ok(0)
+}
+
+fn cmd_track(db: &std::path::Path, a: &report::TrackArgs) -> Result<u8, String> {
+    let store = open_store(db).map_err(|e| e.to_string())?;
+    report::run_track(&store, a).map_err(|e| e.to_string())?;
     Ok(0)
 }
 

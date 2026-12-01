@@ -75,7 +75,7 @@ pub struct CompareRequest {
 }
 
 /// Something worth telling the user about the selection.
-#[derive(Debug, Clone, PartialEq)]
+#[derive(Debug, Clone, PartialEq, serde::Serialize)]
 pub enum CompareNote {
     /// The run has no final status or was interrupted (it has no summary; never usable, even with `include_failed`).
     Unfinished(RunId),
@@ -157,7 +157,7 @@ fn cmp_err<T>(s: impl Into<String>) -> Result<T, StoreError> {
 
 /// Configuration fields that must match for runs to be comparable.
 #[derive(Debug, Clone, PartialEq)]
-struct ConfigKey {
+pub(crate) struct ConfigKey {
     mode: String,
     threads: Value,
     params: Value,
@@ -174,6 +174,16 @@ struct ConfigKey {
 }
 
 impl ConfigKey {
+    /// Equal in every field except the wildcard-filled `pages` and `hypervisor`.
+    pub(crate) fn eq_ignoring_wildcards(&self, o: &Self) -> bool {
+        self.mode == o.mode
+            && self.threads == o.threads
+            && self.params == o.params
+            && self.pinning == o.pinning
+            && self.cores == o.cores
+            && self.gpu == o.gpu
+    }
+
     fn diff(&self, o: &Self) -> Vec<&'static str> {
         let mut d = Vec::new();
         if self.mode != o.mode {
@@ -318,7 +328,7 @@ fn select(store: &Store, req: &CompareRequest) -> Result<Vec<RunRow>, StoreError
 
 /// Drops unfinished and interrupted runs (always) and, unless `include_failed`, failed/cancelled/aborted ones, with one
 /// note per dropped run.
-fn drop_unusable(rows: Vec<RunRow>, include_failed: bool) -> (Vec<RunRow>, Vec<CompareNote>) {
+pub(crate) fn drop_unusable(rows: Vec<RunRow>, include_failed: bool) -> (Vec<RunRow>, Vec<CompareNote>) {
     let mut kept = Vec::new();
     let mut notes = Vec::new();
     for r in rows {
@@ -399,7 +409,86 @@ pub(crate) struct Loaded {
     pub mixed: Option<String>,
 }
 
+/// Fills the unknown page kind of auto-pages runs and the unknown hypervisor state from the first known value of
+/// `keys`, so a run without evidence does not by itself count as a different configuration.
+pub(crate) fn fill_wildcards(keys: &mut [(RunId, ConfigKey)]) {
+    // A run without samples has no evidence of its page kind and must not by itself trigger MixedConfigs.
+    let is_auto = |k: &ConfigKey| k.params.get("pages").and_then(Value::as_str) == Some("auto");
+    if let Some(fill) = keys.iter().map(|(_, k)| &k.pages).find(|p| !p.is_null()).cloned() {
+        for (_, k) in keys.iter_mut().filter(|(_, k)| is_auto(k) && k.pages.is_null()) {
+            k.pages = fill.clone();
+        }
+    }
+    // Likewise a run that predates the hypervisor field has no evidence and must not by itself trigger MixedConfigs.
+    if let Some(fill) = keys.iter().map(|(_, k)| &k.hypervisor).find(|h| !h.is_null()).cloned() {
+        for (_, k) in keys.iter_mut().filter(|(_, k)| k.hypervisor.is_null()) {
+            k.hypervisor = fill.clone();
+        }
+    }
+}
+
+/// Compact one-line description of a configuration.
+pub(crate) fn config_summary(k: &ConfigKey) -> String {
+    let mut s = k.mode.clone();
+    let mut part = |t: String| {
+        s.push_str(" · ");
+        s.push_str(&t);
+    };
+    if let Some(n) = k.threads.as_u64() {
+        part(format!("threads {n}"));
+    }
+    if let Some(p) = k.pinning.as_str() {
+        part(format!("pinning {p}"));
+    }
+    if k.cores.as_array().is_some_and(|c| !c.is_empty()) {
+        part(format!("cores {}", k.cores));
+    }
+    match &k.params {
+        Value::Object(m) if !m.is_empty() => {
+            let mut items: Vec<(&String, &Value)> = m.iter().collect();
+            items.sort_by(|a, b| a.0.cmp(b.0));
+            let body: Vec<String> = items.iter().map(|(n, v)| format!("{n}: {v}")).collect();
+            part(format!("params {{{}}}", body.join(", ")));
+        }
+        Value::Object(_) | Value::Null => {}
+        other => part(format!("params {other}")),
+    }
+    if let Some(g) = k.gpu.as_str() {
+        part(format!("gpu {g}"));
+    }
+    if let Some(p) = k.pages.as_str() {
+        part(format!("pages {p}"));
+    }
+    if k.hypervisor.as_bool() == Some(true) {
+        part("hypervisor".to_string());
+    }
+    s
+}
+
 impl Store {
+    /// Configuration key of one run: spec, resolved params, effective page kind, hypervisor state and GPU identity.
+    /// Wildcards are NOT filled; see [`fill_wildcards`].
+    pub(crate) fn run_key(&self, r: &RunRow) -> Result<ConfigKey, StoreError> {
+        let (spec, params) = self.run_config(r.id)?;
+        let mut key = config_key(&spec, &params, &r.mode, r.id);
+        // "auto" records only the request, so the page kind actually obtained comes from the samples.
+        if key.params.get("pages").and_then(Value::as_str) == Some("auto") {
+            key.pages = self.run_page_kind(r.id)?.map_or(Value::Null, Value::String);
+        }
+        key.hypervisor = self.run_hypervisor(r.id)?.map_or(Value::Null, Value::Bool);
+        if crate::devices::is_gpu_workload(&r.workload_id) {
+            let dj = self.run_devices_json(r.id)?;
+            let g = crate::devices::stressed_gpu_json(dj.as_deref());
+            // Must run before the strip below: the unresolved identity reads params["device"].
+            key.gpu = gpu_identity(g.as_ref(), &key.params);
+            // The identity replaces the raw selector (-1 auto vs explicit 0 on the same GPU is not a difference).
+            if let Some(m) = key.params.as_object_mut() {
+                m.remove("device");
+            }
+        }
+        Ok(key)
+    }
+
     /// Selects, validates and config-checks the runs of `req` (shared by compare and regression).
     pub(crate) fn load_rows(&self, req: &CompareRequest) -> Result<Loaded, CompareError> {
         let rows = select(self, req)?;
@@ -411,41 +500,9 @@ impl Store {
         single_workload(&rows).map_err(|e| fail(e, &notes))?;
         let mut keys = Vec::with_capacity(rows.len());
         for r in &rows {
-            let (spec, params) = self.run_config(r.id).map_err(|e| fail(e, &notes))?;
-            let mut key = config_key(&spec, &params, &r.mode, r.id);
-            // "auto" records only the request, so the page kind actually obtained comes from the samples.
-            if key.params.get("pages").and_then(Value::as_str) == Some("auto") {
-                key.pages = self
-                    .run_page_kind(r.id)
-                    .map_err(|e| fail(e, &notes))?
-                    .map_or(Value::Null, Value::String);
-            }
-            key.hypervisor = self.run_hypervisor(r.id).map_err(|e| fail(e, &notes))?.map_or(Value::Null, Value::Bool);
-            if crate::devices::is_gpu_workload(&r.workload_id) {
-                let dj = self.run_devices_json(r.id).map_err(|e| fail(e, &notes))?;
-                let g = crate::devices::stressed_gpu_json(dj.as_deref());
-                // Must run before the strip below: the unresolved identity reads params["device"].
-                key.gpu = gpu_identity(g.as_ref(), &key.params);
-                // The identity replaces the raw selector (-1 auto vs explicit 0 on the same GPU is not a difference).
-                if let Some(m) = key.params.as_object_mut() {
-                    m.remove("device");
-                }
-            }
-            keys.push((r.id, key));
+            keys.push((r.id, self.run_key(r).map_err(|e| fail(e, &notes))?));
         }
-        // A run without samples has no evidence of its page kind and must not by itself trigger MixedConfigs.
-        let is_auto = |k: &ConfigKey| k.params.get("pages").and_then(Value::as_str) == Some("auto");
-        if let Some(fill) = keys.iter().map(|(_, k)| &k.pages).find(|p| !p.is_null()).cloned() {
-            for (_, k) in keys.iter_mut().filter(|(_, k)| is_auto(k) && k.pages.is_null()) {
-                k.pages = fill.clone();
-            }
-        }
-        // Likewise a run that predates the hypervisor field has no evidence and must not by itself trigger MixedConfigs.
-        if let Some(fill) = keys.iter().map(|(_, k)| &k.hypervisor).find(|h| !h.is_null()).cloned() {
-            for (_, k) in keys.iter_mut().filter(|(_, k)| k.hypervisor.is_null()) {
-                k.hypervisor = fill.clone();
-            }
-        }
+        fill_wildcards(&mut keys);
         let mixed = mixed_description(&keys);
         if let Some(desc) = &mixed
             && !req.allow_mixed

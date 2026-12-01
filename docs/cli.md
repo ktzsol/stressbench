@@ -15,7 +15,7 @@ Global options:
 | `-h`, `--help` | | | Print help. |
 | `-V`, `--version` | | | Print the version. |
 
-Commands: `list`, `describe`, `run`, `history`, `compare`, `regress`, `export`, `report`, `bundle`, `sysinfo`, `show`, `cores`,
+Commands: `list`, `describe`, `run`, `history`, `compare`, `regress`, `track`, `export`, `report`, `bundle`, `sysinfo`, `show`, `cores`,
 `sensors`, `hw-errors`, `spd`, `nvme`. The `stressbench-gui` arguments are at the end.
 
 ## Exit codes
@@ -193,6 +193,31 @@ of the `--label` flags is the progression order.
 
 ```
 stressbench regress --workload cpu.fft --label 4000 --label 4200 --label 4400
+```
+
+## track
+
+Track runs with one label (default `baseline`) across days. The runs are split into series by workload, configuration
+and hardware identity, ordered by start time, and each series is checked for drift of throughput, reference clock,
+ops/MHz and clock stretch. It also prints a "baseline overdue" reminder. It always exits 0: it is a report, not a gate.
+
+| Flag | Value | Default | Meaning |
+|---|---|---|---|
+| `--label` | text | `baseline` | Track runs with this label. |
+| `--workload` | id | | Only runs of this workload. |
+| `--mode` | `stress`, `bench` | | Only runs of this mode. |
+| `--last` | count | `30` | Analyse only the newest N runs of each series (`0` = all). |
+| `--max-age-days` | days | `7` | Remind when the newest series of a workload has not been run for this many days (`0` disables the reminder). |
+| `--drop-pct` | percent | `2` | Throughput (and ops/MHz) counts as drifting when the total change is at least this many percent. |
+| `--clock-tol-pct` | percent | `1` | The reference clock counts as held when it fell at most this many percent. |
+| `--stretch-pp` | points | `1` | The clock stretch counts as rising when it grew by at least this many percentage points. |
+| `--min-span-days` | days | `1` | A series needs to span at least this many days. |
+| `--include-failed` | | | Include failed and cancelled runs. |
+| `--json` | | | Print JSON instead of text. |
+
+```
+stressbench track
+stressbench track --label baseline --workload cpu.fft --max-age-days 14
 ```
 
 ## export

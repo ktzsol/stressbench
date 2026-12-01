@@ -407,6 +407,166 @@ pub fn run_regress(store: &Store, a: &RegressArgs) -> Result<(), ReportError> {
     Ok(())
 }
 
+// ===== track =====
+
+/// Arguments of `track`.
+#[derive(Args)]
+pub struct TrackArgs {
+    /// Track runs with this label.
+    #[arg(long, default_value = store::DEFAULT_TRACK_LABEL)]
+    pub label: String,
+    /// Only runs of this workload.
+    #[arg(long)]
+    pub workload: Option<String>,
+    /// Only runs of this mode.
+    #[arg(long, value_enum)]
+    pub mode: Option<ModeArg>,
+    /// Analyse only the newest N runs of each series (0 = all).
+    #[arg(long, default_value_t = 30)]
+    pub last: usize,
+    /// Remind when the newest series of a workload has not been run for this many days (0 disables the reminder).
+    #[arg(long, default_value_t = 7.0)]
+    pub max_age_days: f64,
+    /// Throughput (and ops/MHz) counts as drifting when the total change is at least this many percent.
+    #[arg(long, default_value_t = 2.0)]
+    pub drop_pct: f64,
+    /// The reference clock counts as held when it fell at most this many percent.
+    #[arg(long, default_value_t = 1.0)]
+    pub clock_tol_pct: f64,
+    /// The clock stretch counts as rising when it grew by at least this many percentage points.
+    #[arg(long, default_value_t = 1.0)]
+    pub stretch_pp: f64,
+    /// A series needs to span at least this many days.
+    #[arg(long, default_value_t = 1.0)]
+    pub min_span_days: f64,
+    /// Include failed and cancelled runs.
+    #[arg(long)]
+    pub include_failed: bool,
+    /// Print JSON instead of text.
+    #[arg(long)]
+    pub json: bool,
+}
+
+fn metric_line(name: &str, m: &analysis::longitudinal::Metric, unit: &str, negate: bool) -> String {
+    let change = match &m.trend {
+        Some(t) => format!("{:+.2} {unit}", if negate { -t.total_pct } else { t.total_pct }),
+        None => "n/a".to_string(),
+    };
+    let verdict = m.verdict.map_or("n/a", |v| v.key());
+    format!("  {name:<10} n {:<3} {change:<12} {verdict}\n", m.n)
+}
+
+fn date_of(started_at: &str) -> &str {
+    started_at.get(..10).unwrap_or(started_at)
+}
+
+fn track_text(r: &store::TrackReport, max_age_days: Option<f64>) -> String {
+    let mut s = String::new();
+    for (i, se) in r.series.iter().enumerate() {
+        if i > 0 {
+            s.push('\n');
+        }
+        s.push_str(&format!("{} · {}\n", se.workload_id, se.config));
+        let h = &se.hardware;
+        let mut hw = vec![h.cpu.clone()];
+        hw.extend(h.bios.as_ref().map(|b| format!("bios {b}")));
+        hw.extend(h.board.as_ref().map(|b| format!("board {b}")));
+        hw.extend(h.memory.as_ref().map(|m| format!("memory {m}")));
+        s.push_str(&format!("hardware: {}\n", hw.join(" · ")));
+        if let (Some(first), Some(last)) = (se.runs.first(), se.runs.last()) {
+            s.push_str(&format!(
+                "runs {} · {} → {} ({:.1} days)\n",
+                se.runs.len(),
+                date_of(&first.started_at),
+                date_of(&last.started_at),
+                last.point.days
+            ));
+        }
+        let a = &se.analysis;
+        s.push_str(&metric_line("ops/s", &a.ops, "%", false));
+        s.push_str(&metric_line("clock MHz", &a.clock, "%", false));
+        s.push_str(&metric_line("ops/MHz", &a.ops_per_mhz, "%", false));
+        s.push_str(&metric_line("stretch", &a.stretch, "pp", true));
+        for v in &a.verdicts {
+            s.push_str(&format!("  => {}\n", analysis::longitudinal::long_verdict_text(v)));
+        }
+        if let Some(n) = &se.clock_note {
+            s.push_str(&format!("  note: {n}\n"));
+        }
+        if se.overdue {
+            s.push_str(&format!(
+                "  baseline overdue: last run {:.1} days ago (interval {} days)\n",
+                se.last_run_age_days,
+                max_age_days.unwrap_or(0.0)
+            ));
+        }
+    }
+    if !r.series.is_empty() {
+        s.push_str(&skipped_text(r, "\n"));
+    }
+    s
+}
+
+/// The `skipped:` block (empty when nothing was skipped), starting with `lead`.
+fn skipped_text(r: &store::TrackReport, lead: &str) -> String {
+    let mut s = String::new();
+    if !r.skipped.is_empty() {
+        s.push_str(lead);
+        s.push_str("skipped:\n");
+        for k in &r.skipped {
+            s.push_str(&format!("  {k}\n"));
+        }
+    }
+    s
+}
+
+/// Text for a report without any series: says why, then lists the skipped runs.
+fn track_empty_text(r: &store::TrackReport) -> String {
+    let head = if r.skipped.is_empty() { "no finished runs with label" } else { "no usable runs with label" };
+    format!("{head} {}\n{}", r.label, skipped_text(r, ""))
+}
+
+/// Runs `track` and prints the result to stdout. Always succeeds unless the store fails: it is a report, not a gate.
+pub fn run_track(store: &Store, a: &TrackArgs) -> Result<(), ReportError> {
+    let positive = |v: f64| v.is_finite() && v > 0.0;
+    if !positive(a.drop_pct) || !positive(a.stretch_pp) {
+        return msg("--drop-pct and --stretch-pp must be finite numbers > 0");
+    }
+    if !(a.clock_tol_pct.is_finite() && a.clock_tol_pct >= 0.0)
+        || !(a.min_span_days.is_finite() && a.min_span_days >= 0.0)
+        || !(a.max_age_days.is_finite() && a.max_age_days >= 0.0)
+    {
+        return msg("--clock-tol-pct, --min-span-days and --max-age-days must be finite numbers >= 0");
+    }
+    let max_age = (a.max_age_days > 0.0).then_some(a.max_age_days);
+    let req = store::TrackRequest {
+        label: a.label.clone(),
+        workload_id: a.workload.clone(),
+        mode: a.mode.map(|m| m.as_str().to_string()),
+        include_failed: a.include_failed,
+        last: a.last,
+        max_age_days: max_age,
+        now: chrono::Utc::now(),
+    };
+    let params = analysis::longitudinal::LongParams {
+        drop_pct: a.drop_pct,
+        clock_tol_pct: a.clock_tol_pct,
+        stretch_pp: a.stretch_pp,
+        min_points: 3,
+        min_span_days: a.min_span_days,
+    };
+    let report = store.track(&req, &params)?;
+    report.notes.iter().for_each(print_note);
+    if a.json {
+        println!("{}", serde_json::to_string_pretty(&report)?);
+    } else if report.series.is_empty() {
+        print!("{}", track_empty_text(&report));
+    } else {
+        print!("{}", track_text(&report, max_age));
+    }
+    Ok(())
+}
+
 // ===== export =====
 
 /// Output format of `export`.
@@ -1153,5 +1313,82 @@ mod tests {
         let t = core_map_text(&m);
         assert!(t.contains(&store::core_suspect_text(&[0]).unwrap()), "{t}");
         assert!(row_of(&t, "0").contains("suspect") && row_of(&t, "1").contains("not tested"), "{t}");
+    }
+
+    fn track_series(n: usize, overdue: bool) -> store::Series {
+        use analysis::longitudinal::{LongParams, Point, analyze};
+        let pts: Vec<Point> = (0..n)
+            .map(|i| Point {
+                run_id: i as i64 + 1,
+                days: i as f64 * 7.0,
+                ops_per_sec: 1000.0 - 25.0 * i as f64,
+                clock_mhz: Some(5000.0),
+                ops_per_mhz: Some(0.2),
+                stretch_pct: None,
+            })
+            .collect();
+        store::Series {
+            workload_id: "cpu.mock".into(),
+            config: "bench · threads 4".into(),
+            hardware: store::HardwareKey { cpu: "CPU A (fam 25)".into(), bios: Some("v1".into()), board: None, memory: None },
+            runs: pts
+                .iter()
+                .map(|p| store::SeriesRun {
+                    run_id: p.run_id,
+                    started_at: format!("2026-01-{:02}T12:00:00+00:00", 1 + p.days as u32),
+                    point: p.clone(),
+                })
+                .collect(),
+            analysis: analyze(&pts, &LongParams::default()),
+            last_run_age_days: 12.34,
+            overdue,
+            clock_note: None,
+        }
+    }
+
+    fn track_report(series: Vec<store::Series>) -> store::TrackReport {
+        store::TrackReport { label: "baseline".into(), series, notes: Vec::new(), skipped: vec!["run 9: unparseable started_at".into()] }
+    }
+
+    #[test]
+    fn track_text_overdue_and_header() {
+        let t = track_text(&track_report(vec![track_series(5, true)]), Some(7.0));
+        assert!(t.contains("cpu.mock · bench · threads 4"), "{t}");
+        assert!(t.contains("hardware: CPU A (fam 25) · bios v1"), "{t}");
+        assert!(t.contains("baseline overdue: last run 12.3 days ago (interval 7 days)"), "{t}");
+        assert!(t.contains("DEGRADATION: throughput falling at the same clock"), "{t}");
+        assert!(t.contains("run 9: unparseable started_at"), "{t}");
+        let t = track_text(&track_report(vec![track_series(5, false)]), Some(7.0));
+        assert!(!t.contains("baseline overdue"), "{t}");
+    }
+
+    #[test]
+    fn track_empty_text_lists_skipped() {
+        let t = track_empty_text(&track_report(Vec::new()));
+        assert_eq!(t, "no usable runs with label baseline\nskipped:\n  run 9: unparseable started_at\n");
+        let mut r = track_report(Vec::new());
+        r.skipped.clear();
+        assert_eq!(track_empty_text(&r), "no finished runs with label baseline\n");
+    }
+
+    #[test]
+    fn track_text_insufficient_and_json() {
+        let r = track_report(vec![track_series(2, false)]);
+        let t = track_text(&r, None);
+        assert!(t.contains("insufficient data: 2 runs, need 3"), "{t}");
+        let v: Value = serde_json::from_str(&serde_json::to_string(&r).unwrap()).unwrap();
+        assert_eq!(v["series"][0]["analysis"]["verdicts"][0]["insufficient"]["n"], 2);
+    }
+
+    #[test]
+    fn track_args_defaults() {
+        use clap::Parser;
+        #[derive(clap::Parser)]
+        struct W {
+            #[command(flatten)]
+            a: TrackArgs,
+        }
+        let w = W::try_parse_from(["t"]).unwrap();
+        assert_eq!((w.a.label.as_str(), w.a.last, w.a.max_age_days), ("baseline", 30, 7.0));
     }
 }

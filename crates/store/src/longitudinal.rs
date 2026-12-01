@@ -1,0 +1,318 @@
+//! Longitudinal tracking: stored runs with one label are split into series by (workload, configuration, hardware
+//! identity), ordered by start time and analysed for drift across days.
+
+use crate::compare::{CompareNote, ConfigKey, config_summary, drop_unusable, fill_wildcards};
+use crate::{RunFilter, RunId, RunRow, Store, StoreError};
+use analysis::longitudinal::{LongParams, Point, SeriesAnalysis, analyze};
+use chrono::{DateTime, Utc};
+use serde::Serialize;
+
+/// Label `track` looks at when none is given.
+pub const DEFAULT_TRACK_LABEL: &str = "baseline";
+
+const MS_PER_DAY: f64 = 86_400_000.0;
+
+/// What to track.
+#[derive(Debug, Clone, Serialize)]
+pub struct TrackRequest {
+    /// Only runs with this label.
+    pub label: String,
+    /// Only runs of this workload.
+    pub workload_id: Option<String>,
+    /// "stress" or "bench".
+    pub mode: Option<String>,
+    /// Keep failed and cancelled runs.
+    pub include_failed: bool,
+    /// Keep only the newest N runs of each series; 0 = all.
+    pub last: usize,
+    /// A series is overdue when its newest run is older than this many days (newest series of a workload only).
+    pub max_age_days: Option<f64>,
+    /// The current time (injected so tests are deterministic).
+    pub now: DateTime<Utc>,
+}
+
+/// Hardware identity of a run; a different identity starts a new series.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct HardwareKey {
+    /// "brand (fam X model Y step Z)", or "unknown".
+    pub cpu: String,
+    /// BIOS vendor, version and date.
+    pub bios: Option<String>,
+    /// Baseboard manufacturer and product.
+    pub board: Option<String>,
+    /// Sorted DIMM part numbers with speed, or the total memory when there is no DIMM list. Never serials.
+    pub memory: Option<String>,
+}
+
+/// One run of a series.
+#[derive(Debug, Clone, Serialize)]
+pub struct SeriesRun {
+    /// Run id.
+    pub run_id: RunId,
+    /// Start time as stored (RFC 3339).
+    pub started_at: String,
+    /// The analysed numbers.
+    pub point: Point,
+}
+
+/// Runs of one workload, configuration and hardware identity.
+#[derive(Debug, Clone, Serialize)]
+pub struct Series {
+    /// Workload id.
+    pub workload_id: String,
+    /// One-line configuration summary.
+    pub config: String,
+    /// Hardware identity.
+    pub hardware: HardwareKey,
+    /// Runs, ascending start time.
+    pub runs: Vec<SeriesRun>,
+    /// Trends and verdicts.
+    pub analysis: SeriesAnalysis,
+    /// Days between the newest run and `now` (never negative).
+    pub last_run_age_days: f64,
+    /// The newest series of its workload has not been run for longer than `max_age_days`.
+    pub overdue: bool,
+    /// Why the clock is missing (all runs) or only partly present.
+    pub clock_note: Option<String>,
+}
+
+/// Result of [`Store::track`].
+#[derive(Debug, Clone, Serialize)]
+pub struct TrackReport {
+    /// The tracked label.
+    pub label: String,
+    /// Series, ordered by workload then newest run first.
+    pub series: Vec<Series>,
+    /// Dropped runs.
+    pub notes: Vec<CompareNote>,
+    /// Runs that could not be used, one line each.
+    pub skipped: Vec<String>,
+}
+
+/// Hardware identity from the stored system info.
+pub(crate) fn hardware_key(sys: Option<&engine::SystemInfo>) -> HardwareKey {
+    let Some(s) = sys else { return HardwareKey { cpu: "unknown".into(), bios: None, board: None, memory: None } };
+    let join = |parts: &[&Option<String>]| {
+        let v: Vec<&str> = parts.iter().filter_map(|p| p.as_deref()).map(str::trim).filter(|p| !p.is_empty()).collect();
+        if v.is_empty() { None } else { Some(v.join(" ")) }
+    };
+    let c = &s.cpu;
+    let cpu = if c.brand.trim().is_empty() && c.family == 0 && c.model == 0 {
+        "unknown".to_string()
+    } else {
+        format!("{} (fam {} model {} step {})", c.brand.trim(), c.family, c.model, c.stepping)
+    };
+    let f = &s.firmware;
+    let mut dimms: Vec<String> = f
+        .memory_devices
+        .iter()
+        .map(|d| {
+            let part = d.part_number.as_deref().map(str::trim).filter(|p| !p.is_empty()).unwrap_or("?");
+            match d.configured_speed_mts.or(d.speed_mts) {
+                Some(mts) => format!("{part}@{mts}"),
+                None => format!("{part}@?"),
+            }
+        })
+        .collect();
+    dimms.sort();
+    let memory = if !dimms.is_empty() {
+        Some(dimms.join(", "))
+    } else if s.memory_total_bytes > 0 {
+        Some(format!("{:.0} GiB", s.memory_total_bytes as f64 / (1u64 << 30) as f64))
+    } else {
+        None
+    };
+    HardwareKey {
+        cpu,
+        bios: join(&[&f.bios_vendor, &f.bios_version, &f.bios_date]),
+        board: join(&[&f.board_manufacturer, &f.board_product]),
+        memory,
+    }
+}
+
+/// A usable run on its way into a series.
+struct Item {
+    id: RunId,
+    at: DateTime<Utc>,
+    started_at: String,
+    ops: f64,
+    key: ConfigKey,
+    hw: HardwareKey,
+}
+
+fn mean(v: &[f64]) -> Option<f64> {
+    if v.is_empty() { None } else { Some(v.iter().sum::<f64>() / v.len() as f64) }
+}
+
+impl Store {
+    /// Splits the finished runs of `req.label` into series and analyses each for drift across days.
+    pub fn track(&self, req: &TrackRequest, p: &LongParams) -> Result<TrackReport, StoreError> {
+        let f = RunFilter {
+            label: Some(req.label.clone()),
+            workload_id: req.workload_id.clone(),
+            mode: req.mode.clone(),
+            finished_only: true,
+            limit: 0,
+        };
+        let (rows, notes) = drop_unusable(self.list_runs_filtered(&f)?, req.include_failed);
+        let mut report = TrackReport { label: req.label.clone(), series: Vec::new(), notes, skipped: Vec::new() };
+
+        // Workloads in order of first appearance, each with its usable items.
+        let mut by_workload: Vec<(String, Vec<Item>)> = Vec::new();
+        for r in &rows {
+            let Ok(at) = DateTime::parse_from_rfc3339(&r.started_at) else {
+                report.skipped.push(format!("run {}: unparseable started_at", r.id));
+                continue;
+            };
+            let Some(ops) = r.ops_per_sec_mean else {
+                report.skipped.push(format!("run {}: no throughput", r.id));
+                continue;
+            };
+            let key = match self.run_key(r) {
+                Ok(k) => k,
+                Err(e) => {
+                    report.skipped.push(format!("run {}: {e}", r.id));
+                    continue;
+                }
+            };
+            let hw = self.hardware_of(r)?;
+            let item = Item { id: r.id, at: at.with_timezone(&Utc), started_at: r.started_at.clone(), ops, key, hw };
+            match by_workload.iter_mut().find(|(w, _)| *w == r.workload_id) {
+                Some((_, v)) => v.push(item),
+                None => by_workload.push((r.workload_id.clone(), vec![item])),
+            }
+        }
+
+        for (workload_id, items) in by_workload {
+            let mut series: Vec<Vec<Item>> = Vec::new();
+            for bucket in prebuckets(items) {
+                series.extend(split_series(bucket));
+            }
+            let mut built: Vec<(Series, DateTime<Utc>)> = Vec::new();
+            for mut s in series {
+                s.sort_by_key(|i| (i.at, i.id));
+                // Before the expensive per-run loading.
+                if req.last > 0 && s.len() > req.last {
+                    s.drain(..s.len() - req.last);
+                }
+                built.push(self.build_series(&workload_id, &s, req, p));
+            }
+            // Only the newest series of a workload nags; older ones were orphaned by a hardware/config change.
+            let mut newest = 0;
+            for (i, (_, at)) in built.iter().enumerate() {
+                if *at > built[newest].1 {
+                    newest = i;
+                }
+            }
+            if let Some(max) = req.max_age_days {
+                let (s, _) = &mut built[newest];
+                s.overdue = s.last_run_age_days > max;
+            }
+            built.sort_by(|a, b| b.1.cmp(&a.1));
+            report.series.extend(built.into_iter().map(|(s, _)| s));
+        }
+        report.series.sort_by(|a, b| a.workload_id.cmp(&b.workload_id));
+        Ok(report)
+    }
+
+    fn hardware_of(&self, r: &RunRow) -> Result<HardwareKey, StoreError> {
+        let detail = self.get_run(r.id)?;
+        let sys = crate::core_map::parse_system(detail.system_json.as_deref()).ok().flatten();
+        Ok(hardware_key(sys.as_ref()))
+    }
+
+    /// Loads clock and stretch of the (already trimmed) runs of one series and analyses it.
+    fn build_series(&self, workload_id: &str, items: &[Item], req: &TrackRequest, p: &LongParams) -> (Series, DateTime<Utc>) {
+        let first = items[0].at;
+        let last = items[items.len() - 1].at;
+        let cpu = workload_id.starts_with("cpu.");
+        let mut runs = Vec::with_capacity(items.len());
+        let mut first_reason = None;
+        let mut with_clock = 0usize;
+        for it in items {
+            let (mut clock_mhz, mut ops_per_mhz) = (None, None);
+            if let Ok(rp) = self.repeat_points(it.id) {
+                let clocks: Vec<f64> = rp.repeats.iter().filter_map(|r| r.clock.as_ref().ok().map(|c| c.mean_mhz)).collect();
+                let effs: Vec<f64> = rp.repeats.iter().filter_map(|r| r.ops_per_mhz).collect();
+                clock_mhz = mean(&clocks);
+                ops_per_mhz = mean(&effs);
+                if first_reason.is_none() {
+                    first_reason = rp.repeats.iter().find_map(|r| r.clock.as_ref().err().copied());
+                }
+            }
+            if clock_mhz.is_some() {
+                with_clock += 1;
+            }
+            let stretch_pct = if cpu {
+                match self.core_map(it.id) {
+                    Ok(Some(m)) if m.has_req_clock => mean(&m.cores.iter().filter_map(|c| c.stretch_pct).collect::<Vec<_>>()),
+                    _ => None,
+                }
+            } else {
+                None
+            };
+            let days = (it.at - first).num_milliseconds() as f64 / MS_PER_DAY;
+            runs.push(SeriesRun {
+                run_id: it.id,
+                started_at: it.started_at.clone(),
+                point: Point { run_id: it.id, days, ops_per_sec: it.ops, clock_mhz, ops_per_mhz, stretch_pct },
+            });
+        }
+        let points: Vec<Point> = runs.iter().map(|r| r.point.clone()).collect();
+        let clock_note = if with_clock == 0 {
+            Some(match first_reason {
+                Some(r) => format!("clock unknown: {}", crate::regression::reason_text(r)),
+                None => "clock unknown".to_string(),
+            })
+        } else if with_clock < items.len() {
+            Some(format!("clock present in {with_clock} of {} runs", items.len()))
+        } else {
+            None
+        };
+        let age = ((req.now - last).num_milliseconds() as f64 / MS_PER_DAY).max(0.0);
+        let series = Series {
+            workload_id: workload_id.to_string(),
+            config: config_summary(&items[0].key),
+            hardware: items[0].hw.clone(),
+            analysis: analyze(&points, p),
+            runs,
+            last_run_age_days: age,
+            overdue: false,
+            clock_note,
+        };
+        (series, last)
+    }
+}
+
+/// Splits one workload's runs into buckets that share hardware and every configuration field except the
+/// wildcard-filled `pages`/`hypervisor`, then fills the wildcards inside each bucket only, so a null page kind or
+/// hypervisor state is never filled from an unrelated run.
+fn prebuckets(items: Vec<Item>) -> Vec<Vec<Item>> {
+    let mut buckets: Vec<Vec<Item>> = Vec::new();
+    for it in items {
+        match buckets.iter_mut().find(|b| b[0].hw == it.hw && b[0].key.eq_ignoring_wildcards(&it.key)) {
+            Some(b) => b.push(it),
+            None => buckets.push(vec![it]),
+        }
+    }
+    for b in &mut buckets {
+        let mut keys: Vec<(RunId, ConfigKey)> = b.iter().map(|i| (i.id, i.key.clone())).collect();
+        fill_wildcards(&mut keys);
+        for (it, (_, k)) in b.iter_mut().zip(keys) {
+            it.key = k;
+        }
+    }
+    buckets
+}
+
+/// Splits a filled bucket by full configuration and hardware equality.
+fn split_series(bucket: Vec<Item>) -> Vec<Vec<Item>> {
+    let mut out: Vec<Vec<Item>> = Vec::new();
+    for it in bucket {
+        match out.iter_mut().find(|s| s[0].hw == it.hw && s[0].key == it.key) {
+            Some(s) => s.push(it),
+            None => out.push(vec![it]),
+        }
+    }
+    out
+}

@@ -11,6 +11,7 @@ pub use core_map::{
 mod crash;
 pub mod devices;
 pub mod drift;
+mod longitudinal;
 mod regression;
 pub use bundle::{
     BUNDLE_EXTENSION, BUNDLE_FORMAT, BUNDLE_VERSION, BundleInfo, BundleOptions, BundleRun, ImportOutcome, REDACTED,
@@ -18,6 +19,7 @@ pub use bundle::{
 };
 pub use crash::{CrashProbe, CrashReport, InterruptCause, InterruptedRun, OsProbe, PostMortem, PostMortemEvent, INTERRUPTED};
 pub use devices::{StressedGpu, is_gpu_workload, stressed_gpu, stressed_gpu_json};
+pub use longitudinal::{DEFAULT_TRACK_LABEL, HardwareKey, Series, SeriesRun, TrackReport, TrackRequest};
 pub use regression::*;
 mod schema;
 

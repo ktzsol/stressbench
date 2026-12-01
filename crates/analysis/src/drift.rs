@@ -3,7 +3,7 @@
 use crate::t_critical_one_sided_95;
 
 /// Least-squares line through `(x, y)` points.
-#[derive(Debug, Clone, Copy, PartialEq)]
+#[derive(Debug, Clone, Copy, PartialEq, serde::Serialize)]
 pub struct Trend {
     /// Number of points used.
     pub n: usize,
@@ -20,7 +20,8 @@ pub struct Trend {
 }
 
 /// Verdict on a throughput trend.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize)]
+#[serde(rename_all = "snake_case")]
 pub enum DriftVerdict {
     /// `total_pct <= -drop_pct` and significant.
     Down,

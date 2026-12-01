@@ -1,0 +1,336 @@
+//! Longitudinal analysis: one series of runs of the same configuration on the same hardware, spread over days.
+//! Pure functions; the store builds the points.
+
+use crate::drift::{DriftParams, DriftVerdict, Trend, classify, trend};
+use serde::Serialize;
+
+/// One run of a series.
+#[derive(Debug, Clone, Serialize)]
+pub struct Point {
+    /// Run id.
+    pub run_id: i64,
+    /// Days since the first run of the series.
+    pub days: f64,
+    /// Mean ops/s of the run.
+    pub ops_per_sec: f64,
+    /// Mean reference clock over the repeats that have one.
+    pub clock_mhz: Option<f64>,
+    /// Mean ops/MHz over the repeats that have one.
+    pub ops_per_mhz: Option<f64>,
+    /// Mean clock stretch (percent below the requested clock) over the cores that have one.
+    pub stretch_pct: Option<f64>,
+}
+
+/// Thresholds of the longitudinal analysis.
+#[derive(Debug, Clone, Copy, PartialEq, Serialize)]
+pub struct LongParams {
+    /// Total throughput (and ops/MHz) change in percent that counts as drift.
+    pub drop_pct: f64,
+    /// Total reference-clock fall in percent above which a throughput drop is attributed to the clock.
+    pub clock_tol_pct: f64,
+    /// Total rise of the clock stretch, in percentage points, that counts as drift.
+    pub stretch_pp: f64,
+    /// Minimum number of runs (never below 3).
+    pub min_points: usize,
+    /// Minimum span of the series in days.
+    pub min_span_days: f64,
+}
+
+impl Default for LongParams {
+    fn default() -> Self {
+        LongParams { drop_pct: 2.0, clock_tol_pct: 1.0, stretch_pp: 1.0, min_points: 3, min_span_days: 1.0 }
+    }
+}
+
+/// Trend and drift verdict of one metric.
+#[derive(Debug, Clone, Serialize)]
+pub struct Metric {
+    /// Number of points that carry the metric.
+    pub n: usize,
+    /// Least-squares trend over days; None when there are too few points or no spread in time.
+    pub trend: Option<Trend>,
+    /// Verdict on the trend; None when there is no trend.
+    pub verdict: Option<DriftVerdict>,
+}
+
+/// What a series says.
+#[derive(Debug, Clone, PartialEq, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum LongVerdict {
+    /// Fewer runs than needed.
+    Insufficient {
+        /// Runs in the series.
+        n: usize,
+        /// Runs needed.
+        need: usize,
+    },
+    /// The runs cover too few days.
+    ShortSpan {
+        /// Span of the series in days.
+        days: f64,
+        /// Span needed in days.
+        need_days: f64,
+    },
+    /// Throughput falls while the clock holds.
+    SameClockDrop,
+    /// Throughput falls and the clock fell by more than the tolerance.
+    ClockDrop,
+    /// Throughput falls and the clock is unknown (missing or only partly present).
+    ClockUnknownDrop,
+    /// Ops per MHz falls.
+    EfficiencyDrop,
+    /// The clock stretch rises.
+    StretchRising,
+    /// Throughput rises, nothing else flagged.
+    Improved,
+    /// Nothing flagged.
+    Stable,
+    /// Only unconfirmed (not significant) drops.
+    Unconfirmed,
+}
+
+/// Result of [`analyze`].
+#[derive(Debug, Clone, Serialize)]
+pub struct SeriesAnalysis {
+    /// Ops/s trend.
+    pub ops: Metric,
+    /// Reference clock trend.
+    pub clock: Metric,
+    /// Ops/MHz trend.
+    pub ops_per_mhz: Metric,
+    /// Trend of `100 - stretch_pct`; a Down verdict means the stretch is rising.
+    pub stretch: Metric,
+    /// Verdicts, several can apply.
+    pub verdicts: Vec<LongVerdict>,
+}
+
+fn metric(pts: &[(f64, f64)], drop_pct: f64, min_points: usize) -> Metric {
+    let params = DriftParams { drop_pct, clock_tol_pct: 0.0, min_points };
+    let t = trend(pts, &params);
+    let verdict = t.as_ref().map(|t| classify(t, &params));
+    Metric { n: pts.len(), trend: t, verdict }
+}
+
+/// Analyses a series; `points` are in ascending `days` order.
+pub fn analyze(points: &[Point], p: &LongParams) -> SeriesAnalysis {
+    let need = p.min_points.max(3);
+    let series = |f: &dyn Fn(&Point) -> Option<f64>| -> Vec<(f64, f64)> {
+        points.iter().filter_map(|pt| f(pt).map(|y| (pt.days, y))).collect()
+    };
+    let ops = metric(&series(&|pt| Some(pt.ops_per_sec)), p.drop_pct, need);
+    let clock = metric(&series(&|pt| pt.clock_mhz), p.clock_tol_pct, need);
+    let ops_per_mhz = metric(&series(&|pt| pt.ops_per_mhz), p.drop_pct, need);
+    // Effective clock as a percentage of the requested one stays positive near 100, which `trend` needs. A Down
+    // verdict on this series therefore means the stretch is RISING.
+    let stretch = metric(&series(&|pt| pt.stretch_pct.map(|s| 100.0 - s)), p.stretch_pp, need);
+
+    let mut verdicts = Vec::new();
+    if points.len() < need {
+        verdicts.push(LongVerdict::Insufficient { n: points.len(), need });
+    } else {
+        let lo = points.iter().map(|pt| pt.days).fold(f64::INFINITY, f64::min);
+        let hi = points.iter().map(|pt| pt.days).fold(f64::NEG_INFINITY, f64::max);
+        if hi - lo < p.min_span_days {
+            verdicts.push(LongVerdict::ShortSpan { days: hi - lo, need_days: p.min_span_days });
+        } else {
+            let mut same_clock = false;
+            if ops.verdict == Some(DriftVerdict::Down) {
+                // The clock decides by TOTAL CHANGE (like the within-run drift mapping), not by its own verdict, and
+                // only when every run has a clock.
+                let v = match clock.trend {
+                    Some(t) if clock.n == ops.n => {
+                        if t.total_pct >= -p.clock_tol_pct {
+                            same_clock = true;
+                            LongVerdict::SameClockDrop
+                        } else {
+                            LongVerdict::ClockDrop
+                        }
+                    }
+                    _ => LongVerdict::ClockUnknownDrop,
+                };
+                verdicts.push(v);
+            }
+            if ops_per_mhz.verdict == Some(DriftVerdict::Down) && !same_clock {
+                verdicts.push(LongVerdict::EfficiencyDrop);
+            }
+            if stretch.verdict == Some(DriftVerdict::Down) {
+                verdicts.push(LongVerdict::StretchRising);
+            }
+            if verdicts.is_empty() {
+                let unconfirmed = [&ops, &ops_per_mhz, &stretch].iter().any(|m| m.verdict == Some(DriftVerdict::DownUnconfirmed));
+                if ops.verdict == Some(DriftVerdict::Up) {
+                    verdicts.push(LongVerdict::Improved);
+                } else if unconfirmed {
+                    verdicts.push(LongVerdict::Unconfirmed);
+                } else {
+                    verdicts.push(LongVerdict::Stable);
+                }
+            }
+        }
+    }
+    SeriesAnalysis { ops, clock, ops_per_mhz, stretch, verdicts }
+}
+
+/// One-line text of a verdict.
+pub fn long_verdict_text(v: &LongVerdict) -> String {
+    match v {
+        LongVerdict::Insufficient { n, need } => format!("insufficient data: {n} runs, need {need}"),
+        LongVerdict::ShortSpan { days, need_days } => format!("runs span only {days:.1} days, need {need_days}"),
+        LongVerdict::SameClockDrop => "DEGRADATION: throughput falling at the same clock".into(),
+        LongVerdict::ClockDrop => "throughput falling (clock dropped)".into(),
+        LongVerdict::ClockUnknownDrop => "throughput falling (clock unknown)".into(),
+        LongVerdict::EfficiencyDrop => "efficiency drop (ops/MHz falling)".into(),
+        LongVerdict::StretchRising => "clock stretch rising".into(),
+        LongVerdict::Improved => "improved".into(),
+        LongVerdict::Stable => "stable".into(),
+        LongVerdict::Unconfirmed => "possible drift (not significant yet)".into(),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    const NOISE: [f64; 5] = [0.1, -0.1, 0.05, -0.05, 0.0];
+
+    fn pt(i: usize, days: f64, ops: f64, clock: Option<f64>) -> Point {
+        Point {
+            run_id: i as i64,
+            days,
+            ops_per_sec: ops,
+            clock_mhz: clock,
+            ops_per_mhz: clock.map(|c| ops / c),
+            stretch_pct: None,
+        }
+    }
+
+    /// 5 weekly points; ops/clock follow `100 * (1 + k*weekly_pct/100)` plus small noise.
+    fn weekly(ops_pct: f64, clock_pct: Option<f64>) -> Vec<Point> {
+        (0..5)
+            .map(|i| {
+                let ops = 1000.0 * (1.0 + i as f64 * ops_pct / 100.0) + NOISE[i];
+                let clock = clock_pct.map(|c| 5000.0 * (1.0 + i as f64 * c / 100.0) + NOISE[i]);
+                pt(i, i as f64 * 7.0, ops, clock)
+            })
+            .collect()
+    }
+
+    fn has(a: &SeriesAnalysis, v: &LongVerdict) -> bool {
+        a.verdicts.contains(v)
+    }
+
+    #[test]
+    fn flat_is_stable() {
+        let a = analyze(&weekly(0.0, Some(0.0)), &LongParams::default());
+        assert_eq!(a.verdicts, vec![LongVerdict::Stable]);
+    }
+
+    #[test]
+    fn ops_down_with_flat_clock_is_same_clock_drop() {
+        let a = analyze(&weekly(-1.0, Some(0.0)), &LongParams::default());
+        assert!(has(&a, &LongVerdict::SameClockDrop), "{:?}", a.verdicts);
+        assert!(!has(&a, &LongVerdict::EfficiencyDrop));
+    }
+
+    #[test]
+    fn ops_down_with_clock_down_is_clock_drop() {
+        let a = analyze(&weekly(-1.5, Some(-1.5)), &LongParams::default());
+        assert!(has(&a, &LongVerdict::ClockDrop), "{:?}", a.verdicts);
+        assert!(!has(&a, &LongVerdict::SameClockDrop));
+    }
+
+    #[test]
+    fn efficiency_drop_with_small_clock_drop() {
+        // ops -10 % per 4 weeks overall, clock -1.2 % overall: clock fell more than the 1 % tolerance.
+        let a = analyze(&weekly(-2.5, Some(-0.3)), &LongParams::default());
+        assert!(has(&a, &LongVerdict::ClockDrop), "{:?}", a.verdicts);
+        assert!(has(&a, &LongVerdict::EfficiencyDrop), "{:?}", a.verdicts);
+    }
+
+    #[test]
+    fn short_span() {
+        let pts: Vec<Point> = (0..4).map(|i| pt(i, i as f64 * 0.1, 1000.0, Some(5000.0))).collect();
+        let a = analyze(&pts, &LongParams::default());
+        assert!(matches!(a.verdicts.as_slice(), [LongVerdict::ShortSpan { .. }]), "{:?}", a.verdicts);
+    }
+
+    #[test]
+    fn exactly_linear_does_not_panic() {
+        let down: Vec<Point> = (0..5).map(|i| pt(i, i as f64 * 7.0, 1000.0 - 20.0 * i as f64, None)).collect();
+        let a = analyze(&down, &LongParams::default());
+        assert_eq!(a.ops.verdict, Some(DriftVerdict::Down));
+        assert_eq!(a.verdicts, vec![LongVerdict::ClockUnknownDrop]);
+        let up: Vec<Point> = (0..5).map(|i| pt(i, i as f64 * 7.0, 1000.0 + 20.0 * i as f64, None)).collect();
+        let a = analyze(&up, &LongParams::default());
+        assert_eq!(a.ops.verdict, Some(DriftVerdict::Up));
+        assert_eq!(a.verdicts, vec![LongVerdict::Improved]);
+    }
+
+    #[test]
+    fn no_clock_is_unknown_drop() {
+        let a = analyze(&weekly(-1.0, None), &LongParams::default());
+        assert_eq!(a.verdicts, vec![LongVerdict::ClockUnknownDrop]);
+        assert_eq!(a.clock.n, 0);
+        assert!(a.clock.verdict.is_none());
+    }
+
+    #[test]
+    fn stretch_rising() {
+        let pts: Vec<Point> = (0..5)
+            .map(|i| {
+                let mut p = pt(i, i as f64 * 7.0, 1000.0 + NOISE[i], Some(5000.0));
+                p.stretch_pct = Some(0.2 + 0.45 * i as f64 + NOISE[i] * 0.1);
+                p
+            })
+            .collect();
+        let a = analyze(&pts, &LongParams::default());
+        assert!(has(&a, &LongVerdict::StretchRising), "{:?}", a.verdicts);
+    }
+
+    #[test]
+    fn two_points_insufficient() {
+        let pts = vec![pt(0, 0.0, 1000.0, None), pt(1, 7.0, 900.0, None)];
+        let a = analyze(&pts, &LongParams::default());
+        assert_eq!(a.verdicts, vec![LongVerdict::Insufficient { n: 2, need: 3 }]);
+    }
+
+    #[test]
+    fn same_day_points_only_short_span() {
+        let pts: Vec<Point> = (0..4).map(|i| pt(i, 0.0, 1000.0 - 50.0 * i as f64, Some(5000.0))).collect();
+        let a = analyze(&pts, &LongParams::default());
+        assert!(matches!(a.verdicts.as_slice(), [LongVerdict::ShortSpan { .. }]), "{:?}", a.verdicts);
+        assert!(a.ops.trend.is_none() && a.clock.trend.is_none());
+    }
+
+    #[test]
+    fn partial_clock_coverage_is_unknown_drop() {
+        let mut pts = weekly(-1.0, Some(0.0));
+        pts[0].clock_mhz = None;
+        pts[0].ops_per_mhz = None;
+        pts[1].clock_mhz = None;
+        pts[1].ops_per_mhz = None;
+        let a = analyze(&pts, &LongParams::default());
+        assert_eq!(a.clock.n, 3);
+        assert!(has(&a, &LongVerdict::ClockUnknownDrop), "{:?}", a.verdicts);
+        assert!(!has(&a, &LongVerdict::SameClockDrop));
+    }
+
+    #[test]
+    fn text_is_never_empty() {
+        let all = [
+            LongVerdict::Insufficient { n: 1, need: 3 },
+            LongVerdict::ShortSpan { days: 0.5, need_days: 1.0 },
+            LongVerdict::SameClockDrop,
+            LongVerdict::ClockDrop,
+            LongVerdict::ClockUnknownDrop,
+            LongVerdict::EfficiencyDrop,
+            LongVerdict::StretchRising,
+            LongVerdict::Improved,
+            LongVerdict::Stable,
+            LongVerdict::Unconfirmed,
+        ];
+        for v in &all {
+            assert!(!long_verdict_text(v).is_empty());
+        }
+    }
+}

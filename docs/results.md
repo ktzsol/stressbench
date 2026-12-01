@@ -188,6 +188,33 @@ single last-loaded core and mark none.
 New telemetry channels on Zen5: `amd.core<N>_req_clock` (requested clock, MHz) and `amd.core<N>_vid` (voltage ID in
 volts, decoded from the 8-bit SVI3 field).
 
+## Longitudinal tracking
+
+`stressbench track` follows a baseline across days. Record a baseline run regularly with `--label baseline` (or pass
+another label to `track --label`); only finished runs with that label are used.
+
+The runs are split into series by workload, configuration (as for `compare`) and hardware identity: CPU model, BIOS
+vendor, version and date, board, and the DIMM part numbers with their speed (or the total memory if the BIOS lists no
+DIMMs; serial numbers are never used). A BIOS, DIMM or configuration change therefore starts a new series: it is a new
+baseline, not drift. Each series is ordered by start time. A series needs at least 3 runs spanning at least 1 day
+(`--min-span-days`); otherwise it only reports "insufficient data" or the short span.
+
+Per series the report shows the total change over the span, from a least-squares fit over the days, for ops/s, the
+reference clock, ops/MHz and the clock stretch (on Zen5 CPU workloads with `amd.core<N>_req_clock` telemetry; the change
+is in percentage points). The verdicts are:
+
+- throughput falling at the same clock (the headline DEGRADATION), falling with a lower clock, or falling with an
+  unknown clock (also used when only some runs have a clock);
+- efficiency drop (ops/MHz falling), clock stretch rising, improved, stable, or a possible drift that is not significant
+  yet.
+
+The "baseline overdue" reminder appears for the newest series of each workload when its last run is older than
+`--max-age-days`. Older series (orphaned by a hardware or configuration change) never remind. The reminder is advisory
+only: there is no scheduler.
+
+Limitations: storage runs are split by their `dir` parameter, so swapping the drive behind the same directory is not
+detected.
+
 ## Reports
 
 ```
