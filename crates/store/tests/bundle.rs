@@ -360,7 +360,7 @@ fn bundle_export_is_a_single_file_and_info_matches() {
     assert_eq!(mode, "delete");
     let read = read_bundle_info(&bundle).unwrap();
     assert_eq!(read, info);
-    assert_eq!((read.bundle_version, read.schema_version, read.redacted), (BUNDLE_VERSION, 5, true));
+    assert_eq!((read.bundle_version, read.schema_version, read.redacted), (BUNDLE_VERSION, 6, true));
     assert_eq!(read.app_version, env!("CARGO_PKG_VERSION"));
     let listed: Vec<(i64, &str, Option<&str>)> =
         read.runs.iter().map(|r| (r.id, r.uuid.as_str(), r.status.as_deref())).collect();
@@ -523,8 +523,8 @@ fn bundle_older_schema_imports_through_a_temp_copy() {
     let out = b.import_bundle(&old).unwrap();
     assert_eq!(out.imported.len(), 1);
     let new = out.imported[0].1;
-    let d = b.get_run(new).unwrap();
-    assert_eq!((d.iteration_count, d.telemetry_count, d.event_count), (2, 2, 1));
+    let c = b.run_counts(new).unwrap();
+    assert_eq!((c.iterations, c.telemetry, c.events), (2, 2, 1));
     let v: i64 = raw(&old).query_row("PRAGMA user_version", [], |r| r.get(0)).unwrap();
     assert_eq!(v, 4);
     assert_no_temp_copy();

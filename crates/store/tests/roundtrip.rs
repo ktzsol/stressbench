@@ -86,9 +86,9 @@ fn engine_run_roundtrips_through_store() {
     assert_eq!(runs[0].mode, "bench");
     assert!(runs[0].ops_per_sec_mean.expect("mean") > 0.0);
     let d = store.get_run(id).expect("detail");
-    assert_eq!(d.iteration_count as u64, summary.iterations);
-    assert!(d.telemetry_count > 0);
-    assert!(d.event_count >= 4); // 2 x (repeat_started + repeat_finished)
+    assert_eq!(store.run_counts(id).expect("counts").iterations as u64, summary.iterations);
+    assert!(store.run_counts(id).expect("counts").telemetry > 0);
+    assert!(store.run_counts(id).expect("counts").events >= 4); // 2 x (repeat_started + repeat_finished)
     assert!(d.summary_json.is_some());
     let (sys, aff) = started.expect("started");
     let stored: engine::SystemInfo = serde_json::from_str(d.system_json.as_deref().expect("system_json")).expect("parse system");
@@ -109,13 +109,13 @@ fn event_before_started_is_protocol_error() {
 }
 
 #[test]
-fn reopening_file_db_keeps_schema_v5() {
+fn reopening_file_db_keeps_schema_v6() {
     let path = std::env::temp_dir().join(format!("stressbench-test-{}.db", uuid::Uuid::new_v4()));
     for _ in 0..2 {
         drop(Store::open(&path).expect("open"));
         let c = rusqlite::Connection::open(&path).expect("raw open");
         let v: i64 = c.query_row("PRAGMA user_version", [], |r| r.get(0)).expect("version");
-        assert_eq!(v, 5);
+        assert_eq!(v, 6);
         let cols: Vec<String> = c
             .prepare("PRAGMA table_info(runs)")
             .expect("prepare")
@@ -135,7 +135,7 @@ fn reopening_file_db_keeps_schema_v5() {
 }
 
 #[test]
-fn v1_database_migrates_to_v5() {
+fn v1_database_migrates_to_v6() {
     let path = std::env::temp_dir().join(format!("stressbench-test-{}.db", uuid::Uuid::new_v4()));
     {
         let c = rusqlite::Connection::open(&path).expect("raw open");
@@ -165,7 +165,7 @@ fn v1_database_migrates_to_v5() {
     drop(store);
     let c = rusqlite::Connection::open(&path).expect("raw open");
     let v: i64 = c.query_row("PRAGMA user_version", [], |r| r.get(0)).expect("version");
-    assert_eq!(v, 5);
+    assert_eq!(v, 6);
     drop(c);
     for suffix in ["", "-wal", "-shm"] {
         let mut p = path.clone().into_os_string();
@@ -234,8 +234,7 @@ fn hardware_error_event_is_stored() {
     rec.finish().expect("finish");
     handle.join();
     assert_eq!(saw, Some(hw));
-    let d = store.get_run(id.expect("id")).expect("detail");
-    assert_eq!(d.event_count, 3); // repeat_started + hardware_error + repeat_finished
+    assert_eq!(store.run_counts(id.expect("id")).expect("counts").events, 3); // repeat_started + hardware_error + repeat_finished
     assert_eq!(store.list_runs(1).expect("list")[0].status.as_deref(), Some("completed_with_errors"));
 }
 
@@ -340,7 +339,6 @@ fn filtered_list_get_runs_and_summary() {
 fn streaming_reads() {
     let mut store = Store::open_in_memory().expect("open");
     let id = record_mock(&mut store, None, Mode::Bench);
-    let d = store.get_run(id).expect("detail");
 
     let mut keys = Vec::new();
     store
@@ -349,7 +347,7 @@ fn streaming_reads() {
             Ok::<(), store::StoreError>(())
         })
         .expect("iterations");
-    assert_eq!(keys.len() as i64, d.iteration_count);
+    assert_eq!(keys.len() as i64, store.run_counts(id).expect("counts").iterations);
     assert!(keys.windows(2).all(|w| w[0] <= w[1]));
 
     let mut ts = Vec::new();
@@ -359,7 +357,7 @@ fn streaming_reads() {
             Ok::<(), store::StoreError>(())
         })
         .expect("telemetry");
-    assert_eq!(ts.len() as i64, d.telemetry_count);
+    assert_eq!(ts.len() as i64, store.run_counts(id).expect("counts").telemetry);
     assert!(ts.windows(2).all(|w| w[0] <= w[1]));
 
     let mut seen = 0;
@@ -379,7 +377,7 @@ fn streaming_reads() {
         Err(store::StoreError::NotFound(999))
     ));
     let events = store.events(id).expect("events");
-    assert_eq!(events.len() as i64, d.event_count);
+    assert_eq!(events.len() as i64, store.run_counts(id).expect("counts").events);
     assert!(!events.is_empty());
     assert!(matches!(store.events(999), Err(store::StoreError::NotFound(999))));
 }

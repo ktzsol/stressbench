@@ -8,15 +8,16 @@
 //! found via the run's `devices_json` ([`reference_clock_gpu`]).
 
 use crate::compare::{CompareError, CompareNote, CompareRequest, Loaded};
-use crate::{RunId, Store, StoreError, is_gpu_workload, stressed_gpu_json};
+use crate::{RepeatClock, RunDetail, RunId, Store, StoreError, is_gpu_workload, stressed_gpu_json};
 use analysis::{ConfigSeries, ConfigVerdict, Progression, RegressionKind, RegressionParams, Verdict, analyze_progression};
+use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, HashMap};
 
 /// Minimum number of usable clock samples inside a repeat window.
 pub const MIN_CLOCK_SAMPLES: usize = 2;
 
 /// Why a repeat has no reference clock.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub enum NoClockReason {
     /// The repeat has no iteration rows.
     NoIterations,
@@ -34,7 +35,7 @@ pub enum NoClockReason {
 }
 
 /// Reference clock of one repeat.
-#[derive(Debug, Clone, Copy, PartialEq)]
+#[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
 pub struct ClockStats {
     /// Mean of the per-tick clock values.
     pub mean_mhz: f64,
@@ -154,6 +155,7 @@ impl RegressionInput {
 
 /// Core index N of an `{amd|intel}.core{N}_active_clock` channel id. Swap point (1/2) for a future
 /// requested-clock channel.
+// Changing this output? Bump DERIVED_VERSION (lib.rs).
 fn ref_clock_channel_core(channel: &str) -> Option<u32> {
     let rest = channel.strip_prefix("amd.core").or_else(|| channel.strip_prefix("intel.core"))?;
     rest.strip_suffix("_active_clock")?.parse().ok()
@@ -243,6 +245,7 @@ impl CoreClocks {
 /// Every telemetry tick covers the interval `(ticks[k-1], ticks[k]]`; its value is the mean of the active-clock of
 /// the cores that ran an iteration during that interval (so core cycling is handled per tick). The channel measures
 /// thread 0 of a core, so an SMT sibling is attributed to its core's clock (accepted caveat).
+// Changing this output? Bump DERIVED_VERSION (lib.rs).
 fn reference_clock(
     w: &RepeatWindow,
     ticks: &[i64],
@@ -362,6 +365,7 @@ impl<'a> RepeatClockAcc<'a> {
 
 /// NVML channel suffix of the reference clock for a `gpu.*` workload: `"mem_clock"` for exactly `"gpu.vram"`,
 /// `"graphics_clock"` for every other id (incl. plugin ids `gpu.<vendor>.<name>`).
+// Changing this output? Bump DERIVED_VERSION (lib.rs).
 pub fn gpu_clock_suffix(workload_id: &str) -> &'static str {
     if workload_id == "gpu.vram" { "mem_clock" } else { "graphics_clock" }
 }
@@ -554,6 +558,35 @@ impl Store {
         if summary.repeats.is_empty() {
             return Ok(points);
         }
+        let persisted = crate::parse_derived(detail.derived_json.as_deref()).map(|d| d.repeat_clocks).filter(|rc| {
+            // Exactly one entry for every summary repeat; a missing or duplicate repeat makes it invalid.
+            rc.len() == summary.repeats.len()
+                && summary.repeats.iter().all(|rs| rc.iter().filter(|c| c.repeat == rs.repeat).count() == 1)
+        });
+        let clocks = match persisted {
+            Some(rc) => rc,
+            None => self.scan_repeat_clocks(id, &detail, &summary)?,
+        };
+        for rs in &summary.repeats {
+            let clock = clocks.iter().find(|c| c.repeat == rs.repeat).map_or(Err(NoClockReason::NoIterations), |c| c.clock);
+            let ops_per_mhz = match &clock {
+                Ok(c) if c.mean_mhz > 0.0 => Some(rs.ops_per_sec / c.mean_mhz),
+                _ => None,
+            };
+            points.repeats.push(RepeatPoint { repeat: rs.repeat, ops_per_sec: rs.ops_per_sec, clock, ops_per_mhz });
+        }
+        points.repeats.sort_by_key(|p| p.repeat);
+        Ok(points)
+    }
+
+    /// Reference clock of every repeat of `summary`, in summary order, by scanning telemetry and iterations.
+    // Changing this output? Bump DERIVED_VERSION (lib.rs).
+    pub(crate) fn scan_repeat_clocks(
+        &self,
+        id: RunId,
+        detail: &RunDetail,
+        summary: &engine::RunSummary,
+    ) -> Result<Vec<RepeatClock>, StoreError> {
         // LP -> core id; every LP of a core (SMT siblings included) maps to it.
         let lp_core = crate::core_map::lp_core_map(crate::core_map::parse_system(detail.system_json.as_deref())?.as_ref());
         let gpu = is_gpu_workload(&detail.row.workload_id);
@@ -595,16 +628,14 @@ impl Store {
             Ok(())
         })?;
         let mut clock_of = acc.finish();
-        for rs in &summary.repeats {
-            let clock = clock_of.remove(&i64::from(rs.repeat)).unwrap_or(Err(NoClockReason::NoIterations));
-            let ops_per_mhz = match &clock {
-                Ok(c) if c.mean_mhz > 0.0 => Some(rs.ops_per_sec / c.mean_mhz),
-                _ => None,
-            };
-            points.repeats.push(RepeatPoint { repeat: rs.repeat, ops_per_sec: rs.ops_per_sec, clock, ops_per_mhz });
-        }
-        points.repeats.sort_by_key(|p| p.repeat);
-        Ok(points)
+        Ok(summary
+            .repeats
+            .iter()
+            .map(|rs| RepeatClock {
+                repeat: rs.repeat,
+                clock: clock_of.remove(&i64::from(rs.repeat)).unwrap_or(Err(NoClockReason::NoIterations)),
+            })
+            .collect())
     }
 
     /// Selects runs like [`Store::compare`] (`req.baseline` is ignored) and loads their per-repeat points.

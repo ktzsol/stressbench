@@ -1,7 +1,7 @@
 //! Per-core quality map of one pinned `cpu.*` run, computed on read from the stored iterations, telemetry and events.
 use crate::{RunId, Store, StoreError};
 use engine::RunEvent;
-use serde::Serialize;
+use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, HashMap};
 use telemetry::hwerr::HwComponent;
 
@@ -13,7 +13,7 @@ pub const CORE_TICK_COVER: f64 = 0.9;
 pub const STRETCH_FLAG_PCT: f64 = 1.0;
 
 /// Mean/min/max of one per-core channel over the covered ticks.
-#[derive(Debug, Clone, Serialize)]
+#[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct ChannelStats {
     /// Mean.
     pub mean: f64,
@@ -26,7 +26,7 @@ pub struct ChannelStats {
 }
 
 /// Overall judgement of one core.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub enum CoreVerdict {
     /// Verify, workload or hardware errors attributed to the core.
     Errors,
@@ -41,7 +41,7 @@ pub enum CoreVerdict {
 }
 
 /// Quality figures of one topology core.
-#[derive(Debug, Clone, Serialize)]
+#[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct CoreQuality {
     /// `platform::Core::id`.
     pub core: u32,
@@ -100,7 +100,7 @@ impl CoreQuality {
 }
 
 /// Errors that could not be attributed to a core.
-#[derive(Debug, Clone, Default, Serialize)]
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub struct Unattributed {
     /// Verify errors without a core.
     pub verify_errors: u64,
@@ -111,7 +111,7 @@ pub struct Unattributed {
 }
 
 /// Per-core quality map of one run.
-#[derive(Debug, Clone, Serialize)]
+#[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct CoreMap {
     /// Run id.
     pub run_id: RunId,
@@ -250,7 +250,22 @@ impl Store {
     /// system topology, or no iteration carries an LP that maps to a topology core (unpinned run). Interrupted
     /// `core_cycle` runs are excluded from that last case: they always get a map (possibly with no tested core and
     /// only a suspect first core).
+    ///
+    /// Served from `runs.derived_json` when a finished run stored it; otherwise scanned live.
     pub fn core_map(&self, id: RunId) -> Result<Option<CoreMap>, StoreError> {
+        let detail = self.get_run(id)?;
+        if let Some(d) = crate::parse_derived(detail.derived_json.as_deref()) {
+            // The stored run_id is stale after a bundle import, which renumbers runs.
+            return Ok(d.core_map.map(|mut m| {
+                m.run_id = id;
+                m
+            }));
+        }
+        self.scan_core_map(id)
+    }
+
+    // Changing this output? Bump DERIVED_VERSION (lib.rs).
+    pub(crate) fn scan_core_map(&self, id: RunId) -> Result<Option<CoreMap>, StoreError> {
         let detail = self.get_run(id)?;
         if !detail.row.workload_id.starts_with("cpu.") {
             return Ok(None);

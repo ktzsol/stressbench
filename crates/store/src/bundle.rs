@@ -288,11 +288,12 @@ struct RunRec {
     owner_created: Option<i64>,
     heartbeat_at: Option<String>,
     crash_json: Option<String>,
+    derived_json: Option<String>,
 }
 
 const RUN_COLS: &str = "uuid, workload_id, workload_version, contract_version, mode, label, threads, spec_json, \
      resolved_params_json, channels_json, started_at, finished_at, status, summary_json, system_json, affinity_json, \
-     devices_json, owner_pid, owner_created, heartbeat_at, crash_json";
+     devices_json, owner_pid, owner_created, heartbeat_at, crash_json, derived_json";
 
 fn read_run(conn: &Connection, schema: &str, id: RunId) -> Result<Option<RunRec>, StoreError> {
     let sql = format!("SELECT {RUN_COLS} FROM {schema}.runs WHERE id = ?1");
@@ -320,6 +321,7 @@ fn read_run(conn: &Connection, schema: &str, id: RunId) -> Result<Option<RunRec>
                 owner_created: r.get(18)?,
                 heartbeat_at: r.get(19)?,
                 crash_json: r.get(20)?,
+                derived_json: r.get(21)?,
             })
         })
         .optional()?)
@@ -329,7 +331,7 @@ fn read_run(conn: &Connection, schema: &str, id: RunId) -> Result<Option<RunRec>
 fn insert_run(conn: &Connection, schema: &str, id: Option<RunId>, r: &RunRec) -> Result<RunId, StoreError> {
     let sql = format!(
         "INSERT INTO {schema}.runs(id, {RUN_COLS}) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, \
-         ?15, ?16, ?17, ?18, ?19, ?20, ?21, ?22)"
+         ?15, ?16, ?17, ?18, ?19, ?20, ?21, ?22, ?23)"
     );
     conn.execute(
         &sql,
@@ -356,6 +358,7 @@ fn insert_run(conn: &Connection, schema: &str, id: Option<RunId>, r: &RunRec) ->
             r.owner_created,
             r.heartbeat_at,
             r.crash_json,
+            r.derived_json,
         ],
     )?;
     Ok(conn.last_insert_rowid())

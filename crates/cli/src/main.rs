@@ -523,7 +523,8 @@ fn cmd_sysinfo() -> Result<u8, String> {
 fn cmd_show(db: &std::path::Path, id: i64) -> Result<u8, String> {
     let store = open_store(db).map_err(|e| e.to_string())?;
     let d = store.get_run(id).map_err(|e| e.to_string())?;
-    println!("{}", pretty(&report::run_json(&d)));
+    let counts = store.run_counts(id).map_err(|e| e.to_string())?;
+    println!("{}", pretty(&report::run_json(&d, counts)));
     if let Some(c) = &d.crash {
         // stderr keeps stdout valid JSON.
         eprintln!("interrupted: {}", c.summary_line());

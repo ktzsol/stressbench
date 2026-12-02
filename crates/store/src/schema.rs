@@ -3,7 +3,7 @@ use crate::StoreError;
 use rusqlite::Connection;
 
 /// Highest schema version this build understands.
-pub const SCHEMA_VERSION: i64 = 5;
+pub const SCHEMA_VERSION: i64 = 6;
 
 const V1: &str = "
 CREATE TABLE runs(
@@ -91,6 +91,9 @@ pub fn migrate(conn: &mut Connection) -> Result<(), StoreError> {
              ALTER TABLE runs ADD COLUMN heartbeat_at TEXT; ALTER TABLE runs ADD COLUMN crash_json TEXT;",
         )?;
     }
+    if v < 6 {
+        tx.execute_batch("ALTER TABLE runs ADD COLUMN derived_json TEXT;")?;
+    }
     tx.pragma_update(None, "user_version", SCHEMA_VERSION)?;
     tx.commit()?;
     Ok(())
@@ -116,8 +119,14 @@ mod tests {
         }
     }
 
+    fn assert_v6_columns(conn: &Connection) {
+        let mut st = conn.prepare("PRAGMA table_info(runs)").unwrap();
+        let cols: Vec<String> = st.query_map([], |r| r.get::<_, String>(1)).unwrap().map(Result::unwrap).collect();
+        assert!(cols.contains(&"derived_json".to_string()), "missing column derived_json");
+    }
+
     #[test]
-    fn migrates_v1_to_v5() {
+    fn migrates_v1_to_v6() {
         let mut conn = Connection::open_in_memory().unwrap();
         conn.execute_batch(V1).unwrap();
         conn.pragma_update(None, "user_version", 1).unwrap();
@@ -125,8 +134,9 @@ mod tests {
         let v: i64 = conn
             .query_row("PRAGMA user_version", [], |r| r.get(0))
             .unwrap();
-        assert_eq!(v, 5);
+        assert_eq!(v, 6);
         assert_v5_columns(&conn);
+        assert_v6_columns(&conn);
         let cols = iter_columns(&conn);
         assert!(cols.contains(&"lp_group".to_string()));
         assert!(cols.contains(&"lp_number".to_string()));
@@ -216,14 +226,15 @@ mod tests {
     }
 
     #[test]
-    fn fresh_db_migrates_to_v5() {
+    fn fresh_db_migrates_to_v6() {
         let mut conn = Connection::open_in_memory().unwrap();
         migrate(&mut conn).unwrap();
         let v: i64 = conn
             .query_row("PRAGMA user_version", [], |r| r.get(0))
             .unwrap();
-        assert_eq!(v, 5);
+        assert_eq!(v, 6);
         assert_v5_columns(&conn);
+        assert_v6_columns(&conn);
         assert!(iter_columns(&conn).contains(&"lp_number".to_string()));
     }
 }

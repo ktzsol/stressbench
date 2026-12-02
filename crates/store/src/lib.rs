@@ -27,7 +27,7 @@ mod schema;
 
 use engine::RunEvent;
 use rusqlite::{Connection, OptionalExtension, params};
-use serde::Serialize;
+use serde::{Deserialize, Serialize};
 use std::collections::{BTreeSet, HashMap};
 use std::path::Path;
 use std::sync::{Mutex, OnceLock};
@@ -196,8 +196,8 @@ impl Store {
     /// Create a recorder that consumes one run's events.
     pub fn recorder(&mut self) -> Recorder<'_> {
         Recorder {
-            conn: &mut self.conn,
             owner: self.owner,
+            store: self,
             closed: false,
             run_id: None,
             iters: Vec::new(),
@@ -414,7 +414,7 @@ impl Store {
         let found = self
             .conn
             .query_row(
-                "SELECT id, uuid, workload_id, mode, label, started_at, status, summary_json, spec_json, resolved_params_json, system_json, affinity_json, channels_json, devices_json, crash_json FROM runs WHERE id = ?1",
+                "SELECT id, uuid, workload_id, mode, label, started_at, status, summary_json, spec_json, resolved_params_json, system_json, affinity_json, channels_json, devices_json, crash_json, derived_json FROM runs WHERE id = ?1",
                 params![id],
                 |r| {
                     Ok((
@@ -427,14 +427,14 @@ impl Store {
                         r.get::<_, String>(12)?,
                         r.get::<_, Option<String>>(13)?,
                         r.get::<_, Option<String>>(14)?,
+                        r.get::<_, Option<String>>(15)?,
                     ))
                 },
             )
             .optional()?;
-        let Some((row, spec_json, resolved_params_json, summary_json, system_json, affinity_json, channels_json, devices_json, crash_json)) = found else {
+        let Some((row, spec_json, resolved_params_json, summary_json, system_json, affinity_json, channels_json, devices_json, crash_json, derived_json)) = found else {
             return Err(StoreError::NotFound(id));
         };
-        let count = |sql: &str| -> Result<i64, StoreError> { Ok(self.conn.query_row(sql, params![id], |r| r.get(0))?) };
         Ok(RunDetail {
             row,
             spec_json,
@@ -445,9 +445,17 @@ impl Store {
             channels_json,
             devices_json,
             crash: crash_json.as_deref().and_then(|j| serde_json::from_str(j).ok()),
-            iteration_count: count("SELECT COUNT(*) FROM iterations WHERE run_id = ?1")?,
-            telemetry_count: count("SELECT COUNT(*) FROM telemetry WHERE run_id = ?1")?,
-            event_count: count("SELECT COUNT(*) FROM events WHERE run_id = ?1")?,
+            derived_json,
+        })
+    }
+
+    /// Row counts of one run; O(rows), so call it only where the counts are displayed.
+    pub fn run_counts(&self, id: RunId) -> Result<RunCounts, StoreError> {
+        let count = |sql: &str| -> Result<i64, StoreError> { Ok(self.conn.query_row(sql, params![id], |r| r.get(0))?) };
+        Ok(RunCounts {
+            iterations: count("SELECT COUNT(*) FROM iterations WHERE run_id = ?1")?,
+            telemetry: count("SELECT COUNT(*) FROM telemetry WHERE run_id = ?1")?,
+            events: count("SELECT COUNT(*) FROM events WHERE run_id = ?1")?,
         })
     }
 }
@@ -589,12 +597,68 @@ pub struct RunDetail {
     pub devices_json: Option<String>,
     /// Why the run was interrupted (None for runs that finished; invalid stored JSON also gives None).
     pub crash: Option<CrashReport>,
+    /// Persisted analysis results (see DERIVED_VERSION); None for legacy, interrupted or still-running runs.
+    pub derived_json: Option<String>,
+}
+
+/// Row counts of one run; O(rows), so call it only where the counts are displayed.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct RunCounts {
     /// Stored iteration rows.
-    pub iteration_count: i64,
+    pub iterations: i64,
     /// Stored telemetry rows.
-    pub telemetry_count: i64,
+    pub telemetry: i64,
     /// Stored event rows.
-    pub event_count: i64,
+    pub events: i64,
+}
+
+/// Version of the algorithms behind `runs.derived_json`. Bump it whenever repeat_points' clock extraction or
+/// core_map changes its output: stored results with another version are then ignored, and the reader rescans.
+pub(crate) const DERIVED_VERSION: u32 = 1;
+
+/// Analysis results computed once when a run finishes. If this struct (or `RepeatClock`, `ClockStats`, `CoreMap`
+/// and their parts) gains f64 fields, extend `derived_is_finite`.
+#[derive(Serialize, Deserialize)]
+pub(crate) struct Derived {
+    pub v: u32,
+    /// One entry per `summary.repeats` element, in summary order, exactly as repeat_points computes them.
+    pub repeat_clocks: Vec<RepeatClock>,
+    /// `Store::core_map` result. None = "no map for this run" (not "not computed").
+    pub core_map: Option<CoreMap>,
+}
+
+/// Clock of one repeat. If this gains f64 fields, extend `derived_is_finite`.
+#[derive(Serialize, Deserialize)]
+pub(crate) struct RepeatClock {
+    pub repeat: u32,
+    pub clock: Result<ClockStats, NoClockReason>,
+}
+
+/// Parse a stored `derived_json`; None for NULL, garbage or another `DERIVED_VERSION`. Never errors.
+pub(crate) fn parse_derived(json: Option<&str>) -> Option<Derived> {
+    let d: Derived = serde_json::from_str(json?).ok()?;
+    (d.v == DERIVED_VERSION).then_some(d)
+}
+
+/// True iff every f64 in `d` is finite (serde_json writes a non-finite f64 as null, which would not read back).
+/// If `Derived`, `RepeatClock` or any type below them gains f64 fields, this function must be extended.
+pub(crate) fn derived_is_finite(d: &Derived) -> bool {
+    let stats_ok = |s: &Option<ChannelStats>| s.as_ref().is_none_or(|s| s.mean.is_finite() && s.min.is_finite() && s.max.is_finite());
+    let clocks_ok = d.repeat_clocks.iter().all(|c| match &c.clock {
+        Ok(k) => k.mean_mhz.is_finite() && k.min_mhz.is_finite() && k.max_mhz.is_finite(),
+        Err(_) => true,
+    });
+    let map_ok = d.core_map.as_ref().is_none_or(|m| {
+        m.cores.iter().all(|q| {
+            q.ops_per_sec.is_none_or(f64::is_finite)
+                && q.stretch_pct.is_none_or(f64::is_finite)
+                && stats_ok(&q.active_clock)
+                && stats_ok(&q.req_clock)
+                && stats_ok(&q.vid)
+                && stats_ok(&q.power)
+        })
+    });
+    clocks_ok && map_ok
 }
 
 const FLUSH_ROWS: usize = 500;
@@ -616,7 +680,7 @@ struct IterRow {
 /// Consumes RunEvents in order. Buffers iteration/telemetry/event rows and flushes in one transaction
 /// every 500 rows or 250 ms, and always on RepeatFinished/Finished.
 pub struct Recorder<'a> {
-    conn: &'a mut Connection,
+    store: &'a mut Store,
     owner: Option<platform::ProcessIdentity>,
     /// True once Finished was recorded or the run was finalized (finish/abandon/drop).
     closed: bool,
@@ -639,7 +703,7 @@ impl Recorder<'_> {
             if self.run_id.is_some() {
                 return Err(StoreError::Protocol("duplicate Started event".into()));
             }
-            self.conn.execute(
+            self.store.conn.execute(
                 "INSERT INTO runs(uuid, workload_id, workload_version, contract_version, mode, label, threads, spec_json, resolved_params_json, channels_json, started_at, system_json, affinity_json, owner_pid, owner_created, heartbeat_at)
                  VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?11)",
                 params![
@@ -660,7 +724,7 @@ impl Recorder<'_> {
                     self.owner.map(|o| o.created as i64),
                 ],
             )?;
-            let id = self.conn.last_insert_rowid();
+            let id = self.store.conn.last_insert_rowid();
             self.run_id = Some(id);
             return Ok(Some(id));
         }
@@ -727,7 +791,7 @@ impl Recorder<'_> {
                 if let Some(k) = &kind {
                     self.devices.insert(PAGE_KIND_KEY.into(), serde_json::Value::String(k.clone()));
                 }
-                self.conn.execute(
+                self.store.conn.execute(
                     "UPDATE runs SET finished_at = ?1, status = ?2, summary_json = ?3, crash_json = NULL, \
                      devices_json = CASE WHEN ?5 IS NULL THEN devices_json \
                      ELSE json_set(COALESCE(devices_json, '{}'), '$.page_kind', ?5) END WHERE id = ?4",
@@ -739,6 +803,9 @@ impl Recorder<'_> {
                         kind
                     ],
                 )?;
+                // The run is already durably finished: a persist failure is swallowed on purpose and leaves
+                // `derived_json` NULL, so readers fall back to the scan.
+                let _ = self.persist_derived(run_id);
                 self.closed = true;
                 return Ok(None);
             }
@@ -749,8 +816,27 @@ impl Recorder<'_> {
         Ok(None)
     }
 
+    /// Compute the repeat clocks and the core map once and store them in `runs.derived_json`.
+    fn persist_derived(&mut self, run_id: RunId) -> Result<(), StoreError> {
+        let detail = self.store.get_run(run_id)?;
+        let repeat_clocks = match self.store.summary(run_id)? {
+            Some(s) if !s.repeats.is_empty() => self.store.scan_repeat_clocks(run_id, &detail, &s)?,
+            _ => Vec::new(),
+        };
+        let core_map = self.store.scan_core_map(run_id)?;
+        let d = Derived { v: DERIVED_VERSION, repeat_clocks, core_map };
+        if !derived_is_finite(&d) {
+            return Ok(());
+        }
+        self.store.conn.execute(
+            "UPDATE runs SET derived_json = ?1 WHERE id = ?2",
+            params![serde_json::to_string(&d)?, run_id],
+        )?;
+        Ok(())
+    }
+
     fn write_devices(&mut self, run_id: RunId) -> Result<(), StoreError> {
-        self.conn.execute(
+        self.store.conn.execute(
             "UPDATE runs SET devices_json = ?1 WHERE id = ?2",
             params![serde_json::to_string(&self.devices)?, run_id],
         )?;
@@ -770,7 +856,7 @@ impl Recorder<'_> {
         if self.rows == 0 {
             return Ok(());
         }
-        let tx = self.conn.transaction()?;
+        let tx = self.store.conn.transaction()?;
         {
             let mut ins = tx.prepare_cached(
                 "INSERT INTO iterations(run_id, repeat, worker, idx, t_start_ns, duration_ns, ops, bytes, extra_json, lp_group, lp_number) VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11)",
@@ -803,7 +889,7 @@ impl Recorder<'_> {
             return Ok(());
         }
         self.closed = true;
-        crash::mark_row(self.conn, run_id, cause, detail).map(|_| ())
+        crash::mark_row(&mut self.store.conn, run_id, cause, detail).map(|_| ())
     }
 
     /// Flush any buffered rows; a run that was Started but never Finished is marked interrupted
@@ -852,6 +938,20 @@ mod tests {
     use super::*;
     use engine::{IterationRecord, LogicalProcessor, RunSpec};
     use workload_api::{Descriptor, Mode, Requirements, WorkloadClass};
+
+    #[test]
+    fn derived_is_finite_rejects_non_finite_floats() {
+        let clock = |mean_mhz: f64| RepeatClock {
+            repeat: 0,
+            clock: Ok(ClockStats { mean_mhz, min_mhz: 1.0, max_mhz: 2.0, samples: 3 }),
+        };
+        let derived = |c: RepeatClock| Derived { v: DERIVED_VERSION, repeat_clocks: vec![c], core_map: None };
+        assert!(derived_is_finite(&derived(clock(1.5))));
+        assert!(!derived_is_finite(&derived(clock(f64::NAN))));
+        assert!(!derived_is_finite(&derived(clock(f64::INFINITY))));
+        let no_clock = RepeatClock { repeat: 1, clock: Err(NoClockReason::Unpinned) };
+        assert!(derived_is_finite(&derived(no_clock)));
+    }
 
     #[test]
     fn hypervisor_of_parses_only_real_blobs() {

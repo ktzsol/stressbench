@@ -57,7 +57,7 @@ pub(crate) fn msg<T>(s: impl Into<String>) -> Result<T, ReportError> {
 }
 
 /// JSON object describing one stored run (shared by `show` and `export --what summary`).
-pub fn run_json(d: &RunDetail) -> Value {
+pub fn run_json(d: &RunDetail, counts: store::RunCounts) -> Value {
     fn parse_or_string(s: &str) -> Value {
         serde_json::from_str(s).unwrap_or_else(|_| Value::String(s.to_string()))
     }
@@ -78,9 +78,9 @@ pub fn run_json(d: &RunDetail) -> Value {
         "crash": d.crash,
         "system": d.system_json.as_deref().map(parse_or_string),
         "affinity": d.affinity_json.as_deref().map(parse_or_string),
-        "iteration_count": d.iteration_count,
-        "telemetry_count": d.telemetry_count,
-        "event_count": d.event_count,
+        "iteration_count": counts.iterations,
+        "telemetry_count": counts.telemetry,
+        "event_count": counts.events,
     })
 }
 
@@ -711,7 +711,7 @@ fn export_to(store: &Store, rows: &[RunRow], format: ExportFormat, what: ExportW
         ExportWhat::Summary => {
             let mut arr = JsonArray::begin(w)?;
             for r in rows {
-                arr.push(&run_json(&store.get_run(r.id)?))?;
+                arr.push(&run_json(&store.get_run(r.id)?, store.run_counts(r.id)?))?;
             }
             arr.end()?;
         }

@@ -93,7 +93,7 @@ fn finish_without_finished_marks_interrupted() {
     assert_eq!(c.cause, InterruptCause::RecorderClosed);
     assert!(c.last_activity_at.is_some()); // heartbeat_at, read at marking time
     assert!(d.summary_json.is_none());
-    assert_eq!(d.iteration_count, 2);
+    assert_eq!(store.run_counts(id).unwrap().iterations, 2);
 }
 
 #[test]
