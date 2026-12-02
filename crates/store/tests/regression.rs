@@ -371,3 +371,15 @@ fn only_first_workload_info_is_stored() {
     let j = store.get_run(id).unwrap().devices_json.unwrap();
     assert!(j.contains("\"RTX\"") && !j.contains("SECOND"), "{j}");
 }
+
+#[test]
+fn intel_active_clock_is_the_reference_clock() {
+    let mut store = Store::open_in_memory().unwrap();
+    let mut ev = ticks(1000, &[("intel.core0_active_clock", 4000.0), ("intel.core1_active_clock", 4200.0)]);
+    ev.extend(its(0, 0, 100, 800, lp(0)));
+    ev.extend(its(0, 1, 100, 800, lp(2)));
+    let id = record(&mut store, "x", system(), ev, &[8200.0]);
+    let p = points(&store, id);
+    let c = p.repeats[0].clock.expect("clock");
+    assert_eq!(c.mean_mhz, 4100.0);
+}

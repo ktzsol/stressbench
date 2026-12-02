@@ -521,3 +521,25 @@ fn gap_fill_core_switch_and_partial_start() {
     let m = rec_map(&mut store, Rec::new(ev));
     assert_eq!(m.cores[0].active_clock.as_ref().unwrap().samples, 4);
 }
+
+#[test]
+fn intel_channels_feed_the_core_map_without_stretch() {
+    let mut store = Store::open_in_memory().unwrap();
+    let mut ev = ticks(
+        1000,
+        &[
+            ("intel.core0_active_clock", 4000.0),
+            ("intel.core0_vid", 1.2),
+            ("intel.core0_ratio_clock", 4200.0),
+            ("intel.core0_temp", 70.0),
+        ],
+    );
+    ev.extend(its(0, 1000, lp(0)));
+    let id = record(&mut store, Rec::new(ev));
+    let m = map(&store, id);
+    let c0 = &m.cores[0];
+    assert!((c0.active_clock.as_ref().unwrap().mean - 4000.0).abs() < 1e-9);
+    assert!((c0.vid.as_ref().unwrap().mean - 1.2).abs() < 1e-9);
+    assert!(c0.req_clock.is_none() && c0.stretch_pct.is_none() && c0.power.is_none());
+    assert!(!m.has_req_clock);
+}

@@ -63,15 +63,15 @@ pub struct CoreQuality {
     pub workload_errors: u64,
     /// Counted core hardware errors with an LP on this core.
     pub hw_errors: u64,
-    /// `amd.core{N}_active_clock` over covered ticks.
+    /// `{amd|intel}.core{N}_active_clock` over covered ticks.
     pub active_clock: Option<ChannelStats>,
-    /// `amd.core{N}_req_clock` over covered ticks.
+    /// `amd.core{N}_req_clock` over covered ticks (AMD only; Intel's `_ratio_clock` is not a requested clock).
     pub req_clock: Option<ChannelStats>,
     /// `(1 - active/requested) * 100` over covered ticks carrying both; None when not computable.
     pub stretch_pct: Option<f64>,
-    /// `amd.core{N}_vid` (V).
+    /// `{amd|intel}.core{N}_vid` (V).
     pub vid: Option<ChannelStats>,
-    /// `amd.core{N}_power` (W).
+    /// `{amd|intel}.core{N}_power` (W).
     pub power: Option<ChannelStats>,
     /// The run was interrupted while this core was loaded.
     pub suspect: bool,
@@ -185,9 +185,9 @@ enum Kind {
     Power,
 }
 
-/// `amd.core{N}_{active_clock|req_clock|vid|power}` → (N, kind).
+/// `{amd|intel}.core{N}_{active_clock|req_clock|vid|power}` → (N, kind).
 fn core_channel(id: &str) -> Option<(u32, Kind)> {
-    let rest = id.strip_prefix("amd.core")?;
+    let rest = id.strip_prefix("amd.core").or_else(|| id.strip_prefix("intel.core"))?;
     let (n, suffix) = rest.split_once('_')?;
     let kind = match suffix {
         "active_clock" => Kind::Active,

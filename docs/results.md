@@ -114,12 +114,12 @@ reference clock, throughput per MHz, the change in throughput and in clock again
 - **Regression.** A configuration regresses when its throughput is significantly lower than the running peak (Welch's
   t-test, 95%) by at least `--drop-pct` percent (default 2).
 - **Reference clock.** For CPU workloads it is the active clock of the cores the workload ran on
-  (`amd.core<N>_active_clock` telemetry, so AMD telemetry through PawnIO is required), averaged over each repeat. It
-  needs a pinned run (`--pin` other than `none`), because the cores come from the recorded logical processor of each
-  iteration. For `gpu.*` workloads it is the NVML clock of the stressed GPU: the memory clock for `gpu.vram`, the
-  graphics clock for the other `gpu.*` workloads. A core-clock throttle that slows `gpu.vram` is not seen by its
-  memory-clock reference, so check the graphics clock and limit flags in the run's telemetry before trusting a
-  `gpu.vram` same-clock verdict.
+  (`amd.core<N>_active_clock` or `intel.core<N>_active_clock` telemetry, so AMD or Intel telemetry through PawnIO is
+  required), averaged over each repeat. It needs a pinned run (`--pin` other than `none`), because the cores come from
+  the recorded logical processor of each iteration. For `gpu.*` workloads it is the NVML clock of the stressed GPU: the
+  memory clock for `gpu.vram`, the graphics clock for the other `gpu.*` workloads. A core-clock throttle that slows
+  `gpu.vram` is not seen by its memory-clock reference, so check the graphics clock and limit flags in the run's
+  telemetry before trusting a `gpu.vram` same-clock verdict.
 - **Clock held.** The clock counts as held when it is at most `--clock-tol-pct` percent below the peak's clock
   (default 1).
 
@@ -178,12 +178,12 @@ Verdicts, in order of precedence:
 | stretched | Clock stretch is at or above 1.0 % (a heuristic threshold). |
 | clean | Tested with none of the above. |
 
-A telemetry interval counts for a core only when that core's first logical processor ran iterations for at least 90 %
-of it, so intervals that straddle a core switch are left out. A channel mean is shown after at least 3 such
-intervals. Stretch is `(1 - active / requested) * 100`, using the ratio of means over the covered intervals that carry
-both values: how far the active clock sits below the clock the hardware P-state requested. It is measured on AMD
-Zen-family CPUs (families 17h/19h/1Ah) with PawnIO telemetry and shows `n/a` elsewhere (never 0). A negative value
-means the active clock was above the requested one.
+A telemetry interval counts for a core only when that core's first logical processor ran iterations for at least 90 % of
+it, so intervals that straddle a core switch are left out. A channel mean is shown after at least 3 such intervals.
+Stretch is `(1 - active / requested) * 100`, using the ratio of means over the covered intervals that carry both values:
+how far the active clock sits below the clock the hardware P-state requested. It is measured on AMD Zen-family CPUs
+(families 17h/19h/1Ah) with PawnIO telemetry and shows `n/a` elsewhere (never 0); Intel has no requested clock, so it
+stays `n/a` there. A negative value means the active clock was above the requested one.
 
 Hardware errors are attributed to a core only when they are processor-core errors with a known logical processor.
 Memory, uncore and unlocated errors are listed on an "unattributed" line. A fault seen by both WHEA and MCA counts
@@ -203,6 +203,11 @@ New telemetry channels: `amd.core<N>_req_clock` (requested clock, MHz) on all Ze
 (voltage ID in volts, decoded from the 8-bit VID field) on most Zen to Zen3 models (SVI2) and on Zen5 (SVI3). The VID
 encoding of Van Gogh, Mendocino, Zen3+ (Rembrandt) and Zen4 is unverified, so there is no `vid` channel there. Zen to
 Zen4 decoding is tested against fixtures only (no hardware).
+
+Intel CPUs (Sandy Bridge or later) expose `intel.core<N>_eff_clock`, `intel.core<N>_active_clock`,
+`intel.core<N>_ratio_clock` (the current PERF_STATUS ratio, not a requested clock), `intel.core<N>_vid`,
+`intel.core<N>_temp`, `intel.package_temp`, `intel.package_power`, `intel.pp0_power` and `intel.sample_ms`. Each appears
+only if the CPU exposes it. This is tested against fixtures only and is not yet verified on Intel hardware.
 
 ## Longitudinal tracking
 

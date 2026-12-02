@@ -768,7 +768,7 @@ impl GuiApp {
                 .on_hover_text(
                     concat!(
                         "Clock, temperature and power sampling\n",
-                        "Auto: PawnIO (AMD CPU) and NVML (NVIDIA GPU), each if available\n",
+                        "Auto: PawnIO (AMD or Intel CPU) and NVML (NVIDIA GPU), each if available\n",
                         "NVIDIA: GPU clocks, power, temperature, utilisation and clock-limit reasons via NVML\n",
                         "Synthetic: fake data for testing the GUI",
                     ),
@@ -802,7 +802,7 @@ impl GuiApp {
             || matches!(self.hw_errors, HwErrorsChoice::Auto | HwErrorsChoice::Mca)
         {
             ui.label("PawnIO modules");
-            let hover = format!("folder containing AMDFamily17.bin\n{}", self.module_dir);
+            let hover = format!("folder containing AMDFamily17.bin / IntelMSR.bin\n{}", self.module_dir);
             ui.add(egui::TextEdit::singleline(&mut self.module_dir).desired_width(f32::INFINITY))
                 .on_hover_text(hover);
         }

@@ -15,8 +15,8 @@ It has a graphical interface (`stressbench-gui`) and a command-line tool (`stres
 ## Requirements
 
 - Windows 11 x64 and administrator rights. Both `stressbench.exe` and `stressbench-gui.exe` ask for elevation.
-- PawnIO 2.2.0 or newer for AMD CPU sensors, DIMM SPD reads and machine-check (MCA) banks. It is optional. Without it
-  Stressbench still runs, and prints a hint where a feature needs it.
+- PawnIO 2.2.0 or newer for AMD or Intel CPU sensors, DIMM SPD reads and machine-check (MCA) banks. It is optional.
+  Without it Stressbench still runs, and prints a hint where a feature needs it.
 - NVIDIA GPU telemetry uses NVML, which comes with the NVIDIA driver.
 - GPU workloads use Vulkan. The workloads with the `.d3d12` suffix use Direct3D 12. The ray-tracing workloads need a
   GPU and driver with ray query support, and `gpu.fp16` needs the Vulkan `shaderFloat16` feature. See

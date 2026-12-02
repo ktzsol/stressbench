@@ -1,8 +1,8 @@
 //! Clock-normalised regression detection: per-repeat reference clock extraction from stored telemetry and the
 //! progression report over labelled configurations. Shared by the CLI `regress` command and the GUI Compare view.
 //!
-//! The reference clock is `amd.core{N}_active_clock` of the cores the workload actually ran on. ALL knowledge of
-//! which channel is "the clock" lives in [`ref_clock_channel_core`] and [`reference_clock`]; they are the swap point
+//! The reference clock is `{amd|intel}.core{N}_active_clock` of the cores the workload actually ran on. ALL knowledge
+//! of which channel is "the clock" lives in [`ref_clock_channel_core`] and [`reference_clock`]; they are the swap point
 //! for a future requested-clock (CPPC) channel. GPU runs (`gpu.*` workloads) bypass both: their reference clock is the
 //! stressed GPU's NVML clock chosen by [`gpu_clock_suffix`] (`mem_clock` for gpu.vram, `graphics_clock` otherwise),
 //! found via the run's `devices_json` ([`reference_clock_gpu`]).
@@ -24,7 +24,7 @@ pub enum NoClockReason {
     Unpinned,
     /// `runs.system_json` is NULL, or none of the repeat's LPs is found in `topology.cores[].lps`.
     NoTopology,
-    /// The run has no samples of its reference clock channel (`amd.core*_active_clock` for CPU; the mapped NVML
+    /// The run has no samples of its reference clock channel (`{amd|intel}.core*_active_clock` for CPU; the mapped NVML
     /// clock for GPU).
     NoClockChannel,
     /// Fewer than [`MIN_CLOCK_SAMPLES`] usable samples inside the repeat window.
@@ -152,9 +152,11 @@ impl RegressionInput {
     }
 }
 
-/// Core index N of an `amd.core{N}_active_clock` channel id. Swap point (1/2) for a future requested-clock channel.
+/// Core index N of an `{amd|intel}.core{N}_active_clock` channel id. Swap point (1/2) for a future
+/// requested-clock channel.
 fn ref_clock_channel_core(channel: &str) -> Option<u32> {
-    channel.strip_prefix("amd.core")?.strip_suffix("_active_clock")?.parse().ok()
+    let rest = channel.strip_prefix("amd.core").or_else(|| channel.strip_prefix("intel.core"))?;
+    rest.strip_suffix("_active_clock")?.parse().ok()
 }
 
 /// One repeat as seen in the iteration rows.

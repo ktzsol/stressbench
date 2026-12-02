@@ -28,10 +28,10 @@ cargo build --release -p gui --bin stressbench-gui
 
 Both executables ask for administrator rights, so run them from an elevated terminal (or accept the prompt).
 
-AMD CPU sensors, SPD reads and machine-check polling need PawnIO and its module files. The executables look for the
-module files in a `pawnio-modules` folder next to the executable. Use `--pawnio-modules <dir>`, or the environment
-variable `STRESSBENCH_PAWNIO_MODULES`, to point somewhere else. The installer and the portable zip ship the modules;
-a plain `cargo build` does not, so a development build reports PawnIO as unavailable and runs without those features
+AMD or Intel CPU sensors, SPD reads and machine-check polling need PawnIO and its module files. The executables look for
+the module files in a `pawnio-modules` folder next to the executable. Use `--pawnio-modules <dir>`, or the environment
+variable `STRESSBENCH_PAWNIO_MODULES`, to point somewhere else. The installer and the portable zip ship the modules; a
+plain `cargo build` does not, so a development build reports PawnIO as unavailable and runs without those features
 unless you point it at the modules.
 
 ## Tests
@@ -107,10 +107,10 @@ Parameters:
 | `-PawnIOTest` | Test build of the installer that forces the PawnIO install task and never runs the PawnIO setup. Output goes to `target\packaging\out-test`. |
 | `-PawnIOSha256Override` | Test only, with `-PawnIOTest`: a wrong hash, to exercise the failure path. |
 
-The pins are at the top of the script: PawnIO.Modules 0.2.12 (only `AMDFamily17.bin`, `SmbusPIIX4.bin`,
-`SmbusI801.bin` and the license text are staged into `pawnio-modules`) and the PawnIO 2.2.0 setup, each with a
-SHA-256. The PawnIO setup is never staged or shipped: the installer can download it at install time, check the hash and
-run it. The installer definition is `packaging\stressbench.iss`. The text files that ship with the package are
+The pins are at the top of the script: PawnIO.Modules 0.2.12 (only `AMDFamily17.bin`, `IntelMSR.bin`, `SmbusPIIX4.bin`,
+`SmbusI801.bin` and the license text are staged into `pawnio-modules`) and the PawnIO 2.2.0 setup, each with a SHA-256.
+The PawnIO setup is never staged or shipped: the installer can download it at install time, check the hash and run it.
+The installer definition is `packaging\stressbench.iss`. The text files that ship with the package are
 `packaging\README.txt` and `packaging\THIRD-PARTY-NOTICES.txt`.
 
 ## Repository layout
@@ -125,7 +125,7 @@ run it. The installer definition is `packaging\stressbench.iss`. The text files 
 | `crates/workloads-mem` | Memory workloads. |
 | `crates/workloads-gpu` | GPU compute workloads (Vulkan and Direct3D 12). |
 | `crates/workloads-storage` | File-based, unbuffered, queue-depth-driven I/O workloads that verify every byte they read. |
-| `crates/telemetry` | The telemetry provider contract, the AMD (PawnIO) and NVIDIA (NVML) providers, SPD decoding, and hardware error sources (WHEA, MCA). |
+| `crates/telemetry` | The telemetry provider contract, the AMD and Intel (PawnIO) and NVIDIA (NVML) providers, SPD decoding, and hardware error sources (WHEA, MCA). |
 | `crates/pawnio` | Minimal FFI wrapper over `PawnIOLib.dll`, the PawnIO user-mode library. |
 | `crates/platform` | Windows platform layer: CPU topology, thread pinning and per-run system information. |
 | `crates/store` | SQLite run store: history queries, comparison, regression, crash bookkeeping and bundles. |

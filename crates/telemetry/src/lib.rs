@@ -2,6 +2,7 @@
 #![forbid(unsafe_code)]
 
 pub mod amd_zen;
+pub mod cpu;
 pub mod hwerr;
 pub mod intel_msr;
 pub mod nvml;

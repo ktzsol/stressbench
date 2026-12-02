@@ -16,7 +16,7 @@ use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 use std::time::{Duration, Instant};
 use store::{Recorder, Store};
 use telemetry::TelemetryProvider;
-use telemetry::amd_zen::{AmdZenProvider, resolve_module_dir};
+use telemetry::amd_zen::resolve_module_dir;
 use telemetry::hwerr::HwErrorSource;
 use telemetry::hwerr::mca::{McaBankKind, McaPoller};
 use telemetry::hwerr::whea::{WheaSource, recent_events};
@@ -97,7 +97,7 @@ enum Cmd {
         /// Run id.
         run_id: i64,
     },
-    /// Sample the hardware sensors (AMD via PawnIO, NVIDIA via NVML) a few times and print them.
+    /// Sample the hardware sensors (AMD or Intel via PawnIO, NVIDIA via NVML) a few times and print them.
     Sensors {
         /// Directory holding the PawnIO module blobs.
         #[arg(long)]
@@ -252,8 +252,8 @@ struct RunArgs {
     /// Do not store the run.
     #[arg(long)]
     no_store: bool,
-    /// Telemetry source: auto (PawnIO and NVML, each best-effort), pawnio (AMD only), nvml (NVIDIA only), synthetic (fake
-    /// data), none.
+    /// Telemetry source: auto (PawnIO and NVML, each best-effort), pawnio (AMD Zen or Intel CPU), nvml (NVIDIA only),
+    /// synthetic (fake data), none.
     #[arg(long, value_enum, default_value = "auto")]
     telemetry: TelemetryArg,
     /// Directory holding the PawnIO module blobs.
@@ -543,29 +543,29 @@ fn cmd_cores(db: &std::path::Path, id: i64) -> Result<u8, String> {
     Ok(0)
 }
 
-/// Failure to open the AMD provider: the message plus an optional PawnIO install hint (printed after the message).
-struct AmdOpenError {
+/// Failure to open the CPU provider: the message plus an optional PawnIO install hint (printed after the message).
+struct CpuOpenFailure {
     msg: String,
     hint: Option<&'static str>,
 }
 
-impl std::fmt::Display for AmdOpenError {
+impl std::fmt::Display for CpuOpenFailure {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.write_str(&self.msg)
     }
 }
 
-impl AmdOpenError {
+impl CpuOpenFailure {
     /// Print the install hint on its own stderr line, if there is one.
     fn print_hint(&self) {
         print_pawnio_hint(self.hint);
     }
 }
 
-impl From<AmdOpenError> for String {
+impl From<CpuOpenFailure> for String {
     /// Used by `?` where the error becomes the command's final message: the hint follows on its own line
     /// (unless it was already shown).
-    fn from(e: AmdOpenError) -> String {
+    fn from(e: CpuOpenFailure) -> String {
         format!("{}{}", e.msg, pawnio_hint_suffix(e.hint))
     }
 }
@@ -591,18 +591,12 @@ fn pawnio_hint_suffix(h: Option<&'static str>) -> String {
     take_hint_with(&PAWNIO_HINT_SHOWN, h).map(|h| format!("\n{h}")).unwrap_or_default()
 }
 
-/// Open the AMD provider and print its success line.
-fn open_amd(modules: Option<&Path>) -> Result<Box<dyn TelemetryProvider>, AmdOpenError> {
-    let p = AmdZenProvider::open(&resolve_module_dir(modules))
-        .map_err(|e| AmdOpenError { msg: e.to_string(), hint: e.hint() })?;
-    let i = p.info();
-    eprintln!(
-        "telemetry: amd via PawnIO ({} cores, P0 {} MHz, tctl {})",
-        i.cores,
-        i.p0_mhz.map_or("n/a".to_string(), |v| format!("{v:.0}")),
-        if i.tctl { "on" } else { "off" }
-    );
-    Ok(Box::new(p))
+/// Open the CPU provider (AMD Zen or Intel by vendor) and print its success line.
+fn open_cpu(modules: Option<&Path>) -> Result<Box<dyn TelemetryProvider>, CpuOpenFailure> {
+    let p = telemetry::cpu::open_cpu_provider(&resolve_module_dir(modules))
+        .map_err(|e| CpuOpenFailure { msg: e.msg, hint: e.hint })?;
+    eprintln!("telemetry: {}", p.summary);
+    Ok(p.provider)
 }
 
 /// Open the NVML provider and print its success line (plus a skipped line when metrics or devices were omitted).
@@ -618,12 +612,12 @@ fn open_nvml() -> Result<Box<dyn TelemetryProvider>, NvmlOpenError> {
 fn cmd_sensors(modules: Option<&std::path::Path>, interval: Duration, count: u32) -> Result<u8, String> {
     let mut providers: Vec<Box<dyn TelemetryProvider>> = Vec::new();
     let mut errors = Vec::new();
-    match open_amd(modules) {
+    match open_cpu(modules) {
         Ok(p) => providers.push(p),
         Err(e) => {
-            eprintln!("note: amd unavailable: {e}");
+            eprintln!("note: cpu telemetry unavailable: {e}");
             e.print_hint();
-            errors.push(format!("amd: {e}"));
+            errors.push(format!("cpu: {e}"));
         }
     }
     match open_nvml() {
@@ -1282,10 +1276,10 @@ fn cmd_run(a: RunArgs, db: &std::path::Path) -> Result<u8, String> {
             eprintln!("telemetry: synthetic (fake data)");
             providers.push(Box::new(SyntheticProvider::new(a.seed, threads)));
         }
-        TelemetryArg::Pawnio => providers.push(open_amd(a.pawnio_modules.as_deref())?),
+        TelemetryArg::Pawnio => providers.push(open_cpu(a.pawnio_modules.as_deref())?),
         TelemetryArg::Nvml => providers.push(open_nvml().map_err(|e| e.to_string())?),
         TelemetryArg::Auto => {
-            match open_amd(a.pawnio_modules.as_deref()) {
+            match open_cpu(a.pawnio_modules.as_deref()) {
                 Ok(p) => providers.push(p),
                 Err(e) => {
                     eprintln!("telemetry: PawnIO unavailable ({e})");

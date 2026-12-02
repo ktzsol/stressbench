@@ -100,7 +100,7 @@ Telemetry and hardware errors:
 
 | Flag | Value | Default | Meaning |
 |---|---|---|---|
-| `--telemetry` | `auto`, `pawnio`, `nvml`, `synthetic`, `none` | `auto` | Telemetry source. `auto` uses PawnIO and NVML, each best-effort. `pawnio` is AMD only, `nvml` is NVIDIA only, `synthetic` is fake data. |
+| `--telemetry` | `auto`, `pawnio`, `nvml`, `synthetic`, `none` | `auto` | Telemetry source. `auto` uses PawnIO and NVML, each best-effort. `pawnio` is the CPU provider (AMD Zen or Intel Sandy Bridge or later), `nvml` is NVIDIA only, `synthetic` is fake data. |
 | `--no-telemetry` | | | Disable telemetry (same as `--telemetry none`). |
 | `--telemetry-interval` | duration | `500ms` | Telemetry sampling interval. |
 | `--pawnio-modules` | directory | | Directory holding the PawnIO module blobs. |
@@ -369,8 +369,8 @@ stressbench cores 12
 
 ## sensors
 
-Sample the hardware sensors (AMD through PawnIO, NVIDIA through NVML) a few times and print them. It does not run a
-workload.
+Sample the hardware sensors (AMD or Intel through PawnIO, NVIDIA through NVML) a few times and print them. It does not
+run a workload.
 
 | Flag | Value | Default | Meaning |
 |---|---|---|---|
