@@ -25,6 +25,9 @@ pub use longitudinal::{DEFAULT_TRACK_LABEL, HardwareKey, Series, SeriesRun, Trac
 pub use regression::*;
 mod schema;
 
+pub(crate) const TELEMETRY_READ_SQL: &str = "SELECT t_ns, channel, value FROM telemetry WHERE run_id = ?1 ORDER BY t_ns, channel";
+pub(crate) const ITERATION_READ_SQL: &str = "SELECT repeat, worker, idx, t_start_ns, duration_ns, ops, bytes, extra_json, lp_group, lp_number FROM iterations WHERE run_id = ?1 ORDER BY repeat, worker, idx";
+
 use engine::RunEvent;
 use rusqlite::{Connection, OptionalExtension, params};
 use serde::{Deserialize, Serialize};
@@ -282,9 +285,7 @@ impl Store {
         self.ensure_run(id)?;
         let mut st = self
             .conn
-            .prepare(
-                "SELECT repeat, worker, idx, t_start_ns, duration_ns, ops, bytes, extra_json, lp_group, lp_number FROM iterations WHERE run_id = ?1 ORDER BY repeat, worker, idx",
-            )
+            .prepare(ITERATION_READ_SQL)
             .map_err(StoreError::from)?;
         let rows = st
             .query_map(params![id], |r| {
@@ -317,7 +318,7 @@ impl Store {
         self.ensure_run(id)?;
         let mut st = self
             .conn
-            .prepare("SELECT t_ns, channel, value FROM telemetry WHERE run_id = ?1 ORDER BY t_ns, channel")
+            .prepare(TELEMETRY_READ_SQL)
             .map_err(StoreError::from)?;
         let rows = st
             .query_map(params![id], |r| Ok(TelemetryRow { t_ns: r.get(0)?, channel: r.get(1)?, value: r.get(2)? }))
@@ -938,6 +939,27 @@ mod tests {
     use super::*;
     use engine::{IterationRecord, LogicalProcessor, RunSpec};
     use workload_api::{Descriptor, Mode, Requirements, WorkloadClass};
+
+    fn plan(store: &Store, sql: &str, two_params: bool) -> Vec<String> {
+        let mut st = store.conn.prepare(&format!("EXPLAIN QUERY PLAN {sql}")).unwrap();
+        let map = |r: &rusqlite::Row<'_>| r.get::<_, String>(3);
+        let rows = if two_params { st.query_map(params![1, "x"], map) } else { st.query_map(params![1], map) };
+        rows.unwrap().map(Result::unwrap).collect()
+    }
+
+    #[test]
+    fn read_queries_use_intended_indexes() {
+        let store = Store::open_in_memory().unwrap();
+        let tel = plan(&store, TELEMETRY_READ_SQL, false);
+        let it = plan(&store, ITERATION_READ_SQL, false);
+        let link = plan(&store, link_health::LINK_MAX_SQL, true);
+        println!("telemetry plan: {tel:?}\niteration plan: {it:?}\nlink plan: {link:?}");
+        assert!(tel.iter().any(|l| l.contains("telemetry_by_time")), "{tel:?}");
+        assert!(!tel.iter().any(|l| l.contains("USE TEMP B-TREE FOR ORDER BY")), "{tel:?}");
+        assert!(it.iter().any(|l| l.contains("iterations_by_run")), "{it:?}");
+        assert!(!it.iter().any(|l| l.contains("TEMP B-TREE")), "{it:?}");
+        assert!(link.iter().any(|l| l.contains("telemetry_by_run")), "{link:?}");
+    }
 
     #[test]
     fn derived_is_finite_rejects_non_finite_floats() {

@@ -395,6 +395,8 @@ pub fn link_change_of(items: &[LoadedLink]) -> Option<LinkChange> {
 /// Target plus normalised loaded gen / width.
 type LoadedParts = (LinkTarget, Option<u32>, Option<u32>);
 
+pub(crate) const LINK_MAX_SQL: &str = "SELECT MAX(value) FROM telemetry WHERE run_id = ?1 AND channel = ?2";
+
 impl Store {
     /// devices_json -> link_target -> max gen/width (normalised), no means query. Ok(None) exactly when link_health would.
     fn loaded_link(&self, id: RunId) -> Result<Option<LoadedParts>, StoreError> {
@@ -403,7 +405,7 @@ impl Store {
         let Some(target) = link_target(&v) else { return Ok(None) };
         let max_channel = |ch: &str| -> Result<Option<f64>, StoreError> {
             Ok(self.conn.query_row(
-                "SELECT MAX(value) FROM telemetry WHERE run_id = ?1 AND channel = ?2",
+                LINK_MAX_SQL,
                 params![id, ch],
                 |r| r.get::<_, Option<f64>>(0),
             )?)

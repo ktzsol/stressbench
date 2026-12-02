@@ -3,7 +3,7 @@ use crate::StoreError;
 use rusqlite::Connection;
 
 /// Highest schema version this build understands.
-pub const SCHEMA_VERSION: i64 = 6;
+pub const SCHEMA_VERSION: i64 = 7;
 
 const V1: &str = "
 CREATE TABLE runs(
@@ -94,6 +94,12 @@ pub fn migrate(conn: &mut Connection) -> Result<(), StoreError> {
     if v < 6 {
         tx.execute_batch("ALTER TABLE runs ADD COLUMN derived_json TEXT;")?;
     }
+    if v < 7 {
+        // v7: time-major telemetry index; for_each_telemetry otherwise sorts every telemetry row of the run
+        // (M10a3a: 8.7 s → 0.85 s on 4.78M rows). Built once on upgrade, ~0.3 s per 1M telemetry rows,
+        // under the migration write lock.
+        tx.execute_batch("CREATE INDEX IF NOT EXISTS telemetry_by_time ON telemetry(run_id, t_ns);")?;
+    }
     tx.pragma_update(None, "user_version", SCHEMA_VERSION)?;
     tx.commit()?;
     Ok(())
@@ -125,8 +131,38 @@ mod tests {
         assert!(cols.contains(&"derived_json".to_string()), "missing column derived_json");
     }
 
+    fn assert_v7_index(conn: &Connection) {
+        let n: i64 = conn
+            .query_row("SELECT COUNT(*) FROM sqlite_master WHERE type='index' AND name='telemetry_by_time'", [], |r| r.get(0))
+            .unwrap();
+        assert_eq!(n, 1);
+        let mut st = conn.prepare("PRAGMA index_info(telemetry_by_time)").unwrap();
+        let cols: Vec<String> = st.query_map([], |r| r.get::<_, String>(2)).unwrap().map(Result::unwrap).collect();
+        assert_eq!(cols, vec!["run_id".to_string(), "t_ns".to_string()]);
+    }
+
     #[test]
-    fn migrates_v1_to_v6() {
+    fn migrates_v6_to_v7() {
+        let mut conn = Connection::open_in_memory().unwrap();
+        migrate(&mut conn).unwrap();
+        conn.execute_batch("DROP INDEX telemetry_by_time; PRAGMA user_version = 6;").unwrap();
+        conn.execute_batch(
+            "INSERT INTO runs(id, uuid, workload_id, workload_version, contract_version, mode, threads, spec_json,
+                resolved_params_json, channels_json, started_at)
+                VALUES (1, 'u1', 'test.mock', '1.0.0', 1, 'stress', 1, '{}', '{}', '[]', '2026-01-01T00:00:00+00:00');
+             INSERT INTO telemetry(run_id, t_ns, channel, value) VALUES (1, 1, 'a', 1.0), (1, 2, 'a', 2.0), (1, 2, 'b', 3.0);",
+        )
+        .unwrap();
+        migrate(&mut conn).unwrap();
+        assert_v7_index(&conn);
+        let v: i64 = conn.query_row("PRAGMA user_version", [], |r| r.get(0)).unwrap();
+        assert_eq!(v, 7);
+        let n: i64 = conn.query_row("SELECT COUNT(*) FROM telemetry", [], |r| r.get(0)).unwrap();
+        assert_eq!(n, 3);
+    }
+
+    #[test]
+    fn migrates_v1_to_v7() {
         let mut conn = Connection::open_in_memory().unwrap();
         conn.execute_batch(V1).unwrap();
         conn.pragma_update(None, "user_version", 1).unwrap();
@@ -134,9 +170,10 @@ mod tests {
         let v: i64 = conn
             .query_row("PRAGMA user_version", [], |r| r.get(0))
             .unwrap();
-        assert_eq!(v, 6);
+        assert_eq!(v, SCHEMA_VERSION);
         assert_v5_columns(&conn);
         assert_v6_columns(&conn);
+        assert_v7_index(&conn);
         let cols = iter_columns(&conn);
         assert!(cols.contains(&"lp_group".to_string()));
         assert!(cols.contains(&"lp_number".to_string()));
@@ -226,15 +263,16 @@ mod tests {
     }
 
     #[test]
-    fn fresh_db_migrates_to_v6() {
+    fn fresh_db_migrates_to_v7() {
         let mut conn = Connection::open_in_memory().unwrap();
         migrate(&mut conn).unwrap();
         let v: i64 = conn
             .query_row("PRAGMA user_version", [], |r| r.get(0))
             .unwrap();
-        assert_eq!(v, 6);
+        assert_eq!(v, SCHEMA_VERSION);
         assert_v5_columns(&conn);
         assert_v6_columns(&conn);
+        assert_v7_index(&conn);
         assert!(iter_columns(&conn).contains(&"lp_number".to_string()));
     }
 }
