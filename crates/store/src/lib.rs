@@ -990,13 +990,13 @@ mod tests {
         let tel = plan(&store, TELEMETRY_READ_SQL, false);
         let it = plan(&store, ITERATION_READ_SQL, false);
         let link = plan(&store, link_health::LINK_MAX_SQL, true);
-        println!("telemetry plan: {tel:?}\niteration plan: {it:?}\nlink plan: {link:?}");
+        let lean = plan(&store, ITERATION_SCAN_SQL, false);
+        println!("telemetry plan: {tel:?}\niteration plan: {it:?}\nlean plan: {lean:?}\nlink plan: {link:?}");
         assert!(tel.iter().any(|l| l.contains("telemetry_by_time")), "{tel:?}");
         assert!(!tel.iter().any(|l| l.contains("USE TEMP B-TREE FOR ORDER BY")), "{tel:?}");
         assert!(it.iter().any(|l| l.contains("iterations_by_run")), "{it:?}");
         assert!(!it.iter().any(|l| l.contains("TEMP B-TREE")), "{it:?}");
-        let lean = plan(&store, ITERATION_SCAN_SQL, false);
-        assert!(lean.iter().any(|l| l.contains("iterations_by_run")), "{lean:?}");
+        assert!(lean.iter().any(|l| l.contains("COVERING INDEX iterations_by_run")), "{lean:?}");
         assert!(!lean.iter().any(|l| l.contains("TEMP B-TREE")), "{lean:?}");
         assert!(link.iter().any(|l| l.contains("telemetry_by_run")), "{link:?}");
     }

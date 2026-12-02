@@ -360,7 +360,7 @@ fn bundle_export_is_a_single_file_and_info_matches() {
     assert_eq!(mode, "delete");
     let read = read_bundle_info(&bundle).unwrap();
     assert_eq!(read, info);
-    assert_eq!((read.bundle_version, read.schema_version, read.redacted), (BUNDLE_VERSION, 7, true));
+    assert_eq!((read.bundle_version, read.schema_version, read.redacted), (BUNDLE_VERSION, 8, true));
     let idx: i64 = raw(&bundle)
         .query_row("SELECT COUNT(*) FROM sqlite_master WHERE type='index' AND name='telemetry_by_time'", [], |r| r.get(0))
         .unwrap();

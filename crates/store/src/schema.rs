@@ -3,7 +3,7 @@ use crate::StoreError;
 use rusqlite::Connection;
 
 /// Highest schema version this build understands.
-pub const SCHEMA_VERSION: i64 = 7;
+pub const SCHEMA_VERSION: i64 = 8;
 
 const V1: &str = "
 CREATE TABLE runs(
@@ -100,6 +100,14 @@ pub fn migrate(conn: &mut Connection) -> Result<(), StoreError> {
         // under the migration write lock.
         tx.execute_batch("CREATE INDEX IF NOT EXISTS telemetry_by_time ON telemetry(run_id, t_ns);")?;
     }
+    if v < 8 {
+        // v8: covering iterations index; ITERATION_SCAN_SQL (Finished/derived scan) reads only the index
+        // (M10a3d/e: 1.9 s → 0.11 s per 1M rows, +17.5 MB). Rebuilt once on upgrade under the migration write lock.
+        tx.execute_batch(
+            "DROP INDEX IF EXISTS iterations_by_run; \
+             CREATE INDEX iterations_by_run ON iterations(run_id, repeat, worker, idx, t_start_ns, duration_ns, ops, lp_group, lp_number);",
+        )?;
+    }
     tx.pragma_update(None, "user_version", SCHEMA_VERSION)?;
     tx.commit()?;
     Ok(())
@@ -141,8 +149,50 @@ mod tests {
         assert_eq!(cols, vec!["run_id".to_string(), "t_ns".to_string()]);
     }
 
+    fn assert_v8_index(conn: &Connection) {
+        let n: i64 = conn
+            .query_row("SELECT COUNT(*) FROM sqlite_master WHERE type='index' AND name='iterations_by_run'", [], |r| r.get(0))
+            .unwrap();
+        assert_eq!(n, 1);
+        let mut st = conn.prepare("PRAGMA index_info(iterations_by_run)").unwrap();
+        let cols: Vec<String> = st.query_map([], |r| r.get::<_, String>(2)).unwrap().map(Result::unwrap).collect();
+        let want = ["run_id", "repeat", "worker", "idx", "t_start_ns", "duration_ns", "ops", "lp_group", "lp_number"];
+        assert_eq!(cols, want.iter().map(|s| s.to_string()).collect::<Vec<_>>());
+    }
+
     #[test]
-    fn migrates_v6_to_v7() {
+    fn migrates_v7_to_v8() {
+        let mut conn = Connection::open_in_memory().unwrap();
+        migrate(&mut conn).unwrap();
+        conn.execute_batch(
+            "DROP INDEX iterations_by_run; CREATE INDEX iterations_by_run ON iterations(run_id, repeat, worker, idx); \
+             PRAGMA user_version = 7;",
+        )
+        .unwrap();
+        let mut st = conn.prepare("PRAGMA index_info(iterations_by_run)").unwrap();
+        let old: Vec<String> = st.query_map([], |r| r.get::<_, String>(2)).unwrap().map(Result::unwrap).collect();
+        drop(st);
+        assert_eq!(old, vec!["run_id", "repeat", "worker", "idx"]);
+        conn.execute_batch(
+            "INSERT INTO runs(id, uuid, workload_id, workload_version, contract_version, mode, threads, spec_json,
+                resolved_params_json, channels_json, started_at)
+                VALUES (1, 'u1', 'test.mock', '1.0.0', 1, 'stress', 1, '{}', '{}', '[]', '2026-01-01T00:00:00+00:00');
+             INSERT INTO iterations(run_id, repeat, worker, idx, t_start_ns, duration_ns, ops, bytes, extra_json, lp_group, lp_number)
+                VALUES (1, 0, 0, 0, 10, 5, 1, 8, NULL, 0, 1), (1, 0, 0, 1, 20, 5, 1, 8, NULL, NULL, NULL),
+                       (1, 0, 1, 0, 15, 6, 1, 8, '{}', 1, 2);",
+        )
+        .unwrap();
+        migrate(&mut conn).unwrap();
+        let v: i64 = conn.query_row("PRAGMA user_version", [], |r| r.get(0)).unwrap();
+        assert_eq!(v, 8);
+        assert_v8_index(&conn);
+        assert_v7_index(&conn);
+        let n: i64 = conn.query_row("SELECT COUNT(*) FROM iterations", [], |r| r.get(0)).unwrap();
+        assert_eq!(n, 3);
+    }
+
+    #[test]
+    fn migrates_v6_to_current() {
         let mut conn = Connection::open_in_memory().unwrap();
         migrate(&mut conn).unwrap();
         conn.execute_batch("DROP INDEX telemetry_by_time; PRAGMA user_version = 6;").unwrap();
@@ -155,14 +205,15 @@ mod tests {
         .unwrap();
         migrate(&mut conn).unwrap();
         assert_v7_index(&conn);
+        assert_v8_index(&conn);
         let v: i64 = conn.query_row("PRAGMA user_version", [], |r| r.get(0)).unwrap();
-        assert_eq!(v, 7);
+        assert_eq!(v, SCHEMA_VERSION);
         let n: i64 = conn.query_row("SELECT COUNT(*) FROM telemetry", [], |r| r.get(0)).unwrap();
         assert_eq!(n, 3);
     }
 
     #[test]
-    fn migrates_v1_to_v7() {
+    fn migrates_v1_to_current() {
         let mut conn = Connection::open_in_memory().unwrap();
         conn.execute_batch(V1).unwrap();
         conn.pragma_update(None, "user_version", 1).unwrap();
@@ -174,6 +225,7 @@ mod tests {
         assert_v5_columns(&conn);
         assert_v6_columns(&conn);
         assert_v7_index(&conn);
+        assert_v8_index(&conn);
         let cols = iter_columns(&conn);
         assert!(cols.contains(&"lp_group".to_string()));
         assert!(cols.contains(&"lp_number".to_string()));
@@ -263,7 +315,7 @@ mod tests {
     }
 
     #[test]
-    fn fresh_db_migrates_to_v7() {
+    fn fresh_db_migrates_to_current() {
         let mut conn = Connection::open_in_memory().unwrap();
         migrate(&mut conn).unwrap();
         let v: i64 = conn
@@ -273,6 +325,7 @@ mod tests {
         assert_v5_columns(&conn);
         assert_v6_columns(&conn);
         assert_v7_index(&conn);
+        assert_v8_index(&conn);
         assert!(iter_columns(&conn).contains(&"lp_number".to_string()));
     }
 }
