@@ -2,7 +2,7 @@
   "name": "overnight-soak",
   "description": "About 8 hours of mixed CPU, memory and GPU stress.",
   "on_failure": "stop",
-  "abort": { "temp_c": 100, "sustain": 10, "stall": "5m", "best_effort": true },
+  "abort": { "stall": "5m" },
   "steps": [
     { "workload": "cpu.fft", "duration": "2h" },
     { "workload": "mem.pattern", "duration": "2h" },

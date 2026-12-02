@@ -401,10 +401,11 @@ fn builtin_preset_abort_defaults_and_preflight() {
     let e = engine();
     for d in suite::builtin() {
         let a = d.effective_abort_detail(0, None);
-        assert_eq!(a.limits.temp_c, Some(100.0), "{}", d.name);
-        assert_eq!(a.limits.sustain, 10, "{}", d.name);
+        assert_eq!(a.limits.temp_c, None, "{}", d.name);
+        assert_eq!(a.limits.power_w, None, "{}", d.name);
+        assert_eq!(a.limits.sustain, 1, "{}", d.name);
         assert_eq!(a.limits.stall, Some(Duration::from_secs(300)), "{}", d.name);
-        assert_eq!(a.best_effort, vec![U::Temp], "{}", d.name);
+        assert!(a.best_effort.is_empty(), "{}", d.name);
         let checks = d.preflight(&e, None);
         assert!(checks.iter().all(|c| *c == StepCheck::Ok), "{}: {checks:?}", d.name);
         let overlay = AbortDef { stall: Some(Duration::from_millis(500)), ..AbortDef::default() };

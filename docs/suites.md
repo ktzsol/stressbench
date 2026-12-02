@@ -87,10 +87,11 @@ and `sustain` need no source and are never dropped. A temperature ceiling trips 
 `sustain` samples, and a watched channel that stops reporting for 5 samples aborts the step (`best_effort` only covers
 sources that are missing before the suite starts).
 
-The built-in presets set `"abort": { "temp_c": 100, "sustain": 10, "stall": "5m", "best_effort": true }`: a 100 C
-ceiling held for about 5 s at the default 500 ms sampling interval, and a 5 minute hang watchdog. They set no hardware
-error limit, so the engine's default of stopping on the first hardware error applies. A user suite can copy these
-limits and tune them.
+The built-in presets set `"abort": { "stall": "5m" }` (a 5 minute hang watchdog) and no temperature or power ceiling,
+because normal peak readings differ widely between machines (many Intel desktop CPUs sit at a 100 C limit under load;
+GPU hotspot and memory junction sensors normally read 100-110 C). They set no hardware error limit, so the engine's
+default of stopping on the first hardware error applies. To add ceilings, copy a preset into a user suite file and add an `abort`
+object (use `best_effort` if the suite should also run on machines without those sensors).
 
 ## Built-in suites
 
