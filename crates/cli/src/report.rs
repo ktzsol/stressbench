@@ -898,7 +898,7 @@ pub fn core_map_text(m: &store::CoreMap) -> String {
         let _ = writeln!(out, "{t}");
     }
     if !m.has_req_clock {
-        out.push_str("stretch n/a: no requested-clock telemetry (needs AMD Zen5 telemetry through PawnIO)\n");
+        out.push_str("stretch n/a: no requested-clock telemetry (needs AMD Ryzen/EPYC (Zen or later) telemetry through PawnIO)\n");
     }
     let _ = writeln!(
         out,

@@ -6,7 +6,8 @@ mod tests;
 
 pub use backend::{PawnioBackend, ZenBackend};
 pub use decode::{
-    decode_hw_pstate_mhz, decode_hw_pstate_volts, decode_pstate_mhz, decode_tctl, energy_delta, energy_unit_joules,
+    VidScheme, decode_hw_pstate_mhz, decode_hw_pstate_volts, decode_pstate_mhz, decode_tctl, energy_delta,
+    energy_unit_joules, vid_scheme,
 };
 
 use crate::{ChannelDesc, ChannelKind, Reading, TelemetryProvider};
@@ -116,8 +117,11 @@ pub struct ZenInfo {
     pub energy_unit_j: f64,
     /// Whether Tctl is available.
     pub tctl: bool,
-    /// Whether per-core requested clock + VID channels are available (family 0x1A, probe read Ok and its clock plausible).
+    /// Whether per-core requested-clock channels are available (probe read Ok and its clock plausible). VID channels
+    /// additionally need `vid_scheme != Unknown`.
     pub hw_pstate: bool,
+    /// VID encoding for this CPU (`Unknown` -> no `_vid` channels).
+    pub vid_scheme: VidScheme,
 }
 
 #[derive(Clone, Copy)]
@@ -147,23 +151,23 @@ pub struct AmdZenProvider<B: ZenBackend = PawnioBackend> {
     pkg_prev: Option<(Instant, u64)>,
 }
 
-/// Accept only AuthenticAMD family 0x17..=0x1A; returns the family.
-pub(crate) fn require_zen_cpu() -> Result<u32, ZenError> {
+/// Accept only AuthenticAMD family 0x17..=0x1A; returns `(family, model)`.
+pub(crate) fn require_zen_cpu() -> Result<(u32, u32), ZenError> {
     let cpu = &platform::cached().cpu;
     if cpu.vendor != "AuthenticAMD" || !(0x17..=0x1A).contains(&cpu.family) {
         return Err(ZenError::Unsupported { vendor: cpu.vendor.clone(), family: cpu.family });
     }
-    Ok(cpu.family)
+    Ok((cpu.family, cpu.model))
 }
 
 impl AmdZenProvider<PawnioBackend> {
     /// Open the PawnIO backend and probe the CPU.
     pub fn open(module_dir: &Path) -> Result<Self, ZenError> {
-        let family = require_zen_cpu()?;
+        let (family, model) = require_zen_cpu()?;
         let topo = platform::Topology::detect()?;
         let cores: Vec<(u32, LogicalProcessor)> = topo.cores.iter().filter_map(|c| c.lps.first().map(|lp| (c.id, *lp))).collect();
         let backend = PawnioBackend::open(module_dir)?;
-        Self::with_backend(backend, family, cores)
+        Self::with_backend(backend, family, model, cores)
     }
 }
 
@@ -173,7 +177,12 @@ fn desc(id: &str, name: String, unit: &str, kind: ChannelKind) -> ChannelDesc {
 
 impl<B: ZenBackend> AmdZenProvider<B> {
     /// Probe the backend and build the channel list.
-    pub fn with_backend(mut backend: B, family: u32, cores: Vec<(u32, LogicalProcessor)>) -> Result<Self, ZenError> {
+    pub fn with_backend(
+        mut backend: B,
+        family: u32,
+        model: u32,
+        cores: Vec<(u32, LogicalProcessor)>,
+    ) -> Result<Self, ZenError> {
         let Some(&(_, first_lp)) = cores.first() else {
             return Err(ZenError::Probe("no cores".into()));
         };
@@ -184,7 +193,8 @@ impl<B: ZenBackend> AmdZenProvider<B> {
             return Err(ZenError::Probe(format!("implausible energy unit from PWR_UNIT {:#x}", buf[0])));
         }
         let p0_mhz = decode_pstate_mhz(family, buf[1]);
-        let hw_pstate = family == 0x1A && {
+        let vid_scheme = vid_scheme(family, model);
+        let hw_pstate = matches!(family, 0x17 | 0x19 | 0x1A) && {
             let mut hb = [0u64; 1];
             backend.read_msrs_on(first_lp, &[MSR_HW_PSTATE_STATUS], &mut hb).is_ok()
                 && decode_hw_pstate_mhz(family, hb[0]).is_some()
@@ -210,7 +220,9 @@ impl<B: ZenBackend> AmdZenProvider<B> {
             let vid_id = format!("amd.core{id}_vid");
             if hw_pstate {
                 channels.push(desc(&req_id, format!("Core {id} requested clock (HW P-state)"), "MHz", ChannelKind::ClockMhz));
-                channels.push(desc(&vid_id, format!("Core {id} requested voltage (VID)"), "V", ChannelKind::VoltageV));
+                if vid_scheme != VidScheme::Unknown {
+                    channels.push(desc(&vid_id, format!("Core {id} requested voltage (VID)"), "V", ChannelKind::VoltageV));
+                }
             }
             states.push(CoreState { lp, eff_id, active_id, power_id, req_id, vid_id, prev: None });
         }
@@ -220,7 +232,7 @@ impl<B: ZenBackend> AmdZenProvider<B> {
         }
         channels.push(desc("amd.sample_ms", "Sample time".into(), "ms", ChannelKind::Other));
 
-        let info = ZenInfo { family, cores: cores.len(), p0_mhz, energy_unit_j, tctl, hw_pstate };
+        let info = ZenInfo { family, cores: cores.len(), p0_mhz, energy_unit_j, tctl, hw_pstate, vid_scheme };
         Ok(Self { backend, cores: states, info, channels, pkg_prev: None })
     }
 
@@ -251,6 +263,7 @@ impl<B: ZenBackend> TelemetryProvider for AmdZenProvider<B> {
         let unit = self.info.energy_unit_j;
         let p0 = self.info.p0_mhz;
         let family = self.info.family;
+        let scheme = self.info.vid_scheme;
         let hw_pstate = self.info.hw_pstate;
         for (i, core) in self.cores.iter_mut().enumerate() {
             let mut msrs = [MSR_MPERF_RO, MSR_APERF_RO, MSR_CORE_ENERGY_STAT, 0, 0];
@@ -297,7 +310,7 @@ impl<B: ZenBackend> TelemetryProvider for AmdZenProvider<B> {
                             if let Some(mhz) = decode_hw_pstate_mhz(family, buf[h]) {
                                 push(&mut out, &core.req_id, mhz, true);
                             }
-                            if let Some(v) = decode_hw_pstate_volts(family, buf[h]) {
+                            if let Some(v) = decode_hw_pstate_volts(scheme, buf[h]) {
                                 push(&mut out, &core.vid_id, v, true);
                             }
                         }

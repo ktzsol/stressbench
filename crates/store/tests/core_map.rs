@@ -462,6 +462,19 @@ fn no_req_clock_channel_means_no_stretch() {
 }
 
 #[test]
+fn req_clock_without_vid_channel() {
+    // Zen3+/Zen4: requested clock is exposed but the VID encoding is unverified, so there is no _vid channel.
+    let mut store = Store::open_in_memory().unwrap();
+    let mut ev = ticks(1000, &[("amd.core0_active_clock", 4800.0), ("amd.core0_req_clock", 5000.0)]);
+    ev.extend(its(0, 1000, lp(0)));
+    let m = rec_map(&mut store, Rec::new(ev));
+    assert!(m.has_req_clock);
+    assert!((m.cores[0].stretch_pct.unwrap() - 4.0).abs() < 1e-9);
+    assert!(m.cores[0].req_clock.is_some());
+    assert!(m.cores[0].vid.is_none());
+}
+
+#[test]
 fn unpinned_non_cpu_and_no_topology_have_no_map() {
     let mut store = Store::open_in_memory().unwrap();
     // pinning none (even with LPs present).

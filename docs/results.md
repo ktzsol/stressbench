@@ -181,9 +181,9 @@ Verdicts, in order of precedence:
 A telemetry interval counts for a core only when that core's first logical processor ran iterations for at least 90 %
 of it, so intervals that straddle a core switch are left out. A channel mean is shown after at least 3 such
 intervals. Stretch is `(1 - active / requested) * 100`, using the ratio of means over the covered intervals that carry
-both values: how far the active clock sits below the clock the hardware P-state requested. It is measured on AMD Zen5
-with PawnIO telemetry and shows `n/a` elsewhere (never 0). A negative value means the active clock was above the
-requested one.
+both values: how far the active clock sits below the clock the hardware P-state requested. It is measured on AMD
+Zen-family CPUs (families 17h/19h/1Ah) with PawnIO telemetry and shows `n/a` elsewhere (never 0). A negative value
+means the active clock was above the requested one.
 
 Hardware errors are attributed to a core only when they are processor-core errors with a known logical processor.
 Memory, uncore and unlocated errors are listed on an "unattributed" line. A fault seen by both WHEA and MCA counts
@@ -199,8 +199,10 @@ but before any of its iterations were stored, marks the first core of the cycle 
 repeat starts, but a crash within the ~250 ms flush window can still lose the last iterations. Other pinned runs have no
 single last-loaded core and mark none.
 
-New telemetry channels on Zen5: `amd.core<N>_req_clock` (requested clock, MHz) and `amd.core<N>_vid` (voltage ID in
-volts, decoded from the 8-bit SVI3 field).
+New telemetry channels: `amd.core<N>_req_clock` (requested clock, MHz) on all Zen families, and `amd.core<N>_vid`
+(voltage ID in volts, decoded from the 8-bit VID field) on most Zen to Zen3 models (SVI2) and on Zen5 (SVI3). The VID
+encoding of Van Gogh, Mendocino, Zen3+ (Rembrandt) and Zen4 is unverified, so there is no `vid` channel there. Zen to
+Zen4 decoding is tested against fixtures only (no hardware).
 
 ## Longitudinal tracking
 
@@ -214,8 +216,8 @@ baseline, not drift. Each series is ordered by start time. A series needs at lea
 (`--min-span-days`); otherwise it only reports "insufficient data" or the short span.
 
 Per series the report shows the total change over the span, from a least-squares fit over the days, for ops/s, the
-reference clock, ops/MHz and the clock stretch (on Zen5 CPU workloads with `amd.core<N>_req_clock` telemetry; the change
-is in percentage points). The verdicts are:
+reference clock, ops/MHz and the clock stretch (on AMD Zen-family CPU workloads with `amd.core<N>_req_clock` telemetry;
+the change is in percentage points). The verdicts are:
 
 - throughput falling at the same clock (the headline DEGRADATION), falling with a lower clock, or falling with an
   unknown clock (also used when only some runs have a clock);

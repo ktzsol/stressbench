@@ -398,7 +398,7 @@ fn core_quality_blocks(m: &store::CoreMap) -> Vec<Block> {
     }
     if !m.has_req_clock {
         b.push(Block::Para(
-            "stretch n/a: no requested-clock telemetry (needs AMD Zen5 telemetry through PawnIO)".into(),
+            "stretch n/a: no requested-clock telemetry (needs AMD Ryzen/EPYC (Zen or later) telemetry through PawnIO)".into(),
         ));
     }
     b.push(Block::Para(format!(

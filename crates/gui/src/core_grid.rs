@@ -116,7 +116,7 @@ pub(crate) fn notes(m: &store::CoreMap) -> Vec<(Note, String)> {
     if !m.has_req_clock {
         out.push((
             Note::Plain,
-            "stretch n/a: no requested-clock telemetry (needs AMD Zen5 telemetry through PawnIO)".to_string(),
+            "stretch n/a: no requested-clock telemetry (needs AMD Ryzen/EPYC (Zen or later) telemetry through PawnIO)".to_string(),
         ));
     }
     out.push((

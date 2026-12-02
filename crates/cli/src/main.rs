@@ -1471,6 +1471,11 @@ impl Stat {
     }
 }
 
+/// Decimals for a telemetry summary value: volts need 3, everything else 1.
+fn tele_prec(unit: &str) -> usize {
+    if unit == "V" { 3 } else { 1 }
+}
+
 /// For ids like `amd.core3_eff_clock` return `eff_clock`.
 fn core_suffix(id: &str) -> Option<&str> {
     let rest = id.split_once('.')?.1.strip_prefix("core")?;
@@ -1621,7 +1626,10 @@ impl Live {
         let mut agg: BTreeMap<&str, (f64, f64, f64, u32, &str)> = BTreeMap::new();
         for (id, s) in &self.stats {
             match core_suffix(id) {
-                None => println!("  {id}: min {:.1} / mean {:.1} / max {:.1} {}", s.min, s.mean(), s.max, unit(id)),
+                None => {
+                    let p = tele_prec(unit(id));
+                    println!("  {id}: min {:.p$} / mean {:.p$} / max {:.p$} {}", s.min, s.mean(), s.max, unit(id))
+                }
                 Some(suffix) => {
                     let a = agg.entry(suffix).or_insert((f64::INFINITY, 0.0, f64::NEG_INFINITY, 0, unit(id)));
                     a.0 = a.0.min(s.min);
@@ -1632,7 +1640,8 @@ impl Live {
             }
         }
         for (suffix, (min, mean_sum, max, n, u)) in agg {
-            println!("  cores {suffix}: min {min:.1} / mean {:.1} / max {max:.1} {u}", mean_sum / f64::from(n));
+            let p = tele_prec(u);
+            println!("  cores {suffix}: min {min:.p$} / mean {:.p$} / max {max:.p$} {u}", mean_sum / f64::from(n));
         }
     }
 
