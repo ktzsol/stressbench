@@ -195,3 +195,54 @@ fn compare_time_with_many_iterations() {
     eprintln!("compare over ~200k iteration rows took {:?}", t.elapsed());
     assert!(report.mixed.is_none());
 }
+
+/// Parsed `devices_json` of a run (None when NULL).
+fn devices(store: &Store, id: i64) -> Option<Value> {
+    store.get_run(id).unwrap().devices_json.map(|j| serde_json::from_str(&j).expect("devices_json is JSON"))
+}
+
+#[test]
+fn page_kind_is_persisted_in_devices_json() {
+    let mut store = Store::open_in_memory().unwrap();
+    let large = record(&mut store, "a", auto(), per_worker(&[1.0, 1.0]));
+    let normal = record(&mut store, "a", auto(), per_worker(&[0.0, 0.0]));
+    let mixed = record(&mut store, "a", auto(), per_worker(&[1.0, 0.0]));
+    let none = record(&mut store, "a", auto(), Vec::new());
+    for (id, want) in [(large, "large"), (normal, "normal"), (mixed, "mixed 1/2")] {
+        let d = devices(&store, id).expect("devices_json");
+        // A JSON string, not nested JSON text.
+        assert_eq!(d.get("page_kind"), Some(&Value::String(want.into())), "{d}");
+    }
+    assert!(devices(&store, none).is_none(), "no samples: devices_json stays NULL");
+}
+
+/// Runs the page-kind fixtures through compare and returns the MixedConfigs text.
+fn legacy_fixture_text(store: &mut Store) -> String {
+    record(store, "a", auto(), per_worker(&[1.0, 0.0, 0.0, 0.0]));
+    record(store, "b", auto(), per_worker(&[1.0, 1.0, 1.0, 0.0]));
+    mixed_err(store)
+}
+
+#[test]
+fn legacy_runs_without_the_key_fall_back_to_the_scan() {
+    let path = std::env::temp_dir().join(format!("stressbench-pagekind-{}.db", uuid::Uuid::new_v4()));
+    let mut store = Store::open(&path).unwrap();
+    let persisted = legacy_fixture_text(&mut store);
+    assert!(persisted.contains("mixed 3/4") && persisted.contains("mixed 1/4"), "{persisted}");
+    drop(store);
+    let raw = rusqlite::Connection::open(&path).unwrap();
+    raw.execute("UPDATE runs SET devices_json = json_remove(devices_json, '$.page_kind')", []).unwrap();
+    drop(raw);
+    let store = Store::open(&path).unwrap();
+    assert!(devices(&store, 1).is_some_and(|d| d.get("page_kind").is_none()));
+    assert_eq!(mixed_err(&store), persisted);
+    // And the regression path agrees.
+    match store.regression_input(&req(false)) {
+        Err(e) => assert!(matches!(e.error, StoreError::MixedConfigs(_)), "{e}"),
+        Ok(_) => panic!("regression must refuse mixed page kinds"),
+    }
+    drop(store);
+    for ext in ["", "-wal", "-shm"] {
+        let _ = std::fs::remove_file(format!("{}{ext}", path.display()));
+    }
+}

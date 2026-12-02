@@ -476,7 +476,7 @@ impl Store {
         let mut key = config_key(&spec, &params, &r.mode, r.id);
         // "auto" records only the request, so the page kind actually obtained comes from the samples.
         if key.params.get("pages").and_then(Value::as_str) == Some("auto") {
-            key.pages = self.run_page_kind(r.id)?.map_or(Value::Null, Value::String);
+            key.pages = self.effective_page_kind(r)?.map_or(Value::Null, Value::String);
         }
         key.hypervisor = self.run_hypervisor(r.id)?.map_or(Value::Null, Value::Bool);
         if crate::devices::is_gpu_workload(&r.workload_id) {

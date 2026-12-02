@@ -10,7 +10,7 @@
 use crate::compare::{CompareError, CompareNote, CompareRequest, Loaded};
 use crate::{RunId, Store, StoreError, is_gpu_workload, stressed_gpu_json};
 use analysis::{ConfigSeries, ConfigVerdict, Progression, RegressionKind, RegressionParams, Verdict, analyze_progression};
-use std::collections::{BTreeMap, BTreeSet, HashMap};
+use std::collections::{BTreeMap, HashMap};
 
 /// Minimum number of usable clock samples inside a repeat window.
 pub const MIN_CLOCK_SAMPLES: usize = 2;
@@ -165,13 +165,76 @@ struct RepeatWindow {
     end: i64,
     pinned: bool,
     in_topology: bool,
-    /// (start, end, core id) of every iteration pinned to a known LP.
-    ivs: Vec<(i64, i64, u32)>,
 }
 
 impl RepeatWindow {
     fn new() -> Self {
-        Self { start: i64::MAX, end: i64::MIN, pinned: false, in_topology: false, ivs: Vec::new() }
+        Self { start: i64::MAX, end: i64::MIN, pinned: false, in_topology: false }
+    }
+}
+
+/// Per-tick set of active cores for ONE repeat, as a dense bitset.
+/// Bit b of tick k set <=> core `core_ids[b]` ran an iteration overlapping `(ticks[k-1], ticks[k]]`.
+struct TickMask {
+    /// Sorted, deduplicated values of `lp_core` (bit order == ascending core id).
+    core_ids: Vec<u32>,
+    words: usize,
+    /// `ticks.len() * words`, all zero between repeats.
+    bits: Vec<u64>,
+    /// Inclusive tick range marked since the last clear (only that range is cleared).
+    touched: Option<(usize, usize)>,
+}
+
+impl TickMask {
+    fn new(core_ids: Vec<u32>, n_ticks: usize) -> Self {
+        let words = core_ids.len().div_ceil(64).max(1);
+        Self { core_ids, words, bits: vec![0; n_ticks * words], touched: None }
+    }
+
+    /// Marks `core` active on every tick whose interval overlaps the iteration `[s, e]`.
+    ///
+    /// No clamp to the repeat's usable tick range here: it is only known at repeat end, and the evaluation reads only
+    /// ticks inside it. `[first, last] ∩ [lo, hi]` equals the former per-iteration `[first.max(lo), last.min(hi)]`.
+    fn mark(&mut self, ticks: &[i64], s: i64, e: i64, core: u32) {
+        if ticks.is_empty() {
+            return;
+        }
+        let first = ticks.partition_point(|&t| t <= s);
+        let last = ticks.partition_point(|&t| t < e).min(ticks.len() - 1);
+        if first > last {
+            return;
+        }
+        let Ok(b) = self.core_ids.binary_search(&core) else { return };
+        let (word, bit) = (b / 64, 1u64 << (b % 64));
+        for k in first..=last {
+            self.bits[k * self.words + word] |= bit;
+        }
+        self.touched = Some(self.touched.map_or((first, last), |(f, l)| (f.min(first), l.max(last))));
+    }
+
+    fn clear(&mut self) {
+        if let Some((f, l)) = self.touched.take() {
+            self.bits[f * self.words..(l + 1) * self.words].fill(0);
+        }
+    }
+}
+
+/// Dense per-core active-clock series indexed by tick index; `f64::NAN` = no finite sample at that tick.
+#[derive(Default)]
+struct CoreClocks {
+    any: bool,
+    by_core: HashMap<u32, Vec<f64>>,
+}
+
+impl CoreClocks {
+    /// `value` must be finite. Later samples at the same tick overwrite earlier ones.
+    fn ingest(&mut self, tick_idx: usize, core: u32, value: f64) {
+        self.any = true;
+        let v = self.by_core.entry(core).or_default();
+        if v.len() <= tick_idx {
+            v.resize(tick_idx + 1, f64::NAN);
+        }
+        v[tick_idx] = value;
     }
 }
 
@@ -183,7 +246,8 @@ impl RepeatWindow {
 fn reference_clock(
     w: &RepeatWindow,
     ticks: &[i64],
-    clocks: &HashMap<u32, BTreeMap<i64, f64>>,
+    mask: &TickMask,
+    clocks: &CoreClocks,
 ) -> Result<ClockStats, NoClockReason> {
     if !w.pinned {
         return Err(NoClockReason::Unpinned);
@@ -191,7 +255,7 @@ fn reference_clock(
     if !w.in_topology {
         return Err(NoClockReason::NoTopology);
     }
-    if clocks.is_empty() {
+    if !clocks.any {
         return Err(NoClockReason::NoClockChannel);
     }
     // Usable ticks k: ticks[k-1] >= start && ticks[k] <= end.
@@ -201,23 +265,22 @@ fn reference_clock(
         return Err(NoClockReason::TooFewSamples);
     }
     let hi = hi - 1;
-    let mut active: Vec<BTreeSet<u32>> = vec![BTreeSet::new(); hi - lo + 1];
-    for &(s, e, core) in &w.ivs {
-        let first = ticks.partition_point(|&t| t <= s).max(lo);
-        let last = ticks.partition_point(|&t| t < e).min(hi);
-        if first <= last {
-            for set in &mut active[first - lo..=last - lo] {
-                set.insert(core);
+    let mut vals: Vec<f64> = Vec::new();
+    for k in lo..=hi {
+        let (mut sum, mut n) = (0.0, 0usize);
+        // Words low to high, lowest bit first: ascending core id, the order the sums are folded in.
+        for (wi, &word) in mask.bits[k * mask.words..(k + 1) * mask.words].iter().enumerate() {
+            let mut rest = word;
+            while rest != 0 {
+                let b = wi * 64 + rest.trailing_zeros() as usize;
+                rest &= rest - 1;
+                let v = clocks.by_core.get(&mask.core_ids[b]).and_then(|c| c.get(k)).copied().unwrap_or(f64::NAN);
+                if !v.is_nan() {
+                    sum += v;
+                    n += 1;
+                }
             }
         }
-    }
-    let mut vals: Vec<f64> = Vec::new();
-    for (j, cores) in active.iter().enumerate() {
-        let t = ticks[lo + j];
-        let (sum, n) = cores
-            .iter()
-            .filter_map(|c| clocks.get(c).and_then(|m| m.get(&t)))
-            .fold((0.0, 0usize), |(s, n), v| (s + v, n + 1));
         if n > 0 {
             vals.push(sum / n as f64);
         }
@@ -231,6 +294,70 @@ fn reference_clock(
         max_mhz: vals.iter().copied().fold(f64::NEG_INFINITY, f64::max),
         samples: vals.len(),
     })
+}
+
+/// The per-repeat streaming loop of [`Store::repeat_points`]: folds iteration rows (in `for_each_iteration` order)
+/// into per-repeat windows and evaluates each repeat's reference clock as soon as the next repeat starts.
+struct RepeatClockAcc<'a> {
+    ticks: &'a [i64],
+    clocks: &'a CoreClocks,
+    gpu: bool,
+    gpu_ch: &'a Result<String, NoClockReason>,
+    gpu_clock: &'a BTreeMap<i64, f64>,
+    mask: TickMask,
+    cur: Option<(i64, RepeatWindow)>,
+    clock_of: HashMap<i64, Result<ClockStats, NoClockReason>>,
+}
+
+impl<'a> RepeatClockAcc<'a> {
+    fn new(
+        ticks: &'a [i64],
+        clocks: &'a CoreClocks,
+        gpu: bool,
+        gpu_ch: &'a Result<String, NoClockReason>,
+        gpu_clock: &'a BTreeMap<i64, f64>,
+        core_ids: Vec<u32>,
+    ) -> Self {
+        let mask = TickMask::new(core_ids, ticks.len());
+        Self { ticks, clocks, gpu, gpu_ch, gpu_clock, mask, cur: None, clock_of: HashMap::new() }
+    }
+
+    fn flush(&mut self) {
+        if let Some((r, w)) = self.cur.take() {
+            let clock = if self.gpu {
+                reference_clock_gpu(&w, self.ticks, self.gpu_ch, self.gpu_clock)
+            } else {
+                reference_clock(&w, self.ticks, &self.mask, self.clocks)
+            };
+            self.clock_of.insert(r, clock);
+            self.mask.clear();
+        }
+    }
+
+    /// One iteration row. `lp` = Some(core-or-None) when the row is pinned (Some(None) = pinned but LP not in the
+    /// topology), None when unpinned.
+    fn push(&mut self, repeat: i64, t_start_ns: i64, end_ns: i64, lp: Option<Option<u32>>) {
+        if self.cur.as_ref().is_some_and(|(r, _)| *r != repeat) {
+            self.flush();
+        }
+        let (_, w) = self.cur.get_or_insert_with(|| (repeat, RepeatWindow::new()));
+        w.start = w.start.min(t_start_ns);
+        w.end = w.end.max(end_ns);
+        if let Some(core) = lp {
+            w.pinned = true;
+            if let Some(core) = core {
+                w.in_topology = true;
+                if !self.gpu {
+                    self.mask.mark(self.ticks, t_start_ns, end_ns, core);
+                }
+            }
+        }
+    }
+
+    fn finish(mut self) -> HashMap<i64, Result<ClockStats, NoClockReason>> {
+        self.flush();
+        self.clock_of
+    }
 }
 
 /// NVML channel suffix of the reference clock for a `gpu.*` workload: `"mem_clock"` for exactly `"gpu.vram"`,
@@ -435,7 +562,7 @@ impl Store {
             .map(|p| format!("{p}{}", gpu_clock_suffix(&detail.row.workload_id)))
             .ok_or(NoClockReason::GpuUnmapped);
         let mut ticks: Vec<i64> = Vec::new();
-        let mut clocks: HashMap<u32, BTreeMap<i64, f64>> = HashMap::new();
+        let mut clocks = CoreClocks::default();
         let mut gpu_clock: BTreeMap<i64, f64> = BTreeMap::new();
         self.for_each_telemetry::<StoreError>(id, |r| {
             if ticks.last() != Some(&r.t_ns) {
@@ -448,38 +575,26 @@ impl Store {
             } else if let Some(n) = ref_clock_channel_core(&r.channel)
                 && r.value.is_finite()
             {
-                clocks.entry(n).or_default().insert(r.t_ns, r.value);
+                clocks.ingest(ticks.len() - 1, n, r.value);
             }
             Ok(())
         })?;
-        let clock_for = |w: &RepeatWindow| {
-            if gpu { reference_clock_gpu(w, &ticks, &gpu_ch, &gpu_clock) } else { reference_clock(w, &ticks, &clocks) }
-        };
-        let mut clock_of: HashMap<i64, Result<ClockStats, NoClockReason>> = HashMap::new();
-        let mut cur: Option<(i64, RepeatWindow)> = None;
+        let mut core_ids: Vec<u32> = lp_core.values().copied().collect();
+        core_ids.sort_unstable();
+        core_ids.dedup();
+        let mut acc = RepeatClockAcc::new(&ticks, &clocks, gpu, &gpu_ch, &gpu_clock, core_ids);
         self.for_each_iteration::<StoreError>(id, |it| {
-            if cur.as_ref().is_some_and(|(r, _)| *r != it.repeat)
-                && let Some((r, w)) = cur.take()
-            {
-                clock_of.insert(r, clock_for(&w));
-            }
-            let (_, w) = cur.get_or_insert_with(|| (it.repeat, RepeatWindow::new()));
             let end = it.t_start_ns.saturating_add(it.duration_ns.max(0));
-            w.start = w.start.min(it.t_start_ns);
-            w.end = w.end.max(end);
-            if let (Some(g), Some(n)) = (it.lp_group, it.lp_number) {
-                w.pinned = true;
-                let core = u16::try_from(g).ok().zip(u8::try_from(n).ok()).and_then(|k| lp_core.get(&k).copied());
-                if let Some(core) = core {
-                    w.in_topology = true;
-                    w.ivs.push((it.t_start_ns, end, core));
+            let lp = match (it.lp_group, it.lp_number) {
+                (Some(g), Some(n)) => {
+                    Some(u16::try_from(g).ok().zip(u8::try_from(n).ok()).and_then(|k| lp_core.get(&k).copied()))
                 }
-            }
+                _ => None,
+            };
+            acc.push(it.repeat, it.t_start_ns, end, lp);
             Ok(())
         })?;
-        if let Some((r, w)) = cur.take() {
-            clock_of.insert(r, clock_for(&w));
-        }
+        let mut clock_of = acc.finish();
         for rs in &summary.repeats {
             let clock = clock_of.remove(&i64::from(rs.repeat)).unwrap_or(Err(NoClockReason::NoIterations));
             let ops_per_mhz = match &clock {
@@ -510,5 +625,261 @@ impl Store {
     /// label's smallest run id.
     pub fn regression(&self, req: &CompareRequest, params: &RegressionParams) -> Result<RegressionReport, CompareError> {
         Ok(self.regression_input(req)?.report(params))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::collections::BTreeSet;
+
+    // ---- Oracle: the pre-M10a1 algorithm, pasted verbatim (ivs buffer, BTreeSet per tick, BTreeMap clocks). ----
+    struct OldWindow {
+        start: i64,
+        end: i64,
+        pinned: bool,
+        in_topology: bool,
+        ivs: Vec<(i64, i64, u32)>,
+    }
+
+    impl OldWindow {
+        fn new() -> Self {
+            Self { start: i64::MAX, end: i64::MIN, pinned: false, in_topology: false, ivs: Vec::new() }
+        }
+    }
+
+    fn old_reference_clock(
+        w: &OldWindow,
+        ticks: &[i64],
+        clocks: &HashMap<u32, BTreeMap<i64, f64>>,
+    ) -> Result<ClockStats, NoClockReason> {
+        if !w.pinned {
+            return Err(NoClockReason::Unpinned);
+        }
+        if !w.in_topology {
+            return Err(NoClockReason::NoTopology);
+        }
+        if clocks.is_empty() {
+            return Err(NoClockReason::NoClockChannel);
+        }
+        let lo = ticks.partition_point(|&t| t < w.start) + 1;
+        let hi = ticks.partition_point(|&t| t <= w.end);
+        if hi == 0 || lo > hi - 1 {
+            return Err(NoClockReason::TooFewSamples);
+        }
+        let hi = hi - 1;
+        let mut active: Vec<BTreeSet<u32>> = vec![BTreeSet::new(); hi - lo + 1];
+        for &(s, e, core) in &w.ivs {
+            let first = ticks.partition_point(|&t| t <= s).max(lo);
+            let last = ticks.partition_point(|&t| t < e).min(hi);
+            if first <= last {
+                for set in &mut active[first - lo..=last - lo] {
+                    set.insert(core);
+                }
+            }
+        }
+        let mut vals: Vec<f64> = Vec::new();
+        for (j, cores) in active.iter().enumerate() {
+            let t = ticks[lo + j];
+            let (sum, n) = cores
+                .iter()
+                .filter_map(|c| clocks.get(c).and_then(|m| m.get(&t)))
+                .fold((0.0, 0usize), |(s, n), v| (s + v, n + 1));
+            if n > 0 {
+                vals.push(sum / n as f64);
+            }
+        }
+        if vals.len() < MIN_CLOCK_SAMPLES {
+            return Err(NoClockReason::TooFewSamples);
+        }
+        Ok(ClockStats {
+            mean_mhz: vals.iter().sum::<f64>() / vals.len() as f64,
+            min_mhz: vals.iter().copied().fold(f64::INFINITY, f64::min),
+            max_mhz: vals.iter().copied().fold(f64::NEG_INFINITY, f64::max),
+            samples: vals.len(),
+        })
+    }
+
+    struct Row {
+        repeat: i64,
+        start: i64,
+        end: i64,
+        lp: Option<Option<u32>>,
+    }
+
+    fn old_points(
+        rows: &[Row],
+        ticks: &[i64],
+        clocks: &HashMap<u32, BTreeMap<i64, f64>>,
+    ) -> HashMap<i64, Result<ClockStats, NoClockReason>> {
+        let mut clock_of = HashMap::new();
+        let mut cur: Option<(i64, OldWindow)> = None;
+        for it in rows {
+            if cur.as_ref().is_some_and(|(r, _)| *r != it.repeat)
+                && let Some((r, w)) = cur.take()
+            {
+                clock_of.insert(r, old_reference_clock(&w, ticks, clocks));
+            }
+            let (_, w) = cur.get_or_insert_with(|| (it.repeat, OldWindow::new()));
+            w.start = w.start.min(it.start);
+            w.end = w.end.max(it.end);
+            if let Some(core) = it.lp {
+                w.pinned = true;
+                if let Some(core) = core {
+                    w.in_topology = true;
+                    w.ivs.push((it.start, it.end, core));
+                }
+            }
+        }
+        if let Some((r, w)) = cur.take() {
+            clock_of.insert(r, old_reference_clock(&w, ticks, clocks));
+        }
+        clock_of
+    }
+
+    /// Deterministic LCG (no dependencies).
+    struct Rng(u64);
+
+    impl Rng {
+        fn next(&mut self) -> u64 {
+            self.0 = self.0.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
+            self.0 >> 33
+        }
+
+        fn below(&mut self, n: u64) -> u64 {
+            self.next() % n.max(1)
+        }
+
+        fn chance(&mut self, pct: u64) -> bool {
+            self.below(100) < pct
+        }
+    }
+
+    fn same(a: &Result<ClockStats, NoClockReason>, b: &Result<ClockStats, NoClockReason>) -> bool {
+        match (a, b) {
+            (Ok(x), Ok(y)) => {
+                x.mean_mhz.to_bits() == y.mean_mhz.to_bits()
+                    && x.min_mhz.to_bits() == y.min_mhz.to_bits()
+                    && x.max_mhz.to_bits() == y.max_mhz.to_bits()
+                    && x.samples == y.samples
+            }
+            (Err(x), Err(y)) => x == y,
+            _ => false,
+        }
+    }
+
+    /// Returns the number of repeats that produced a clock (to prove the cases are not all error paths).
+    fn run_case(rng: &mut Rng, case: usize) -> usize {
+        // Core id pool: sparse ids, or > 64 distinct cores (2 and 3 words).
+        let pool: Vec<u32> = match case % 5 {
+            0 => vec![0, 3, 63, 64, 130],
+            1 => (0..70).map(|i| i * 2 + 1).collect(),
+            2 => (0..130).map(|i| i * 3).collect(),
+            3 => vec![5],
+            _ => vec![0, 1, 2, 3],
+        };
+        let n_ticks = if rng.chance(5) { 0 } else { 2 + rng.below(60) as usize };
+        let mut ticks: Vec<i64> = Vec::new();
+        let mut t = rng.below(50) as i64;
+        for _ in 0..n_ticks {
+            ticks.push(t);
+            t += if rng.chance(15) { 40 + rng.below(100) as i64 } else { 10 };
+        }
+        // Clocks: some cores without a channel, missing ticks, rare duplicate ingests at the same tick.
+        let no_clock_run = rng.chance(5);
+        let mut new_clocks = CoreClocks::default();
+        let mut old_clocks: HashMap<u32, BTreeMap<i64, f64>> = HashMap::new();
+        if !no_clock_run {
+            for &c in &pool {
+                if rng.chance(25) {
+                    continue;
+                }
+                for (k, &tk) in ticks.iter().enumerate() {
+                    if rng.chance(20) {
+                        continue;
+                    }
+                    if rng.chance(10) {
+                        new_clocks.ingest(k, c, 1.0);
+                        old_clocks.entry(c).or_default().insert(tk, 1.0);
+                    }
+                    let v = 3000.0 + rng.below(2_000_000) as f64 / 997.0 + c as f64 * 0.37;
+                    new_clocks.ingest(k, c, v);
+                    old_clocks.entry(c).or_default().insert(tk, v);
+                }
+            }
+        }
+        // Iterations: 1-3 adjacent repeats; per repeat several workers, each running back-to-back iterations.
+        let mut rows: Vec<Row> = Vec::new();
+        let mut base = ticks.first().copied().unwrap_or(0) - rng.below(15) as i64;
+        let mode = rng.below(10); // 0: all unpinned, 1: all pinned outside topology, else pinned
+        for repeat in 0..=rng.below(3) as i64 {
+            let len = 20 + rng.below(250) as i64;
+            let end_of_repeat = base + len;
+            for _worker in 0..1 + rng.below(4) {
+                let mut at = base;
+                while at < end_of_repeat {
+                    let mut start = at;
+                    if rng.chance(30) && !ticks.is_empty() {
+                        // start exactly on a tick
+                        let k = ticks.partition_point(|&x| x < at);
+                        if let Some(&tk) = ticks.get(k).filter(|&&tk| tk < end_of_repeat) {
+                            start = tk;
+                        }
+                    }
+                    let dur = if rng.chance(15) { 0 } else { 1 + rng.below(35) as i64 };
+                    let end = if rng.chance(20) { start + dur + 1 } else { start + dur };
+                    let lp = match mode {
+                        0 => None,
+                        1 => Some(None),
+                        _ if rng.chance(10) => None,
+                        _ if rng.chance(5) => Some(None),
+                        _ => Some(Some(pool[rng.below(pool.len() as u64) as usize])),
+                    };
+                    rows.push(Row { repeat, start, end, lp });
+                    at = end.max(start + 1);
+                }
+            }
+            base = end_of_repeat;
+        }
+        let old = old_points(&rows, &ticks, &old_clocks);
+
+        let core_ids = {
+            let mut v = pool.clone();
+            v.sort_unstable();
+            v.dedup();
+            v
+        };
+        let gpu_ch: Result<String, NoClockReason> = Err(NoClockReason::GpuUnmapped);
+        let gpu_clock = BTreeMap::new();
+        let mut acc = RepeatClockAcc::new(&ticks, &new_clocks, false, &gpu_ch, &gpu_clock, core_ids);
+        for r in &rows {
+            acc.push(r.repeat, r.start, r.end, r.lp);
+        }
+        let new = acc.finish();
+        assert_eq!(old.len(), new.len(), "case {case}");
+        for (r, o) in &old {
+            let n = new.get(r).unwrap_or_else(|| panic!("case {case}: repeat {r} missing"));
+            assert!(same(o, n), "case {case} repeat {r}: old {o:?} new {n:?}");
+        }
+        old.values().filter(|v| v.is_ok()).count()
+    }
+
+    #[test]
+    fn dense_mask_matches_the_old_algorithm_bitwise() {
+        let mut rng = Rng(0x5eed_1234_abcd_ef01);
+        let ok: usize = (0..1500).map(|case| run_case(&mut rng, case)).sum();
+        assert!(ok > 500, "only {ok} cases with a clock");
+    }
+
+    #[test]
+    fn tick_mask_clear_leaves_no_marks_behind() {
+        let ticks: Vec<i64> = (0..10).map(|k| k * 10).collect();
+        let mut m = TickMask::new(vec![2, 70, 200], ticks.len());
+        m.mark(&ticks, 15, 45, 70);
+        m.mark(&ticks, 0, 99, 200);
+        assert!(m.bits.iter().any(|&w| w != 0));
+        m.clear();
+        assert!(m.bits.iter().all(|&w| w == 0));
+        assert!(m.touched.is_none());
     }
 }

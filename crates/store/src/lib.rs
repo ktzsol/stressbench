@@ -28,7 +28,9 @@ mod schema;
 use engine::RunEvent;
 use rusqlite::{Connection, OptionalExtension, params};
 use serde::Serialize;
+use std::collections::{BTreeSet, HashMap};
 use std::path::Path;
+use std::sync::{Mutex, OnceLock};
 use std::time::{Duration, Instant};
 
 /// Primary key of a stored run.
@@ -65,6 +67,57 @@ pub enum StoreError {
 
 /// Name of the per-iteration page-kind metric; must match workloads-mem common.rs `large_pages_metric`.
 const LARGE_PAGES_METRIC: &str = "large_pages";
+
+/// Top-level `devices_json` key holding the persisted effective page kind (see [`Store::effective_page_kind`]).
+const PAGE_KIND_KEY: &str = "page_kind";
+
+/// Shared label rule of the SQL scan ([`Store::run_page_kind`]) and the [`Recorder`] accumulator: "large" if every
+/// sample is >= 0.5, "normal" if every sample is < 0.5, "mixed {large_workers}/{workers}" if both occur, None if
+/// there is no finite sample.
+fn page_kind_label(min: Option<f64>, max: Option<f64>, large_workers: i64, workers: i64) -> Option<String> {
+    match (min, max) {
+        (Some(min), Some(max)) => Some(if min >= 0.5 {
+            "large".to_string()
+        } else if max < 0.5 {
+            "normal".to_string()
+        } else {
+            format!("mixed {large_workers}/{workers}")
+        }),
+        _ => None,
+    }
+}
+
+/// Process-wide memo of scanned page kinds of terminal runs, keyed by run uuid. The GUI opens a new [`Store`] per
+/// recompute, so a per-store cache would never hit. A uuid is globally unique and a terminal run's iterations are
+/// immutable (no run is ever deleted; bundle import dedupes by uuid), so an entry can never go stale.
+static PAGE_KIND_MEMO: OnceLock<Mutex<HashMap<String, Option<String>>>> = OnceLock::new();
+
+/// Mirrors the SQL scan of `run_page_kind` while a run is recorded.
+#[derive(Default)]
+struct PageKindAcc {
+    min: Option<f64>,
+    max: Option<f64>,
+    workers: BTreeSet<u32>,
+    large: BTreeSet<u32>,
+}
+
+impl PageKindAcc {
+    fn add(&mut self, worker: u32, value: f64) {
+        self.workers.insert(worker);
+        // A non-finite value is stored as JSON null (SQL NULL): it counts the worker only.
+        if value.is_finite() {
+            self.min = Some(self.min.map_or(value, |m| m.min(value)));
+            self.max = Some(self.max.map_or(value, |m| m.max(value)));
+            if value >= 0.5 {
+                self.large.insert(worker);
+            }
+        }
+    }
+
+    fn label(&self) -> Option<String> {
+        page_kind_label(self.min, self.max, self.large.len() as i64, self.workers.len() as i64)
+    }
+}
 
 /// Cast u64 to i64 for SQLite; values above `i64::MAX` are clamped to `i64::MAX`.
 fn clamp(v: u64) -> i64 {
@@ -154,6 +207,7 @@ impl Store {
             last_flush: Instant::now(),
             last_t_ns: 0,
             devices: serde_json::Map::new(),
+            page_kind: PageKindAcc::default(),
         }
     }
 
@@ -328,16 +382,31 @@ impl Store {
             params![id, LARGE_PAGES_METRIC],
             |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)),
         )?;
-        Ok(match (min, max) {
-            (Some(min), Some(max)) => Some(if min >= 0.5 {
-                "large".to_string()
-            } else if max < 0.5 {
-                "normal".to_string()
-            } else {
-                format!("mixed {large}/{workers}")
-            }),
-            _ => None,
-        })
+        Ok(page_kind_label(min, max, large, workers))
+    }
+
+    /// Effective page kind of a run: the persisted `devices_json` `page_kind` if present, else the scan of
+    /// [`Store::run_page_kind`], memoized process-wide by run uuid for terminal runs (status Some). A running run may
+    /// still gain iterations, so it is never memoized. A poisoned memo lock counts as a miss.
+    pub(crate) fn effective_page_kind(&self, r: &RunRow) -> Result<Option<String>, StoreError> {
+        let persisted = self
+            .run_devices_json(r.id)?
+            .and_then(|j| serde_json::from_str::<serde_json::Value>(&j).ok())
+            .and_then(|v| v.get(PAGE_KIND_KEY).and_then(serde_json::Value::as_str).map(str::to_string));
+        if persisted.is_some() {
+            return Ok(persisted);
+        }
+        let memo = PAGE_KIND_MEMO.get_or_init(Default::default);
+        if let Some(hit) = memo.lock().ok().and_then(|m| m.get(&r.uuid).cloned()) {
+            return Ok(hit);
+        }
+        let kind = self.run_page_kind(r.id)?;
+        if r.status.is_some()
+            && let Ok(mut m) = memo.lock()
+        {
+            m.insert(r.uuid.clone(), kind.clone());
+        }
+        Ok(kind)
     }
 
     /// Full detail of one run.
@@ -559,6 +628,8 @@ pub struct Recorder<'a> {
     last_flush: Instant,
     last_t_ns: u64,
     devices: serde_json::Map<String, serde_json::Value>,
+    /// Running page-kind accumulator over the `large_pages` metric of every iteration.
+    page_kind: PageKindAcc,
 }
 
 impl Recorder<'_> {
@@ -600,6 +671,9 @@ impl Recorder<'_> {
         match ev {
             RunEvent::Started { .. } => {}
             RunEvent::Iteration(it) => {
+                for m in it.extra.iter().filter(|m| m.name == LARGE_PAGES_METRIC) {
+                    self.page_kind.add(it.worker, m.value);
+                }
                 self.iters.push(IterRow {
                     repeat: it.repeat,
                     worker: it.worker,
@@ -648,9 +722,22 @@ impl Recorder<'_> {
             }
             RunEvent::Finished(summary) => {
                 self.flush()?;
+                // Persisted atomically with the status; a run with no samples keeps devices_json untouched.
+                let kind = self.page_kind.label();
+                if let Some(k) = &kind {
+                    self.devices.insert(PAGE_KIND_KEY.into(), serde_json::Value::String(k.clone()));
+                }
                 self.conn.execute(
-                    "UPDATE runs SET finished_at = ?1, status = ?2, summary_json = ?3, crash_json = NULL WHERE id = ?4",
-                    params![chrono::Utc::now().to_rfc3339(), enum_str(&summary.status)?, serde_json::to_string(summary)?, run_id],
+                    "UPDATE runs SET finished_at = ?1, status = ?2, summary_json = ?3, crash_json = NULL, \
+                     devices_json = CASE WHEN ?5 IS NULL THEN devices_json \
+                     ELSE json_set(COALESCE(devices_json, '{}'), '$.page_kind', ?5) END WHERE id = ?4",
+                    params![
+                        chrono::Utc::now().to_rfc3339(),
+                        enum_str(&summary.status)?,
+                        serde_json::to_string(summary)?,
+                        run_id,
+                        kind
+                    ],
                 )?;
                 self.closed = true;
                 return Ok(None);
@@ -850,5 +937,153 @@ mod tests {
             .map(Result::unwrap)
             .collect();
         assert_eq!(rows, vec![(Some(0), Some(3)), (None, None)]);
+    }
+
+    fn pk_descriptor() -> Descriptor {
+        Descriptor {
+            id: "t.pk".into(),
+            version: "1".into(),
+            class: WorkloadClass::Memory,
+            name: "pk".into(),
+            description: "pk".into(),
+            params_schema: serde_json::json!({"type": "object"}),
+            default_params: serde_json::json!({}),
+            ops_unit: "op".into(),
+            requirements: Requirements::default(),
+            contract_version: 1,
+        }
+    }
+
+    fn pk_started() -> RunEvent {
+        RunEvent::Started {
+            run_id: uuid::Uuid::new_v4(),
+            started_at: chrono::Utc::now(),
+            spec: RunSpec::new("t.pk", Mode::Bench),
+            descriptor: pk_descriptor(),
+            resolved_params: serde_json::json!({"pages": "auto"}),
+            threads: 2,
+            channels: Vec::new(),
+            system: engine::SystemInfo::default(),
+            affinity: Vec::new(),
+            cycle: Vec::new(),
+        }
+    }
+
+    /// Iteration of `worker` carrying a `large_pages` sample (any f64, NaN included).
+    fn pk_iter(worker: u32, index: u64, large: f64) -> RunEvent {
+        RunEvent::Iteration(IterationRecord {
+            repeat: 0,
+            worker,
+            index,
+            t_start_ns: index,
+            duration_ns: 1,
+            ops: 1,
+            bytes: 0,
+            extra: vec![
+                workload_api::Metric { name: "other".into(), unit: "x".into(), value: 7.0 },
+                workload_api::Metric { name: LARGE_PAGES_METRIC.into(), unit: "bool".into(), value: large },
+            ],
+            lp: None,
+        })
+    }
+
+    fn pk_finished() -> RunEvent {
+        RunEvent::Finished(engine::RunSummary {
+            status: engine::RunStatus::Completed,
+            wall_ns: 1,
+            iterations: 1,
+            errors: 0,
+            repeats: Vec::new(),
+            failure: None,
+            hw_errors: 0,
+            hw_memory_errors: 0,
+            hw_sources: Vec::new(),
+            abort: None,
+            abandoned_workers: 0,
+        })
+    }
+
+    fn persisted_kind(store: &Store, id: RunId) -> Option<String> {
+        let j = store.get_run(id).unwrap().devices_json?;
+        let v: serde_json::Value = serde_json::from_str(&j).unwrap();
+        v.get(PAGE_KIND_KEY).map(|k| k.as_str().expect("page_kind is a JSON string").to_string())
+    }
+
+    #[test]
+    fn persisted_page_kind_equals_the_scan() {
+        let nan = f64::NAN;
+        // (worker, large_pages value) samples per fixture.
+        let fixtures: Vec<Vec<(u32, f64)>> = vec![
+            vec![(0, 1.0), (1, 1.0)],
+            vec![(0, 0.0), (1, 0.0)],
+            vec![(0, 1.0), (1, 0.0)],
+            vec![(0, 1.0), (1, 0.0), (2, 0.0), (3, 0.0), (0, 1.0)],
+            vec![(0, 1.0), (1, nan)],
+            vec![(0, 0.0), (1, nan), (1, nan)],
+            vec![(0, nan), (1, nan)],
+            vec![(0, 0.5), (1, 0.49)],
+            vec![(0, 1.0), (0, 0.0)],
+            vec![],
+        ];
+        for (n, fx) in fixtures.iter().enumerate() {
+            let mut store = Store::open_in_memory().unwrap();
+            let mut rec = store.recorder();
+            let id = rec.record(&pk_started()).unwrap().unwrap();
+            for (i, (w, v)) in fx.iter().enumerate() {
+                rec.record(&pk_iter(*w, i as u64, *v)).unwrap();
+            }
+            rec.record(&pk_finished()).unwrap();
+            rec.finish().unwrap();
+            let scan = store.run_page_kind(id).unwrap();
+            assert_eq!(persisted_kind(&store, id), scan, "fixture {n}: {fx:?}");
+            let row = store.get_run(id).unwrap().row;
+            assert_eq!(store.effective_page_kind(&row).unwrap(), scan, "fixture {n}");
+        }
+    }
+
+    #[test]
+    fn interrupted_run_falls_back_to_the_scan() {
+        let mut store = Store::open_in_memory().unwrap();
+        let mut rec = store.recorder();
+        let id = rec.record(&pk_started()).unwrap().unwrap();
+        rec.record(&pk_iter(0, 0, 1.0)).unwrap();
+        rec.record(&pk_iter(1, 1, 0.0)).unwrap();
+        rec.finish().unwrap(); // no Finished: interrupted
+        let row = store.get_run(id).unwrap().row;
+        assert_eq!(row.status.as_deref(), Some("interrupted"));
+        assert_eq!(persisted_kind(&store, id), None);
+        assert_eq!(store.effective_page_kind(&row).unwrap().as_deref(), Some("mixed 1/2"));
+    }
+
+    #[test]
+    fn running_run_is_not_memoized() {
+        let path = std::env::temp_dir().join(format!("stressbench-pk-running-{}.db", uuid::Uuid::new_v4()));
+        let mut store = Store::open(&path).unwrap();
+        let mut rec = store.recorder();
+        let id = rec.record(&pk_started()).unwrap().unwrap();
+        rec.record(&pk_iter(0, 0, 1.0)).unwrap();
+        rec.record(&RunEvent::RepeatFinished(engine::RepeatSummary {
+            repeat: 0,
+            wall_ns: 1,
+            busy_ns: 1,
+            ops: 1,
+            bytes: 0,
+            ops_per_sec: 1.0,
+            iterations: 1,
+            errors: 0,
+        }))
+        .unwrap(); // forces a flush
+        // A second connection sees the still-running run.
+        let reader = Store::open(&path).unwrap();
+        let row = reader.get_run(id).unwrap().row;
+        assert!(row.status.is_none());
+        assert_eq!(reader.effective_page_kind(&row).unwrap().as_deref(), Some("large"));
+        assert!(!PAGE_KIND_MEMO.get().is_some_and(|m| m.lock().unwrap().contains_key(&row.uuid)));
+        drop(reader);
+        drop(rec);
+        drop(store);
+        for ext in ["", "-wal", "-shm"] {
+            let _ = std::fs::remove_file(format!("{}{ext}", path.display()));
+        }
     }
 }

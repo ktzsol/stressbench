@@ -383,3 +383,72 @@ fn intel_active_clock_is_the_reference_clock() {
     let c = p.repeats[0].clock.expect("clock");
     assert_eq!(c.mean_mhz, 4100.0);
 }
+
+#[test]
+#[ignore = "timing: ~1M iteration rows, 7200 ticks x 16 clock channels"]
+fn repeat_points_time_with_many_iterations() {
+    let mut store = Store::open_in_memory().unwrap();
+    let cores: Vec<serde_json::Value> = (0..16u32)
+        .map(|c| json!({"id": c, "lps": [{"group": 0, "number": c as u8 * 2}, {"group": 0, "number": c as u8 * 2 + 1}]}))
+        .collect();
+    let system: engine::SystemInfo =
+        serde_json::from_value(json!({"topology": {"cores": cores}})).expect("system");
+    let names: Vec<String> = (0..16).map(|c| format!("amd.core{c}_active_clock")).collect();
+    let mut ev: Vec<RunEvent> = (0..7200u64)
+        .map(|k| RunEvent::Telemetry {
+            t_ns: k * 1000 * MS,
+            readings: names
+                .iter()
+                .enumerate()
+                .map(|(c, n)| Reading { channel: n.clone(), value: 4000.0 + (c as u64 * 7 + k % 13) as f64 })
+                .collect(),
+        })
+        .collect();
+    for i in 0..62_500u64 {
+        for w in 0..16u32 {
+            ev.push(RunEvent::Iteration(IterationRecord {
+                repeat: 0,
+                worker: w,
+                index: i,
+                t_start_ns: i * 115 * MS,
+                duration_ns: 100 * MS,
+                ops: 1,
+                bytes: 0,
+                extra: Vec::new(),
+                lp: lp(w as u8 * 2),
+            }));
+        }
+    }
+    let id = record(&mut store, "big", system, ev, &[1.0]);
+    let t = std::time::Instant::now();
+    let p = points(&store, id);
+    eprintln!("repeat_points over 1M iteration rows / 7200 ticks took {:?}", t.elapsed());
+    assert!(p.repeats[0].clock.is_ok());
+}
+
+/// Two ADJACENT repeats (repeat 1 starts where repeat 0 ends) on non-contiguous core ids; every tick of each repeat
+/// has its own hand-computed active-core mean.
+#[test]
+fn adjacent_repeats_on_non_contiguous_cores_match_hand_computed_clocks() {
+    let mut store = Store::open_in_memory().unwrap();
+    // Cores 0 (LPs 0,1) and 7 (LP 14,15) with a core 3 (LP 6) that never runs.
+    let core = |id: u32, a: u8| json!({"id": id, "lps": [{"group": 0, "number": a}, {"group": 0, "number": a + 1}]});
+    let system: engine::SystemInfo =
+        serde_json::from_value(json!({"topology": {"cores": [core(0, 0), core(3, 6), core(7, 14)]}})).expect("system");
+    let chans = [
+        ("amd.core0_active_clock", 4000.0),
+        ("amd.core3_active_clock", 100.0),
+        ("amd.core7_active_clock", 5000.0),
+    ];
+    let mut ev = ticks(1000, &chans);
+    // Repeat 0 on core 0 over 0-400 ms, repeat 1 on core 7 over 400-800 ms.
+    ev.extend(its(0, 0, 0, 400, lp(0)));
+    ev.extend(its(1, 0, 400, 800, lp(14)));
+    let id = record(&mut store, "adj", system, ev, &[1.0, 2.0]);
+    let p = points(&store, id);
+    // Ticks every 100 ms: repeat 0 covers ticks at 100..=400 ms (4 values of 4000), repeat 1 at 500..=800 ms.
+    let c0 = p.repeats[0].clock.expect("repeat 0 clock");
+    let c1 = p.repeats[1].clock.expect("repeat 1 clock");
+    assert_eq!((c0.mean_mhz, c0.min_mhz, c0.max_mhz, c0.samples), (4000.0, 4000.0, 4000.0, 4));
+    assert_eq!((c1.mean_mhz, c1.min_mhz, c1.max_mhz, c1.samples), (5000.0, 5000.0, 5000.0, 4));
+}

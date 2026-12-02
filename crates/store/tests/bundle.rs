@@ -673,3 +673,37 @@ fn bundle_unique_path_picks_the_next_free_name() {
     assert_eq!(unique_bundle_path(&dir, "stressbench-run-1").unwrap(), dir.join("stressbench-run-1-2.sbrun"));
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+#[test]
+fn bundle_keeps_the_persisted_page_kind_with_redaction() {
+    let mut files = Files::default();
+    let (a_path, b_path, bundle) = (files.path("db"), files.path("db"), files.path("sbrun"));
+    let mut a = open_file(&a_path);
+    let id = {
+        let mut rec = a.recorder();
+        let id = rec.record(&started("pk")).unwrap().unwrap();
+        for (w, v) in [(0u32, 1.0), (1, 0.0)] {
+            rec.record(&RunEvent::Iteration(IterationRecord {
+                repeat: 0,
+                worker: w,
+                index: u64::from(w),
+                t_start_ns: 10,
+                duration_ns: 5,
+                ops: 1,
+                bytes: 0,
+                extra: vec![Metric { name: "large_pages".into(), unit: "bool".into(), value: v }],
+                lp: None,
+            }))
+            .unwrap();
+        }
+        rec.record(&RunEvent::Finished(summary())).unwrap();
+        rec.finish().unwrap();
+        id
+    };
+    a.export_bundle(&[id], &bundle, BundleOptions { redact: true }).unwrap();
+    let mut b = open_file(&b_path);
+    let out = b.import_bundle(&bundle).unwrap();
+    let new = out.imported[0].1;
+    let d: Value = serde_json::from_str(&b.get_run(new).unwrap().devices_json.expect("devices_json")).unwrap();
+    assert_eq!(d["page_kind"], json!("mixed 1/2"));
+}
