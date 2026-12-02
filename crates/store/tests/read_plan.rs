@@ -98,22 +98,30 @@ fn env_u64(k: &str, d: u64) -> u64 {
 struct Rec {
     id: i64,
     insert: Duration,
+    insert_tel: Duration,
+    insert_iter: Duration,
     finish: Duration,
 }
 
 /// Record one run: `ticks` telemetry ticks x 83 channels, `iters` iterations x 16 workers (0 = none).
 fn record_run(store: &mut Store, names: &[String], ticks: u64, iters: u64) -> Rec {
+    try_record_run(store, names, ticks, iters).unwrap()
+}
+
+fn try_record_run(store: &mut Store, names: &[String], ticks: u64, iters: u64) -> Result<Rec, StoreError> {
     let t0 = Instant::now();
     let mut rec = store.recorder();
-    let id = rec.record(&started()).unwrap().unwrap();
+    let id = rec.record(&started())?.unwrap();
     for k in 0..ticks {
         let readings = names
             .iter()
             .enumerate()
             .map(|(c, n)| Reading { channel: n.clone(), value: 1000.0 + (c as u64 * 7 + k % 13) as f64 })
             .collect();
-        rec.record(&RunEvent::Telemetry { t_ns: k * 1000 * MS, readings }).unwrap();
+        rec.record(&RunEvent::Telemetry { t_ns: k * 1000 * MS, readings })?;
     }
+    let insert_tel = t0.elapsed();
+    let t1 = Instant::now();
     for i in 0..iters {
         for w in 0..16u32 {
             rec.record(&RunEvent::Iteration(IterationRecord {
@@ -126,16 +134,16 @@ fn record_run(store: &mut Store, names: &[String], ticks: u64, iters: u64) -> Re
                 bytes: 0,
                 extra: Vec::new(),
                 lp: lp(w as u8 * 2),
-            }))
-            .unwrap();
+            }))?;
         }
     }
+    let insert_iter = t1.elapsed();
     let insert = t0.elapsed();
     let t = Instant::now();
-    rec.record(&finished()).unwrap();
+    rec.record(&finished())?;
     let finish = t.elapsed();
-    rec.finish().unwrap();
-    Rec { id, insert, finish }
+    rec.finish()?;
+    Ok(Rec { id, insert, insert_tel, insert_iter, finish })
 }
 
 fn ms(d: Duration) -> f64 {
@@ -148,6 +156,14 @@ fn size_mb(path: &Path) -> f64 {
 
 fn checkpoint(raw: &rusqlite::Connection) {
     raw.query_row("PRAGMA wal_checkpoint(TRUNCATE)", [], |_| Ok(())).unwrap();
+}
+
+/// Used (non-free) pages in MB: unaffected by freelist reuse, unlike the file size.
+fn used_mb(raw: &rusqlite::Connection) -> f64 {
+    let pc: i64 = raw.query_row("PRAGMA page_count", [], |r| r.get(0)).unwrap();
+    let fc: i64 = raw.query_row("PRAGMA freelist_count", [], |r| r.get(0)).unwrap();
+    let ps: i64 = raw.query_row("PRAGMA page_size", [], |r| r.get(0)).unwrap();
+    (pc - fc) as f64 * ps as f64 / 1_048_576.0
 }
 
 fn plan(raw: &rusqlite::Connection, sql: &str, id: i64) -> Vec<String> {
@@ -247,6 +263,57 @@ fn iter_step_only(raw: &rusqlite::Connection, sql: &str, id: i64) -> f64 {
     ms(t.elapsed())
 }
 
+/// Order-sensitive checksum read. `lean` = 7-column scan shape, else the 10-column read shape. Returns (ms, rows, checksum).
+fn iter_ck(raw: &rusqlite::Connection, sql: &str, id: i64, lean: bool) -> (f64, u64, u64) {
+    let t = Instant::now();
+    let mut st = raw.prepare(sql).unwrap();
+    let mut rows = st.query([id]).unwrap();
+    let (mut n, mut h) = (0u64, 0u64);
+    let mix = |h: u64, v: u64| h.rotate_left(5).wrapping_mul(0x9E37_79B9_7F4A_7C15) ^ v;
+    while let Some(r) = rows.next().unwrap() {
+        n += 1;
+        if lean {
+            for c in 0..5 {
+                h = mix(h, r.get::<_, i64>(c).unwrap() as u64);
+            }
+            h = mix(h, r.get::<_, Option<i64>>(5).unwrap().unwrap_or(0) as u64);
+            h = mix(h, r.get::<_, Option<i64>>(6).unwrap().unwrap_or(0) as u64);
+        } else {
+            for c in 0..7 {
+                h = mix(h, r.get::<_, i64>(c).unwrap() as u64);
+            }
+            let extra: Option<String> = r.get(7).unwrap();
+            h = mix(h, extra.map_or(0, |s| s.len() as u64));
+            h = mix(h, r.get::<_, Option<i64>>(8).unwrap().unwrap_or(0) as u64);
+            h = mix(h, r.get::<_, Option<i64>>(9).unwrap().unwrap_or(0) as u64);
+        }
+    }
+    std::hint::black_box(h);
+    (ms(t.elapsed()), n, h)
+}
+
+/// Plan + two timed checksum reads; asserts rows/checksum against `expect` when given. Returns (rows, checksum).
+fn iter_variant(raw: &rusqlite::Connection, name: &str, sql: &str, id: i64, lean: bool, expect: Option<(u64, u64)>, out: &mut Vec<ReadRes>) -> (u64, u64) {
+    let lines = plan(raw, sql, id);
+    for l in &lines {
+        eprintln!("EXPLAIN [{name}] {l}");
+    }
+    let dec = |s: &str| if lean { iter_read_lean(raw, s, id) } else { iter_read(raw, s, id) };
+    let (r1, r2) = (dec(sql), dec(sql));
+    // Separate untimed pass for the row-count / checksum assert.
+    let (_, n, h) = iter_ck(raw, sql, id, lean);
+    if let Some(e) = expect {
+        assert_eq!((n, h), e, "{name}: rows/checksum differ from baseline");
+    }
+    eprintln!("{name}: run1 {r1:.0} ms, run2 {r2:.0} ms, rows {n}");
+    out.push(ReadRes { name: name.into(), plan: lines.join("; "), r1, r2, viol: 0 });
+    (n, h)
+}
+
+const ITER_COLS: &str = "run_id, repeat, worker, idx, t_start_ns, duration_ns, ops, bytes, extra_json, lp_group, lp_number";
+const COVER_COLS: &str = "run_id, repeat, worker, idx, t_start_ns, duration_ns, ops, lp_group, lp_number";
+const ITER_TABLE_BODY: &str = "run_id INTEGER NOT NULL REFERENCES runs(id) ON DELETE CASCADE, repeat INTEGER NOT NULL, worker INTEGER NOT NULL, idx INTEGER NOT NULL, t_start_ns INTEGER NOT NULL, duration_ns INTEGER NOT NULL, ops INTEGER NOT NULL, bytes INTEGER NOT NULL, extra_json TEXT, lp_group INTEGER, lp_number INTEGER, PRIMARY KEY(run_id, repeat, worker, idx)";
+
 fn run_variant(raw: &rusqlite::Connection, name: &str, sql: &str, id: i64, out: &mut Vec<ReadRes>) {
     let lines = plan(raw, sql, id);
     for l in &lines {
@@ -304,8 +371,13 @@ fn read_plan_variants() {
     let iters = env_u64("SB_READ_PLAN_ITERS", 1_000_000) / 16;
     let ticks = env_u64("SB_READ_PLAN_TICKS", 57_600);
     let do_insert = std::env::var("SB_READ_PLAN_INSERT").map(|v| v == "1").unwrap_or(false);
+    let only_iter = std::env::var("SB_READ_PLAN_ONLY_ITER").map(|v| v == "1").unwrap_or(false);
     let names = channel_names();
-    eprintln!("config: iterations {} (x16 workers = {} per worker), ticks {ticks}, insert step {do_insert}", iters * 16, iters);
+    eprintln!(
+        "config: iterations {} (x16 workers = {} per worker), ticks {ticks}, insert step {do_insert}, only_iter {only_iter}",
+        iters * 16,
+        iters
+    );
 
     // Step 1: three runs in one DB.
     let path = tmp_db();
@@ -337,36 +409,47 @@ fn read_plan_variants() {
 
     // Step 3: raw SQL variants.
     let mut res: Vec<ReadRes> = Vec::new();
-    run_variant(&raw, "T0", T0, id, &mut res);
-    run_variant(&raw, "T1", T1, id, &mut res);
-    run_variant(&raw, "T2", T2, id, &mut res);
+    if !only_iter {
+        run_variant(&raw, "T0", T0, id, &mut res);
+        run_variant(&raw, "T1", T1, id, &mut res);
+        run_variant(&raw, "T2", T2, id, &mut res);
+    }
 
     let create = |sql: &str, label: &str, costs: &mut Vec<(String, f64, f64)>| {
         checkpoint(&raw);
         let before = size_mb(&path);
+        let ub = used_mb(&raw);
         let t = Instant::now();
         raw.execute_batch(sql).unwrap();
         let el = ms(t.elapsed());
         checkpoint(&raw);
         let after = size_mb(&path);
-        eprintln!("{label}: CREATE {el:.0} ms, size delta {:.1} MB (db {after:.1} MB)", after - before);
+        let ua = used_mb(&raw);
+        eprintln!("{label}: CREATE {el:.0} ms, file size delta {:.1} MB (db {after:.1} MB), used-pages delta {:.1} MB", after - before, ua - ub);
         costs.push((format!("{label} CREATE INDEX"), el, after - before));
+        costs.push((format!("{label} used-pages delta"), 0.0, ua - ub));
     };
 
     create("CREATE INDEX tmp_tel_time ON telemetry(run_id, t_ns, channel)", "T3 tmp_tel_time", &mut costs);
-    run_variant(&raw, "T3", T0, id, &mut res);
+    if !only_iter {
+        run_variant(&raw, "T3", T0, id, &mut res);
+    }
     raw.execute_batch("DROP INDEX tmp_tel_time").unwrap();
 
     create("CREATE INDEX tmp_tel_t ON telemetry(run_id, t_ns)", "T3b tmp_tel_t", &mut costs);
-    run_variant(&raw, "T3b (T0 text)", T0, id, &mut res);
-    run_variant(&raw, "T3b (ORDER BY t_ns)", T3B2, id, &mut res);
+    if !only_iter {
+        run_variant(&raw, "T3b (T0 text)", T0, id, &mut res);
+        run_variant(&raw, "T3b (ORDER BY t_ns)", T3B2, id, &mut res);
+    }
     raw.execute_batch("DROP INDEX tmp_tel_t").unwrap();
 
     create("CREATE INDEX tmp_tel_cover ON telemetry(run_id, t_ns, channel, value)", "T4 tmp_tel_cover", &mut costs);
-    run_variant(&raw, "T4", T0, id, &mut res);
+    if !only_iter {
+        run_variant(&raw, "T4", T0, id, &mut res);
+    }
 
     // T5: link_health query on an existing channel.
-    {
+    if !only_iter {
         let sql = "SELECT MAX(value) FROM telemetry WHERE run_id = ?1 AND channel = 'amd.core0_power'";
         let lines = plan(&raw, sql, id);
         for l in &lines {
@@ -384,13 +467,17 @@ fn read_plan_variants() {
     }
 
     // 3g: end-to-end with covering index.
-    api_reads(&store, id, &raw, "cover", &mut api);
+    if !only_iter {
+        api_reads(&store, id, &raw, "cover", &mut api);
+    }
     raw.execute_batch("DROP INDEX tmp_tel_cover").unwrap();
 
     // T6: bigger temp/cache.
-    raw.execute_batch("PRAGMA temp_store=MEMORY; PRAGMA cache_size=-262144;").unwrap();
-    run_variant(&raw, "T6 (temp MEM, cache 256MB)", T0, id, &mut res);
-    raw.execute_batch("PRAGMA temp_store=DEFAULT; PRAGMA cache_size=-2000;").unwrap();
+    if !only_iter {
+        raw.execute_batch("PRAGMA temp_store=MEMORY; PRAGMA cache_size=-262144;").unwrap();
+        run_variant(&raw, "T6 (temp MEM, cache 256MB)", T0, id, &mut res);
+        raw.execute_batch("PRAGMA temp_store=DEFAULT; PRAGMA cache_size=-2000;").unwrap();
+    }
 
     // I0: iteration read.
     {
@@ -429,6 +516,80 @@ fn read_plan_variants() {
         res.push(ReadRes { name: "I3 iter_step_only (I0-I3=get)".into(), plan: lines.join("; "), r1, r2, viol: 0 });
     }
 
+    // Baseline row count / checksums for the new variants (timings not recorded).
+    let (_, bn1, bh1) = iter_ck(&raw, I1, id, true);
+    let (_, bn0, bh0) = iter_ck(&raw, I0, id, false);
+    let base_lean = (bn1, bh1);
+    let base_full = (bn0, bh0);
+
+    // I4: covering index (note: generator writes extra_json NULL / bytes 0, so the covering benefit is a LOWER bound for mem/gpu/storage rows).
+    {
+        let ddl = format!("CREATE INDEX tmp_iter_cover ON iterations({COVER_COLS})");
+        create(&ddl, "I4 tmp_iter_cover", &mut costs);
+        let (_, _) = iter_variant(&raw, "I4 scan SQL (cover)", I1, id, true, Some(base_lean), &mut res);
+        let lines = plan(&raw, I1, id);
+        if !lines.iter().any(|l| l.contains("COVERING INDEX tmp_iter_cover")) {
+            eprintln!("I4 FINDING: planner does NOT use COVERING INDEX tmp_iter_cover for ITERATION_SCAN_SQL: {lines:?}");
+            let forced = I1.replace("FROM iterations", "FROM iterations INDEXED BY tmp_iter_cover");
+            iter_variant(&raw, "I4 scan SQL INDEXED BY", &forced, id, true, Some(base_lean), &mut res);
+        }
+        iter_variant(&raw, "I4 read SQL (cover idx)", I0, id, false, Some(base_full), &mut res);
+        raw.execute("UPDATE runs SET derived_json = NULL", []).unwrap();
+        let (a, b) = timed2("iter_cover raw scan read", &|| {
+            iter_read_lean(&raw, I1, id);
+        });
+        api.push(("iter_cover raw scan read".into(), a, b));
+        let (a, b) = timed2("iter_cover repeat_points (NULL scan)", &|| {
+            assert!(store.repeat_points(id).unwrap().repeats[0].clock.is_ok());
+        });
+        api.push(("iter_cover repeat_points scan".into(), a, b));
+        let (a, b) = timed2("iter_cover core_map (NULL scan)", &|| {
+            assert!(store.core_map(id).unwrap().is_some());
+        });
+        api.push(("iter_cover core_map scan".into(), a, b));
+        raw.execute_batch("DROP INDEX tmp_iter_cover").unwrap();
+    }
+
+    // I5: clustered (WITHOUT ROWID) copy.
+    {
+        checkpoint(&raw);
+        let before = size_mb(&path);
+        let ub = used_mb(&raw);
+        let t = Instant::now();
+        raw.execute_batch(&format!("CREATE TABLE tmp_iter_wr({}) WITHOUT ROWID", ITER_TABLE_BODY.replace(" REFERENCES runs(id) ON DELETE CASCADE", ""))).unwrap();
+        let ins = raw.execute(&format!("INSERT INTO tmp_iter_wr SELECT {ITER_COLS} FROM iterations"), []);
+        let el = ms(t.elapsed());
+        match ins {
+            Err(e) => eprintln!("I5 SKIPPED: copy into tmp_iter_wr failed (UNIQUE or other): {e}"),
+            Ok(_) => {
+                checkpoint(&raw);
+                let after = size_mb(&path);
+                let ud = used_mb(&raw) - ub;
+                eprintln!("I5 tmp_iter_wr: CREATE+copy {el:.0} ms, file size delta {:.1} MB (db {after:.1} MB), used-pages delta {ud:.1} MB", after - before);
+                costs.push(("I5 tmp_iter_wr CREATE+copy".into(), el, after - before));
+                costs.push(("I5 tmp_iter_wr used-pages delta".into(), 0.0, ud));
+                let scan = I1.replace("FROM iterations", "FROM tmp_iter_wr");
+                let read = I0.replace("FROM iterations", "FROM tmp_iter_wr");
+                iter_variant(&raw, "I5 scan SQL (clustered)", &scan, id, true, Some(base_lean), &mut res);
+                iter_variant(&raw, "I5 read SQL (clustered)", &read, id, false, Some(base_full), &mut res);
+            }
+        }
+        raw.execute_batch("DROP TABLE IF EXISTS tmp_iter_wr").unwrap();
+        checkpoint(&raw);
+    }
+
+    // I6 informational: rowid order (not order-compatible with the scan consumers).
+    {
+        let sql = "SELECT repeat, worker, t_start_ns, duration_ns, ops, lp_group, lp_number FROM iterations WHERE run_id = ?1 ORDER BY rowid";
+        let lines = plan(&raw, sql, id);
+        for l in &lines {
+            eprintln!("EXPLAIN [I6] {l}");
+        }
+        let (r1, r2) = (iter_read_lean(&raw, sql, id), iter_read_lean(&raw, sql, id));
+        eprintln!("I6: run1 {r1:.0} ms, run2 {r2:.0} ms");
+        res.push(ReadRes { name: "I6 ORDER BY rowid (info)".into(), plan: lines.join("; "), r1, r2, viol: 0 });
+    }
+
     // Step 5 tables (reads).
     eprintln!("\n=== READS (run B: {tel_rows} telemetry rows, {it_rows} iteration rows) ===");
     eprintln!("{:<30} | {:>9} | {:>9} | {:>5} | plan", "variant", "run1 ms", "run2 ms", "viol");
@@ -445,12 +606,17 @@ fn read_plan_variants() {
 
     // Step 4: index write cost.
     if do_insert {
+        let cover_ddl = format!("CREATE INDEX tmp_iter_cover ON iterations({COVER_COLS})");
+        let replace_ddl = format!("DROP INDEX iterations_by_run; CREATE INDEX iterations_by_run ON iterations({COVER_COLS})");
+        let clustered_ddl = format!("DROP TABLE iterations; CREATE TABLE iterations({ITER_TABLE_BODY}) WITHOUT ROWID");
         let variants: [(&str, Option<&str>); 4] = [
-            ("control (no extra index)", None),
-            ("tmp_tel_cover", Some("CREATE INDEX tmp_tel_cover ON telemetry(run_id, t_ns, channel, value)")),
-            ("tmp_tel_time", Some("CREATE INDEX tmp_tel_time ON telemetry(run_id, t_ns, channel)")),
-            ("tmp_tel_t", Some("CREATE INDEX tmp_tel_t ON telemetry(run_id, t_ns)")),
+            ("control", None),
+            ("iter_cover_add", Some(&cover_ddl)),
+            ("iter_cover_replace", Some(&replace_ddl)),
+            ("iter_clustered", Some(&clustered_ddl)),
         ];
+        // (name, iteration-phase ms, Finished ms, DB MB)
+        let mut s4: Vec<(&str, f64, f64, f64)> = Vec::new();
         for (name, ddl) in variants {
             let p = tmp_db();
             let mut s = Store::open(&p).unwrap();
@@ -458,31 +624,50 @@ fn read_plan_variants() {
                 let c = rusqlite::Connection::open(&p).unwrap();
                 c.execute_batch(d).unwrap();
             }
-            let r = record_run(&mut s, &names, ticks, iters);
-            let c = rusqlite::Connection::open(&p).unwrap();
-            checkpoint(&c);
-            let sz = size_mb(&p);
-            eprintln!("STEP4 {name}: insert phase {:.0} ms; Finished record() {:.0} ms; DB {sz:.1} MB", ms(r.insert), ms(r.finish));
-            costs.push((format!("insert phase [{name}]"), ms(r.insert), sz));
-            costs.push((format!("Finished record() [{name}]"), ms(r.finish), sz));
-            drop(c);
+            match try_record_run(&mut s, &names, ticks, iters) {
+                Err(e) => {
+                    eprintln!("STEP4 {name}: FAILED recording: {e:?}");
+                    costs.push((format!("FAILED recording [{name}]"), 0.0, 0.0));
+                }
+                Ok(r) => {
+                    let c = rusqlite::Connection::open(&p).unwrap();
+                    checkpoint(&c);
+                    let sz = size_mb(&p);
+                    eprintln!(
+                        "STEP4 {name}: telemetry phase {:.0} ms; iteration phase {:.0} ms; insert total {:.0} ms; Finished record() {:.0} ms; DB {sz:.1} MB",
+                        ms(r.insert_tel),
+                        ms(r.insert_iter),
+                        ms(r.insert),
+                        ms(r.finish)
+                    );
+                    costs.push((format!("insert total [{name}]"), ms(r.insert), sz));
+                    costs.push((format!("iteration phase [{name}]"), ms(r.insert_iter), sz));
+                    costs.push((format!("Finished record() [{name}]"), ms(r.finish), sz));
+                    s4.push((name, ms(r.insert_iter), ms(r.finish), sz));
+                    for (tag, sql) in [("scan SQL", I1), ("read SQL", I0)] {
+                        for l in plan(&c, sql, r.id) {
+                            eprintln!("STEP4 EXPLAIN [{name}] [{tag}] {l}");
+                        }
+                    }
+                    let (a, b) = timed2(&format!("STEP4 {name} raw scan read"), &|| {
+                        iter_read_lean(&c, I1, r.id);
+                    });
+                    costs.push((format!("STEP4 raw scan read run1/run2 [{name}]"), a, b));
+                    let (a, b) = timed2(&format!("STEP4 {name} for_each_iteration(no-op)"), &|| {
+                        s.for_each_iteration(r.id, |_r| Ok::<(), StoreError>(())).unwrap();
+                    });
+                    costs.push((format!("STEP4 for_each_iteration run1/run2 [{name}]"), a, b));
+                }
+            }
             drop(s);
             cleanup(&p);
         }
-        let ctl = costs.iter().find(|c| c.0 == "insert phase [control (no extra index)]").map(|c| c.1).unwrap();
-        let ctlf = costs.iter().find(|c| c.0 == "Finished record() [control (no extra index)]").map(|c| c.1).unwrap();
-        let extra: Vec<(String, f64, f64)> = costs
-            .iter()
-            .filter(|c| c.0.starts_with("insert phase [tmp_"))
-            .map(|c| (format!("index write cost {}", c.0), c.1 - ctl, 0.0))
-            .chain(
-                costs
-                    .iter()
-                    .filter(|c| c.0.starts_with("Finished record() [tmp_"))
-                    .map(|c| (format!("Finished delta {}", c.0), c.1 - ctlf, 0.0)),
-            )
-            .collect();
-        costs.extend(extra);
+        if let Some(&(_, ci, cf, cs)) = s4.iter().find(|v| v.0 == "control") {
+            for &(n, i, f, sz) in s4.iter().filter(|v| v.0 != "control") {
+                costs.push((format!("iteration phase delta vs control [{n}]"), i - ci, sz - cs));
+                costs.push((format!("Finished delta vs control [{n}]"), f - cf, 0.0));
+            }
+        }
     }
     eprintln!("\n=== COSTS ===");
     eprintln!("{:<50} | {:>10} | {:>9}", "item", "ms", "size MB");

@@ -927,7 +927,7 @@ impl Recorder<'_> {
             return Ok(());
         }
         self.closed = true;
-        crash::mark_row(&mut self.store.conn, run_id, cause, detail).map(|_| ())
+        crash::mark_row(&self.store.conn, run_id, cause, detail).map(|_| ())
     }
 
     /// Flush any buffered rows; a run that was Started but never Finished is marked interrupted
