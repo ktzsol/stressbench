@@ -115,7 +115,7 @@ fn reopening_file_db_keeps_current_schema() {
         drop(Store::open(&path).expect("open"));
         let c = rusqlite::Connection::open(&path).expect("raw open");
         let v: i64 = c.query_row("PRAGMA user_version", [], |r| r.get(0)).expect("version");
-        assert_eq!(v, 8);
+        assert_eq!(v, 9);
         let cols: Vec<String> = c
             .prepare("PRAGMA table_info(runs)")
             .expect("prepare")
@@ -165,7 +165,7 @@ fn v1_database_migrates_to_current() {
     drop(store);
     let c = rusqlite::Connection::open(&path).expect("raw open");
     let v: i64 = c.query_row("PRAGMA user_version", [], |r| r.get(0)).expect("version");
-    assert_eq!(v, 8);
+    assert_eq!(v, 9);
     drop(c);
     for suffix in ["", "-wal", "-shm"] {
         let mut p = path.clone().into_os_string();

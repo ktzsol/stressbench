@@ -360,7 +360,7 @@ fn bundle_export_is_a_single_file_and_info_matches() {
     assert_eq!(mode, "delete");
     let read = read_bundle_info(&bundle).unwrap();
     assert_eq!(read, info);
-    assert_eq!((read.bundle_version, read.schema_version, read.redacted), (BUNDLE_VERSION, 8, true));
+    assert_eq!((read.bundle_version, read.schema_version, read.redacted), (BUNDLE_VERSION, 9, true));
     let idx: i64 = raw(&bundle)
         .query_row("SELECT COUNT(*) FROM sqlite_master WHERE type='index' AND name='telemetry_by_time'", [], |r| r.get(0))
         .unwrap();
@@ -710,4 +710,39 @@ fn bundle_keeps_the_persisted_page_kind_with_redaction() {
     let new = out.imported[0].1;
     let d: Value = serde_json::from_str(&b.get_run(new).unwrap().devices_json.expect("devices_json")).unwrap();
     assert_eq!(d["page_kind"], json!("mixed 1/2"));
+}
+
+#[test]
+fn bundle_export_of_a_suite_step_drops_the_suite_link() {
+    let mut files = Files::default();
+    let (a_path, b_path, bundle) = (files.path("db"), files.path("db"), files.path("sbrun"));
+    let mut a = open_file(&a_path);
+    let suite = a
+        .begin_suite(&store::NewSuite {
+            uuid: uuid::Uuid::new_v4().to_string(),
+            name: "s".into(),
+            label: None,
+            definition_json: "{}".into(),
+            planned_steps: 1,
+        })
+        .unwrap();
+    let (id, uuid) = {
+        let mut rec = a.recorder_for_suite(suite, 1);
+        let id = rec.record(&started("step")).unwrap().unwrap();
+        rec.record(&RunEvent::Finished(summary())).unwrap();
+        rec.finish().unwrap();
+        (id, a.get_run(id).unwrap().row.uuid)
+    };
+    let linked: Option<i64> =
+        raw(&a_path).query_row("SELECT suite_id FROM runs WHERE id = ?1", [id], |r| r.get(0)).unwrap();
+    assert_eq!(linked, Some(suite));
+    a.export_bundle(&[id], &bundle, BundleOptions { redact: false }).unwrap();
+    let mut b = open_file(&b_path);
+    let out = b.import_bundle(&bundle).unwrap();
+    assert_eq!(out.imported.len(), 1);
+    let (suite_id, suite_step): (Option<i64>, Option<i64>) = raw(&b_path)
+        .query_row("SELECT suite_id, suite_step FROM runs WHERE uuid = ?1", [&uuid], |r| Ok((r.get(0)?, r.get(1)?)))
+        .unwrap();
+    assert_eq!((suite_id, suite_step), (None, None));
+    assert_eq!(count(&b_path, "suites"), 0);
 }

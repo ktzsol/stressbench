@@ -14,11 +14,16 @@ pub mod drift;
 pub mod link_health;
 mod longitudinal;
 mod regression;
+mod suites;
 pub use bundle::{
     BUNDLE_EXTENSION, BUNDLE_FORMAT, BUNDLE_VERSION, BundleInfo, BundleOptions, BundleRun, ImportOutcome, REDACTED,
     default_bundles_dir, read_bundle_info, scrub_profile_paths, unique_bundle_path,
 };
-pub use crash::{CrashProbe, CrashReport, InterruptCause, InterruptedRun, OsProbe, PostMortem, PostMortemEvent, INTERRUPTED};
+pub use crash::{
+    CrashProbe, CrashReport, INTERRUPTED, InterruptCause, InterruptedRun, InterruptedSuite, OsProbe, PostMortem,
+    PostMortemEvent,
+};
+pub use suites::{NewSuite, SuiteId, SuiteRow};
 pub use link_health::{LinkCaps, LinkHealth, LinkSubject, LinkThroughput, LinkVerdict};
 pub use devices::{StressedGpu, is_gpu_workload, stressed_gpu, stressed_gpu_json};
 pub use longitudinal::{DEFAULT_TRACK_LABEL, HardwareKey, Series, SeriesRun, TrackReport, TrackRequest};
@@ -211,7 +216,13 @@ impl Store {
 
     /// Create a recorder that consumes one run's events.
     pub fn recorder(&mut self) -> Recorder<'_> {
+        self.recorder_with(None)
+    }
+
+    /// A recorder whose run row optionally links to a suite step.
+    fn recorder_with(&mut self, suite: Option<(SuiteId, u32)>) -> Recorder<'_> {
         Recorder {
+            suite,
             owner: self.owner,
             store: self,
             closed: false,
@@ -723,6 +734,8 @@ struct IterRow {
 pub struct Recorder<'a> {
     store: &'a mut Store,
     owner: Option<platform::ProcessIdentity>,
+    /// Suite id and 1-based step for the run row.
+    suite: Option<(SuiteId, u32)>,
     /// True once Finished was recorded or the run was finalized (finish/abandon/drop).
     closed: bool,
     run_id: Option<RunId>,
@@ -745,8 +758,8 @@ impl Recorder<'_> {
                 return Err(StoreError::Protocol("duplicate Started event".into()));
             }
             self.store.conn.execute(
-                "INSERT INTO runs(uuid, workload_id, workload_version, contract_version, mode, label, threads, spec_json, resolved_params_json, channels_json, started_at, system_json, affinity_json, owner_pid, owner_created, heartbeat_at)
-                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?11)",
+                "INSERT INTO runs(uuid, workload_id, workload_version, contract_version, mode, label, threads, spec_json, resolved_params_json, channels_json, started_at, system_json, affinity_json, owner_pid, owner_created, heartbeat_at, suite_id, suite_step)
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?11, ?16, ?17)",
                 params![
                     run_id.to_string(),
                     descriptor.id,
@@ -763,6 +776,8 @@ impl Recorder<'_> {
                     serde_json::to_string(affinity)?,
                     self.owner.map(|o| i64::from(o.pid)),
                     self.owner.map(|o| o.created as i64),
+                    self.suite.map(|s| s.0),
+                    self.suite.map(|s| i64::from(s.1)),
                 ],
             )?;
             let id = self.store.conn.last_insert_rowid();

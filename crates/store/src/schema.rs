@@ -3,7 +3,7 @@ use crate::StoreError;
 use rusqlite::Connection;
 
 /// Highest schema version this build understands.
-pub const SCHEMA_VERSION: i64 = 8;
+pub const SCHEMA_VERSION: i64 = 9;
 
 const V1: &str = "
 CREATE TABLE runs(
@@ -49,6 +49,13 @@ CREATE TABLE events(
     detail_json TEXT NOT NULL
 );
 ";
+
+/// Whether table `table` already has column `col`.
+fn has_column(tx: &Connection, table: &str, col: &str) -> rusqlite::Result<bool> {
+    let n: i64 =
+        tx.query_row("SELECT COUNT(*) FROM pragma_table_info(?1) WHERE name = ?2", rusqlite::params![table, col], |r| r.get(0))?;
+    Ok(n > 0)
+}
 
 /// Bring the database to the current schema version, or fail if it is newer than known.
 pub fn migrate(conn: &mut Connection) -> Result<(), StoreError> {
@@ -108,6 +115,33 @@ pub fn migrate(conn: &mut Connection) -> Result<(), StoreError> {
              CREATE INDEX iterations_by_run ON iterations(run_id, repeat, worker, idx, t_start_ns, duration_ns, ops, lp_group, lp_number);",
         )?;
     }
+    if v < 9 {
+        // v9: suites (M10b1b2); runs.suite_id/suite_step link a run to its suite step (1-based).
+        tx.execute_batch(
+            "CREATE TABLE IF NOT EXISTS suites(
+                 id INTEGER PRIMARY KEY,
+                 uuid TEXT NOT NULL UNIQUE,
+                 name TEXT NOT NULL,
+                 label TEXT,
+                 definition_json TEXT NOT NULL,
+                 planned_steps INTEGER NOT NULL,
+                 started_at TEXT NOT NULL,
+                 finished_at TEXT,
+                 status TEXT,
+                 summary_json TEXT,
+                 crash_json TEXT,
+                 owner_pid INTEGER,
+                 owner_created INTEGER
+             );",
+        )?;
+        if !has_column(&tx, "runs", "suite_id")? {
+            tx.execute_batch("ALTER TABLE runs ADD COLUMN suite_id INTEGER REFERENCES suites(id);")?;
+        }
+        if !has_column(&tx, "runs", "suite_step")? {
+            tx.execute_batch("ALTER TABLE runs ADD COLUMN suite_step INTEGER;")?;
+        }
+        tx.execute_batch("CREATE INDEX IF NOT EXISTS runs_by_suite ON runs(suite_id, suite_step);")?;
+    }
     tx.pragma_update(None, "user_version", SCHEMA_VERSION)?;
     tx.commit()?;
     Ok(())
@@ -160,8 +194,37 @@ mod tests {
         assert_eq!(cols, want.iter().map(|s| s.to_string()).collect::<Vec<_>>());
     }
 
+    fn assert_v9_objects(conn: &Connection) {
+        let mut st = conn.prepare("PRAGMA table_info(suites)").unwrap();
+        let cols: Vec<String> = st.query_map([], |r| r.get::<_, String>(1)).unwrap().map(Result::unwrap).collect();
+        let want = [
+            "id",
+            "uuid",
+            "name",
+            "label",
+            "definition_json",
+            "planned_steps",
+            "started_at",
+            "finished_at",
+            "status",
+            "summary_json",
+            "crash_json",
+            "owner_pid",
+            "owner_created",
+        ];
+        assert_eq!(cols, want.iter().map(|s| s.to_string()).collect::<Vec<_>>());
+        let mut st = conn.prepare("PRAGMA table_info(runs)").unwrap();
+        let run_cols: Vec<String> = st.query_map([], |r| r.get::<_, String>(1)).unwrap().map(Result::unwrap).collect();
+        for c in ["suite_id", "suite_step"] {
+            assert!(run_cols.contains(&c.to_string()), "missing column {c}");
+        }
+        let mut st = conn.prepare("PRAGMA index_info(runs_by_suite)").unwrap();
+        let idx: Vec<String> = st.query_map([], |r| r.get::<_, String>(2)).unwrap().map(Result::unwrap).collect();
+        assert_eq!(idx, vec!["suite_id".to_string(), "suite_step".to_string()]);
+    }
+
     #[test]
-    fn migrates_v7_to_v8() {
+    fn migrates_v7_to_current() {
         let mut conn = Connection::open_in_memory().unwrap();
         migrate(&mut conn).unwrap();
         conn.execute_batch(
@@ -184,9 +247,10 @@ mod tests {
         .unwrap();
         migrate(&mut conn).unwrap();
         let v: i64 = conn.query_row("PRAGMA user_version", [], |r| r.get(0)).unwrap();
-        assert_eq!(v, 8);
+        assert_eq!(v, SCHEMA_VERSION);
         assert_v8_index(&conn);
         assert_v7_index(&conn);
+        assert_v9_objects(&conn);
         let n: i64 = conn.query_row("SELECT COUNT(*) FROM iterations", [], |r| r.get(0)).unwrap();
         assert_eq!(n, 3);
     }
@@ -206,6 +270,7 @@ mod tests {
         migrate(&mut conn).unwrap();
         assert_v7_index(&conn);
         assert_v8_index(&conn);
+        assert_v9_objects(&conn);
         let v: i64 = conn.query_row("PRAGMA user_version", [], |r| r.get(0)).unwrap();
         assert_eq!(v, SCHEMA_VERSION);
         let n: i64 = conn.query_row("SELECT COUNT(*) FROM telemetry", [], |r| r.get(0)).unwrap();
@@ -226,6 +291,7 @@ mod tests {
         assert_v6_columns(&conn);
         assert_v7_index(&conn);
         assert_v8_index(&conn);
+        assert_v9_objects(&conn);
         let cols = iter_columns(&conn);
         assert!(cols.contains(&"lp_group".to_string()));
         assert!(cols.contains(&"lp_number".to_string()));
@@ -326,6 +392,7 @@ mod tests {
         assert_v6_columns(&conn);
         assert_v7_index(&conn);
         assert_v8_index(&conn);
+        assert_v9_objects(&conn);
         assert!(iter_columns(&conn).contains(&"lp_number".to_string()));
     }
 }

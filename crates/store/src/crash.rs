@@ -1,5 +1,5 @@
 //! Interrupted-run bookkeeping: crash reports, process probes and the startup sweep.
-use crate::{RunId, Store, StoreError};
+use crate::{RunId, Store, StoreError, SuiteId};
 use chrono::{DateTime, Utc};
 use rusqlite::params;
 use serde::{Deserialize, Serialize};
@@ -207,6 +207,19 @@ pub struct InterruptedRun {
     pub report: CrashReport,
 }
 
+/// A suite the sweep marked interrupted.
+#[derive(Debug, Clone, PartialEq)]
+pub struct InterruptedSuite {
+    /// Row id.
+    pub id: SuiteId,
+    /// Suite name.
+    pub name: String,
+    /// RFC3339 start time.
+    pub started_at: String,
+    /// What was stored.
+    pub report: CrashReport,
+}
+
 /// Mark run `id` interrupted unless it already has a status; returns whether a row changed.
 pub(crate) fn mark_row(
     conn: &rusqlite::Connection,
@@ -233,12 +246,6 @@ impl Store {
     /// to run from two processes at once; each row is reported by exactly one sweep.
     pub fn reconcile_interrupted(&mut self, probe: &dyn CrashProbe) -> Result<Vec<InterruptedRun>, StoreError> {
         let boot = probe.boot_time();
-        // Boot time = now - uptime shifts when the wall clock is stepped, so it only picks a cause or breaks an
-        // Unknown tie; it never overrides Alive.
-        let predates_boot = |t: Option<DateTime<Utc>>| match (boot, t) {
-            (Some(b), Some(t)) => t < b - chrono::Duration::seconds(2),
-            _ => false,
-        };
         type Row = (RunId, String, String, Option<i64>, Option<i64>, Option<String>);
         let rows: Vec<Row> = {
             let mut st = self.conn.prepare(
@@ -249,37 +256,86 @@ impl Store {
         };
         let mut out = Vec::new();
         for (id, workload_id, started_at, pid, created, heartbeat) in rows {
-            let owner = match (pid.and_then(|p| u32::try_from(p).ok()), created) {
-                (Some(pid), Some(c)) => Some(platform::ProcessIdentity { pid, created: c as u64 }),
-                _ => None,
-            };
-            let cause = match owner {
-                Some(o) => {
-                    if Some(o) == self.owner {
-                        continue;
-                    }
-                    let created_utc = filetime_to_utc(o.created);
-                    match probe.liveness(&o) {
-                        platform::Liveness::Alive => continue,
-                        platform::Liveness::Dead if predates_boot(created_utc) => InterruptCause::SystemRestart,
-                        platform::Liveness::Dead => InterruptCause::ProcessExit,
-                        platform::Liveness::Unknown if predates_boot(created_utc) => InterruptCause::SystemRestart,
-                        platform::Liveness::Unknown => continue,
-                    }
-                }
-                None => {
-                    let started = DateTime::parse_from_rfc3339(&started_at).ok().map(|d| d.with_timezone(&Utc));
-                    if predates_boot(started) {
-                        InterruptCause::SystemRestart
-                    } else {
-                        continue;
-                    }
-                }
-            };
+            let Some(cause) = self.interrupt_cause(probe, boot, pid, created, &started_at) else { continue };
             let mut report = CrashReport::new(cause, None, heartbeat);
             report.boot_time = boot.map(|b| b.to_rfc3339());
             if mark_with_report(&self.conn, id, &report)? {
                 out.push(InterruptedRun { id, workload_id, started_at, report });
+            }
+        }
+        Ok(out)
+    }
+
+    /// Cause to mark an unfinished row interrupted, or None to leave it alone (owner is this process or alive, or
+    /// there is no proof it is gone).
+    fn interrupt_cause(
+        &self,
+        probe: &dyn CrashProbe,
+        boot: Option<DateTime<Utc>>,
+        pid: Option<i64>,
+        created: Option<i64>,
+        started_at: &str,
+    ) -> Option<InterruptCause> {
+        // Boot time = now - uptime shifts when the wall clock is stepped, so it only picks a cause or breaks an
+        // Unknown tie; it never overrides Alive.
+        let predates_boot = |t: Option<DateTime<Utc>>| match (boot, t) {
+            (Some(b), Some(t)) => t < b - chrono::Duration::seconds(2),
+            _ => false,
+        };
+        let owner = match (pid.and_then(|p| u32::try_from(p).ok()), created) {
+            (Some(pid), Some(c)) => Some(platform::ProcessIdentity { pid, created: c as u64 }),
+            _ => None,
+        };
+        match owner {
+            Some(o) => {
+                if Some(o) == self.owner {
+                    return None;
+                }
+                let created_utc = filetime_to_utc(o.created);
+                match probe.liveness(&o) {
+                    platform::Liveness::Alive => None,
+                    platform::Liveness::Dead if predates_boot(created_utc) => Some(InterruptCause::SystemRestart),
+                    platform::Liveness::Dead => Some(InterruptCause::ProcessExit),
+                    platform::Liveness::Unknown if predates_boot(created_utc) => Some(InterruptCause::SystemRestart),
+                    platform::Liveness::Unknown => None,
+                }
+            }
+            None => {
+                let started = DateTime::parse_from_rfc3339(started_at).ok().map(|d| d.with_timezone(&Utc));
+                if predates_boot(started) { Some(InterruptCause::SystemRestart) } else { None }
+            }
+        }
+    }
+
+    /// Startup sweep for suites, same owner-liveness rules as [`Store::reconcile_interrupted`]: mark unfinished
+    /// suites whose owning process is provably gone as interrupted. `last_activity_at` is the newest heartbeat of the
+    /// suite's runs.
+    pub fn reconcile_interrupted_suites(&mut self, probe: &dyn CrashProbe) -> Result<Vec<InterruptedSuite>, StoreError> {
+        let boot = probe.boot_time();
+        type Row = (SuiteId, String, String, Option<i64>, Option<i64>);
+        let rows: Vec<Row> = {
+            let mut st = self
+                .conn
+                .prepare("SELECT id, name, started_at, owner_pid, owner_created FROM suites WHERE status IS NULL")?;
+            let it = st.query_map([], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?)))?;
+            it.collect::<Result<_, _>>()?
+        };
+        let mut out = Vec::new();
+        for (id, name, started_at, pid, created) in rows {
+            let Some(cause) = self.interrupt_cause(probe, boot, pid, created, &started_at) else { continue };
+            let last: Option<String> = self.conn.query_row(
+                "SELECT MAX(heartbeat_at) FROM runs WHERE suite_id = ?1",
+                params![id],
+                |r| r.get(0),
+            )?;
+            let mut report = CrashReport::new(cause, None, last);
+            report.boot_time = boot.map(|b| b.to_rfc3339());
+            let n = self.conn.execute(
+                "UPDATE suites SET status = ?1, crash_json = ?2 WHERE id = ?3 AND status IS NULL",
+                params![INTERRUPTED, serde_json::to_string(&report)?, id],
+            )?;
+            if n == 1 {
+                out.push(InterruptedSuite { id, name, started_at, report });
             }
         }
         Ok(out)
