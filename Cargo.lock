@@ -2585,6 +2585,7 @@ dependencies = [
  "humantime",
  "serde",
  "serde_json",
+ "telemetry",
  "thiserror 2.0.21",
  "workload-api",
  "workloads-cpu",

@@ -9,7 +9,7 @@ pub mod panic_log;
 mod registry;
 mod run;
 
-pub use abort::{AbortInfo, AbortKind, AbortLimits, ChannelLimit};
+pub use abort::{unsatisfied_limits, AbortInfo, AbortKind, AbortLimits, ChannelLimit, UnsatisfiedLimit};
 pub use registry::Registry;
 pub use platform::{LogicalProcessor, SystemInfo, Topology};
 pub use run::{Engine, RunHandle};

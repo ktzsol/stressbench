@@ -204,3 +204,211 @@ fn load_all_with_user_dir() {
     let (none, n) = suite::load_all(Some(&dir));
     assert_eq!((none.len(), n.len()), (3, 0));
 }
+
+use engine::{AbortLimits, ChannelLimit, RunStatus, RunSummary, UnsatisfiedLimit as U};
+use suite::{AbortDef, EffectiveAbort, OnFailure, StepOutcome, StepRecord, SuiteSummary};
+use telemetry::{ChannelDesc, ChannelKind};
+use workload_api::{ErrorKind, WlError};
+
+fn chan(id: &str, kind: ChannelKind) -> ChannelDesc {
+    ChannelDesc { id: id.into(), name: id.into(), unit: String::new(), kind }
+}
+
+fn summary(status: RunStatus, iterations: u64, failure: Option<WlError>) -> RunSummary {
+    RunSummary {
+        status,
+        wall_ns: 0,
+        iterations,
+        errors: 0,
+        repeats: Vec::new(),
+        failure,
+        hw_errors: 0,
+        hw_memory_errors: 0,
+        hw_sources: Vec::new(),
+        abort: None,
+        abandoned_workers: 0,
+    }
+}
+
+fn step(optional: bool) -> suite::StepDef {
+    let text = format!(r#"{{"name": "t", "steps": [{{"workload": "cpu.fft", "optional": {optional}}}]}}"#);
+    parse(&text).expect("parse").steps.remove(0)
+}
+
+#[test]
+fn best_effort_parse_and_round_trip() {
+    let d = parse(
+        r#"{"name": "t", "abort": {"temp_c": 90, "best_effort": true},
+            "steps": [{"workload": "cpu.fft", "abort": {"stall": "5s"}}]}"#,
+    )
+    .expect("parse");
+    assert!(d.abort.as_ref().expect("abort").best_effort);
+    assert!(!d.steps[0].abort.as_ref().expect("step abort").best_effort);
+    assert_eq!(SuiteDef::from_json(&d.to_json(), "rt").expect("rt"), d);
+    assert!(d.to_json().contains("best_effort"));
+    let plain = parse(r#"{"name": "t", "abort": {"temp_c": 90}, "steps": [{"workload": "cpu.fft"}]}"#).expect("parse");
+    assert!(!plain.abort.as_ref().expect("abort").best_effort);
+    assert!(!plain.to_json().contains("best_effort"));
+}
+
+#[test]
+fn effective_abort_detail_flags() {
+    let text = |step_abort: &str| {
+        format!(
+            r#"{{"name": "t", "abort": {{"temp_c": 100, "stall": "5m", "best_effort": true}},
+                 "steps": [{{"workload": "cpu.fft" {step_abort}}}]}}"#
+        )
+    };
+    let d = parse(&text(r#", "abort": {"temp_c": 90, "channels": [{"channel": "y", "max": 5}]}"#)).expect("parse");
+    let e = d.effective_abort_detail(0, None);
+    assert_eq!(e.limits.temp_c, Some(90.0));
+    assert!(e.best_effort.is_empty(), "{:?}", e.best_effort);
+    assert_eq!(d.effective_abort(0), e.limits);
+
+    let d = parse(&text("")).expect("parse");
+    assert_eq!(d.effective_abort_detail(0, None).best_effort, vec![U::Temp]);
+
+    let strict_power = AbortDef { power_w: Some(200.0), ..AbortDef::default() };
+    let e = d.effective_abort_detail(0, Some(&strict_power));
+    assert_eq!(e.limits.power_w, Some(200.0));
+    assert_eq!(e.best_effort, vec![U::Temp]);
+
+    let be_temp = AbortDef { temp_c: Some(80.0), best_effort: true, ..AbortDef::default() };
+    let e = d.effective_abort_detail(0, Some(&be_temp));
+    assert_eq!(e.limits.temp_c, Some(80.0));
+    assert_eq!(e.best_effort, vec![U::Temp]);
+
+    let strict_temp = AbortDef { temp_c: Some(80.0), ..AbortDef::default() };
+    assert!(d.effective_abort_detail(0, Some(&strict_temp)).best_effort.is_empty());
+}
+
+#[test]
+fn resolve_best_effort_and_strict() {
+    let limits = |temp: bool, power: bool| AbortLimits {
+        temp_c: temp.then_some(90.0),
+        power_w: power.then_some(100.0),
+        ..AbortLimits::default()
+    };
+    let be = EffectiveAbort { limits: limits(true, false), best_effort: vec![U::Temp] };
+    let (l, warnings) = be.resolve(&[], false).expect("ok");
+    assert_eq!(l.temp_c, None);
+    assert_eq!(warnings.len(), 1);
+    assert!(warnings[0].contains("temperature"), "{warnings:?}");
+
+    let strict = EffectiveAbort { limits: limits(true, false), best_effort: vec![] };
+    let err = strict.resolve(&[], false).expect_err("strict");
+    assert!(err.contains("no temperature channel"), "{err}");
+
+    let mixed = EffectiveAbort { limits: limits(true, true), best_effort: vec![U::Temp] };
+    let err = mixed.resolve(&[], false).expect_err("mixed");
+    assert!(err.contains("power") && !err.contains("temperature"), "{err}");
+
+    let chans = [chan("x.t", ChannelKind::TemperatureC)];
+    let ok = EffectiveAbort { limits: limits(true, false), best_effort: vec![U::Temp] };
+    let (l, warnings) = ok.resolve(&chans, false).expect("ok");
+    assert_eq!(l, ok.limits);
+    assert!(warnings.is_empty());
+
+    let ch = EffectiveAbort {
+        limits: AbortLimits { channels: vec![ChannelLimit { channel: "q".into(), max: 1.0 }], ..AbortLimits::default() },
+        best_effort: vec![U::Channel("q".into())],
+    };
+    let (l, warnings) = ch.resolve(&chans, false).expect("ok");
+    assert!(l.channels.is_empty());
+    assert!(warnings[0].contains("'q'"), "{warnings:?}");
+}
+
+#[test]
+fn classify_outcomes() {
+    let unsupported = || Some(WlError::new(ErrorKind::Unsupported, "no Vulkan"));
+    let failed = summary(RunStatus::Failed, 0, unsupported());
+    assert_eq!(suite::classify(&step(true), &failed), StepOutcome::Skipped("no Vulkan".into()));
+    assert_eq!(suite::classify(&step(false), &failed), StepOutcome::Failed);
+    let config = summary(RunStatus::Failed, 0, Some(WlError::new(ErrorKind::Config, "bad")));
+    assert_eq!(suite::classify(&step(true), &config), StepOutcome::Failed);
+    let mid_run = summary(RunStatus::Failed, 5, unsupported());
+    assert_eq!(suite::classify(&step(true), &mid_run), StepOutcome::Failed);
+    let no_failure = summary(RunStatus::Failed, 0, None);
+    assert_eq!(suite::classify(&step(true), &no_failure), StepOutcome::Failed);
+    for (status, want) in [
+        (RunStatus::Completed, StepOutcome::Completed),
+        (RunStatus::CompletedWithErrors, StepOutcome::CompletedWithErrors),
+        (RunStatus::Cancelled, StepOutcome::Cancelled),
+        (RunStatus::Aborted, StepOutcome::Aborted),
+    ] {
+        assert_eq!(suite::classify(&step(true), &summary(status, 3, None)), want);
+    }
+}
+
+#[test]
+fn continue_after_policy() {
+    let mk = |on_failure: OnFailure| {
+        let mut d = parse(&one_step(r#"{"workload": "cpu.fft"}"#)).expect("parse");
+        d.on_failure = on_failure;
+        d
+    };
+    let all = || {
+        [
+            StepOutcome::Completed,
+            StepOutcome::CompletedWithErrors,
+            StepOutcome::Failed,
+            StepOutcome::Aborted,
+            StepOutcome::Cancelled,
+            StepOutcome::Skipped("s".into()),
+            StepOutcome::NotRun,
+            StepOutcome::StartFailed("e".into()),
+        ]
+    };
+    // Order of `all`: Completed, CompletedWithErrors, Failed, Aborted, Cancelled, Skipped, NotRun, StartFailed.
+    let stop = [true, false, false, false, false, true, false, false];
+    let cont = [true, true, true, false, false, true, false, true];
+    for (i, o) in all().iter().enumerate() {
+        assert_eq!(mk(OnFailure::Stop).continue_after(o), stop[i], "stop {o:?}");
+        assert_eq!(mk(OnFailure::Continue).continue_after(o), cont[i], "continue {o:?}");
+    }
+}
+
+#[test]
+fn rollup_severity() {
+    use StepOutcome as O;
+    assert_eq!(suite::rollup(&[]), RunStatus::Completed);
+    assert_eq!(suite::rollup(&[O::Completed, O::Skipped("x".into()), O::NotRun]), RunStatus::Completed);
+    assert_eq!(suite::rollup(&[O::CompletedWithErrors, O::Cancelled]), RunStatus::Cancelled);
+    assert_eq!(suite::rollup(&[O::CompletedWithErrors]), RunStatus::CompletedWithErrors);
+    assert_eq!(suite::rollup(&[O::StartFailed("e".into()), O::Cancelled]), RunStatus::Failed);
+    assert_eq!(suite::rollup(&[O::Failed, O::Aborted]), RunStatus::Aborted);
+}
+
+#[test]
+fn outcome_and_summary_serde() {
+    let v = serde_json::to_value(StepOutcome::Skipped("x".into())).expect("ser");
+    assert_eq!(v, serde_json::json!({"kind": "skipped", "detail": "x"}));
+    assert_eq!(serde_json::to_value(StepOutcome::Completed).expect("ser"), serde_json::json!({"kind": "completed"}));
+    let s = SuiteSummary {
+        status: RunStatus::Failed,
+        steps: vec![
+            StepRecord { step: 1, workload: "cpu.fft".into(), run_id: Some(7), outcome: StepOutcome::Completed },
+            StepRecord { step: 2, workload: "gpu.fp32".into(), run_id: None, outcome: StepOutcome::StartFailed("e".into()) },
+        ],
+        wall_s: 12.5,
+    };
+    let back: SuiteSummary = serde_json::from_str(&serde_json::to_string(&s).expect("ser")).expect("de");
+    assert_eq!(back, s);
+}
+
+#[test]
+fn builtin_preset_abort_defaults_and_preflight() {
+    let e = engine();
+    for d in suite::builtin() {
+        let a = d.effective_abort_detail(0, None);
+        assert_eq!(a.limits.temp_c, Some(100.0), "{}", d.name);
+        assert_eq!(a.limits.sustain, 10, "{}", d.name);
+        assert_eq!(a.limits.stall, Some(Duration::from_secs(300)), "{}", d.name);
+        assert_eq!(a.best_effort, vec![U::Temp], "{}", d.name);
+        let checks = d.preflight(&e, None);
+        assert!(checks.iter().all(|c| *c == StepCheck::Ok), "{}: {checks:?}", d.name);
+        let overlay = AbortDef { stall: Some(Duration::from_millis(500)), ..AbortDef::default() };
+        let checks = d.preflight(&e, Some(&overlay));
+        assert!(checks.iter().all(|c| matches!(c, StepCheck::Invalid(m) if m.contains("stall"))), "{}: {checks:?}", d.name);
+    }
+}

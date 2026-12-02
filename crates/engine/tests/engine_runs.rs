@@ -1150,3 +1150,72 @@ fn validate_abort_sustain_zero() {
     s.abort.sustain = 0;
     assert!(matches!(engine(B::Ok).validate(&s), Err(EngineError::InvalidSpec(m)) if m.contains("sustain")));
 }
+
+#[test]
+fn preflight_ok_returns_descriptor() {
+    let mut s = spec(Mode::Stress, 2);
+    s.pinning = Pinning::None;
+    assert_eq!(engine(B::Ok).preflight(&s).expect("preflight").id, "test.mock");
+}
+
+#[test]
+fn preflight_rejects_what_validate_rejects() {
+    let mut s = spec(Mode::Stress, 0);
+    s.workload_id = "nope".into();
+    assert!(matches!(engine(B::Ok).preflight(&s), Err(EngineError::UnknownWorkload(_))));
+}
+
+#[test]
+fn preflight_physical_first_too_many_threads() {
+    let mut s = spec(Mode::Stress, 1_000_000);
+    s.pinning = Pinning::PhysicalFirst;
+    assert!(engine(B::Ok).validate(&s).is_ok());
+    assert!(matches!(
+        engine(B::Ok).preflight(&s),
+        Err(EngineError::InvalidSpec(m)) if m.contains("physical_first needs threads") || m.contains("topology detection failed")
+    ));
+}
+
+#[test]
+fn preflight_unknown_core() {
+    let mut s = spec(Mode::Stress, 0);
+    s.pinning = Pinning::Cores;
+    s.cores = vec![u32::MAX - 1];
+    assert!(engine(B::Ok).validate(&s).is_ok());
+    assert!(matches!(
+        engine(B::Ok).preflight(&s),
+        Err(EngineError::InvalidSpec(m)) if m.contains("unknown core id") || m.contains("topology detection failed")
+    ));
+}
+
+fn chan(id: &str, kind: telemetry::ChannelKind) -> telemetry::ChannelDesc {
+    telemetry::ChannelDesc { id: id.into(), name: id.into(), unit: String::new(), kind }
+}
+
+#[test]
+fn unsatisfied_limits_order_and_without() {
+    use engine::{AbortLimits, ChannelLimit, UnsatisfiedLimit as U};
+    use telemetry::ChannelKind as K;
+    let limits = AbortLimits {
+        temp_c: Some(90.0),
+        power_w: Some(100.0),
+        channels: vec![ChannelLimit { channel: "a".into(), max: 1.0 }, ChannelLimit { channel: "b".into(), max: 2.0 }],
+        hw_errors: Some(1),
+        stall: Some(Duration::from_secs(10)),
+        sustain: 1,
+    };
+    let chans = [chan("x.t", K::TemperatureC), chan("a", K::Percent)];
+    let u = engine::unsatisfied_limits(&limits, &chans, false);
+    assert_eq!(u, vec![U::Power, U::Channel("b".into()), U::HwErrors]);
+    let kept = limits.without(&u);
+    assert_eq!(kept.temp_c, Some(90.0));
+    assert_eq!(kept.power_w, None);
+    assert_eq!(kept.channels, vec![ChannelLimit { channel: "a".into(), max: 1.0 }]);
+    assert_eq!(kept.hw_errors, None);
+    assert_eq!(kept.stall, Some(Duration::from_secs(10)));
+    // A configured power limit is not a measured power channel.
+    let only_limit = [chan("x.gpu0_power_limit", K::PowerW)];
+    let p = AbortLimits { power_w: Some(100.0), ..AbortLimits::default() };
+    assert_eq!(engine::unsatisfied_limits(&p, &only_limit, true), vec![U::Power]);
+    assert_eq!(U::Power.to_string(), "abort power limit set but no measured power channel is available (enable telemetry)");
+}

@@ -112,6 +112,92 @@ fn select_cores<'a>(topo: &'a platform::Topology, ids: &[u32]) -> Result<Vec<&'a
     Ok(selected)
 }
 
+type ThreadPlan = (u32, Vec<platform::LogicalProcessor>, Vec<platform::LogicalProcessor>);
+
+/// Thread count, affinity order and core-cycle order for `spec` on `topo` (spec.threads 0 = automatic).
+fn plan_threads(
+    spec: &RunSpec,
+    descriptor: &workload_api::Descriptor,
+    topo: &platform::Topology,
+) -> Result<ThreadPlan, EngineError> {
+    let requested = spec.threads;
+    let is_gpu = descriptor.class == WorkloadClass::Gpu;
+    let is_storage = descriptor.class == WorkloadClass::Storage;
+    let default_threads = || thread::available_parallelism().map_or(1, |n| u32::try_from(n.get()).unwrap_or(1));
+
+    if spec.pinning != Pinning::None && topo.cores.is_empty() {
+        return Err(EngineError::InvalidSpec("pinning unavailable: topology detection failed".into()));
+    }
+    let threads: u32;
+    let mut affinity: Vec<platform::LogicalProcessor> = Vec::new();
+    let mut cycle: Vec<platform::LogicalProcessor> = Vec::new();
+    match spec.pinning {
+        Pinning::None => {
+            // GPU workloads always run exactly one worker; a persisted non-zero thread count (the GUI saves one
+            // in its settings) is overridden rather than rejected so GPU runs keep working from there.
+            threads = if is_gpu {
+                1
+            } else if requested == 0 {
+                // Storage workers each own a file_mib-sized file: one worker unless asked for more.
+                if is_storage { 1 } else { default_threads() }
+            } else {
+                requested
+            };
+        }
+        Pinning::PhysicalFirst => {
+            threads = if requested == 0 {
+                if is_storage { 1 } else { default_threads() }
+            } else {
+                requested
+            };
+            let order = topo.physical_first_order();
+            if order.is_empty() {
+                return Err(EngineError::InvalidSpec("pinning unavailable: topology detection failed".into()));
+            }
+            if threads as usize > order.len() {
+                return Err(EngineError::InvalidSpec(format!(
+                    "pinning physical_first needs threads <= {} logical processors",
+                    order.len()
+                )));
+            }
+            affinity = order[..threads as usize].to_vec();
+        }
+        Pinning::Cores => {
+            let selected = select_cores(topo, &spec.cores)?;
+            let max_lps = selected.iter().map(|c| c.lps.len()).max().unwrap_or(0);
+            let mut order = Vec::new();
+            for k in 0..max_lps {
+                for core in &selected {
+                    if let Some(lp) = core.lps.get(k) {
+                        order.push(*lp);
+                    }
+                }
+            }
+            threads = if requested != 0 {
+                requested
+            } else if is_storage {
+                1
+            } else {
+                u32::try_from(selected.len()).unwrap_or(u32::MAX)
+            };
+            if threads as usize > order.len() {
+                return Err(EngineError::InvalidSpec(format!(
+                    "pinning cores needs threads <= {} logical processors of the selected cores",
+                    order.len()
+                )));
+            }
+            affinity = order[..threads as usize].to_vec();
+        }
+        Pinning::CoreCycle => {
+            let selected = select_cores(topo, &spec.cores)?;
+            threads = 1;
+            cycle = selected.iter().map(|c| c.lps[0]).collect();
+            affinity = vec![cycle[0]];
+        }
+    }
+    Ok((threads, affinity, cycle))
+}
+
 impl Engine {
     /// Create an engine over a registry.
     pub fn new(registry: Registry) -> Self {
@@ -125,10 +211,20 @@ impl Engine {
 
     /// Dry-run validation of a spec without telemetry, hardware or topology: workload exists, params validate
     /// against the schema, the scalar settings are in range and pinning/cores/core_cycle settings are consistent.
-    /// Does not check topology, thread counts, abort channel availability or device presence (those are checked
-    /// by [`Engine::start_with`]). Returns the workload descriptor.
+    /// Does not check topology, thread counts, abort channel availability or device presence (see
+    /// [`Engine::preflight`] for the topology and thread checks; the rest is checked by [`Engine::start_with`]).
+    /// Returns the workload descriptor.
     pub fn validate(&self, spec: &RunSpec) -> Result<workload_api::Descriptor, EngineError> {
         self.check(spec).map(|(_, descriptor, _)| descriptor)
+    }
+
+    /// Pre-flight check: everything `validate` checks plus the topology-dependent ones `start_with` does before
+    /// starting (pinning availability, core ids, thread counts against the logical processors). Does not check
+    /// abort channel availability (see `unsatisfied_limits`) or device presence. Returns the descriptor.
+    pub fn preflight(&self, spec: &RunSpec) -> Result<workload_api::Descriptor, EngineError> {
+        let (_, descriptor, _) = self.check(spec)?;
+        plan_threads(spec, &descriptor, &platform::cached().topology)?;
+        Ok(descriptor)
     }
 
     /// The topology-independent spec checks shared by `validate` and `start_with`; returns the factory, its
@@ -201,83 +297,8 @@ impl Engine {
         if spec.mode == Mode::Stress {
             spec.repeats = 1;
         }
-        let requested = spec.threads;
-        let is_gpu = descriptor.class == WorkloadClass::Gpu;
-        let is_storage = descriptor.class == WorkloadClass::Storage;
-        let default_threads = || thread::available_parallelism().map_or(1, |n| u32::try_from(n.get()).unwrap_or(1));
-
         let sys = platform::cached().clone();
-        let topo = &sys.topology;
-        if spec.pinning != Pinning::None && topo.cores.is_empty() {
-            return Err(EngineError::InvalidSpec("pinning unavailable: topology detection failed".into()));
-        }
-        let threads: u32;
-        let mut affinity: Vec<platform::LogicalProcessor> = Vec::new();
-        let mut cycle: Vec<platform::LogicalProcessor> = Vec::new();
-        match spec.pinning {
-            Pinning::None => {
-                // GPU workloads always run exactly one worker; a persisted non-zero thread count (the GUI saves one
-                // in its settings) is overridden rather than rejected so GPU runs keep working from there.
-                threads = if is_gpu {
-                    1
-                } else if requested == 0 {
-                    // Storage workers each own a file_mib-sized file: one worker unless asked for more.
-                    if is_storage { 1 } else { default_threads() }
-                } else {
-                    requested
-                };
-            }
-            Pinning::PhysicalFirst => {
-                threads = if requested == 0 {
-                    if is_storage { 1 } else { default_threads() }
-                } else {
-                    requested
-                };
-                let order = topo.physical_first_order();
-                if order.is_empty() {
-                    return Err(EngineError::InvalidSpec("pinning unavailable: topology detection failed".into()));
-                }
-                if threads as usize > order.len() {
-                    return Err(EngineError::InvalidSpec(format!(
-                        "pinning physical_first needs threads <= {} logical processors",
-                        order.len()
-                    )));
-                }
-                affinity = order[..threads as usize].to_vec();
-            }
-            Pinning::Cores => {
-                let selected = select_cores(topo, &spec.cores)?;
-                let max_lps = selected.iter().map(|c| c.lps.len()).max().unwrap_or(0);
-                let mut order = Vec::new();
-                for k in 0..max_lps {
-                    for core in &selected {
-                        if let Some(lp) = core.lps.get(k) {
-                            order.push(*lp);
-                        }
-                    }
-                }
-                threads = if requested != 0 {
-                    requested
-                } else if is_storage {
-                    1
-                } else {
-                    u32::try_from(selected.len()).unwrap_or(u32::MAX)
-                };
-                if threads as usize > order.len() {
-                    return Err(EngineError::InvalidSpec(format!(
-                        "pinning cores needs threads <= {} logical processors of the selected cores",
-                        order.len()
-                    )));
-                }
-                affinity = order[..threads as usize].to_vec();
-            }
-            Pinning::CoreCycle => {
-                let selected = select_cores(topo, &spec.cores)?;
-                threads = 1;
-                cycle = selected.iter().map(|c| c.lps[0]).collect();
-                affinity = vec![cycle[0]];
-            }
-        }
+        let (threads, affinity, cycle) = plan_threads(&spec, &descriptor, &sys.topology)?;
         spec.threads = threads;
 
         let run_id = uuid::Uuid::new_v4();

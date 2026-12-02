@@ -46,6 +46,21 @@ impl AbortLimits {
             && self.hw_errors.is_none()
             && self.stall.is_none()
     }
+
+    /// A copy with the given limits removed (Temp clears temp_c, Power power_w, Channel(id) every channel entry with
+    /// that id, HwErrors hw_errors). stall and sustain are kept.
+    pub fn without(&self, drop: &[UnsatisfiedLimit]) -> AbortLimits {
+        let mut out = self.clone();
+        for d in drop {
+            match d {
+                UnsatisfiedLimit::Temp => out.temp_c = None,
+                UnsatisfiedLimit::Power => out.power_w = None,
+                UnsatisfiedLimit::Channel(id) => out.channels.retain(|c| &c.channel != id),
+                UnsatisfiedLimit::HwErrors => out.hw_errors = None,
+            }
+        }
+        out
+    }
 }
 
 /// Ceiling for one named telemetry channel.
@@ -133,25 +148,62 @@ pub(crate) fn validate_static(l: &AbortLimits) -> Result<(), EngineError> {
     Ok(())
 }
 
-/// Validate the limits against the active telemetry channels and hardware error sources.
-pub(crate) fn validate(l: &AbortLimits, channels: &[ChannelDesc], has_hw: bool) -> Result<(), EngineError> {
-    validate_static(l)?;
-    let invalid = |m: String| Err(EngineError::InvalidSpec(m));
+/// An abort limit whose telemetry channel or hardware error source is not available.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum UnsatisfiedLimit {
+    /// `temp_c` is set but there is no temperature channel.
+    Temp,
+    /// `power_w` is set but there is no measured power channel.
+    Power,
+    /// A channel limit names a channel that is not provided (the channel id).
+    Channel(String),
+    /// `hw_errors` is set but no hardware error source is active.
+    HwErrors,
+}
+
+impl std::fmt::Display for UnsatisfiedLimit {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Temp => {
+                f.write_str("abort temp limit set but no temperature channel is available (enable telemetry)")
+            }
+            Self::Power => {
+                f.write_str("abort power limit set but no measured power channel is available (enable telemetry)")
+            }
+            Self::Channel(id) => write!(f, "abort limit channel '{id}' is not provided by the active telemetry"),
+            Self::HwErrors => f.write_str("abort hw-error limit set but no hardware error source is active"),
+        }
+    }
+}
+
+/// Limits in `l` that cannot be watched with `channels` / `has_hw`, in the order temp, power, channels (in
+/// `l.channels` order), hw_errors. Same rules as `Engine::start_with`'s validation (power uses measured power only).
+pub fn unsatisfied_limits(l: &AbortLimits, channels: &[ChannelDesc], has_hw: bool) -> Vec<UnsatisfiedLimit> {
+    let mut out = Vec::new();
     if l.temp_c.is_some() && !channels.iter().any(|c| c.kind == ChannelKind::TemperatureC) {
-        return invalid("abort temp limit set but no temperature channel is available (enable telemetry)".into());
+        out.push(UnsatisfiedLimit::Temp);
     }
     if l.power_w.is_some() && !channels.iter().any(is_measured_power) {
-        return invalid("abort power limit set but no measured power channel is available (enable telemetry)".into());
+        out.push(UnsatisfiedLimit::Power);
     }
     for c in &l.channels {
         if !channels.iter().any(|d| d.id == c.channel) {
-            return invalid(format!("abort limit channel '{}' is not provided by the active telemetry", c.channel));
+            out.push(UnsatisfiedLimit::Channel(c.channel.clone()));
         }
     }
     if l.hw_errors.is_some() && !has_hw {
-        return invalid("abort hw-error limit set but no hardware error source is active".into());
+        out.push(UnsatisfiedLimit::HwErrors);
     }
-    Ok(())
+    out
+}
+
+/// Validate the limits against the active telemetry channels and hardware error sources.
+pub(crate) fn validate(l: &AbortLimits, channels: &[ChannelDesc], has_hw: bool) -> Result<(), EngineError> {
+    validate_static(l)?;
+    match unsatisfied_limits(l, channels, has_hw).into_iter().next() {
+        Some(u) => Err(EngineError::InvalidSpec(u.to_string())),
+        None => Ok(()),
+    }
 }
 
 struct Rule {

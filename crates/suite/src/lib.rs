@@ -249,6 +249,10 @@ pub struct AbortDef {
     /// Consecutive samples over a ceiling needed to trip.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub sustain: Option<u32>,
+    /// Drop limits of this object whose telemetry or hardware error source is missing on this machine (with a
+    /// warning) instead of refusing to run.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub best_effort: bool,
 }
 
 /// Where a suite came from.
@@ -278,6 +282,114 @@ pub enum StepCheck {
     Skipped(String),
     /// The step is invalid.
     Invalid(String),
+}
+
+/// Merged abort limits of one step plus which of them are best-effort.
+#[derive(Debug, Clone, PartialEq)]
+pub struct EffectiveAbort {
+    /// The merged limits.
+    pub limits: engine::AbortLimits,
+    /// The set limits that came from a best_effort `AbortDef` (only Temp/Power/Channel/HwErrors can appear).
+    pub best_effort: Vec<engine::UnsatisfiedLimit>,
+}
+
+impl EffectiveAbort {
+    /// Drop unsatisfied best-effort limits (one warning each), error on any unsatisfied strict one. `channels` and
+    /// `has_hw` describe the telemetry and hardware error sources of this machine.
+    pub fn resolve(
+        &self,
+        channels: &[telemetry::ChannelDesc],
+        has_hw: bool,
+    ) -> Result<(engine::AbortLimits, Vec<String>), String> {
+        let u = engine::unsatisfied_limits(&self.limits, channels, has_hw);
+        let strict: Vec<String> = u.iter().filter(|x| !self.best_effort.contains(x)).map(|x| x.to_string()).collect();
+        if !strict.is_empty() {
+            return Err(strict.join("; "));
+        }
+        Ok((self.limits.without(&u), u.iter().map(|x| format!("best-effort {x}; limit dropped")).collect()))
+    }
+}
+
+/// Outcome of one suite step.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(tag = "kind", content = "detail", rename_all = "snake_case")]
+pub enum StepOutcome {
+    /// The step finished without errors.
+    Completed,
+    /// The step finished, but verify failures were seen.
+    CompletedWithErrors,
+    /// A workload error or prepare failure occurred.
+    Failed,
+    /// An abort limit stopped the step.
+    Aborted,
+    /// The user cancelled the step.
+    Cancelled,
+    /// Optional step whose workload/device is unavailable (message).
+    Skipped(String),
+    /// Not started because the suite stopped earlier.
+    NotRun,
+    /// Engine refused to start the step (error message).
+    StartFailed(String),
+}
+
+/// Map the final run summary of `step` to its outcome. A failed optional step is `Skipped` only when the workload
+/// reported the device or feature unsupported before its first iteration; a mid-run error always counts as failed.
+pub fn classify(step: &StepDef, summary: &engine::RunSummary) -> StepOutcome {
+    match summary.status {
+        engine::RunStatus::Completed => StepOutcome::Completed,
+        engine::RunStatus::CompletedWithErrors => StepOutcome::CompletedWithErrors,
+        engine::RunStatus::Cancelled => StepOutcome::Cancelled,
+        engine::RunStatus::Aborted => StepOutcome::Aborted,
+        engine::RunStatus::Failed => match &summary.failure {
+            Some(f) if step.optional && f.kind == workload_api::ErrorKind::Unsupported && summary.iterations == 0 => {
+                StepOutcome::Skipped(f.message.clone())
+            }
+            _ => StepOutcome::Failed,
+        },
+    }
+}
+
+/// Overall status of a suite: the most severe step outcome (Aborted, then Failed or StartFailed, then Cancelled,
+/// then CompletedWithErrors); Completed, Skipped and NotRun count as `Completed`, as does an empty slice.
+pub fn rollup(outcomes: &[StepOutcome]) -> engine::RunStatus {
+    let severity = |o: &StepOutcome| match o {
+        StepOutcome::Aborted => 4,
+        StepOutcome::Failed | StepOutcome::StartFailed(_) => 3,
+        StepOutcome::Cancelled => 2,
+        StepOutcome::CompletedWithErrors => 1,
+        StepOutcome::Completed | StepOutcome::Skipped(_) | StepOutcome::NotRun => 0,
+    };
+    match outcomes.iter().map(severity).max().unwrap_or(0) {
+        4 => engine::RunStatus::Aborted,
+        3 => engine::RunStatus::Failed,
+        2 => engine::RunStatus::Cancelled,
+        1 => engine::RunStatus::CompletedWithErrors,
+        _ => engine::RunStatus::Completed,
+    }
+}
+
+/// One step of a suite run.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct StepRecord {
+    /// 1-based step number.
+    pub step: u32,
+    /// Workload id of the step.
+    pub workload: String,
+    /// Store run id, when the step was started and recorded.
+    pub run_id: Option<i64>,
+    /// How the step ended.
+    pub outcome: StepOutcome,
+}
+
+/// Result of a whole suite run.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct SuiteSummary {
+    /// Rolled-up status of the suite.
+    pub status: engine::RunStatus,
+    /// One record per step, in order.
+    pub steps: Vec<StepRecord>,
+    /// Wall time of the whole suite in seconds.
+    pub wall_s: f64,
 }
 
 fn name_ok(name: &str) -> bool {
@@ -346,17 +458,29 @@ impl SuiteDef {
     /// Abort limits of step `i`: the suite-level limits overridden field by field by the step's. A step channel
     /// replaces a suite channel with the same id, otherwise it is appended.
     pub fn effective_abort(&self, i: usize) -> engine::AbortLimits {
+        self.effective_abort_detail(i, None).limits
+    }
+
+    /// Like [`SuiteDef::effective_abort`], with `overlay` (CLI `--abort-*` limits) merged last, plus which of the set
+    /// limits came from a `best_effort` object (the object that set a field decides).
+    pub fn effective_abort_detail(&self, i: usize, overlay: Option<&AbortDef>) -> EffectiveAbort {
+        use engine::UnsatisfiedLimit as U;
         let mut out = engine::AbortLimits::default();
+        let (mut temp_be, mut power_be, mut hw_be) = (false, false, false);
+        let mut channel_be: Vec<(String, bool)> = Vec::new();
         let step = self.steps.get(i).and_then(|s| s.abort.as_ref());
-        for def in self.abort.iter().chain(step) {
+        for def in self.abort.iter().chain(step).chain(overlay) {
             if def.temp_c.is_some() {
                 out.temp_c = def.temp_c;
+                temp_be = def.best_effort;
             }
             if def.power_w.is_some() {
                 out.power_w = def.power_w;
+                power_be = def.best_effort;
             }
             if def.hw_errors.is_some() {
                 out.hw_errors = def.hw_errors;
+                hw_be = def.best_effort;
             }
             if def.stall.is_some() {
                 out.stall = def.stall;
@@ -369,9 +493,28 @@ impl SuiteDef {
                     Some(e) => e.max = c.max,
                     None => out.channels.push(c.clone()),
                 }
+                match channel_be.iter_mut().find(|e| e.0 == c.channel) {
+                    Some(e) => e.1 = def.best_effort,
+                    None => channel_be.push((c.channel.clone(), def.best_effort)),
+                }
             }
         }
-        out
+        let mut best_effort = Vec::new();
+        if out.temp_c.is_some() && temp_be {
+            best_effort.push(U::Temp);
+        }
+        if out.power_w.is_some() && power_be {
+            best_effort.push(U::Power);
+        }
+        for c in &out.channels {
+            if channel_be.iter().any(|e| e.0 == c.channel && e.1) {
+                best_effort.push(U::Channel(c.channel.clone()));
+            }
+        }
+        if out.hw_errors.is_some() && hw_be {
+            best_effort.push(U::HwErrors);
+        }
+        EffectiveAbort { limits: out, best_effort }
     }
 
     /// The `RunSpec` of step `i`. `label_override` beats the suite's own label. Panics if `i` is out of range.
@@ -408,8 +551,30 @@ impl SuiteDef {
     /// One check per step, in order: the engine's dry-run validation of the step's `RunSpec`. An unknown workload on
     /// an `optional` step is `Skipped`; any other error is `Invalid`.
     pub fn validate(&self, engine: &engine::Engine) -> Vec<StepCheck> {
+        self.check_steps(|spec| engine.validate(spec), |i| self.run_spec(i, None))
+    }
+
+    /// Like [`SuiteDef::validate`], but with the engine's pre-flight (which also checks pinning, core ids and thread
+    /// counts against this machine's topology) and `overlay` (CLI `--abort-*` limits, strict) merged over the abort
+    /// limits of each step.
+    pub fn preflight(&self, engine: &engine::Engine, overlay: Option<&AbortDef>) -> Vec<StepCheck> {
+        self.check_steps(
+            |spec| engine.preflight(spec),
+            |i| {
+                let mut spec = self.run_spec(i, None);
+                spec.abort = self.effective_abort_detail(i, overlay).limits;
+                spec
+            },
+        )
+    }
+
+    fn check_steps(
+        &self,
+        check: impl Fn(&engine::RunSpec) -> Result<workload_api::Descriptor, engine::EngineError>,
+        spec_of: impl Fn(usize) -> engine::RunSpec,
+    ) -> Vec<StepCheck> {
         (0..self.steps.len())
-            .map(|i| match engine.validate(&self.run_spec(i, None)) {
+            .map(|i| match check(&spec_of(i)) {
                 Ok(_) => StepCheck::Ok,
                 Err(engine::EngineError::UnknownWorkload(id)) if self.steps[i].optional => {
                     StepCheck::Skipped(format!("workload {id} is not available"))
@@ -417,6 +582,19 @@ impl SuiteDef {
                 Err(e) => StepCheck::Invalid(e.to_string()),
             })
             .collect()
+    }
+
+    /// Whether the suite goes on after a step ended with `outcome`: always after `Completed` or `Skipped`, never
+    /// after `Aborted`, `Cancelled` or `NotRun`; after `Failed`, `StartFailed` and `CompletedWithErrors` only when
+    /// `on_failure` is `continue`.
+    pub fn continue_after(&self, outcome: &StepOutcome) -> bool {
+        match outcome {
+            StepOutcome::Completed | StepOutcome::Skipped(_) => true,
+            StepOutcome::Aborted | StepOutcome::Cancelled | StepOutcome::NotRun => false,
+            StepOutcome::Failed | StepOutcome::StartFailed(_) | StepOutcome::CompletedWithErrors => {
+                self.on_failure == OnFailure::Continue
+            }
+        }
     }
 
     /// Estimated total run time: the sum over steps of duration times effective repeats (stress 1, bench 3 unless

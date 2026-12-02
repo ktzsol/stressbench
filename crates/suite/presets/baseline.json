@@ -3,6 +3,7 @@
   "description": "Short fixed benchmark set for longitudinal tracking (Track tab).",
   "label": "baseline",
   "on_failure": "continue",
+  "abort": { "temp_c": 100, "sustain": 10, "stall": "5m", "best_effort": true },
   "steps": [
     { "workload": "cpu.fft", "mode": "bench", "repeats": 3, "duration": "20s" },
     { "workload": "cpu.integer-hash", "mode": "bench", "repeats": 3, "duration": "20s" },

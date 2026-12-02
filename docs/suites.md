@@ -66,6 +66,9 @@ Durations are strings in humantime syntax such as `"20s"`, `"3m"`, `"1h 30m"` or
 ran always count. Detecting a missing device happens when the suite runs (a later release); `suite validate` checks
 only that the workload is installed and its settings are valid.
 
+An optional step is skipped only when the workload reports the device or feature unsupported before its first iteration
+(for example a GPU without a usable adapter); a missing or unwritable storage target counts as a failure.
+
 ### Abort limits
 
 `abort` objects have the optional fields `temp_c`, `power_w`, `channels` (a list of `{"channel": "<id>", "max": <n>}`),
@@ -76,8 +79,18 @@ A step's limits are the suite-level limits overridden by the step's own: for eac
 `stall` and `sustain`, the step value wins if it is set. Channel ceilings are combined: a step channel replaces the
 suite entry with the same channel id, other step channels are added.
 
-The built-in presets set no abort limits, because the limits that make sense depend on which telemetry is available
-on the machine. Put them in a user suite file (or, in a later release, in run options).
+`best_effort` (boolean, default `false`) makes the limits set by that object best-effort: a limit whose temperature
+or power channel, named channel or hardware error source does not exist on this machine is dropped with a warning
+instead of refusing the run. Every field keeps the `best_effort` flag of the object that set it (suite level, step, or
+the command line, which is always strict), so a step can tighten a best-effort suite limit and make it strict. `stall`
+and `sustain` need no source and are never dropped. A temperature ceiling trips when a reading is at or above it for
+`sustain` samples, and a watched channel that stops reporting for 5 samples aborts the step (`best_effort` only covers
+sources that are missing before the suite starts).
+
+The built-in presets set `"abort": { "temp_c": 100, "sustain": 10, "stall": "5m", "best_effort": true }`: a 100 C
+ceiling held for about 5 s at the default 500 ms sampling interval, and a 5 minute hang watchdog. They set no hardware
+error limit, so the engine's default of stopping on the first hardware error applies. A user suite can copy these
+limits and tune them.
 
 ## Built-in suites
 
