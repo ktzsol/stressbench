@@ -1,0 +1,11 @@
+{
+  "name": "quick-check",
+  "description": "About 15 minutes: CPU, memory, GPU and per-core stability.",
+  "on_failure": "stop",
+  "steps": [
+    { "name": "CPU FFT, all threads", "workload": "cpu.fft", "duration": "3m" },
+    { "name": "Memory pattern", "workload": "mem.pattern", "duration": "5m" },
+    { "name": "GPU FP32", "workload": "gpu.fp32", "duration": "3m", "optional": true },
+    { "name": "Per-core cycle", "workload": "cpu.fft", "duration": "4m", "pin": "core_cycle", "dwell": "15s" }
+  ]
+}

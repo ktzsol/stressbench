@@ -108,8 +108,9 @@ fn positive(name: &str, v: f64) -> Result<(), EngineError> {
     }
 }
 
-/// Validate the limits against the active telemetry channels and hardware error sources.
-pub(crate) fn validate(l: &AbortLimits, channels: &[ChannelDesc], has_hw: bool) -> Result<(), EngineError> {
+/// Checks that need no telemetry: finite positive temp/power/channel limits, sustain >= 1, hw_errors != Some(0),
+/// stall >= 1 s.
+pub(crate) fn validate_static(l: &AbortLimits) -> Result<(), EngineError> {
     let invalid = |m: String| Err(EngineError::InvalidSpec(m));
     if let Some(v) = l.temp_c {
         positive("temp limit", v)?;
@@ -129,6 +130,13 @@ pub(crate) fn validate(l: &AbortLimits, channels: &[ChannelDesc], has_hw: bool) 
     if l.stall.is_some_and(|s| s < Duration::from_secs(1)) {
         return invalid("abort stall limit must be >= 1 s".into());
     }
+    Ok(())
+}
+
+/// Validate the limits against the active telemetry channels and hardware error sources.
+pub(crate) fn validate(l: &AbortLimits, channels: &[ChannelDesc], has_hw: bool) -> Result<(), EngineError> {
+    validate_static(l)?;
+    let invalid = |m: String| Err(EngineError::InvalidSpec(m));
     if l.temp_c.is_some() && !channels.iter().any(|c| c.kind == ChannelKind::TemperatureC) {
         return invalid("abort temp limit set but no temperature channel is available (enable telemetry)".into());
     }

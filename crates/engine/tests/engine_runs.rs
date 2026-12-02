@@ -1103,3 +1103,50 @@ fn k3_telemetry_devices_after_started() {
         assert_eq!(devices[0].channel_prefix, "withdev.gpu0_");
     }
 }
+
+#[test]
+fn validate_ok_returns_descriptor() {
+    let d = engine(B::Ok).validate(&spec(Mode::Stress, 2)).expect("valid");
+    assert_eq!(d.id, "test.mock");
+}
+
+#[test]
+fn validate_unknown_workload() {
+    let mut s = spec(Mode::Stress, 0);
+    s.workload_id = "test.nope".into();
+    assert!(matches!(engine(B::Ok).validate(&s), Err(EngineError::UnknownWorkload(_))));
+}
+
+#[test]
+fn validate_invalid_params() {
+    let mut s = spec(Mode::Stress, 0);
+    s.params = json!({"n": 0});
+    assert!(matches!(engine(B::Ok).validate(&s), Err(EngineError::InvalidParams(_))));
+}
+
+#[test]
+fn validate_cores_without_pinning() {
+    let mut s = spec(Mode::Stress, 0);
+    s.cores = vec![0];
+    assert!(matches!(engine(B::Ok).validate(&s), Err(EngineError::InvalidSpec(m)) if m.contains("cores requires")));
+}
+
+#[test]
+fn validate_core_cycle_rules() {
+    let mut s = spec(Mode::Stress, 2);
+    s.pinning = Pinning::CoreCycle;
+    assert!(matches!(engine(B::Ok).validate(&s), Err(EngineError::InvalidSpec(m)) if m.contains("exactly one worker")));
+    let mut s = spec(Mode::Stress, 0);
+    s.pinning = Pinning::CoreCycle;
+    s.cycle_dwell = Duration::from_millis(50);
+    assert!(matches!(engine(B::Ok).validate(&s), Err(EngineError::InvalidSpec(m)) if m.contains("cycle_dwell")));
+    s.cycle_dwell = Duration::from_secs(1);
+    assert!(engine(B::Ok).validate(&s).is_ok());
+}
+
+#[test]
+fn validate_abort_sustain_zero() {
+    let mut s = spec(Mode::Stress, 0);
+    s.abort.sustain = 0;
+    assert!(matches!(engine(B::Ok).validate(&s), Err(EngineError::InvalidSpec(m)) if m.contains("sustain")));
+}

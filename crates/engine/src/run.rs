@@ -123,18 +123,21 @@ impl Engine {
         &self.registry
     }
 
-    /// Validates spec + params synchronously, then starts the run on background threads.
-    pub fn start(&self, spec: RunSpec, telemetry: Vec<Box<dyn TelemetryProvider>>) -> Result<RunHandle, EngineError> {
-        self.start_with(spec, telemetry, Vec::new())
+    /// Dry-run validation of a spec without telemetry, hardware or topology: workload exists, params validate
+    /// against the schema, the scalar settings are in range and pinning/cores/core_cycle settings are consistent.
+    /// Does not check topology, thread counts, abort channel availability or device presence (those are checked
+    /// by [`Engine::start_with`]). Returns the workload descriptor.
+    pub fn validate(&self, spec: &RunSpec) -> Result<workload_api::Descriptor, EngineError> {
+        self.check(spec).map(|(_, descriptor, _)| descriptor)
     }
 
-    /// Like [`Engine::start`], with hardware error sources polled on their own thread for the duration of the run.
-    pub fn start_with(
+    /// The topology-independent spec checks shared by `validate` and `start_with`; returns the factory, its
+    /// descriptor and the resolved (defaults-merged) params.
+    #[allow(clippy::type_complexity)]
+    fn check(
         &self,
-        mut spec: RunSpec,
-        telemetry: Vec<Box<dyn TelemetryProvider>>,
-        hw: Vec<Box<dyn HwErrorSource>>,
-    ) -> Result<RunHandle, EngineError> {
+        spec: &RunSpec,
+    ) -> Result<(Arc<dyn WorkloadFactory>, workload_api::Descriptor, Value), EngineError> {
         let factory = self
             .registry
             .get(&spec.workload_id)
@@ -164,22 +167,47 @@ impl Engine {
         if spec.telemetry_interval < Duration::from_millis(50) {
             return Err(EngineError::InvalidSpec("telemetry_interval must be >= 50 ms".into()));
         }
+        if descriptor.class == WorkloadClass::Gpu && spec.pinning != Pinning::None {
+            return Err(EngineError::InvalidSpec("gpu workloads do not support pinning".into()));
+        }
+        if matches!(spec.pinning, Pinning::None | Pinning::PhysicalFirst) && !spec.cores.is_empty() {
+            return Err(EngineError::InvalidSpec("cores requires pinning cores or core_cycle".into()));
+        }
+        if spec.pinning == Pinning::CoreCycle {
+            if spec.threads > 1 {
+                return Err(EngineError::InvalidSpec("core_cycle runs exactly one worker; threads must be 0 or 1".into()));
+            }
+            if spec.cycle_dwell < Duration::from_millis(100) {
+                return Err(EngineError::InvalidSpec("cycle_dwell must be >= 100 ms".into()));
+            }
+        }
+        abort::validate_static(&spec.abort)?;
+        Ok((factory, descriptor, resolved))
+    }
+
+    /// Validates spec + params synchronously, then starts the run on background threads.
+    pub fn start(&self, spec: RunSpec, telemetry: Vec<Box<dyn TelemetryProvider>>) -> Result<RunHandle, EngineError> {
+        self.start_with(spec, telemetry, Vec::new())
+    }
+
+    /// Like [`Engine::start`], with hardware error sources polled on their own thread for the duration of the run.
+    pub fn start_with(
+        &self,
+        mut spec: RunSpec,
+        telemetry: Vec<Box<dyn TelemetryProvider>>,
+        hw: Vec<Box<dyn HwErrorSource>>,
+    ) -> Result<RunHandle, EngineError> {
+        let (factory, descriptor, resolved) = self.check(&spec)?;
         if spec.mode == Mode::Stress {
             spec.repeats = 1;
         }
         let requested = spec.threads;
         let is_gpu = descriptor.class == WorkloadClass::Gpu;
         let is_storage = descriptor.class == WorkloadClass::Storage;
-        if is_gpu && spec.pinning != Pinning::None {
-            return Err(EngineError::InvalidSpec("gpu workloads do not support pinning".into()));
-        }
         let default_threads = || thread::available_parallelism().map_or(1, |n| u32::try_from(n.get()).unwrap_or(1));
 
         let sys = platform::cached().clone();
         let topo = &sys.topology;
-        if matches!(spec.pinning, Pinning::None | Pinning::PhysicalFirst) && !spec.cores.is_empty() {
-            return Err(EngineError::InvalidSpec("cores requires pinning cores or core_cycle".into()));
-        }
         if spec.pinning != Pinning::None && topo.cores.is_empty() {
             return Err(EngineError::InvalidSpec("pinning unavailable: topology detection failed".into()));
         }
@@ -244,12 +272,6 @@ impl Engine {
                 affinity = order[..threads as usize].to_vec();
             }
             Pinning::CoreCycle => {
-                if requested > 1 {
-                    return Err(EngineError::InvalidSpec("core_cycle runs exactly one worker; threads must be 0 or 1".into()));
-                }
-                if spec.cycle_dwell < Duration::from_millis(100) {
-                    return Err(EngineError::InvalidSpec("cycle_dwell must be >= 100 ms".into()));
-                }
                 let selected = select_cores(topo, &spec.cores)?;
                 threads = 1;
                 cycle = selected.iter().map(|c| c.lps[0]).collect();

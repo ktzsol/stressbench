@@ -5,6 +5,7 @@ mod bundle_cmd;
 mod params;
 mod report;
 mod report_cmd;
+mod suite_cmd;
 
 use clap::{Args, Parser, Subcommand, ValueEnum};
 use engine::{Engine, Pinning, Registry, RunEvent, RunSpec, RunStatus, RunSummary, SystemInfo};
@@ -85,6 +86,9 @@ enum Cmd {
     /// Export, import or inspect portable run bundles (.sbrun).
     #[command(subcommand)]
     Bundle(bundle_cmd::BundleCmd),
+    /// Named workload sequences (suites): list, show, validate.
+    #[command(subcommand)]
+    Suite(suite_cmd::SuiteCmd),
     /// Print system information as JSON.
     Sysinfo,
     /// Show one stored run as JSON.
@@ -371,6 +375,7 @@ fn main() -> ExitCode {
         Cmd::Export(a) => cmd_export(&db, &a),
         Cmd::Report(c) => cmd_report(&db, &c),
         Cmd::Bundle(c) => cmd_bundle(&db, &c),
+        Cmd::Suite(c) => suite_cmd::run(c),
         Cmd::Sysinfo => cmd_sysinfo(),
         Cmd::Show { run_id } => cmd_show(&db, run_id),
         Cmd::Cores { run_id } => cmd_cores(&db, run_id),
@@ -1739,7 +1744,7 @@ mod tests {
         Cli, Cmd, PcieRow, build_rows, describe_json, exit_code, list_row, nvme_health_lines, parse_channel_limit,
         pcie_row_lines, spd_port_note, take_hint_with,
     };
-    use clap::Parser;
+    use clap::{CommandFactory, Parser};
     use std::sync::atomic::AtomicBool;
 
     #[test]
@@ -1750,6 +1755,11 @@ mod tests {
         assert_eq!(take_hint_with(&f, Some("x")), Some("x"));
         assert_eq!(take_hint_with(&f, Some("x")), None);
         assert_eq!(take_hint_with(&f, None), None);
+    }
+
+    #[test]
+    fn cli_definition_is_consistent() {
+        Cli::command().debug_assert();
     }
 
     #[test]

@@ -23,6 +23,7 @@ analysis.workspace = true
 platform.workspace = true
 serde.workspace = true
 reportgen.workspace = true
+suite.workspace = true
 plugin-host.workspace = true
 
 [dev-dependencies]

@@ -1,0 +1,12 @@
+{
+  "name": "overnight-soak",
+  "description": "About 8 hours of mixed CPU, memory and GPU stress.",
+  "on_failure": "stop",
+  "steps": [
+    { "workload": "cpu.fft", "duration": "2h" },
+    { "workload": "mem.pattern", "duration": "2h" },
+    { "workload": "cpu.int-mix", "duration": "1h" },
+    { "workload": "gpu.fp32", "duration": "1h", "optional": true },
+    { "workload": "cpu.fft", "duration": "2h", "pin": "core_cycle", "dwell": "60s" }
+  ]
+}
