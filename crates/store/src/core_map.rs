@@ -1,5 +1,5 @@
 //! Per-core quality map of one pinned `cpu.*` run, computed on read from the stored iterations, telemetry and events.
-use crate::{RunId, Store, StoreError};
+use crate::{RunDetail, RunId, ScanIter, Store, StoreError, TelemetryRow};
 use engine::RunEvent;
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, HashMap};
@@ -267,6 +267,42 @@ impl Store {
     // Changing this output? Bump DERIVED_VERSION (lib.rs).
     pub(crate) fn scan_core_map(&self, id: RunId) -> Result<Option<CoreMap>, StoreError> {
         let detail = self.get_run(id)?;
+        Ok(self.scan_derived(id, &detail, None, true)?.1)
+    }
+}
+
+/// Current same-LP segment per (repeat, worker): (core, seg_start, seg_end, lp).
+type Seg = (u32, i64, i64, (u16, u8));
+/// (repeat, worker, lp, end) of the previous row.
+type LpKey = Option<(i64, i64)>;
+
+/// Streaming state of the core-map scan, fed by `Store::scan_derived`: telemetry rows, then iteration rows, then
+/// `finish` (events, suspects).
+pub(crate) struct CoreMapScan {
+    id: RunId,
+    workload_id: String,
+    affinity_json: Option<String>,
+    sys: engine::SystemInfo,
+    spec: serde_json::Value,
+    pinning: Option<String>,
+    interrupted: bool,
+    cycle_interrupted: bool,
+    lp_core: HashMap<(u16, u8), u32>,
+    cores: Vec<CoreQuality>,
+    idx_of: HashMap<u32, usize>,
+    thread0: HashMap<(u16, u8), u32>,
+    ticks: Vec<i64>,
+    vals: HashMap<(u32, Kind), BTreeMap<i64, f64>>,
+    has_req_clock: bool,
+    cover: Vec<Vec<(u32, i64)>>,
+    any_mapped: bool,
+    segs: HashMap<(i64, i64), Seg>,
+    prev: Option<(i64, i64, LpKey, i64)>,
+}
+
+impl CoreMapScan {
+    /// `Ok(None)` when the run has no core map (not `cpu.*`, no topology, unpinned).
+    pub(crate) fn new(id: RunId, detail: &RunDetail) -> Result<Option<Self>, StoreError> {
         if !detail.row.workload_id.starts_with("cpu.") {
             return Ok(None);
         }
@@ -281,7 +317,7 @@ impl Store {
         let lp_core = lp_core_map(Some(&sys));
         let mut topo: Vec<&platform::Core> = sys.topology.cores.iter().collect();
         topo.sort_by_key(|c| c.id);
-        let mut cores: Vec<CoreQuality> = topo
+        let cores: Vec<CoreQuality> = topo
             .iter()
             .map(|c| CoreQuality {
                 core: c.id,
@@ -305,76 +341,116 @@ impl Store {
         let idx_of: HashMap<u32, usize> = cores.iter().enumerate().map(|(i, c)| (c.core, i)).collect();
         let thread0: HashMap<(u16, u8), u32> =
             topo.iter().filter_map(|c| c.lps.first().map(|lp| ((lp.group, lp.number), c.id))).collect();
+        drop(topo);
+        Ok(Some(Self {
+            id,
+            workload_id: detail.row.workload_id.clone(),
+            affinity_json: detail.affinity_json.clone(),
+            sys,
+            spec,
+            pinning,
+            interrupted,
+            cycle_interrupted,
+            lp_core,
+            cores,
+            idx_of,
+            thread0,
+            ticks: Vec::new(),
+            vals: HashMap::new(),
+            has_req_clock: false,
+            cover: Vec::new(),
+            any_mapped: false,
+            segs: HashMap::new(),
+            prev: None,
+        }))
+    }
 
-        // Telemetry pass.
-        let mut ticks: Vec<i64> = Vec::new();
-        let mut vals: HashMap<(u32, Kind), BTreeMap<i64, f64>> = HashMap::new();
-        let mut has_req_clock = false;
-        self.for_each_telemetry::<StoreError>(id, |r| {
-            if ticks.last() != Some(&r.t_ns) {
-                ticks.push(r.t_ns);
+    /// Telemetry pass row.
+    pub(crate) fn on_telemetry(&mut self, r: &TelemetryRow) {
+        if self.ticks.last() != Some(&r.t_ns) {
+            self.ticks.push(r.t_ns);
+        }
+        if let Some((n, kind)) = core_channel(&r.channel) {
+            self.has_req_clock |= kind == Kind::Req;
+            if r.value.is_finite() {
+                self.vals.entry((n, kind)).or_default().insert(r.t_ns, r.value);
             }
-            if let Some((n, kind)) = core_channel(&r.channel) {
-                has_req_clock |= kind == Kind::Req;
-                if r.value.is_finite() {
-                    vals.entry((n, kind)).or_default().insert(r.t_ns, r.value);
-                }
-            }
-            Ok(())
-        })?;
+        }
+    }
 
-        // Iteration pass.
-        let mut cover: Vec<Vec<(u32, i64)>> = vec![Vec::new(); ticks.len()];
-        let mut any_mapped = false;
-        // Current same-LP segment per (repeat, worker): (core, seg_start, seg_end, lp).
-        type Seg = (u32, i64, i64, (u16, u8));
-        let mut segs: HashMap<(i64, i64), Seg> = HashMap::new();
-        // (repeat, worker, lp, end) of the previous row.
-        type LpKey = Option<(i64, i64)>;
-        let mut prev: Option<(i64, i64, LpKey, i64)> = None;
-        self.for_each_iteration::<StoreError>(id, |it| {
-            let end = it.t_start_ns.saturating_add(it.duration_ns.max(0));
-            let lp_key = it.lp_group.zip(it.lp_number);
-            let span_start = match prev {
-                Some((r, w, l, pe)) if r == it.repeat && w == it.worker && l == lp_key => pe.min(it.t_start_ns),
-                _ => it.t_start_ns,
-            };
-            prev = Some((it.repeat, it.worker, lp_key, end));
-            let Some(key) = lp_key.and_then(|(g, n)| Some((u16::try_from(g).ok()?, u8::try_from(n).ok()?))) else {
-                return Ok(());
-            };
-            let Some(&core) = lp_core.get(&key) else { return Ok(()) };
-            any_mapped = true;
-            if let Some(&i) = idx_of.get(&core) {
-                let c = &mut cores[i];
-                c.iterations += 1;
-                c.busy_ns += it.duration_ns.max(0) as u64;
-                c.ops += it.ops.max(0) as u64;
+    /// Call after the telemetry pass, before the first iteration row.
+    pub(crate) fn begin_iterations(&mut self) {
+        self.cover = vec![Vec::new(); self.ticks.len()];
+    }
+
+    /// Iteration pass row.
+    pub(crate) fn on_iteration(&mut self, it: &ScanIter) {
+        let end = it.t_start_ns.saturating_add(it.duration_ns.max(0));
+        let lp_key = it.lp_group.zip(it.lp_number);
+        let span_start = match self.prev {
+            Some((r, w, l, pe)) if r == it.repeat && w == it.worker && l == lp_key => pe.min(it.t_start_ns),
+            _ => it.t_start_ns,
+        };
+        self.prev = Some((it.repeat, it.worker, lp_key, end));
+        let Some(key) = lp_key.and_then(|(g, n)| Some((u16::try_from(g).ok()?, u8::try_from(n).ok()?))) else {
+            return;
+        };
+        let Some(&core) = self.lp_core.get(&key) else { return };
+        self.any_mapped = true;
+        if let Some(&i) = self.idx_of.get(&core) {
+            let c = &mut self.cores[i];
+            c.iterations += 1;
+            c.busy_ns += it.duration_ns.max(0) as u64;
+            c.ops += it.ops.max(0) as u64;
+        }
+        match self.segs.get_mut(&(it.repeat, it.worker)) {
+            Some(seg) if seg.3 == key => seg.2 = seg.2.max(end),
+            _ => {
+                self.segs.insert((it.repeat, it.worker), (core, it.t_start_ns, end, key));
             }
-            match segs.get_mut(&(it.repeat, it.worker)) {
-                Some(seg) if seg.3 == key => seg.2 = seg.2.max(end),
-                _ => {
-                    segs.insert((it.repeat, it.worker), (core, it.t_start_ns, end, key));
+        }
+        if self.thread0.contains_key(&key) && !self.ticks.is_empty() {
+            let ticks = &self.ticks;
+            let first = ticks.partition_point(|t| *t <= span_start).max(1);
+            for k in first..ticks.len() {
+                let lo = ticks[k - 1];
+                if lo >= end {
+                    break;
                 }
-            }
-            if thread0.contains_key(&key) && !ticks.is_empty() {
-                let first = ticks.partition_point(|t| *t <= span_start).max(1);
-                for k in first..ticks.len() {
-                    let lo = ticks[k - 1];
-                    if lo >= end {
-                        break;
-                    }
-                    let overlap = end.min(ticks[k]) - span_start.max(lo);
-                    if overlap > 0 {
-                        match cover[k].iter_mut().find(|e| e.0 == core) {
-                            Some(e) => e.1 += overlap,
-                            None => cover[k].push((core, overlap)),
-                        }
+                let overlap = end.min(ticks[k]) - span_start.max(lo);
+                if overlap > 0 {
+                    match self.cover[k].iter_mut().find(|e| e.0 == core) {
+                        Some(e) => e.1 += overlap,
+                        None => self.cover[k].push((core, overlap)),
                     }
                 }
             }
-            Ok(())
-        })?;
+        }
+    }
+
+    /// Channel stats, events and suspect cores; builds the map.
+    pub(crate) fn finish(self, store: &Store) -> Result<Option<CoreMap>, StoreError> {
+        let Self {
+            id,
+            workload_id,
+            affinity_json,
+            sys,
+            spec,
+            pinning,
+            interrupted,
+            cycle_interrupted,
+            lp_core,
+            mut cores,
+            idx_of,
+            thread0: _,
+            ticks,
+            vals,
+            has_req_clock,
+            cover,
+            any_mapped,
+            segs,
+            prev: _,
+        } = self;
         if !any_mapped && !cycle_interrupted {
             return Ok(None);
         }
@@ -404,7 +480,7 @@ impl Store {
             lp.and_then(|l| lp_core.get(&(l.group, l.number)).and_then(|c| idx_of.get(c)).copied())
         };
         let mut last_repeat_started: Option<u32> = None;
-        for ev in self.events(id)? {
+        for ev in store.events(id)? {
             if ev.kind == "repeat_started" {
                 if let Ok(RunEvent::RepeatStarted { repeat, .. }) = serde_json::from_str::<RunEvent>(&ev.detail_json) {
                     last_repeat_started = last_repeat_started.max(Some(repeat));
@@ -451,7 +527,7 @@ impl Store {
         let mut suspect_cores: Vec<u32> = Vec::new();
         if cycle_interrupted {
             let order = cycle_order(&spec, &sys);
-            let first = first_cycle_core(detail.affinity_json.as_deref(), &lp_core, &order);
+            let first = first_cycle_core(affinity_json.as_deref(), &lp_core, &order);
             let last = segs.iter().max_by_key(|(_, s)| s.2);
             match last {
                 None => suspect_cores.extend(first),
@@ -482,7 +558,7 @@ impl Store {
 
         Ok(Some(CoreMap {
             run_id: id,
-            workload_id: detail.row.workload_id,
+            workload_id,
             pinning,
             interrupted,
             cores,

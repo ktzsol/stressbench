@@ -345,6 +345,42 @@ fn t9_run_counts() {
     assert!(matches!(store.run_counts(999), Ok(c) if c.iterations == 0));
 }
 
+/// Golden `derived_json` strings. The literals were captured from the pre-M10a3c code (two separate scans) and pin
+/// the fused scan to byte-identical output.
+#[test]
+fn t10_derived_json_golden() {
+    let mut db = Db::new();
+    let cpu = record(&mut db.store, system(), two_repeat_events(), &[100.0, 101.0]);
+    let tele = |i: u32, pci: &str| telemetry::TelemetryDevice {
+        provider: "nvml".into(),
+        channel_prefix: format!("nvml.gpu{i}_"),
+        name: "RTX".into(),
+        pci_bus_id: Some(pci.into()),
+        ..Default::default()
+    };
+    let mut ev = vec![
+        RunEvent::TelemetryDevices { t_ns: 0, devices: vec![tele(0, "00000000:01:00.0"), tele(1, "00000000:0A:00.0")] },
+        RunEvent::WorkloadInfo {
+            repeat: 0,
+            worker: 0,
+            t_ns: 1,
+            info: json!({"kind": "gpu", "name": "RTX", "vulkan_index": 0, "pci_bus_id": "00000000:0A:00.0", "luid": null}),
+        },
+    ];
+    ev.extend(ticks(1000, &[("nvml.gpu0_graphics_clock", 1000.0), ("nvml.gpu1_graphics_clock", 2500.0)]));
+    ev.extend(its(0, 0, 100, 800, None));
+    let gpu = record_as(&mut db.store, "gpu.fp32", engine::SystemInfo::default(), ev, &[5000.0]);
+    let mut ev = ticks(1000, &CLOCKS);
+    ev.extend(its(0, 0, 100, 800, None));
+    let unpinned = record(&mut db.store, system(), ev, &[1.0]);
+    let want_cpu = r#"{"v":1,"repeat_clocks":[{"repeat":0,"clock":{"Ok":{"mean_mhz":4000.0,"min_mhz":4000.0,"max_mhz":4000.0,"samples":7}}},{"repeat":1,"clock":{"Ok":{"mean_mhz":4200.0,"min_mhz":4200.0,"max_mhz":4200.0,"samples":7}}}],"core_map":{"run_id":1,"workload_id":"cpu.mock","pinning":"core_cycle","interrupted":false,"cores":[{"core":0,"l3":null,"iterations":70,"busy_ns":700000000,"ops":70,"ops_per_sec":100.0,"verify_errors":0,"verify_failures":0,"workload_errors":0,"hw_errors":0,"active_clock":{"mean":4000.0,"min":4000.0,"max":4000.0,"samples":7},"req_clock":{"mean":4100.0,"min":4100.0,"max":4100.0,"samples":7},"stretch_pct":2.4390243902439046,"vid":{"mean":1.0999999999999999,"min":1.1,"max":1.1,"samples":7},"power":{"mean":12.5,"min":12.5,"max":12.5,"samples":7},"suspect":false},{"core":1,"l3":null,"iterations":70,"busy_ns":700000000,"ops":70,"ops_per_sec":100.0,"verify_errors":0,"verify_failures":0,"workload_errors":0,"hw_errors":0,"active_clock":{"mean":4200.0,"min":4200.0,"max":4200.0,"samples":7},"req_clock":{"mean":4200.0,"min":4200.0,"max":4200.0,"samples":7},"stretch_pct":0.0,"vid":null,"power":null,"suspect":false},{"core":2,"l3":null,"iterations":0,"busy_ns":0,"ops":0,"ops_per_sec":null,"verify_errors":0,"verify_failures":0,"workload_errors":0,"hw_errors":0,"active_clock":null,"req_clock":null,"stretch_pct":null,"vid":null,"power":null,"suspect":false}],"unattributed":{"verify_errors":0,"workload_errors":0,"hw_errors":0},"suspect_cores":[],"has_req_clock":true,"skipped_events":0}}"#;
+    let want_gpu = r#"{"v":1,"repeat_clocks":[{"repeat":0,"clock":{"Ok":{"mean_mhz":2500.0,"min_mhz":2500.0,"max_mhz":2500.0,"samples":7}}}],"core_map":null}"#;
+    let want_unpinned = r#"{"v":1,"repeat_clocks":[{"repeat":0,"clock":{"Err":"Unpinned"}}],"core_map":null}"#;
+    assert_eq!(db.derived(cpu).as_deref(), Some(want_cpu));
+    assert_eq!(db.derived(gpu).as_deref(), Some(want_gpu));
+    assert_eq!(db.derived(unpinned).as_deref(), Some(want_unpinned));
+}
+
 #[test]
 #[ignore = "timing: ~1M iteration rows, 57,600 ticks x 83 channels; run with --release --nocapture"]
 fn finished_persist_time_with_many_iterations() {

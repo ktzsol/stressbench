@@ -8,7 +8,10 @@
 //! found via the run's `devices_json` ([`reference_clock_gpu`]).
 
 use crate::compare::{CompareError, CompareNote, CompareRequest, Loaded};
-use crate::{RepeatClock, RunDetail, RunId, Store, StoreError, is_gpu_workload, stressed_gpu_json};
+use crate::core_map::{CoreMap, CoreMapScan};
+use crate::{
+    RepeatClock, RunDetail, RunId, ScanIter, Store, StoreError, TelemetryRow, is_gpu_workload, stressed_gpu_json,
+};
 use analysis::{ConfigSeries, ConfigVerdict, Progression, RegressionKind, RegressionParams, Verdict, analyze_progression};
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, HashMap};
@@ -363,6 +366,60 @@ impl<'a> RepeatClockAcc<'a> {
     }
 }
 
+/// Telemetry-side state of the repeat-clock scan: the setup and per-tick ingest of [`Store::scan_derived`].
+struct RepeatClockScan {
+    // LP -> core id; every LP of a core (SMT siblings included) maps to it.
+    lp_core: HashMap<(u16, u8), u32>,
+    gpu: bool,
+    gpu_ch: Result<String, NoClockReason>,
+    ticks: Vec<i64>,
+    clocks: CoreClocks,
+    gpu_clock: BTreeMap<i64, f64>,
+}
+
+impl RepeatClockScan {
+    fn new(detail: &RunDetail) -> Result<Self, StoreError> {
+        let lp_core = crate::core_map::lp_core_map(crate::core_map::parse_system(detail.system_json.as_deref())?.as_ref());
+        let gpu = is_gpu_workload(&detail.row.workload_id);
+        let gpu_ch: Result<String, NoClockReason> = stressed_gpu_json(detail.devices_json.as_deref())
+            .and_then(|g| g.telemetry_prefix)
+            .map(|p| format!("{p}{}", gpu_clock_suffix(&detail.row.workload_id)))
+            .ok_or(NoClockReason::GpuUnmapped);
+        Ok(Self { lp_core, gpu, gpu_ch, ticks: Vec::new(), clocks: CoreClocks::default(), gpu_clock: BTreeMap::new() })
+    }
+
+    fn on_telemetry(&mut self, r: &TelemetryRow) {
+        if self.ticks.last() != Some(&r.t_ns) {
+            self.ticks.push(r.t_ns);
+        }
+        if self.gpu {
+            if self.gpu_ch.as_ref().is_ok_and(|c| *c == r.channel) && r.value.is_finite() {
+                self.gpu_clock.insert(r.t_ns, r.value);
+            }
+        } else if let Some(n) = ref_clock_channel_core(&r.channel)
+            && r.value.is_finite()
+        {
+            self.clocks.ingest(self.ticks.len() - 1, n, r.value);
+        }
+    }
+
+    fn acc(&self) -> RepeatClockAcc<'_> {
+        let mut core_ids: Vec<u32> = self.lp_core.values().copied().collect();
+        core_ids.sort_unstable();
+        core_ids.dedup();
+        RepeatClockAcc::new(&self.ticks, &self.clocks, self.gpu, &self.gpu_ch, &self.gpu_clock, core_ids)
+    }
+
+    fn lp_of(&self, it: &ScanIter) -> Option<Option<u32>> {
+        match (it.lp_group, it.lp_number) {
+            (Some(g), Some(n)) => {
+                Some(u16::try_from(g).ok().zip(u8::try_from(n).ok()).and_then(|k| self.lp_core.get(&k).copied()))
+            }
+            _ => None,
+        }
+    }
+}
+
 /// NVML channel suffix of the reference clock for a `gpu.*` workload: `"mem_clock"` for exactly `"gpu.vram"`,
 /// `"graphics_clock"` for every other id (incl. plugin ids `gpu.<vendor>.<name>`).
 // Changing this output? Bump DERIVED_VERSION (lib.rs).
@@ -587,55 +644,71 @@ impl Store {
         detail: &RunDetail,
         summary: &engine::RunSummary,
     ) -> Result<Vec<RepeatClock>, StoreError> {
-        // LP -> core id; every LP of a core (SMT siblings included) maps to it.
-        let lp_core = crate::core_map::lp_core_map(crate::core_map::parse_system(detail.system_json.as_deref())?.as_ref());
-        let gpu = is_gpu_workload(&detail.row.workload_id);
-        let gpu_ch: Result<String, NoClockReason> = stressed_gpu_json(detail.devices_json.as_deref())
-            .and_then(|g| g.telemetry_prefix)
-            .map(|p| format!("{p}{}", gpu_clock_suffix(&detail.row.workload_id)))
-            .ok_or(NoClockReason::GpuUnmapped);
-        let mut ticks: Vec<i64> = Vec::new();
-        let mut clocks = CoreClocks::default();
-        let mut gpu_clock: BTreeMap<i64, f64> = BTreeMap::new();
+        if summary.repeats.is_empty() {
+            return Ok(Vec::new());
+        }
+        Ok(self.scan_derived(id, detail, Some(summary), false)?.0)
+    }
+
+    /// One telemetry pass and one iteration pass feeding both derived analyses. `summary` = Some(s) with non-empty
+    /// `s.repeats` enables the repeat clocks (else the Vec is empty); `want_core_map` = false skips the core map.
+    // Changing this output? Bump DERIVED_VERSION (lib.rs).
+    pub(crate) fn scan_derived(
+        &self,
+        id: RunId,
+        detail: &RunDetail,
+        summary: Option<&engine::RunSummary>,
+        want_core_map: bool,
+    ) -> Result<(Vec<RepeatClock>, Option<CoreMap>), StoreError> {
+        let mut rc = match summary {
+            Some(s) if !s.repeats.is_empty() => Some(RepeatClockScan::new(detail)?),
+            _ => None,
+        };
+        let mut cm = if want_core_map { CoreMapScan::new(id, detail)? } else { None };
+        if rc.is_none() && cm.is_none() {
+            return Ok((Vec::new(), None));
+        }
         self.for_each_telemetry::<StoreError>(id, |r| {
-            if ticks.last() != Some(&r.t_ns) {
-                ticks.push(r.t_ns);
+            if let Some(s) = rc.as_mut() {
+                s.on_telemetry(&r);
             }
-            if gpu {
-                if gpu_ch.as_ref().is_ok_and(|c| *c == r.channel) && r.value.is_finite() {
-                    gpu_clock.insert(r.t_ns, r.value);
-                }
-            } else if let Some(n) = ref_clock_channel_core(&r.channel)
-                && r.value.is_finite()
-            {
-                clocks.ingest(ticks.len() - 1, n, r.value);
+            if let Some(c) = cm.as_mut() {
+                c.on_telemetry(&r);
             }
             Ok(())
         })?;
-        let mut core_ids: Vec<u32> = lp_core.values().copied().collect();
-        core_ids.sort_unstable();
-        core_ids.dedup();
-        let mut acc = RepeatClockAcc::new(&ticks, &clocks, gpu, &gpu_ch, &gpu_clock, core_ids);
-        self.for_each_iteration::<StoreError>(id, |it| {
-            let end = it.t_start_ns.saturating_add(it.duration_ns.max(0));
-            let lp = match (it.lp_group, it.lp_number) {
-                (Some(g), Some(n)) => {
-                    Some(u16::try_from(g).ok().zip(u8::try_from(n).ok()).and_then(|k| lp_core.get(&k).copied()))
-                }
-                _ => None,
-            };
-            acc.push(it.repeat, it.t_start_ns, end, lp);
+        if let Some(c) = cm.as_mut() {
+            c.begin_iterations();
+        }
+        let mut acc = rc.as_ref().map(|s| s.acc());
+        self.for_each_iteration_scan::<StoreError>(id, |it| {
+            if let (Some(s), Some(a)) = (rc.as_ref(), acc.as_mut()) {
+                let end = it.t_start_ns.saturating_add(it.duration_ns.max(0));
+                a.push(it.repeat, it.t_start_ns, end, s.lp_of(it));
+            }
+            if let Some(c) = cm.as_mut() {
+                c.on_iteration(it);
+            }
             Ok(())
         })?;
-        let mut clock_of = acc.finish();
-        Ok(summary
-            .repeats
-            .iter()
-            .map(|rs| RepeatClock {
-                repeat: rs.repeat,
-                clock: clock_of.remove(&i64::from(rs.repeat)).unwrap_or(Err(NoClockReason::NoIterations)),
-            })
-            .collect())
+        let repeat_clocks = match (acc, summary) {
+            (Some(a), Some(s)) => {
+                let mut clock_of = a.finish();
+                s.repeats
+                    .iter()
+                    .map(|rs| RepeatClock {
+                        repeat: rs.repeat,
+                        clock: clock_of.remove(&i64::from(rs.repeat)).unwrap_or(Err(NoClockReason::NoIterations)),
+                    })
+                    .collect()
+            }
+            _ => Vec::new(),
+        };
+        let core_map = match cm {
+            Some(c) => c.finish(self)?,
+            None => None,
+        };
+        Ok((repeat_clocks, core_map))
     }
 
     /// Selects runs like [`Store::compare`] (`req.baseline` is ignored) and loads their per-repeat points.

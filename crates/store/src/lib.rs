@@ -27,6 +27,19 @@ mod schema;
 
 pub(crate) const TELEMETRY_READ_SQL: &str = "SELECT t_ns, channel, value FROM telemetry WHERE run_id = ?1 ORDER BY t_ns, channel";
 pub(crate) const ITERATION_READ_SQL: &str = "SELECT repeat, worker, idx, t_start_ns, duration_ns, ops, bytes, extra_json, lp_group, lp_number FROM iterations WHERE run_id = ?1 ORDER BY repeat, worker, idx";
+pub(crate) const ITERATION_SCAN_SQL: &str = "SELECT repeat, worker, t_start_ns, duration_ns, ops, lp_group, lp_number FROM iterations WHERE run_id = ?1 ORDER BY repeat, worker, idx";
+
+/// Lean iteration row for the derived scans (no idx/bytes/extra_json).
+#[derive(Debug, Clone, Copy)]
+pub(crate) struct ScanIter {
+    pub repeat: i64,
+    pub worker: i64,
+    pub t_start_ns: i64,
+    pub duration_ns: i64,
+    pub ops: i64,
+    pub lp_group: Option<i64>,
+    pub lp_number: Option<i64>,
+}
 
 use engine::RunEvent;
 use rusqlite::{Connection, OptionalExtension, params};
@@ -305,6 +318,33 @@ impl Store {
             .map_err(StoreError::from)?;
         for row in rows {
             f(row.map_err(StoreError::from)?)?;
+        }
+        Ok(())
+    }
+
+    /// Same order and error behaviour as `for_each_iteration`, but reads only the columns the derived scans need.
+    pub(crate) fn for_each_iteration_scan<E: From<StoreError>>(
+        &self,
+        id: RunId,
+        mut f: impl FnMut(&ScanIter) -> Result<(), E>,
+    ) -> Result<(), E> {
+        self.ensure_run(id)?;
+        let mut st = self.conn.prepare(ITERATION_SCAN_SQL).map_err(StoreError::from)?;
+        let rows = st
+            .query_map(params![id], |r| {
+                Ok(ScanIter {
+                    repeat: r.get(0)?,
+                    worker: r.get(1)?,
+                    t_start_ns: r.get(2)?,
+                    duration_ns: r.get(3)?,
+                    ops: r.get(4)?,
+                    lp_group: r.get(5)?,
+                    lp_number: r.get(6)?,
+                })
+            })
+            .map_err(StoreError::from)?;
+        for row in rows {
+            f(&row.map_err(StoreError::from)?)?;
         }
         Ok(())
     }
@@ -820,11 +860,8 @@ impl Recorder<'_> {
     /// Compute the repeat clocks and the core map once and store them in `runs.derived_json`.
     fn persist_derived(&mut self, run_id: RunId) -> Result<(), StoreError> {
         let detail = self.store.get_run(run_id)?;
-        let repeat_clocks = match self.store.summary(run_id)? {
-            Some(s) if !s.repeats.is_empty() => self.store.scan_repeat_clocks(run_id, &detail, &s)?,
-            _ => Vec::new(),
-        };
-        let core_map = self.store.scan_core_map(run_id)?;
+        let summary = self.store.summary(run_id)?;
+        let (repeat_clocks, core_map) = self.store.scan_derived(run_id, &detail, summary.as_ref(), true)?;
         let d = Derived { v: DERIVED_VERSION, repeat_clocks, core_map };
         if !derived_is_finite(&d) {
             return Ok(());
@@ -958,6 +995,9 @@ mod tests {
         assert!(!tel.iter().any(|l| l.contains("USE TEMP B-TREE FOR ORDER BY")), "{tel:?}");
         assert!(it.iter().any(|l| l.contains("iterations_by_run")), "{it:?}");
         assert!(!it.iter().any(|l| l.contains("TEMP B-TREE")), "{it:?}");
+        let lean = plan(&store, ITERATION_SCAN_SQL, false);
+        assert!(lean.iter().any(|l| l.contains("iterations_by_run")), "{lean:?}");
+        assert!(!lean.iter().any(|l| l.contains("TEMP B-TREE")), "{lean:?}");
         assert!(link.iter().any(|l| l.contains("telemetry_by_run")), "{link:?}");
     }
 

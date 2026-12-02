@@ -201,6 +201,52 @@ fn iter_read(raw: &rusqlite::Connection, sql: &str, id: i64) -> f64 {
     ms(t.elapsed())
 }
 
+/// I1: the lean derived-scan column set (7 columns), all decoded.
+fn iter_read_lean(raw: &rusqlite::Connection, sql: &str, id: i64) -> f64 {
+    let t = Instant::now();
+    let mut st = raw.prepare(sql).unwrap();
+    let mut rows = st.query([id]).unwrap();
+    let mut sum = 0u64;
+    while let Some(r) = rows.next().unwrap() {
+        for c in 0..5 {
+            sum = sum.wrapping_add(r.get::<_, i64>(c).unwrap() as u64);
+        }
+        let g: Option<i64> = r.get(5).unwrap();
+        let n: Option<i64> = r.get(6).unwrap();
+        sum = sum.wrapping_add(g.unwrap_or(0) as u64).wrapping_add(n.unwrap_or(0) as u64);
+    }
+    std::hint::black_box(sum);
+    ms(t.elapsed())
+}
+
+/// I2: index-only read of (repeat, worker, idx).
+fn iter_index_only(raw: &rusqlite::Connection, sql: &str, id: i64) -> f64 {
+    let t = Instant::now();
+    let mut st = raw.prepare(sql).unwrap();
+    let mut rows = st.query([id]).unwrap();
+    let mut sum = 0u64;
+    while let Some(r) = rows.next().unwrap() {
+        for c in 0..3 {
+            sum = sum.wrapping_add(r.get::<_, i64>(c).unwrap() as u64);
+        }
+    }
+    std::hint::black_box(sum);
+    ms(t.elapsed())
+}
+
+/// I3: step only, no column reads (SQLite still does the table lookup and record decode before returning a row).
+fn iter_step_only(raw: &rusqlite::Connection, sql: &str, id: i64) -> f64 {
+    let t = Instant::now();
+    let mut st = raw.prepare(sql).unwrap();
+    let mut rows = st.query([id]).unwrap();
+    let mut n = 0u64;
+    while let Some(_r) = rows.next().unwrap() {
+        n += 1;
+    }
+    std::hint::black_box(n);
+    ms(t.elapsed())
+}
+
 fn run_variant(raw: &rusqlite::Connection, name: &str, sql: &str, id: i64, out: &mut Vec<ReadRes>) {
     let lines = plan(raw, sql, id);
     for l in &lines {
@@ -216,6 +262,8 @@ const T0: &str = "SELECT t_ns, channel, value FROM telemetry WHERE run_id = ?1 O
 const T1: &str = "SELECT t_ns, channel, value FROM telemetry WHERE run_id = ?1 ORDER BY rowid";
 const T2: &str = "SELECT t_ns, channel, value FROM telemetry WHERE run_id = ?1";
 const T3B2: &str = "SELECT t_ns, channel, value FROM telemetry WHERE run_id = ?1 ORDER BY t_ns";
+const I1: &str = "SELECT repeat, worker, t_start_ns, duration_ns, ops, lp_group, lp_number FROM iterations WHERE run_id = ?1 ORDER BY repeat, worker, idx";
+const I2: &str = "SELECT repeat, worker, idx FROM iterations WHERE run_id = ?1 ORDER BY repeat, worker, idx";
 const I0: &str = "SELECT repeat, worker, idx, t_start_ns, duration_ns, ops, bytes, extra_json, lp_group, lp_number FROM iterations WHERE run_id = ?1 ORDER BY repeat, worker, idx";
 
 fn timed2(label: &str, f: &dyn Fn()) -> (f64, f64) {
@@ -354,6 +402,31 @@ fn read_plan_variants() {
         let r2 = iter_read(&raw, I0, id);
         eprintln!("I0: run1 {r1:.0} ms, run2 {r2:.0} ms");
         res.push(ReadRes { name: "I0 iterations read".into(), plan: lines.join("; "), r1, r2, viol: 0 });
+    }
+
+    // I1 lean 7-column read, I2 index-only read, I3 step-only on the I0 SQL (I0 - I3 = rusqlite `get` overhead only).
+    {
+        let lines = plan(&raw, I1, id);
+        for l in &lines {
+            eprintln!("EXPLAIN [I1] {l}");
+        }
+        let (r1, r2) = (iter_read_lean(&raw, I1, id), iter_read_lean(&raw, I1, id));
+        eprintln!("I1: run1 {r1:.0} ms, run2 {r2:.0} ms");
+        res.push(ReadRes { name: "I1 iter_read_lean (7 cols)".into(), plan: lines.join("; "), r1, r2, viol: 0 });
+
+        let lines = plan(&raw, I2, id);
+        for l in &lines {
+            eprintln!("EXPLAIN [I2] {l}");
+        }
+        assert!(lines.iter().any(|l| l.contains("COVERING INDEX")), "{lines:?}");
+        let (r1, r2) = (iter_index_only(&raw, I2, id), iter_index_only(&raw, I2, id));
+        eprintln!("I2: run1 {r1:.0} ms, run2 {r2:.0} ms");
+        res.push(ReadRes { name: "I2 iter_index_only (3 cols)".into(), plan: lines.join("; "), r1, r2, viol: 0 });
+
+        let lines = plan(&raw, I0, id);
+        let (r1, r2) = (iter_step_only(&raw, I0, id), iter_step_only(&raw, I0, id));
+        eprintln!("I3: run1 {r1:.0} ms, run2 {r2:.0} ms");
+        res.push(ReadRes { name: "I3 iter_step_only (I0-I3=get)".into(), plan: lines.join("; "), r1, r2, viol: 0 });
     }
 
     // Step 5 tables (reads).
