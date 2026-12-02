@@ -5,7 +5,7 @@ use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 use store::{StoreError, Store};
 use telemetry::Reading;
-use workload_api::{CONTRACT_VERSION, Descriptor, Mode, Requirements, WorkloadClass};
+use workload_api::{CONTRACT_VERSION, Descriptor, Metric, Mode, Requirements, WorkloadClass};
 
 const MS: u64 = 1_000_000;
 
@@ -104,11 +104,31 @@ struct Rec {
 }
 
 /// Record one run: `ticks` telemetry ticks x 83 channels, `iters` iterations x 16 workers (0 = none).
-fn record_run(store: &mut Store, names: &[String], ticks: u64, iters: u64) -> Rec {
-    try_record_run(store, names, ticks, iters).unwrap()
+fn record_run(store: &mut Store, names: &[String], ticks: u64, iters: u64, extra: &[Metric]) -> Rec {
+    try_record_run(store, names, ticks, iters, extra).unwrap()
 }
 
-fn try_record_run(store: &mut Store, names: &[String], ticks: u64, iters: u64) -> Result<Rec, StoreError> {
+/// Extra metrics whose serialized JSON is at least `target` bytes (empty when 0).
+fn extra_metrics(target: u64) -> Vec<Metric> {
+    let mut v = Vec::new();
+    if target == 0 {
+        return v;
+    }
+    let mut k = 0u32;
+    while (serde_json::to_string(&v).unwrap().len() as u64) < target {
+        v.push(Metric { name: format!("bench_metric_{k:03}"), unit: "u".into(), value: 1234.5678 + k as f64 });
+        k += 1;
+    }
+    v
+}
+
+fn try_record_run(
+    store: &mut Store,
+    names: &[String],
+    ticks: u64,
+    iters: u64,
+    extra: &[Metric],
+) -> Result<Rec, StoreError> {
     let t0 = Instant::now();
     let mut rec = store.recorder();
     let id = rec.record(&started())?.unwrap();
@@ -132,7 +152,7 @@ fn try_record_run(store: &mut Store, names: &[String], ticks: u64, iters: u64) -
                 duration_ns: 800 * MS,
                 ops: 1,
                 bytes: 0,
-                extra: Vec::new(),
+                extra: extra.to_vec(),
                 lp: lp(w as u8 * 2),
             }))?;
         }
@@ -372,9 +392,12 @@ fn read_plan_variants() {
     let ticks = env_u64("SB_READ_PLAN_TICKS", 57_600);
     let do_insert = std::env::var("SB_READ_PLAN_INSERT").map(|v| v == "1").unwrap_or(false);
     let only_iter = std::env::var("SB_READ_PLAN_ONLY_ITER").map(|v| v == "1").unwrap_or(false);
+    let extra_target = env_u64("SB_READ_PLAN_EXTRA_BYTES", 0);
+    let extra = extra_metrics(extra_target);
+    let extra_len = if extra.is_empty() { 0 } else { serde_json::to_string(&extra).unwrap().len() };
     let names = channel_names();
     eprintln!(
-        "config: iterations {} (x16 workers = {} per worker), ticks {ticks}, insert step {do_insert}, only_iter {only_iter}",
+        "config: iterations {} (x16 workers = {} per worker), ticks {ticks}, insert step {do_insert}, only_iter {only_iter}, extra bytes target {extra_target} actual {extra_len}",
         iters * 16,
         iters
     );
@@ -382,9 +405,9 @@ fn read_plan_variants() {
     // Step 1: three runs in one DB.
     let path = tmp_db();
     let mut store = Store::open(&path).unwrap();
-    let _a = record_run(&mut store, &names, 5_000, 0);
-    let b = record_run(&mut store, &names, ticks, iters);
-    let _c = record_run(&mut store, &names, 5_000, 0);
+    let _a = record_run(&mut store, &names, 5_000, 0, &extra);
+    let b = record_run(&mut store, &names, ticks, iters, &extra);
+    let _c = record_run(&mut store, &names, 5_000, 0, &extra);
     let id = b.id;
     let raw = rusqlite::Connection::open(&path).unwrap();
     checkpoint(&raw);
@@ -624,7 +647,7 @@ fn read_plan_variants() {
                 let c = rusqlite::Connection::open(&p).unwrap();
                 c.execute_batch(d).unwrap();
             }
-            match try_record_run(&mut s, &names, ticks, iters) {
+            match try_record_run(&mut s, &names, ticks, iters, &extra) {
                 Err(e) => {
                     eprintln!("STEP4 {name}: FAILED recording: {e:?}");
                     costs.push((format!("FAILED recording [{name}]"), 0.0, 0.0));
@@ -633,12 +656,25 @@ fn read_plan_variants() {
                     let c = rusqlite::Connection::open(&p).unwrap();
                     checkpoint(&c);
                     let sz = size_mb(&p);
+                    let (avg_extra, n_rows): (Option<f64>, i64) = c
+                        .query_row(
+                            "SELECT AVG(length(extra_json)), COUNT(*) FROM iterations WHERE run_id = ?1",
+                            [r.id],
+                            |row| Ok((row.get(0)?, row.get(1)?)),
+                        )
+                        .unwrap();
+                    let page_size: i64 = c.query_row("PRAGMA page_size", [], |row| row.get(0)).unwrap();
                     eprintln!(
-                        "STEP4 {name}: telemetry phase {:.0} ms; iteration phase {:.0} ms; insert total {:.0} ms; Finished record() {:.0} ms; DB {sz:.1} MB",
+                        "STEP4 {name}: avg extra_json {:.1} B over {n_rows} rows; page_size {page_size}",
+                        avg_extra.unwrap_or(0.0)
+                    );
+                    eprintln!(
+                        "STEP4 {name}: telemetry phase {:.0} ms; iteration phase {:.0} ms; insert total {:.0} ms; Finished record() {:.0} ms; DB {sz:.1} MB; avg extra_json {:.1} B",
                         ms(r.insert_tel),
                         ms(r.insert_iter),
                         ms(r.insert),
-                        ms(r.finish)
+                        ms(r.finish),
+                        avg_extra.unwrap_or(0.0)
                     );
                     costs.push((format!("insert total [{name}]"), ms(r.insert), sz));
                     costs.push((format!("iteration phase [{name}]"), ms(r.insert_iter), sz));
@@ -657,6 +693,16 @@ fn read_plan_variants() {
                         s.for_each_iteration(r.id, |_r| Ok::<(), StoreError>(())).unwrap();
                     });
                     costs.push((format!("STEP4 for_each_iteration run1/run2 [{name}]"), a, b));
+                    let (a, b) = timed2(&format!("STEP4 {name} json full read"), &|| {
+                        let _: (i64, Option<i64>) = c
+                            .query_row(
+                                "SELECT COUNT(*), SUM(length(extra_json)) FROM iterations WHERE run_id = ?1",
+                                [r.id],
+                                |row| Ok((row.get(0)?, row.get(1)?)),
+                            )
+                            .unwrap();
+                    });
+                    costs.push((format!("STEP4 page_kind-like json read run1/run2 [{name}]"), a, b));
                 }
             }
             drop(s);
