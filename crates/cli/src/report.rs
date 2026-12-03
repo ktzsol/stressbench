@@ -344,6 +344,35 @@ fn clock_json(c: &Result<regression::ClockStats, regression::NoClockReason>) -> 
     }
 }
 
+/// The six repeats-CSV clock cells of one repeat (empty when `p` is None).
+fn repeat_clock_cells(p: Option<&regression::RepeatPoint>) -> [Cow<'static, str>; 6] {
+    let e = || Cow::Borrowed("");
+    match p {
+        None => [e(), e(), e(), e(), e(), e()],
+        Some(pt) => match &pt.clock {
+            Ok(c) => [num(c.mean_mhz), num(c.min_mhz), num(c.max_mhz), num(c.samples), e(), opt_num(pt.ops_per_mhz)],
+            Err(r) => [e(), e(), e(), e(), Cow::Borrowed(r.key()), opt_num(pt.ops_per_mhz)],
+        },
+    }
+}
+
+/// Adds "clock", "no_clock_reason" and "ops_per_mhz" to one repeats-export JSON object (null when `p` is None).
+fn add_repeat_clock_json(v: &mut Value, p: Option<&regression::RepeatPoint>) {
+    match p {
+        None => {
+            v["clock"] = Value::Null;
+            v["no_clock_reason"] = Value::Null;
+            v["ops_per_mhz"] = Value::Null;
+        }
+        Some(pt) => {
+            let (clock, reason) = clock_json(&pt.clock);
+            v["clock"] = clock;
+            v["no_clock_reason"] = reason;
+            v["ops_per_mhz"] = json!(pt.ops_per_mhz);
+        }
+    }
+}
+
 /// JSON of a regression report; non-finite numbers render as null.
 fn regress_json(r: &RegressionReport) -> Value {
     let p = &r.progression;
@@ -785,25 +814,31 @@ fn export_to(store: &Store, rows: &[RunRow], format: ExportFormat, what: ExportW
             arr.end()?;
         }
         ExportWhat::Repeats if csv => {
-            csv_header(w, "run_id,label,repeat,wall_ns,busy_ns,ops,bytes,ops_per_sec,iterations,errors")?;
+            csv_header(
+                w,
+                "run_id,label,repeat,wall_ns,busy_ns,ops,bytes,ops_per_sec,iterations,errors,ref_clock_mhz,\
+                 ref_clock_min_mhz,ref_clock_max_mhz,ref_clock_samples,no_clock_reason,ops_per_mhz",
+            )?;
             for r in rows {
                 let Some(s) = store.summary(r.id)? else { continue };
+                // A clock-derivation failure on one run must not fail the whole export.
+                let points = store.repeat_points(r.id).ok();
                 for p in &s.repeats {
-                    csv_row(
-                        w,
-                        &[
-                            num(r.id),
-                            opt_text(r.label.as_deref()),
-                            num(p.repeat),
-                            num(p.wall_ns),
-                            num(p.busy_ns),
-                            num(p.ops),
-                            num(p.bytes),
-                            num(p.ops_per_sec),
-                            num(p.iterations),
-                            num(p.errors),
-                        ],
-                    )?;
+                    let pt = points.as_ref().and_then(|ps| ps.repeats.iter().find(|x| x.repeat == p.repeat));
+                    let mut cells: Vec<Cow<'_, str>> = vec![
+                        num(r.id),
+                        opt_text(r.label.as_deref()),
+                        num(p.repeat),
+                        num(p.wall_ns),
+                        num(p.busy_ns),
+                        num(p.ops),
+                        num(p.bytes),
+                        num(p.ops_per_sec),
+                        num(p.iterations),
+                        num(p.errors),
+                    ];
+                    cells.extend(repeat_clock_cells(pt));
+                    csv_row(w, &cells)?;
                 }
             }
         }
@@ -811,8 +846,13 @@ fn export_to(store: &Store, rows: &[RunRow], format: ExportFormat, what: ExportW
             let mut arr = JsonArray::begin(w)?;
             for r in rows {
                 let Some(s) = store.summary(r.id)? else { continue };
+                // A clock-derivation failure on one run must not fail the whole export.
+                let points = store.repeat_points(r.id).ok();
                 for p in &s.repeats {
-                    arr.push(&with_run_id(p, r.id)?)?;
+                    let pt = points.as_ref().and_then(|ps| ps.repeats.iter().find(|x| x.repeat == p.repeat));
+                    let mut v = with_run_id(p, r.id)?;
+                    add_repeat_clock_json(&mut v, pt);
+                    arr.push(&v)?;
                 }
             }
             arr.end()?;
@@ -1192,6 +1232,59 @@ mod tests {
         assert_eq!(v[0]["ops_per_sec"]["n"], json!(2));
         let v: Value = serde_json::from_str(&export_string(&store, &[1], ExportFormat::Json, ExportWhat::Iterations)).unwrap();
         assert_eq!(v[0]["run_id"], json!(1));
+        let v: Value = serde_json::from_str(&export_string(&store, &[1], ExportFormat::Json, ExportWhat::Repeats)).unwrap();
+        let o = v[0].as_object().unwrap();
+        for k in ["clock", "no_clock_reason", "ops_per_mhz", "run_id", "ops_per_sec"] {
+            assert!(o.contains_key(k), "{k}");
+        }
+        let pts = store.repeat_points(1).unwrap();
+        let rep = v[0]["repeat"].as_u64().unwrap() as u32;
+        match &pts.repeats.iter().find(|x| x.repeat == rep).unwrap().clock {
+            Err(r) => {
+                assert_eq!(v[0]["no_clock_reason"], json!(r.key()));
+                assert!(v[0]["clock"].is_null());
+            }
+            Ok(c) => assert_eq!(v[0]["clock"]["mean_mhz"], json!(c.mean_mhz)),
+        }
+    }
+
+    #[test]
+    fn export_repeat_clock_cells_and_json() {
+        let ok = point(0, 1000.0, Some(2000.0));
+        let cells = repeat_clock_cells(Some(&ok));
+        assert_eq!(cells[0], "2000");
+        assert_eq!(cells[1], "2000");
+        assert_eq!(cells[2], "2000");
+        assert_eq!(cells[3], "5");
+        assert_eq!(cells[4], "");
+        assert_eq!(cells[5], num(0.5));
+        let mut v = json!({});
+        add_repeat_clock_json(&mut v, Some(&ok));
+        assert_eq!(v["clock"]["mean_mhz"], json!(2000.0));
+        assert!(v["no_clock_reason"].is_null());
+        assert_eq!(v["ops_per_mhz"], json!(0.5));
+
+        let none = point(1, 1000.0, None);
+        let key = store::NoClockReason::NoClockChannel.key();
+        let cells = repeat_clock_cells(Some(&none));
+        for c in &cells[..4] {
+            assert_eq!(c, "");
+        }
+        assert_eq!(cells[4], key);
+        assert_eq!(cells[5], "");
+        let mut v = json!({});
+        add_repeat_clock_json(&mut v, Some(&none));
+        assert!(v["clock"].is_null());
+        assert_eq!(v["no_clock_reason"], json!(key));
+        assert!(v["ops_per_mhz"].is_null());
+
+        let cells = repeat_clock_cells(None);
+        assert!(cells.iter().all(|c| c.is_empty()));
+        let mut v = json!({});
+        add_repeat_clock_json(&mut v, None);
+        for k in ["clock", "no_clock_reason", "ops_per_mhz"] {
+            assert!(v.get(k).unwrap().is_null());
+        }
     }
 
     #[test]
@@ -1207,6 +1300,18 @@ mod tests {
         let s = export_string(&store, &[1], ExportFormat::Csv, ExportWhat::Iterations);
         assert!(s.contains("\"[{\"\"name\"\""));
         assert_eq!(export_string(&store, &[2], ExportFormat::Csv, ExportWhat::Telemetry), "run_id,t_ns,channel,value\n");
+        let s = export_string(&store, &[1], ExportFormat::Csv, ExportWhat::Repeats);
+        assert_eq!(
+            s.lines().next().unwrap(),
+            "run_id,label,repeat,wall_ns,busy_ns,ops,bytes,ops_per_sec,iterations,errors,ref_clock_mhz,\
+             ref_clock_min_mhz,ref_clock_max_mhz,ref_clock_samples,no_clock_reason,ops_per_mhz"
+        );
+        let pts = store.repeat_points(1).unwrap();
+        let data: Vec<&str> = s.lines().skip(1).collect();
+        assert_eq!(data.len(), pts.repeats.len());
+        for (line, pt) in data.iter().zip(&pts.repeats) {
+            assert!(line.ends_with(&format!(",{}", repeat_clock_cells(Some(pt)).join(","))), "{line}");
+        }
     }
 
     #[test]

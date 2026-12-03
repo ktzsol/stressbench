@@ -459,7 +459,12 @@ stressbench export 1 2 3 --format csv --what repeats --out repeats.csv
 
 `export` writes the selected runs as JSON (default) or CSV, to standard output or `--out`. `--what` chooses the rows:
 `summary` (one per run, default), `repeats`, `iterations` (one per iteration) or `telemetry` (one per reading). The
-last two can be large.
+last two can be large. Repeat rows also carry the repeat's reference clock (`ref_clock_mhz` mean, min, max and sample
+count; the effective core clock for CPU workloads, the NVML graphics or memory clock for GPU workloads),
+`no_clock_reason` when there is none, and `ops_per_mhz` (in JSON: a `clock` object with `mean_mhz`, `min_mhz`,
+`max_mhz` and `samples`). Memory and storage rows report the effective clock of the worker cores, which is not a
+throughput reference for those workloads. Composite (`sys.*`) rows have `no_clock_reason` = `mixed_workload`;
+per-role clocks are not exported.
 
 ## Bundles
 
