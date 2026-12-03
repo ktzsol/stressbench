@@ -639,7 +639,7 @@ fn scheduled_run_bridges_gaps_shorter_than_half_the_shortest_idle() {
         m.cores[0].active_clock.as_ref().map(|s| s.samples)
     };
     let bridged = samples(Some(engine::LoadSchedule { load_ms: 250, idle_ms: vec![20, 200] }));
-    assert!(bridged.unwrap() >= 9);
+    assert_eq!(bridged, Some(10));
     assert_eq!(samples(Some(engine::LoadSchedule { load_ms: 250, idle_ms: vec![4] })), None);
     assert_eq!(samples(None), bridged);
 }

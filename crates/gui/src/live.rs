@@ -89,6 +89,17 @@ pub struct LiveRun {
     late_dropped: u64,
 }
 
+/// Milliseconds for the log: "250 ms", "2 s", "1.5 s".
+fn ms(v: u64) -> String {
+    if v < 1000 {
+        format!("{v} ms")
+    } else if v % 1000 == 0 {
+        format!("{} s", v / 1000)
+    } else {
+        format!("{} s", v as f64 / 1000.0)
+    }
+}
+
 impl Default for LiveRun {
     fn default() -> Self {
         Self::new()
@@ -226,6 +237,15 @@ impl LiveRun {
                         cycle.len(),
                         spec.cycle_dwell.as_secs_f64()
                     ));
+                }
+                if let Some(ls) = &spec.load_schedule {
+                    let idles: Vec<String> = ls.idle_ms.iter().map(|v| ms(*v)).collect();
+                    self.push_log(format!(
+                        "load schedule: load {}, then all workers idle {} in turn",
+                        ms(ls.load_ms),
+                        idles.join(", ")
+                    ));
+                    self.push_log("live ops/s includes the idle time and reads below the summary figure".into());
                 }
             }
             RunEvent::TelemetryDevices { .. } | RunEvent::WorkloadInfo { .. } => {}
@@ -678,6 +698,22 @@ mod tests {
         assert_eq!(l.notes, vec!["telemetry: off".to_string()]);
         assert_eq!(l.store, StoreStatus::Pending);
         assert!(l.log.iter().any(|s| s == "telemetry: off"));
+    }
+
+    #[test]
+    fn load_schedule_is_logged_on_started() {
+        let mut ev = started(&[]);
+        if let RunEvent::Started { spec, .. } = &mut ev {
+            spec.load_schedule = Some(engine::LoadSchedule::from_parts(None, &[]));
+        }
+        let mut l = LiveRun::new();
+        l.apply(&ev);
+        let line = "load schedule: load 250 ms, then all workers idle 2 ms, 20 ms, 200 ms, 2 s in turn";
+        assert!(l.log.iter().any(|s| s == line));
+        assert!(l.log.iter().any(|s| s == "live ops/s includes the idle time and reads below the summary figure"));
+        let mut l = LiveRun::new();
+        l.apply(&started(&[]));
+        assert!(!l.log.iter().any(|s| s.starts_with("load schedule")));
     }
 
     fn mem_started() -> RunEvent {

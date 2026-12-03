@@ -161,14 +161,20 @@ run, so it shows `not_run`.
 
 ## Built-in suites
 
-| Suite            | Steps | About  | Content |
-|------------------|-------|--------|---------|
-| `quick-check`    | 4     | 15 min | `cpu.fft` 3 min; `mem.pattern` 5 min; `gpu.fp32` 3 min (optional); `cpu.fft` core cycle, 4 min at 15 s per core. |
-| `overnight-soak` | 5     | 8 h    | `cpu.fft` 2 h; `mem.pattern` 2 h; `cpu.int-mix` 1 h; `gpu.fp32` 1 h (optional); `cpu.fft` core cycle 2 h at 60 s per core. |
-| `baseline`       | 6     | 6 min  | Bench, 3 repeats of 20 s each, label `baseline`, continues after a failure: `cpu.fft`, `cpu.integer-hash`, `mem.bandwidth`, `mem.latency`, `gpu.fp32` (optional), `gpu.vram` (optional). |
+| Suite              | Steps | About  | Content |
+|--------------------|-------|--------|---------|
+| `quick-check`      | 4     | 15 min | `cpu.fft` 3 min; `mem.pattern` 5 min; `gpu.fp32` 3 min (optional); `cpu.fft` core cycle, 4 min at 15 s per core. |
+| `overnight-soak`   | 5     | 8 h    | `cpu.fft` 2 h; `mem.pattern` 2 h; `cpu.int-mix` 1 h; `gpu.fp32` 1 h (optional); `cpu.fft` core cycle 2 h at 60 s per core. |
+| `baseline`         | 6     | 6 min  | Bench, 3 repeats of 20 s each, label `baseline`, continues after a failure: `cpu.fft`, `cpu.integer-hash`, `mem.bandwidth`, `mem.latency`, `gpu.fp32` (optional), `gpu.vram` (optional). |
+| `transition-check` | 2     | 13 min | Idle↔load schedule (default load 250 ms, idles 2 ms, 20 ms, 200 ms, 2 s): `cpu.fft` all threads 5 min; `cpu.integer-hash` core cycle, 8 min at 30 s per core. |
 
 The 4 minute core cycle of `quick-check` at 15 s per core covers 16 cores. For a CPU with more cores, copy the preset
 into a user suite and raise that step's `duration`.
+
+The 8 minute core cycle of `transition-check` covers 16 cores (copy the preset and raise `duration` for more). At 30 s
+per core each core gets about 38 load steps (one schedule cycle is about 3.2 s), about 9 of them after a 2 s idle.
+With the default 500 ms telemetry the per-core clock and voltage columns of its core map are mostly empty (a tick
+counts only when it is at least 90% load), but verify failures and errors are still attributed to the core they ran on.
 
 ## Example
 

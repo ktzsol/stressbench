@@ -108,6 +108,12 @@ pub struct GuiApp {
     core_lps: Vec<usize>,
     core_sel: Vec<bool>,
     cycle_dwell_secs: f64,
+    /// Idle<->load schedule ticked (never persisted).
+    transitions: bool,
+    load_ms: u64,
+    /// Editable idle list text; `idle_ms` is the last valid parse of it.
+    idle_text: String,
+    idle_ms: Vec<u64>,
     telemetry: TelemetryChoice,
     hw_errors: HwErrorsChoice,
     abort: settings::AbortSettings,
@@ -278,6 +284,10 @@ impl GuiApp {
             core_ids,
             core_lps,
             cycle_dwell_secs: 30.0,
+            transitions: false,
+            load_ms: engine::LoadSchedule::DEFAULT_LOAD_MS,
+            idle_text: settings::idle_ms_text(&engine::LoadSchedule::DEFAULT_IDLE_MS),
+            idle_ms: engine::LoadSchedule::DEFAULT_IDLE_MS.to_vec(),
             telemetry: TelemetryChoice::Auto,
             hw_errors: HwErrorsChoice::Auto,
             abort: settings::AbortSettings::default(),
@@ -339,6 +349,9 @@ impl GuiApp {
         self.threads = s.threads;
         self.repeats = s.repeats;
         self.cycle_dwell_secs = s.cycle_dwell_secs;
+        self.load_ms = s.load_ms;
+        self.idle_text = settings::idle_ms_text(&s.idle_ms);
+        self.idle_ms = s.idle_ms.clone();
         self.telemetry = s.telemetry;
         self.hw_errors = s.hw_errors;
         self.abort = s.abort.clone();
@@ -391,6 +404,8 @@ impl GuiApp {
             threads: self.threads,
             repeats: self.repeats,
             cycle_dwell_secs: self.cycle_dwell_secs,
+            load_ms: self.load_ms,
+            idle_ms: self.idle_ms.clone(),
             telemetry: self.telemetry,
             hw_errors: self.hw_errors,
             abort: self.abort.clone(),
@@ -524,6 +539,10 @@ impl GuiApp {
             spec.threads = 0;
             spec.cycle_dwell = Duration::from_secs_f64(self.cycle_dwell_secs.max(0.1));
         }
+        if self.transitions {
+            let idle = settings::parse_idle_ms(&self.idle_text).ok()?;
+            spec.load_schedule = Some(engine::LoadSchedule { load_ms: self.load_ms, idle_ms: idle });
+        }
         Some(spec)
     }
 
@@ -595,6 +614,7 @@ impl GuiApp {
             self.duration_secs = 5;
             self.threads = 2;
             self.pinning = Pinning::None;
+            self.transitions = false;
             self.abort = settings::AbortSettings::default();
             if let Some(f) = self.forms.get_mut(&sm.opts.workload_id) {
                 f.reset();
@@ -702,9 +722,10 @@ impl GuiApp {
             if no_cores {
                 ui.colored_label(theme::error(ui), "select at least one core");
             }
+            let idle_ok = !self.transitions || settings::parse_idle_ms(&self.idle_text).is_ok();
             ui.horizontal(|ui| {
                 if ui
-                    .add_enabled(!running && valid && !no_cores, egui::Button::new("Start"))
+                    .add_enabled(!running && valid && !no_cores && idle_ok, egui::Button::new("Start"))
                     .clicked()
                     && let Some(spec) = self.build_spec()
                 {
@@ -1118,6 +1139,33 @@ impl GuiApp {
         });
         if matches!(self.pinning, Pinning::Cores | Pinning::CoreCycle) {
             self.core_picker(ui);
+        }
+        ui.checkbox(&mut self.transitions, "Load transitions").on_hover_text(concat!(
+            "Alternate load and idle: all workers run for the load window, then idle together for the next ",
+            "idle length.\n",
+            "Faults of an undervolt or Curve Optimizer setting often show at the load step after an idle."
+        ));
+        if self.transitions {
+            ui.horizontal(|ui| {
+                ui.label("Load");
+                ui.add(egui::DragValue::new(&mut self.load_ms).range(10..=600_000).speed(5).suffix(" ms"))
+                    .on_hover_text("Load window per cycle");
+                ui.label("Idle");
+                ui.add(egui::TextEdit::singleline(&mut self.idle_text).desired_width(140.0))
+                    .on_hover_text("Idle lengths in ms, comma-separated, used in turn");
+                ui.weak("ms");
+            });
+            ui.weak("Live ops/s includes the idle time.");
+            if self.pinning != Pinning::None {
+                ui.weak("Per-core clock and power appear only when the idles are short next to the load window.");
+            }
+        }
+        match settings::parse_idle_ms(&self.idle_text) {
+            Ok(v) => self.idle_ms = v,
+            Err(e) if self.transitions => {
+                ui.colored_label(theme::error(ui), e);
+            }
+            Err(_) => {}
         }
         ui.separator();
         self.sources_section(ui);
@@ -1701,6 +1749,27 @@ mod tests {
         let mut d = app();
         assert!(d.build_spec().unwrap().abort.is_empty());
         d.ctrl.shutdown();
+    }
+
+    #[test]
+    fn transitions_reach_the_spec_and_the_tick_is_not_persisted() {
+        let mut d = app();
+        assert!(d.build_spec().unwrap().load_schedule.is_none());
+        d.ctrl.shutdown();
+        let path = std::env::temp_dir().join(format!("sb-gui-settings-{}.json", uuid::Uuid::new_v4()));
+        let gs = GuiSettings { load_ms: 300, idle_ms: vec![5, 50], ..Default::default() };
+        let mut a = app().with_settings(gs, path);
+        assert!(a.build_spec().unwrap().load_schedule.is_none());
+        a.transitions = true;
+        assert_eq!(
+            a.build_spec().unwrap().load_schedule,
+            Some(engine::LoadSchedule { load_ms: 300, idle_ms: vec![5, 50] })
+        );
+        a.idle_text = "x".into();
+        assert!(a.build_spec().is_none());
+        let snap = a.settings_snapshot();
+        assert_eq!((snap.load_ms, snap.idle_ms), (300, vec![5, 50]));
+        a.ctrl.shutdown();
     }
 
     fn desc(template: &Descriptor, id: &str, name: &str) -> Descriptor {

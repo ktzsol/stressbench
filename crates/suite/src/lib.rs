@@ -782,14 +782,15 @@ impl SuiteDef {
     }
 }
 
-const PRESETS: [(&str, &str); 3] = [
+const PRESETS: [(&str, &str); 4] = [
     ("quick-check", include_str!("../presets/quick-check.json")),
     ("overnight-soak", include_str!("../presets/overnight-soak.json")),
     ("baseline", include_str!("../presets/baseline.json")),
+    ("transition-check", include_str!("../presets/transition-check.json")),
 ];
 
-/// The built-in presets in the order quick-check, overnight-soak, baseline. Panics only if an embedded preset fails
-/// to parse (guarded by a test).
+/// The built-in presets in the order quick-check, overnight-soak, baseline, transition-check. Panics only if an
+/// embedded preset fails to parse (guarded by a test).
 pub fn builtin() -> Vec<SuiteDef> {
     PRESETS
         .iter()

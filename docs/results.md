@@ -159,6 +159,10 @@ During an idle the engine sleeps in steps of at most 250 ms, so a stop request i
 
 The reference clock of the regression analysis is the active clock (C0 frequency), so idle time does not lower it.
 
+In the GUI, tick **Load transitions** in the Run form and set the load window and the idle lengths in ms. The load
+window and idle lengths are remembered between launches; the tick is not, so each session starts with continuous
+load. The event log shows the schedule when the run starts.
+
 The core map uses only telemetry ticks a core was busy for at least 90% of. Short gaps between a core's own
 iterations count as busy, but on a scheduled run a gap of half the shortest idle or more does not. So a tick counts
 only when load fills at least 90% of it: per-core clock and power come from ticks that are at least 90% load.

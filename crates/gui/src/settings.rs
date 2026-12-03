@@ -82,6 +82,36 @@ pub struct GuiSettings {
     pub run_kind: RunKind,
     /// Name of the selected suite (restored by name; a missing one selects the first).
     pub suite_name: Option<String>,
+    /// Load window, milliseconds.
+    pub load_ms: u64,
+    /// Idle lengths cycled after each load window, milliseconds.
+    pub idle_ms: Vec<u64>,
+}
+
+/// Parses a comma-separated list of idle lengths in milliseconds ("2, 20, 200, 2000"); 1 to 16 entries of
+/// 1..=600000. Whitespace around entries is ignored; an empty entry, non-integer or out-of-range value is an error.
+pub fn parse_idle_ms(text: &str) -> Result<Vec<u64>, String> {
+    let mut out = Vec::new();
+    for entry in text.split(',') {
+        let entry = entry.trim();
+        if entry.is_empty() {
+            return Err(if text.trim().is_empty() { "idle: 1 to 16 values" } else { "idle: empty entry (extra comma)" }.into());
+        }
+        let v: u64 = entry.parse().map_err(|_| format!("idle: '{entry}' is not a whole number of ms"))?;
+        if !(1..=600_000).contains(&v) {
+            return Err(format!("idle: {v} ms is outside 1 to 600000 ms"));
+        }
+        out.push(v);
+    }
+    if out.len() > 16 {
+        return Err("idle: 1 to 16 values".into());
+    }
+    Ok(out)
+}
+
+/// Inverse for display: "2, 20, 200, 2000".
+pub fn idle_ms_text(idle: &[u64]) -> String {
+    idle.iter().map(u64::to_string).collect::<Vec<_>>().join(", ")
 }
 
 /// User-set abort limits as edited in the setup form. Per-channel limits are CLI-only.
@@ -196,6 +226,8 @@ impl Default for GuiSettings {
             track_reminder_days: 7.0,
             run_kind: RunKind::Workload,
             suite_name: None,
+            load_ms: engine::LoadSchedule::DEFAULT_LOAD_MS,
+            idle_ms: engine::LoadSchedule::DEFAULT_IDLE_MS.to_vec(),
         }
     }
 }
@@ -218,6 +250,12 @@ impl GuiSettings {
         } else {
             7.0
         };
+        self.load_ms = self.load_ms.clamp(10, 600_000);
+        self.idle_ms.retain(|v| (1..=600_000).contains(v));
+        self.idle_ms.truncate(16);
+        if self.idle_ms.is_empty() {
+            self.idle_ms = engine::LoadSchedule::DEFAULT_IDLE_MS.to_vec();
+        }
         self
     }
 }
@@ -276,6 +314,32 @@ mod tests {
 
     fn temp_dir() -> PathBuf {
         std::env::temp_dir().join(format!("sb-settings-{}", uuid::Uuid::new_v4()))
+    }
+
+    #[test]
+    fn parse_idle_list() {
+        assert_eq!(parse_idle_ms("2, 20,200 ,2000"), Ok(vec![2, 20, 200, 2000]));
+        for bad in ["", "2,,3", "0", "600001", "1.5"] {
+            assert!(parse_idle_ms(bad).is_err(), "{bad:?}");
+        }
+        let many = vec!["1"; 17].join(",");
+        assert_eq!(parse_idle_ms(&many), Err("idle: 1 to 16 values".into()));
+        assert_eq!(parse_idle_ms("1.5"), Err("idle: '1.5' is not a whole number of ms".into()));
+        assert_eq!(parse_idle_ms("0"), Err("idle: 0 ms is outside 1 to 600000 ms".into()));
+        assert_eq!(parse_idle_ms("2,,3"), Err("idle: empty entry (extra comma)".into()));
+        assert_eq!(parse_idle_ms(" "), Err("idle: 1 to 16 values".into()));
+        assert_eq!(idle_ms_text(&[2, 20]), "2, 20");
+    }
+
+    #[test]
+    fn old_settings_get_schedule_defaults_and_sanitize() {
+        let s: GuiSettings = serde_json::from_str("{}").unwrap();
+        assert_eq!(s.load_ms, 250);
+        assert_eq!(s.idle_ms, vec![2, 20, 200, 2000]);
+        let s = GuiSettings { load_ms: 5, idle_ms: vec![0, 7, 600_001], ..GuiSettings::default() }.sanitized(8);
+        assert_eq!((s.load_ms, s.idle_ms), (10, vec![7]));
+        let s = GuiSettings { idle_ms: vec![0], ..GuiSettings::default() }.sanitized(8);
+        assert_eq!(s.idle_ms, vec![2, 20, 200, 2000]);
     }
 
     #[test]

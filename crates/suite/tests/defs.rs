@@ -43,7 +43,7 @@ const FULL: &str = r#"{
 fn builtins_parse_and_validate_ok() {
     let all = suite::builtin();
     let names: Vec<&str> = all.iter().map(|d| d.name.as_str()).collect();
-    assert_eq!(names, ["quick-check", "overnight-soak", "baseline"]);
+    assert_eq!(names, ["quick-check", "overnight-soak", "baseline", "transition-check"]);
     let e = engine();
     for d in &all {
         let checks = d.validate(&e);
@@ -191,9 +191,9 @@ fn load_all_with_user_dir() {
     w("c-broken.json", "{ not json");
     w("d-readme.txt", "ignored");
     let (loaded, notices) = suite::load_all(Some(&dir));
-    assert_eq!(loaded.len(), 4, "{notices:?}");
-    assert_eq!(loaded[3].def.name, "mine");
-    assert!(matches!(&loaded[3].source, Source::File(p) if p.ends_with("a-mine.json")));
+    assert_eq!(loaded.len(), 5, "{notices:?}");
+    assert_eq!(loaded[4].def.name, "mine");
+    assert!(matches!(&loaded[4].source, Source::File(p) if p.ends_with("a-mine.json")));
     assert_eq!(notices.len(), 2, "{notices:?}");
     assert!(notices.iter().any(|n| n.contains("b-clash.json") && n.contains("already defined")));
     assert!(notices.iter().any(|n| n.contains("c-broken.json")));
@@ -202,7 +202,7 @@ fn load_all_with_user_dir() {
     assert!(suite::load_file(&dir.join("c-broken.json")).is_err());
     let _ = std::fs::remove_dir_all(&dir);
     let (none, n) = suite::load_all(Some(&dir));
-    assert_eq!((none.len(), n.len()), (3, 0));
+    assert_eq!((none.len(), n.len()), (4, 0));
 }
 
 use engine::{AbortLimits, ChannelLimit, RunStatus, RunSummary, UnsatisfiedLimit as U};

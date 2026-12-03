@@ -651,14 +651,14 @@ mod tests {
     fn list_shows_builtins() {
         let loaded = builtin_loaded();
         let text = render_list(&loaded, false);
-        for n in ["quick-check", "overnight-soak", "baseline"] {
+        for n in ["quick-check", "overnight-soak", "baseline", "transition-check"] {
             assert!(text.contains(n), "{text}");
         }
-        assert_eq!(text.lines().count(), 3);
+        assert_eq!(text.lines().count(), 4);
         assert!(text.contains("built-in"));
         let v: serde_json::Value = serde_json::from_str(&render_list(&loaded, true)).expect("json");
         let rows = v.as_array().expect("array");
-        assert_eq!(rows.len(), 3);
+        assert_eq!(rows.len(), 4);
         assert_eq!(rows[0]["name"], "quick-check");
         assert_eq!(rows[0]["source"], "builtin");
         assert_eq!(rows[0]["steps"], 4);

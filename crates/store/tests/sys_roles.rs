@@ -607,24 +607,24 @@ fn role_clocks_persisted_match_scan() {
     // A valid v4 value is served as stored.
     let ok = |m: f64| json!({"Ok": {"mean_mhz": m, "min_mhz": m, "max_mhz": m, "samples": 5}});
     let clocks = |m: f64| json!([{"repeat": 0, "clock": ok(m)}, {"repeat": 1, "clock": ok(m)}]);
-    let mut v3 = json!({
+    let mut stored = json!({
         "v": 4, "repeat_clocks": [], "core_map": null, "roles": null,
         "role_clocks": [{"role": "gpu", "repeat_clocks": clocks(1.0)}, {"role": "cpu", "repeat_clocks": clocks(2.0)}]
     });
-    db.set_derived(id, Some(&v3.to_string()));
+    db.set_derived(id, Some(&stored.to_string()));
     let served = db.store.role_points(id).unwrap().expect("served");
     assert_eq!(ok_mean(&served[0].points.repeats[0].clock), 1.0);
     assert_eq!(ok_mean(&served[1].points.repeats[1].clock), 2.0);
 
     // An incomplete role entry is rescanned.
-    v3["role_clocks"][1]["repeat_clocks"] = json!([]);
-    db.set_derived(id, Some(&v3.to_string()));
+    stored["role_clocks"][1]["repeat_clocks"] = json!([]);
+    db.set_derived(id, Some(&stored.to_string()));
     assert_eq!(db.store.role_points(id).unwrap().expect("incomplete"), persisted);
 
     // A v2 value (even with role_clocks) is ignored.
-    v3["v"] = json!(2);
-    v3["role_clocks"][1]["repeat_clocks"] = clocks(2.0);
-    db.set_derived(id, Some(&v3.to_string()));
+    stored["v"] = json!(2);
+    stored["role_clocks"][1]["repeat_clocks"] = clocks(2.0);
+    db.set_derived(id, Some(&stored.to_string()));
     assert_eq!(db.store.role_points(id).unwrap().expect("v2"), persisted);
 }
 
