@@ -83,9 +83,16 @@ fn u32_of(v: &Value) -> Option<u32> {
     v.as_u64().and_then(|x| u32::try_from(x).ok())
 }
 
-/// Which device to judge and how. Only workload.kind "gpu" (via `stressed_gpu`) and "storage"; anything else -> None.
+/// Which device to judge and how. Only workload.kind "gpu" (via `stressed_gpu`), a composite (sys.*) workload with a
+/// GPU role (same path) and "storage"; anything else -> None.
 pub fn link_target(devices: &Value) -> Option<LinkTarget> {
-    let kind = devices.get("workload")?.get("kind")?.as_str()?;
+    let wl = devices.get("workload")?;
+    let kind = match wl.get("kind").and_then(Value::as_str) {
+        Some(k) => k,
+        // Composite (sys.*) workload: judge the GPU role; stressed_gpu returns None when there is no GPU role.
+        None if wl.get("roles").is_some() => "gpu",
+        None => return None,
+    };
     match kind {
         "gpu" => {
             let sg = stressed_gpu(devices)?;

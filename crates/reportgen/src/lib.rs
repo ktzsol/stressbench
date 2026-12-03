@@ -572,10 +572,15 @@ mod tests {
         let cpu_out = render_run(&r, Format::Markdown, &meta());
         assert!(cpu_out.contains("clock MHz") && !cpu_out.contains("Per-role throughput"), "{cpu_out}");
         r.detail.row.workload_id = "sys.combined".into();
-        r.roles = Some(vec![role_tp("mem", "mem.stream", "B", &[2000.0, 2200.0]), role_tp("cpu", "cpu.fp64", "ops", &[50.0, 50.0])]);
+        r.summary.as_mut().unwrap().repeats.push(repeat(2, 105.0));
+        r.roles = Some(vec![
+            role_tp("mem", "mem.stream", "B", &[2000.0, 2200.0, 2100.0]),
+            role_tp("cpu", "cpu.fp64", "ops", &[50.0, 50.0, 50.0]),
+        ]);
         for fmt in [Format::Markdown, Format::Html] {
             let out = render_run(&r, fmt, &meta());
             assert!(out.contains("Per-role throughput"), "{out}");
+            assert!(out.contains("mem role (mem.stream): "), "{out}");
             assert!(out.contains("mem.stream") && out.contains("B/s") && out.contains("ops/s"), "{out}");
             assert!(!out.contains("clock MHz") && !out.contains("ops/MHz"), "{out}");
         }

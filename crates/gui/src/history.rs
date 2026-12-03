@@ -74,6 +74,8 @@ struct Detail {
     stats: String,
     /// Neutral within-run drift line (the warning, if any, is in `warnings`).
     drift: Option<String>,
+    /// Neutral per-role drift lines of a sys.* run (role warnings go to `warnings`).
+    role_drift: Vec<String>,
     /// PCIe link health lines (summary, throughput %, notes); the warning, if any, is in `warnings`.
     link: Vec<String>,
     repeats: Vec<RepeatSummary>,
@@ -124,6 +126,16 @@ fn load_detail(db: &Path, id: i64) -> Result<Detail, store::StoreError> {
     let mut warnings = Vec::new();
     let mut failure = None;
     let mut drift = None;
+    let mut role_drift = Vec::new();
+    // Ok(None) for a run without roles or without a summary.
+    let role_tp: Option<Vec<store::RoleThroughput>> = match store.role_throughput(id) {
+        Ok(Some(v)) if !v.is_empty() => Some(v),
+        Ok(_) => None,
+        Err(e) => {
+            warnings.push(format!("Per-role throughput unavailable: {e}"));
+            None
+        }
+    };
     let (repeats, hw) = match summary {
         Some(s) => {
             // Load the per-repeat clock only when a confirmed drop has to be classified.
@@ -138,6 +150,16 @@ fn load_detail(db: &Path, id: i64) -> Result<Detail, store::StoreError> {
                 warnings.push(w);
             }
             drift = store::drift::drift_summary(&dr, s.repeats.len());
+            if let Some(v) = &role_tp {
+                for d in store::drift::role_drifts(&s, v, &params) {
+                    if let Some(w) = store::drift::role_drift_warning(&d) {
+                        warnings.push(w);
+                    }
+                    if let Some(line) = store::drift::role_drift_summary(&d, s.repeats.len()) {
+                        role_drift.push(line);
+                    }
+                }
+            }
             let sources = if s.hw_sources.is_empty() { "none".to_string() } else { s.hw_sources.join(", ") };
             let mem = if s.hw_memory_errors > 0 { format!(" ({} memory)", s.hw_memory_errors) } else { String::new() };
             if let Some(a) = &s.abort {
@@ -151,15 +173,7 @@ fn load_detail(db: &Path, id: i64) -> Result<Detail, store::StoreError> {
         }
         None => (Vec::new(), None),
     };
-    // Ok(None) for a run without roles or without a summary.
-    let roles = match store.role_throughput(id) {
-        Ok(Some(v)) if !v.is_empty() => Some(reportgen::role_table(&v)),
-        Ok(_) => None,
-        Err(e) => {
-            warnings.push(format!("Per-role throughput unavailable: {e}"));
-            None
-        }
-    };
+    let roles = role_tp.as_ref().map(|v| reportgen::role_table(v));
     if let Some(c) = &d.crash {
         warnings.push(format!("Interrupted: {}", c.summary_line()));
     }
@@ -193,6 +207,7 @@ fn load_detail(db: &Path, id: i64) -> Result<Detail, store::StoreError> {
         header,
         stats,
         drift,
+        role_drift,
         link,
         repeats,
         roles,
@@ -523,6 +538,9 @@ impl HistoryView {
         ui.label(&d.stats);
         if let Some(line) = &d.drift {
             ui.weak(line);
+        }
+        for l in &d.role_drift {
+            ui.weak(l);
         }
         for l in &d.link {
             ui.weak(l);

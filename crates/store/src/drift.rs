@@ -2,9 +2,10 @@
 //! reference clock (see `regression`). Pure; recomputed on read, nothing is persisted.
 
 use crate::regression::{missing_clock_line, reason_text, reference_clock_name};
-use crate::{RunPoints, is_gpu_workload};
+use crate::{RoleThroughput, RunPoints, is_gpu_workload};
 use analysis::drift::{DriftParams, DriftVerdict, Trend, classify, trend};
 use engine::{RunStatus, RunSummary};
+use std::collections::HashMap;
 
 /// Why throughput fell.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -51,8 +52,12 @@ pub fn needs_points(d: &RunDrift) -> bool {
     matches!(d.throughput, Some((_, DriftVerdict::Down))) && d.clock_applicable
 }
 
-/// Drift of one run. `points` = `Store::repeat_points` for stored runs, None for live/unstored runs.
-pub fn run_drift(workload_id: &str, summary: &RunSummary, points: Option<&RunPoints>, params: &DriftParams) -> RunDrift {
+/// (usable, excluded, (repeat, ops)) of a run; a repeat with run-level errors, a non-finite / non-positive value
+/// or (for a partial run) the last repeat is excluded.
+fn usable_series(
+    summary: &RunSummary,
+    ops_of: impl Fn(&engine::RepeatSummary) -> f64,
+) -> (Vec<u32>, Vec<u32>, Vec<(u32, f64)>) {
     let mut cands: Vec<&engine::RepeatSummary> = summary.repeats.iter().collect();
     cands.sort_by_key(|r| r.repeat);
     let partial_last = !matches!(summary.status, RunStatus::Completed | RunStatus::CompletedWithErrors);
@@ -61,14 +66,21 @@ pub fn run_drift(workload_id: &str, summary: &RunSummary, points: Option<&RunPoi
     let mut excluded = Vec::new();
     let mut ops: Vec<(u32, f64)> = Vec::new();
     for (i, r) in cands.iter().enumerate() {
-        let bad = r.errors > 0 || !(r.ops_per_sec.is_finite() && r.ops_per_sec > 0.0) || (partial_last && i == last);
+        let y = ops_of(r);
+        let bad = r.errors > 0 || !(y.is_finite() && y > 0.0) || (partial_last && i == last);
         if bad {
             excluded.push(r.repeat);
         } else {
             usable.push(r.repeat);
-            ops.push((r.repeat, r.ops_per_sec));
+            ops.push((r.repeat, y));
         }
     }
+    (usable, excluded, ops)
+}
+
+/// Drift of one run. `points` = `Store::repeat_points` for stored runs, None for live/unstored runs.
+pub fn run_drift(workload_id: &str, summary: &RunSummary, points: Option<&RunPoints>, params: &DriftParams) -> RunDrift {
+    let (usable, excluded, ops) = usable_series(summary, |r| r.ops_per_sec);
     let clock_applicable = workload_id.starts_with("cpu.") || workload_id.starts_with("gpu.");
     let gpu = is_gpu_workload(workload_id);
     let xy = |v: &[(u32, f64)]| v.iter().map(|(r, y)| (*r as f64, *y)).collect::<Vec<_>>();
@@ -152,6 +164,11 @@ fn excluded_suffix(d: &RunDrift) -> String {
 
 /// Warning sentence when a confirmed drop was found.
 pub fn drift_warning(d: &RunDrift) -> Option<String> {
+    warning_text(d, None)
+}
+
+/// `unknown_why` overrides the reason text of the clock-unknown case.
+fn warning_text(d: &RunDrift, unknown_why: Option<&str>) -> Option<String> {
     let kind = d.kind?;
     let (tr, _) = d.throughput?;
     let x = tr.total_pct.abs();
@@ -174,7 +191,11 @@ pub fn drift_warning(d: &RunDrift) -> Option<String> {
             format!("Throughput fell {x:.1}% across {n} repeats at a steady {k}{mid}: not explained by the clock")
         }
         _ => {
-            let why = if !d.clock_applicable {
+            let why = if let Some(w) = unknown_why {
+                w.to_string()
+            } else if !d.clock_applicable && d.workload_class == "sys" {
+                "mixed-unit total; see per-role drift".to_string()
+            } else if !d.clock_applicable {
                 format!("no reference clock for {} workloads", d.workload_class)
             } else if d.points_loaded {
                 format!("clock not available: {}", d.clock_note.as_deref().unwrap_or("unknown"))
@@ -213,6 +234,69 @@ pub fn drift_summary(d: &RunDrift, total_repeats: usize) -> Option<String> {
     };
     s.push_str(&excluded_suffix(d));
     Some(s)
+}
+
+/// Throughput-only drift of one role of a composite (sys.*) run.
+#[derive(Debug, Clone, PartialEq)]
+pub struct RoleDrift {
+    /// "gpu" | "mem" | "cpu" (RoleThroughput.role).
+    pub role: String,
+    /// Sub-workload id (RoleThroughput.workload).
+    pub workload: String,
+    pub drift: RunDrift,
+}
+
+/// One RoleDrift per role, in `roles` order. Never loads clocks.
+pub fn role_drifts(summary: &RunSummary, roles: &[RoleThroughput], params: &DriftParams) -> Vec<RoleDrift> {
+    roles
+        .iter()
+        .map(|role| {
+            let lookup: HashMap<u32, f64> = role.repeats.iter().map(|r| (r.repeat, r.ops_per_sec)).collect();
+            let (usable, excluded, ops) =
+                usable_series(summary, |r| lookup.get(&r.repeat).copied().unwrap_or(f64::NAN));
+            let xy = ops.iter().map(|(r, y)| (*r as f64, *y)).collect::<Vec<_>>();
+            let throughput = trend(&xy, params).map(|t| (t, classify(&t, params)));
+            let kind = match throughput {
+                Some((_, DriftVerdict::Down)) => Some(DriftKind::ClockUnknown),
+                _ => None,
+            };
+            let workload_class = role.workload.split('.').next().unwrap_or(&role.workload).to_string();
+            RoleDrift {
+                role: role.role.clone(),
+                workload: role.workload.clone(),
+                drift: RunDrift {
+                    usable,
+                    excluded,
+                    throughput,
+                    clock: None,
+                    efficiency: None,
+                    clock_note: None,
+                    points_loaded: false,
+                    clock_applicable: false,
+                    gpu: is_gpu_workload(&role.workload),
+                    clock_name: reference_clock_name(&role.workload),
+                    workload_class,
+                    kind,
+                },
+            }
+        })
+        .collect()
+}
+
+/// "<role> role (<workload>): " + the warning sentence; None when no confirmed drop.
+pub fn role_drift_warning(d: &RoleDrift) -> Option<String> {
+    let why = if d.workload.starts_with("cpu.") || d.workload.starts_with("gpu.") {
+        Some("per-role clock not analysed")
+    } else {
+        None
+    };
+    warning_text(&d.drift, why).map(|w| format!("{} role ({}): {w}", d.role, d.workload))
+}
+
+/// "<role> role (<workload>): " + the neutral line; None per drift_summary's rules.
+pub fn role_drift_summary(d: &RoleDrift, total_repeats: usize) -> Option<String> {
+    d.drift.throughput?;
+    drift_summary(&d.drift, total_repeats).map(|s| format!("{} role ({}): {s}", d.role, d.workload))
 }
 
 #[cfg(test)]
@@ -396,5 +480,77 @@ mod tests {
         assert_eq!(d.kind, Some(DriftKind::ClockUnknown));
         assert!(!needs_points(&d));
         assert!(drift_warning(&d).unwrap().contains("(no reference clock for storage workloads)"));
+    }
+
+    fn role(name: &str, workload: &str, ys: &[f64]) -> crate::RoleThroughput {
+        crate::RoleThroughput {
+            role: name.to_string(),
+            workload: workload.to_string(),
+            first_worker: 0,
+            workers: 1,
+            ops_unit: "ops".to_string(),
+            repeats: ys
+                .iter()
+                .enumerate()
+                .map(|(i, y)| crate::RoleRepeat { repeat: i as u32, ops_per_sec: *y, ops: 1, iterations: 1 })
+                .collect(),
+        }
+    }
+
+    #[test]
+    fn role_drift_flags_falling_role_only() {
+        let s = summary(&STEADY);
+        let roles = [role("cpu", "cpu.fft", &HEAT), role("mem", "mem.pattern", &STEADY)];
+        let ds = role_drifts(&s, &roles, &dflt());
+        assert_eq!(ds.len(), 2);
+        let w = role_drift_warning(&ds[0]).unwrap();
+        assert!(w.starts_with("cpu role (cpu.fft): Throughput fell"), "{w}");
+        assert!(w.contains("per-role clock not analysed"), "{w}");
+        assert!(role_drift_warning(&ds[1]).is_none());
+        let l = role_drift_summary(&ds[1], 5).unwrap();
+        assert!(l.starts_with("mem role (mem.pattern): No drift"), "{l}");
+    }
+
+    #[test]
+    fn role_drift_mem_drop_has_no_clock_text() {
+        let s = summary(&STEADY);
+        let ds = role_drifts(&s, &[role("mem", "mem.pattern", &HEAT)], &dflt());
+        let w = role_drift_warning(&ds[0]).unwrap();
+        assert!(w.contains("no reference clock for mem workloads") && !w.contains("per-role clock"), "{w}");
+    }
+
+    #[test]
+    fn role_drift_summary_silent_below_three_usable() {
+        let s = summary(&[100.0, 90.0]);
+        let roles = [role("cpu", "cpu.fft", &[100.0, 90.0]), role("mem", "mem.pattern", &[100.0, 90.0])];
+        for d in role_drifts(&s, &roles, &dflt()) {
+            assert!(role_drift_summary(&d, 2).is_none());
+        }
+    }
+
+    #[test]
+    fn role_drift_excludes_run_error_repeat_and_partial_last() {
+        let mut s = summary_with(RunStatus::Cancelled, &HEAT);
+        s.repeats[1].errors = 1;
+        let ds = role_drifts(&s, &[role("cpu", "cpu.fft", &HEAT)], &dflt());
+        assert_eq!(ds[0].drift.excluded, vec![1, 4]);
+        assert_eq!(ds[0].drift.usable, vec![0, 2, 3]);
+    }
+
+    #[test]
+    fn role_drift_missing_role_entry_is_excluded() {
+        let s = summary(&HEAT);
+        let mut r = role("cpu", "cpu.fft", &HEAT);
+        r.repeats.retain(|x| x.repeat != 2);
+        let ds = role_drifts(&s, &[r], &dflt());
+        assert_eq!(ds[0].drift.excluded, vec![2]);
+        assert_eq!(ds[0].drift.usable.len(), 4);
+    }
+
+    #[test]
+    fn sys_total_warning_points_to_roles() {
+        let d = run_drift("sys.combined", &summary(&HEAT), None, &dflt());
+        let w = drift_warning(&d).unwrap();
+        assert!(w.contains("mixed-unit total; see per-role drift") && !w.contains("no reference clock"), "{w}");
     }
 }

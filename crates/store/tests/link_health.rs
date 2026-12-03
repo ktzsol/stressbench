@@ -275,6 +275,44 @@ fn cpu_run_has_no_link_health() {
     assert_eq!(store.link_health(id).unwrap(), None);
 }
 
+fn sys_role(name: &str, workload: &str, first: u64, workers: u64) -> Value {
+    json!({
+        "role": name, "workload": workload, "version": "1", "first_worker": first, "workers": workers,
+        "ops_unit": "ops", "params": {}
+    })
+}
+
+fn sys_info(roles: Vec<Value>, info: Option<Value>) -> RunEvent {
+    let mut w = json!({"roles": roles});
+    if let Some(i) = info {
+        w["info"] = i;
+    }
+    RunEvent::WorkloadInfo { repeat: 0, worker: 0, t_ns: 1, info: w }
+}
+
+#[test]
+fn sys_with_gpu_role_gets_link_health() {
+    let mut store = Store::open_in_memory().unwrap();
+    let gpu = json!({"kind": "gpu", "name": "RTX", "vulkan_index": 0, "pci_bus_id": PCI, "luid": null});
+    let roles = vec![sys_role("gpu", "gpu.power", 0, 1), sys_role("cpu", "cpu.fft", 1, 2)];
+    let mut ev = vec![tele_dev(Some(caps((5, 16), (5, 16)))), sys_info(roles, Some(gpu))];
+    ev.extend(link_ticks(&[1.0, 5.0, 5.0], 16.0));
+    let id = record_as(&mut store, "sys.combined", ev, true);
+    let h = store.link_health(id).unwrap().expect("some");
+    assert_eq!(h.verdict, LinkVerdict::AtCapability);
+    assert_eq!((h.loaded_gen, h.loaded_width), (Some(5), Some(16)));
+}
+
+#[test]
+fn sys_without_gpu_role_has_no_link_health() {
+    let mut store = Store::open_in_memory().unwrap();
+    let roles = vec![sys_role("cpu", "cpu.fft", 0, 1), sys_role("mem", "mem.pattern", 1, 1)];
+    let mut ev = vec![tele_dev(Some(caps((5, 16), (5, 16)))), sys_info(roles, None)];
+    ev.extend(link_ticks(&[5.0, 5.0], 16.0));
+    let id = record_as(&mut store, "sys.combined", ev, true);
+    assert_eq!(store.link_health(id).unwrap(), None);
+}
+
 #[test]
 fn storage_without_nvme_drives_has_none() {
     let mut store = Store::open_in_memory().unwrap();

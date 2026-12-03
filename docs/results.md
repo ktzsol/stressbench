@@ -142,7 +142,7 @@ are in [cli.md](cli.md). The GUI Compare view uses the same analysis.
 
 ## PCIe link health
 
-For a run of a `gpu.*` or NVMe `storage.*` workload, Stressbench judges the PCIe link of the stressed device. Nothing is stored for it: the verdict is recomputed whenever you view the run, so older runs show it too wherever the data was recorded. It appears in the `run` summary, the run report and the GUI History detail.
+For a run of a `gpu.*` or NVMe `storage.*` workload, or a `sys.*` run with a GPU role, Stressbench judges the PCIe link of the stressed device. Nothing is stored for it: the verdict is recomputed whenever you view the run, so older runs show it too wherever the data was recorded. It appears in the `run` summary, the run report and the GUI History detail.
 
 - **GPU.** The link seen under load (the highest generation and width the NVML telemetry reported during the run) is compared with the slot's best link (NVML, the lower of the GPU's and the host's capability). If the GPU supports more than the slot allows, a note says so.
 - **Storage.** The worst link seen across the drives during the iterations is compared with the drives' own maximum (the lowest maximum among the drives that report one). The slot's maximum is not known for NVMe, so a lower link may be a slot limit as well as a fault.

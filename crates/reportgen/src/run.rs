@@ -356,6 +356,16 @@ pub(crate) fn run_body(r: &RunReport, system: bool) -> Vec<Block> {
             if let Some(line) = store::drift::drift_summary(&drift, s.repeats.len()) {
                 b.push(Block::Para(line));
             }
+            if let Some(roles) = r.roles.as_ref().filter(|rs| !rs.is_empty()) {
+                for d in store::drift::role_drifts(s, roles, &analysis::drift::DriftParams::default()) {
+                    if let Some(w) = store::drift::role_drift_warning(&d) {
+                        b.push(Block::Warn(w));
+                    }
+                    if let Some(line) = store::drift::role_drift_summary(&d, s.repeats.len()) {
+                        b.push(Block::Para(line));
+                    }
+                }
+            }
         }
     }
     if let Some(h) = &r.link {
