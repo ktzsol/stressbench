@@ -1,19 +1,24 @@
 # Suites
 
 A suite is a named sequence of workload steps stored as a JSON file. This release defines the file format, three
-built-in presets and the commands to list, show and validate suites. Running a suite is not available yet; it arrives
-in a later release.
+built-in presets and the commands to list, show, validate and run suites (`suite run`, see "Running a suite").
 
 ```
 stressbench suite list [--json]
 stressbench suite show <name> | --file <path>
 stressbench suite validate <name> | --file <path> [--plugin <dll>]
+stressbench suite run <name> | --file <path> [--label L] [--no-store] [--plugin <dll>]
+    [--telemetry auto|pawnio|nvml|synthetic|none] [--pawnio-modules DIR] [--no-telemetry]
+    [--hw-errors auto|whea|mca|none]
+    [--abort-temp C] [--abort-power W] [--abort-channel ID=MAX] [--abort-hw-errors N] [--abort-stall D]
+    [--abort-sustain N]
 ```
 
 `suite validate` checks every step against the installed workloads without running anything: the workload must be
 installed and the step's settings (parameters, durations, pinning, abort limits) must be valid. It does not check
-device presence (GPU, storage target), core ids or abort channels; those are checked when the suite runs. It exits
-with an error when a step is invalid. An optional step whose workload is not installed is reported as skipped.
+core ids, pinning against this machine's cores or abort channels (`suite run`'s pre-flight does, before its first
+step) or device presence (GPU, storage target; a missing device is detected when its step starts). It exits with an
+error when a step is invalid. An optional step whose workload is not installed is reported as skipped.
 
 ## Where suites live
 
@@ -63,8 +68,8 @@ Durations are strings in humantime syntax such as `"20s"`, `"3m"`, `"1h 30m"` or
 | `optional`           | boolean | `false`    | See below. |
 
 `optional`: an optional step is skipped when its workload or device is unavailable; errors from a step that actually
-ran always count. Detecting a missing device happens when the suite runs (a later release); `suite validate` checks
-only that the workload is installed and its settings are valid.
+ran always count. A missing device is detected when the step starts; `suite validate` checks only that the workload is
+installed and its settings are valid.
 
 An optional step is skipped only when the workload reports the device or feature unsupported before its first iteration
 (for example a GPU without a usable adapter); a missing or unwritable storage target counts as a failure.
@@ -92,6 +97,34 @@ because normal peak readings differ widely between machines (many Intel desktop 
 GPU hotspot and memory junction sensors normally read 100-110 C). They set no hardware error limit, so the engine's
 default of stopping on the first hardware error applies. To add ceilings, copy a preset into a user suite file and add an `abort`
 object (use `best_effort` if the suite should also run on machines without those sensors).
+
+## Running a suite
+
+`stressbench suite run <name>` (or `--file <path>`) runs the steps one after another.
+
+Pre-flight. Before the first step, every step is checked on this machine: its settings, its core ids, pinning and
+thread count against this machine's cores, and its abort channels against the telemetry sources that were opened. Device
+presence is not checked: a missing GPU or storage target is detected when its step starts; an optional step is then
+skipped, any other step fails and follows `on_failure`. A best-effort limit whose source is missing is dropped with a
+warning; a strict one (and every `--abort-*` flag, which is strict) makes the pre-flight fail. If any step is invalid
+the problems are listed, nothing runs and nothing is stored (exit code 1).
+
+Abort flags. The `--abort-*` flags (same meaning as for `stressbench run`; an unset `--abort-sustain` leaves the suite's
+value) are applied over the suite's and the steps' limits, for every step.
+
+Steps. The steps run in order. Each is a normal stored run (unless `--no-store`) linked to the suite and carrying the
+`--label` (or the suite's `label`). The telemetry and hardware error sources are opened again for every step after
+the first; a warning is printed when they differ from the ones seen in the pre-flight. An optional step is skipped when
+its workload is not installed or when the workload reports the device unsupported before its first iteration.
+
+Stopping. A step that is aborted by a limit or cancelled always ends the suite; a failed step, a step the engine
+refused to start and a step that completed with errors end it unless `on_failure` is `"continue"`. Steps that did not
+run are listed as `not_run`. Ctrl+C cancels the running step and stops the suite; a second Ctrl+C exits at once without
+finishing the suite, which is then marked interrupted the next time the store is opened.
+
+Result. The summary lists every step with its outcome and run id. The exit code is the status of the most severe step,
+with the codes of `stressbench run`: 0 completed, 2 completed with errors, 3 failed, 130 cancelled, 4 aborted. A
+failed pre-flight or bad arguments exit with 1.
 
 ## Built-in suites
 

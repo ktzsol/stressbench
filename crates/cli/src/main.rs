@@ -86,7 +86,7 @@ enum Cmd {
     /// Export, import or inspect portable run bundles (.sbrun).
     #[command(subcommand)]
     Bundle(bundle_cmd::BundleCmd),
-    /// Named workload sequences (suites): list, show, validate.
+    /// Named workload sequences (suites): list, show, validate, run.
     #[command(subcommand)]
     Suite(suite_cmd::SuiteCmd),
     /// Print system information as JSON.
@@ -256,6 +256,15 @@ struct RunArgs {
     /// Do not store the run.
     #[arg(long)]
     no_store: bool,
+    #[command(flatten)]
+    src: SourceArgs,
+    #[command(flatten)]
+    abort: AbortArgs,
+}
+
+// Telemetry and hardware-error source options shared by `run` and `suite run`.
+#[derive(Args, Clone)]
+struct SourceArgs {
     /// Telemetry source: auto (PawnIO and NVML, each best-effort), pawnio (AMD Zen or Intel CPU), nvml (NVIDIA only),
     /// synthetic (fake data), none.
     #[arg(long, value_enum, default_value = "auto")]
@@ -269,6 +278,11 @@ struct RunArgs {
     /// Hardware error detection: auto (WHEA + MCA, each if available), whea, mca, none.
     #[arg(long, value_enum, default_value = "auto")]
     hw_errors: HwErrorsArg,
+}
+
+// `--abort-*` options shared by `run` and `suite run`.
+#[derive(Args, Clone)]
+struct AbortArgs {
     /// Abort the run when any temperature channel reaches this many °C.
     #[arg(long, value_name = "C")]
     abort_temp: Option<f64>,
@@ -285,9 +299,49 @@ struct RunArgs {
     /// Abort the run when one iteration of a worker runs longer than this (watchdog for a single iteration), e.g. 30s.
     #[arg(long, value_name = "DURATION", value_parser = humantime::parse_duration)]
     abort_stall: Option<Duration>,
-    /// Consecutive telemetry samples at/over a limit needed to abort.
-    #[arg(long, value_name = "N", default_value_t = 1)]
-    abort_sustain: u32,
+    /// Consecutive telemetry samples at/over a limit needed to abort (default 1).
+    #[arg(long, value_name = "N")]
+    abort_sustain: Option<u32>,
+}
+
+impl AbortArgs {
+    fn channel_limits(&self) -> Result<Vec<engine::ChannelLimit>, String> {
+        self.abort_channel.iter().map(|c| parse_channel_limit(c)).collect()
+    }
+
+    /// Limits for `run`: unset sustain = 1.
+    fn limits(&self) -> Result<engine::AbortLimits, String> {
+        Ok(engine::AbortLimits {
+            temp_c: self.abort_temp,
+            power_w: self.abort_power,
+            channels: self.channel_limits()?,
+            hw_errors: self.abort_hw_errors,
+            stall: self.abort_stall,
+            sustain: self.abort_sustain.unwrap_or(1),
+        })
+    }
+
+    /// Strict overlay for `suite run` (best_effort false); None when no --abort-* flag was given.
+    fn overlay(&self) -> Result<Option<suite::AbortDef>, String> {
+        if self.abort_temp.is_none()
+            && self.abort_power.is_none()
+            && self.abort_hw_errors.is_none()
+            && self.abort_stall.is_none()
+            && self.abort_sustain.is_none()
+            && self.abort_channel.is_empty()
+        {
+            return Ok(None);
+        }
+        Ok(Some(suite::AbortDef {
+            temp_c: self.abort_temp,
+            power_w: self.abort_power,
+            channels: self.channel_limits()?,
+            hw_errors: self.abort_hw_errors,
+            stall: self.abort_stall,
+            sustain: self.abort_sustain,
+            best_effort: false,
+        }))
+    }
 }
 
 /// Parse `ID=MAX` (split on the last `=`).
@@ -357,6 +411,20 @@ pub(crate) fn open_store(db: &Path) -> Result<Store, store::StoreError> {
             report.summary_line()
         );
     }
+    match store.reconcile_interrupted_suites(&store::OsProbe) {
+        Ok(suites) => {
+            for s in suites {
+                eprintln!(
+                    "note: suite {} ({}, started {}) was interrupted: {}",
+                    s.id,
+                    s.name,
+                    s.started_at,
+                    s.report.summary_line()
+                );
+            }
+        }
+        Err(e) => eprintln!("warning: interrupted-suite check failed: {e}"),
+    }
     Ok(store)
 }
 
@@ -375,7 +443,7 @@ fn main() -> ExitCode {
         Cmd::Export(a) => cmd_export(&db, &a),
         Cmd::Report(c) => cmd_report(&db, &c),
         Cmd::Bundle(c) => cmd_bundle(&db, &c),
-        Cmd::Suite(c) => suite_cmd::run(c),
+        Cmd::Suite(c) => suite_cmd::run(c, &db),
         Cmd::Sysinfo => cmd_sysinfo(),
         Cmd::Show { run_id } => cmd_show(&db, run_id),
         Cmd::Cores { run_id } => cmd_cores(&db, run_id),
@@ -597,20 +665,25 @@ fn pawnio_hint_suffix(h: Option<&'static str>) -> String {
     take_hint_with(&PAWNIO_HINT_SHOWN, h).map(|h| format!("\n{h}")).unwrap_or_default()
 }
 
-/// Open the CPU provider (AMD Zen or Intel by vendor) and print its success line.
-fn open_cpu(modules: Option<&Path>) -> Result<Box<dyn TelemetryProvider>, CpuOpenFailure> {
+/// Open the CPU provider (AMD Zen or Intel by vendor) and print its success line (unless `quiet`).
+fn open_cpu(modules: Option<&Path>, quiet: bool) -> Result<Box<dyn TelemetryProvider>, CpuOpenFailure> {
     let p = telemetry::cpu::open_cpu_provider(&resolve_module_dir(modules))
         .map_err(|e| CpuOpenFailure { msg: e.msg, hint: e.hint })?;
-    eprintln!("telemetry: {}", p.summary);
+    if !quiet {
+        eprintln!("telemetry: {}", p.summary);
+    }
     Ok(p.provider)
 }
 
-/// Open the NVML provider and print its success line (plus a skipped line when metrics or devices were omitted).
-fn open_nvml() -> Result<Box<dyn TelemetryProvider>, NvmlOpenError> {
+/// Open the NVML provider and print its success line (plus a skipped line when metrics or devices were omitted),
+/// unless `quiet`.
+fn open_nvml(quiet: bool) -> Result<Box<dyn TelemetryProvider>, NvmlOpenError> {
     let p = NvmlProvider::open()?;
-    eprintln!("telemetry: nvml ({})", p.info().summary());
-    if let Some(s) = p.info().skipped_summary() {
-        eprintln!("telemetry: nvml skipped: {s}");
+    if !quiet {
+        eprintln!("telemetry: nvml ({})", p.info().summary());
+        if let Some(s) = p.info().skipped_summary() {
+            eprintln!("telemetry: nvml skipped: {s}");
+        }
     }
     Ok(Box::new(p))
 }
@@ -618,7 +691,7 @@ fn open_nvml() -> Result<Box<dyn TelemetryProvider>, NvmlOpenError> {
 fn cmd_sensors(modules: Option<&std::path::Path>, interval: Duration, count: u32) -> Result<u8, String> {
     let mut providers: Vec<Box<dyn TelemetryProvider>> = Vec::new();
     let mut errors = Vec::new();
-    match open_cpu(modules) {
+    match open_cpu(modules, false) {
         Ok(p) => providers.push(p),
         Err(e) => {
             eprintln!("note: cpu telemetry unavailable: {e}");
@@ -626,7 +699,7 @@ fn cmd_sensors(modules: Option<&std::path::Path>, interval: Duration, count: u32
             errors.push(format!("cpu: {e}"));
         }
     }
-    match open_nvml() {
+    match open_nvml(false) {
         Ok(p) => providers.push(p),
         Err(e) => {
             eprintln!("note: nvml unavailable: {e}");
@@ -1260,92 +1333,11 @@ fn cmd_run(a: RunArgs, db: &std::path::Path) -> Result<u8, String> {
     };
     spec.cores = a.cores.clone();
     spec.cycle_dwell = a.dwell;
-    spec.abort = engine::AbortLimits {
-        temp_c: a.abort_temp,
-        power_w: a.abort_power,
-        channels: a.abort_channel.iter().map(|c| parse_channel_limit(c)).collect::<Result<_, _>>()?,
-        hw_errors: a.abort_hw_errors,
-        stall: a.abort_stall,
-        sustain: a.abort_sustain,
-    };
+    spec.abort = a.abort.limits()?;
 
-    let threads = if a.threads == 0 {
-        std::thread::available_parallelism().map_or(1, |n| u32::try_from(n.get()).unwrap_or(1))
-    } else {
-        a.threads
-    };
-    let mut providers: Vec<Box<dyn TelemetryProvider>> = Vec::new();
-    let sel = if a.no_telemetry { TelemetryArg::None } else { a.telemetry };
-    match sel {
-        TelemetryArg::None => {}
-        TelemetryArg::Synthetic => {
-            eprintln!("telemetry: synthetic (fake data)");
-            providers.push(Box::new(SyntheticProvider::new(a.seed, threads)));
-        }
-        TelemetryArg::Pawnio => providers.push(open_cpu(a.pawnio_modules.as_deref())?),
-        TelemetryArg::Nvml => providers.push(open_nvml().map_err(|e| e.to_string())?),
-        TelemetryArg::Auto => {
-            match open_cpu(a.pawnio_modules.as_deref()) {
-                Ok(p) => providers.push(p),
-                Err(e) => {
-                    eprintln!("telemetry: PawnIO unavailable ({e})");
-                    e.print_hint();
-                }
-            }
-            match open_nvml() {
-                Ok(p) => providers.push(p),
-                Err(NvmlOpenError::NotInstalled) => {}
-                Err(e) => eprintln!("telemetry: NVML unavailable ({e})"),
-            }
-            if providers.is_empty() {
-                eprintln!("telemetry: running without telemetry (--telemetry synthetic for fake data)");
-            }
-        }
-    }
-
-    let mut hw: Vec<Box<dyn HwErrorSource>> = Vec::new();
-    let (mut whea_on, mut mca_banks) = (false, None);
-    // MCA first: its bank kinds let WHEA classify UMC machine checks as memory errors.
-    let mut mca = None;
-    if matches!(a.hw_errors, HwErrorsArg::Auto | HwErrorsArg::Mca) {
-        match McaPoller::open(&resolve_module_dir(a.pawnio_modules.as_deref())) {
-            Ok(m) => mca = Some(m),
-            Err(e) if matches!(a.hw_errors, HwErrorsArg::Mca) => {
-                return Err(format!("{e}{}", pawnio_hint_suffix(e.hint())));
-            }
-            Err(e) => {
-                eprintln!("hw-errors: MCA polling unavailable ({e})");
-                print_pawnio_hint(e.hint());
-            }
-        }
-    }
-    if matches!(a.hw_errors, HwErrorsArg::Auto | HwErrorsArg::Whea) {
-        match WheaSource::start() {
-            Ok(mut w) => {
-                // Accepted limitation: whea-only mode, or auto with MCA unavailable, does not classify UMC banks
-                // (WHEA 18/19 stay ProcessorCore). Also under a hypervisor: IPIDs read 0, so bank kinds are all
-                // Unknown and WHEA 18/19 are not reclassified as Memory either.
-                if let Some(m) = &mca {
-                    w.set_bank_kinds(m.bank_kinds());
-                }
-                whea_on = true;
-                hw.push(Box::new(w));
-            }
-            Err(e) if matches!(a.hw_errors, HwErrorsArg::Whea) => return Err(e.to_string()),
-            Err(e) => eprintln!("hw-errors: WHEA subscription unavailable ({e})"),
-        }
-    }
-    if let Some(m) = mca {
-        mca_banks = Some((m.banks(), m.bank_kinds().umc_banks(), m.virtualized()));
-        hw.push(Box::new(m));
-    }
-    if !matches!(a.hw_errors, HwErrorsArg::None) {
-        eprintln!(
-            "hw-errors: whea {}, mca {}",
-            if whea_on { "on" } else { "off" },
-            mca_banks.map_or("off".to_string(), |(n, umc, virt)| telemetry::hwerr::mca::mca_status_text(n, umc, virt))
-        );
-    }
+    let threads = resolve_threads(a.threads);
+    let providers = open_telemetry(&a.src, a.seed, threads, false)?;
+    let hw = open_hw(&a.src, false)?;
 
     // Open the store (and run its event-log post-mortem sweep) before the run starts, never inside the measured window.
     let mut store = None;
@@ -1371,7 +1363,127 @@ fn cmd_run(a: RunArgs, db: &std::path::Path) -> Result<u8, String> {
         eprintln!("warning: cannot install Ctrl+C handler: {e}");
     }
 
-    let mut rec: Option<Recorder<'_>> = store.as_mut().map(Store::recorder);
+    let rec = store.as_mut().map(Store::recorder);
+    let (summary, stored_id, ui) = drive_run(handle, rec);
+    print_run_end(&ui, &summary, stored_id, &a.id, db);
+    Ok(exit_code(summary.status))
+}
+
+/// 0 = every available core (fallback 1), else `n`.
+fn resolve_threads(n: u32) -> u32 {
+    if n == 0 {
+        std::thread::available_parallelism().map_or(1, |n| u32::try_from(n.get()).unwrap_or(1))
+    } else {
+        n
+    }
+}
+
+/// Open the telemetry providers selected by `src`. `quiet` suppresses every eprintln and pawnio hint of this function
+/// (an `Err` return is unchanged).
+fn open_telemetry(
+    src: &SourceArgs,
+    seed: u64,
+    threads: u32,
+    quiet: bool,
+) -> Result<Vec<Box<dyn TelemetryProvider>>, String> {
+    let mut providers: Vec<Box<dyn TelemetryProvider>> = Vec::new();
+    let sel = if src.no_telemetry { TelemetryArg::None } else { src.telemetry };
+    match sel {
+        TelemetryArg::None => {}
+        TelemetryArg::Synthetic => {
+            if !quiet {
+                eprintln!("telemetry: synthetic (fake data)");
+            }
+            providers.push(Box::new(SyntheticProvider::new(seed, threads)));
+        }
+        TelemetryArg::Pawnio => providers.push(open_cpu(src.pawnio_modules.as_deref(), quiet)?),
+        TelemetryArg::Nvml => providers.push(open_nvml(quiet).map_err(|e| e.to_string())?),
+        TelemetryArg::Auto => {
+            match open_cpu(src.pawnio_modules.as_deref(), quiet) {
+                Ok(p) => providers.push(p),
+                Err(e) => {
+                    if !quiet {
+                        eprintln!("telemetry: PawnIO unavailable ({e})");
+                        e.print_hint();
+                    }
+                }
+            }
+            match open_nvml(quiet) {
+                Ok(p) => providers.push(p),
+                Err(NvmlOpenError::NotInstalled) => {}
+                Err(e) => {
+                    if !quiet {
+                        eprintln!("telemetry: NVML unavailable ({e})");
+                    }
+                }
+            }
+            if providers.is_empty() && !quiet {
+                eprintln!("telemetry: running without telemetry (--telemetry synthetic for fake data)");
+            }
+        }
+    }
+    Ok(providers)
+}
+
+/// Open the hardware error sources selected by `src`. `quiet` suppresses every eprintln and hint of this function
+/// (an `Err` return is unchanged).
+fn open_hw(src: &SourceArgs, quiet: bool) -> Result<Vec<Box<dyn HwErrorSource>>, String> {
+    let mut hw: Vec<Box<dyn HwErrorSource>> = Vec::new();
+    let (mut whea_on, mut mca_banks) = (false, None);
+    // MCA first: its bank kinds let WHEA classify UMC machine checks as memory errors.
+    let mut mca = None;
+    if matches!(src.hw_errors, HwErrorsArg::Auto | HwErrorsArg::Mca) {
+        match McaPoller::open(&resolve_module_dir(src.pawnio_modules.as_deref())) {
+            Ok(m) => mca = Some(m),
+            Err(e) if matches!(src.hw_errors, HwErrorsArg::Mca) => {
+                return Err(format!("{e}{}", pawnio_hint_suffix(e.hint())));
+            }
+            Err(e) => {
+                if !quiet {
+                    eprintln!("hw-errors: MCA polling unavailable ({e})");
+                    print_pawnio_hint(e.hint());
+                }
+            }
+        }
+    }
+    if matches!(src.hw_errors, HwErrorsArg::Auto | HwErrorsArg::Whea) {
+        match WheaSource::start() {
+            Ok(mut w) => {
+                // Accepted limitation: whea-only mode, or auto with MCA unavailable, does not classify UMC banks
+                // (WHEA 18/19 stay ProcessorCore). Also under a hypervisor: IPIDs read 0, so bank kinds are all
+                // Unknown and WHEA 18/19 are not reclassified as Memory either.
+                if let Some(m) = &mca {
+                    w.set_bank_kinds(m.bank_kinds());
+                }
+                whea_on = true;
+                hw.push(Box::new(w));
+            }
+            Err(e) if matches!(src.hw_errors, HwErrorsArg::Whea) => return Err(e.to_string()),
+            Err(e) => {
+                if !quiet {
+                    eprintln!("hw-errors: WHEA subscription unavailable ({e})");
+                }
+            }
+        }
+    }
+    if let Some(m) = mca {
+        mca_banks = Some((m.banks(), m.bank_kinds().umc_banks(), m.virtualized()));
+        hw.push(Box::new(m));
+    }
+    if !quiet && !matches!(src.hw_errors, HwErrorsArg::None) {
+        eprintln!(
+            "hw-errors: whea {}, mca {}",
+            if whea_on { "on" } else { "off" },
+            mca_banks.map_or("off".to_string(), |(n, umc, virt)| telemetry::hwerr::mca::mca_status_text(n, umc, virt))
+        );
+    }
+    Ok(hw)
+}
+
+/// Event loop, join and recorder finish of one started run. Returns the final summary, the stored run id and the live
+/// UI state.
+fn drive_run(handle: engine::RunHandle, rec: Option<Recorder<'_>>) -> (RunSummary, Option<i64>, Live) {
+    let mut rec = rec;
     let mut stored_id = None;
 
     let mut ui = Live::default();
@@ -1414,17 +1526,20 @@ fn cmd_run(a: RunArgs, db: &std::path::Path) -> Result<u8, String> {
             eprintln!("warning: store error: {e}");
         }
     }
-    let summary = summary.unwrap_or(final_summary);
+    (summary.unwrap_or(final_summary), stored_id, ui)
+}
+
+/// Within-run drift and the printed run summary.
+fn print_run_end(ui: &Live, summary: &RunSummary, stored_id: Option<i64>, workload_id: &str, db: &Path) {
     // Within-run drift: only a confirmed drop on a clock-bearing workload needs the stored per-repeat clock. Plain
     // `Store::open` (not `open_store`: no reconcile / event-log I/O); any failure just skips the clock classification.
     let params = analysis::drift::DriftParams::default();
-    let d0 = store::drift::run_drift(&a.id, &summary, None, &params);
+    let d0 = store::drift::run_drift(workload_id, summary, None, &params);
     let points = match stored_id {
         Some(id) if store::drift::needs_points(&d0) => Store::open(db).and_then(|s| s.repeat_points(id)).ok(),
         _ => None,
     };
-    ui.print_summary(&summary, stored_id, &a.id, points.as_ref());
-    Ok(exit_code(summary.status))
+    ui.print_summary(summary, stored_id, workload_id, points.as_ref());
 }
 
 #[derive(Default)]
@@ -1851,6 +1966,49 @@ mod tests {
         for bad in ["=5", "x=", "x=nan", "x=inf", "x", ""] {
             assert!(parse_channel_limit(bad).is_err(), "{bad}");
         }
+    }
+
+    fn abort_args(args: &[&str]) -> Result<super::AbortArgs, clap::Error> {
+        let mut v = vec!["stressbench"];
+        v.extend_from_slice(args);
+        Cli::try_parse_from(v).map(|c| match c.cmd {
+            Cmd::Run(r) => r.abort,
+            Cmd::Suite(crate::suite_cmd::SuiteCmd::Run(a)) => a.abort,
+            _ => panic!("not a run command"),
+        })
+    }
+
+    #[test]
+    fn suite_run_abort_overlay() {
+        let a = abort_args(&[
+            "suite", "run", "quick-check", "--abort-temp", "90", "--abort-channel", "nvml.gpu0_temp=85",
+        ])
+        .unwrap();
+        let o = a.overlay().unwrap().expect("overlay");
+        assert_eq!(o.temp_c, Some(90.0));
+        assert_eq!(o.channels.len(), 1);
+        assert_eq!((o.channels[0].channel.as_str(), o.channels[0].max), ("nvml.gpu0_temp", 85.0));
+        assert_eq!(o.sustain, None);
+        assert!(!o.best_effort);
+        assert!(abort_args(&["suite", "run", "quick-check"]).unwrap().overlay().unwrap().is_none());
+        let s = abort_args(&["suite", "run", "quick-check", "--abort-sustain", "3"]).unwrap();
+        assert_eq!(s.overlay().unwrap().expect("overlay").sustain, Some(3));
+        assert!(abort_args(&["suite", "run", "quick-check", "--abort-channel", "bad"]).unwrap().overlay().is_err());
+    }
+
+    #[test]
+    fn run_abort_limits_default_sustain_is_1() {
+        let a = abort_args(&["run", "cpu.x", "--abort-temp", "90"]).unwrap();
+        let l = a.limits().unwrap();
+        assert_eq!((l.temp_c, l.sustain), (Some(90.0), 1));
+        assert_eq!(abort_args(&["run", "cpu.x", "--abort-sustain", "4"]).unwrap().limits().unwrap().sustain, 4);
+    }
+
+    #[test]
+    fn suite_run_needs_exactly_one_target() {
+        assert!(Cli::try_parse_from(["stressbench", "suite", "run", "quick-check", "--file", "x.json"]).is_err());
+        assert!(Cli::try_parse_from(["stressbench", "suite", "run"]).is_err());
+        assert!(Cli::try_parse_from(["stressbench", "suite", "run", "--file", "x.json"]).is_ok());
     }
 
     #[test]
