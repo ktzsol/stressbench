@@ -259,7 +259,7 @@ fn role_throughput_is_persisted_and_equals_scan() {
 
     // The stored derived_json holds the current version and the role split.
     let d: Value = serde_json::from_str(&db.derived(id).expect("derived_json")).unwrap();
-    assert_eq!(d["v"], json!(4));
+    assert_eq!(d["v"], json!(5));
     assert_eq!(d["roles"].as_array().expect("roles array").len(), 2);
 
     // A fresh scan equals the persisted value.
@@ -273,7 +273,7 @@ fn role_throughput_is_persisted_and_equals_scan() {
 
     // A valid persisted value is served as stored (not rescanned).
     let mut tampered: Value = serde_json::from_str(
-        &serde_json::to_string(&json!({"v": 4, "repeat_clocks": [], "core_map": null, "roles": persisted})).unwrap(),
+        &serde_json::to_string(&json!({"v": 5, "repeat_clocks": [], "core_map": null, "roles": persisted})).unwrap(),
     )
     .unwrap();
     tampered["roles"][0]["repeats"][0]["ops_per_sec"] = json!(12345.0);
@@ -598,17 +598,17 @@ fn role_clocks_persisted_match_scan() {
     let id = record_pinned(&mut db.store, engine::SystemInfo::default(), engine::Pinning::None, gpu_run_with_clock_events(), &[1.0, 2.0]);
     let persisted = db.store.role_points(id).unwrap().expect("persisted");
     let d: Value = serde_json::from_str(&db.derived(id).expect("derived_json")).unwrap();
-    assert_eq!(d["v"], json!(4));
+    assert_eq!(d["v"], json!(5));
     assert_eq!(d["role_clocks"].as_array().expect("role_clocks").len(), 2);
 
     db.set_derived(id, None);
     assert_eq!(db.store.role_points(id).unwrap().expect("scanned"), persisted);
 
-    // A valid v4 value is served as stored.
+    // A valid current-version value is served as stored.
     let ok = |m: f64| json!({"Ok": {"mean_mhz": m, "min_mhz": m, "max_mhz": m, "samples": 5}});
     let clocks = |m: f64| json!([{"repeat": 0, "clock": ok(m)}, {"repeat": 1, "clock": ok(m)}]);
     let mut stored = json!({
-        "v": 4, "repeat_clocks": [], "core_map": null, "roles": null,
+        "v": 5, "repeat_clocks": [], "core_map": null, "roles": null,
         "role_clocks": [{"role": "gpu", "repeat_clocks": clocks(1.0)}, {"role": "cpu", "repeat_clocks": clocks(2.0)}]
     });
     db.set_derived(id, Some(&stored.to_string()));

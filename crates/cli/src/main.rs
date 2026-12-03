@@ -1565,11 +1565,14 @@ fn print_run_end(ui: &Live, summary: &RunSummary, stored_id: Option<i64>, worklo
     // `Store::open` (not `open_store`: no reconcile / event-log I/O); any failure just skips the clock classification.
     let params = analysis::drift::DriftParams::default();
     let d0 = store::drift::run_drift(workload_id, summary, None, &params);
-    let points = match stored_id {
-        Some(id) if store::drift::needs_points(&d0) => Store::open(db).and_then(|s| s.repeat_points(id)).ok(),
+    let st = stored_id.and_then(|id| Store::open(db).ok().map(|s| (id, s)));
+    let points = match &st {
+        Some((id, s)) if store::drift::needs_points(&d0) => s.repeat_points(*id).ok(),
         _ => None,
     };
-    ui.print_summary(summary, stored_id, workload_id, points.as_ref());
+    // Thermal analysis of the stored run; --no-store runs have nothing to read.
+    let thermal = st.as_ref().and_then(|(id, s)| s.thermal(*id).ok().flatten());
+    ui.print_summary(summary, stored_id, workload_id, points.as_ref(), thermal.as_deref());
 }
 
 #[derive(Default)]
@@ -1878,7 +1881,14 @@ impl Live {
         Some(store::link_health::assess(&target, g, w, &means))
     }
 
-    fn print_summary(&self, s: &RunSummary, stored: Option<i64>, workload_id: &str, points: Option<&store::RunPoints>) {
+    fn print_summary(
+        &self,
+        s: &RunSummary,
+        stored: Option<i64>,
+        workload_id: &str,
+        points: Option<&store::RunPoints>,
+        thermal: Option<&[store::ThermalSubject]>,
+    ) {
         println!("status: {:?}", s.status);
         println!("wall: {:.2}s  iterations: {}  errors: {}", s.wall_ns as f64 / 1e9, s.iterations, s.errors);
         for r in &s.repeats {
@@ -1908,6 +1918,12 @@ impl Live {
             }
             for n in h.notes() {
                 println!("note: {n}");
+            }
+        }
+        for t in thermal.unwrap_or_default() {
+            println!("{}", t.summary_line());
+            if let Some(w) = t.warning() {
+                println!("warning: {w}");
             }
         }
         if !s.hw_sources.is_empty() {

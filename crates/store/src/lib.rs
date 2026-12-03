@@ -18,6 +18,8 @@ pub use max_temp::MaxTemp;
 mod regression;
 mod roles;
 mod suites;
+mod thermal;
+pub use thermal::{THERMAL_NOTE, ThermalSubject};
 pub use bundle::{
     BUNDLE_EXTENSION, BUNDLE_FORMAT, BUNDLE_VERSION, BundleInfo, BundleOptions, BundleRun, ImportOutcome, REDACTED,
     default_bundles_dir, read_bundle_info, scrub_profile_paths, unique_bundle_path,
@@ -672,12 +674,12 @@ pub struct RunCounts {
 }
 
 /// Version of the algorithms behind `runs.derived_json`. Bump it whenever repeat_points' clock extraction or
-/// core_map or the per-role throughput or per-role clocks change their output: stored results with another version
-/// are then ignored, and the reader rescans.
-pub(crate) const DERIVED_VERSION: u32 = 4;
+/// core_map or the per-role throughput or per-role clocks or the thermal analysis change their output: stored results
+/// with another version are then ignored, and the reader rescans.
+pub(crate) const DERIVED_VERSION: u32 = 5;
 
-/// Analysis results computed once when a run finishes. If this struct (or `RepeatClock`, `ClockStats`, `CoreMap`
-/// and their parts) gains f64 fields, extend `derived_is_finite`.
+/// Analysis results computed once when a run finishes. If this struct (or `RepeatClock`, `ClockStats`, `CoreMap`,
+/// `ThermalFit` and their parts) gains f64 fields, extend `derived_is_finite`.
 #[derive(Serialize, Deserialize)]
 pub(crate) struct Derived {
     pub v: u32,
@@ -691,6 +693,9 @@ pub(crate) struct Derived {
     /// Per-role clocks of a composite run; None = the run has no roles.
     #[serde(default)]
     pub role_clocks: Option<Vec<RoleClocks>>,
+    /// Thermal subjects; None = no subject (at v5 this means "computed, nothing to show").
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub thermal: Option<Vec<ThermalSubject>>,
 }
 
 /// Per-repeat reference clock of one clock-applicable role (cpu.* / gpu.* sub-workload) of a composite run.
@@ -737,7 +742,29 @@ pub(crate) fn derived_is_finite(d: &Derived) -> bool {
         })
     });
     let roles_ok = d.roles.as_ref().is_none_or(|rs| rs.iter().all(|r| r.repeats.iter().all(|p| p.ops_per_sec.is_finite())));
-    clocks_ok && map_ok && roles_ok
+    let fit_ok = |f: &analysis::thermal::ThermalFit| {
+        let opt = |v: Option<f64>| v.is_none_or(f64::is_finite);
+        [
+            f.baseline_temp_c,
+            f.load_s,
+            f.peak_temp_c,
+            f.steady_window_s,
+            f.steady_temp_c,
+            f.rise_c,
+        ]
+        .iter()
+        .all(|v| v.is_finite())
+            && opt(f.baseline_power_w)
+            && opt(f.steady_power_w)
+            && opt(f.slope_c_per_min)
+            && opt(f.time_to_steady_s)
+            && opt(f.c_per_w)
+            && f.cooldown.as_ref().is_none_or(|c| {
+                c.window_s.is_finite() && c.end_temp_c.is_finite() && c.recovered_s.is_none_or(f64::is_finite)
+            })
+    };
+    let thermal_ok = d.thermal.as_ref().is_none_or(|ts| ts.iter().all(|t| fit_ok(&t.fit)));
+    clocks_ok && map_ok && roles_ok && thermal_ok
 }
 
 const FLUSH_ROWS: usize = 500;
@@ -913,7 +940,11 @@ impl Recorder<'_> {
             Some(s) => self.store.scan_role_throughput(run_id, &detail, s)?,
             None => None,
         };
-        let d = Derived { v: DERIVED_VERSION, repeat_clocks, core_map, roles, role_clocks };
+        let thermal = match &summary {
+            Some(s) => self.store.scan_thermal(run_id, &detail, s)?,
+            None => None,
+        };
+        let d = Derived { v: DERIVED_VERSION, repeat_clocks, core_map, roles, role_clocks, thermal };
         if !derived_is_finite(&d) {
             return Ok(());
         }
@@ -1064,6 +1095,7 @@ mod tests {
             core_map: None,
             roles: None,
             role_clocks: None,
+            thermal: None,
         };
         assert!(derived_is_finite(&derived(clock(1.5))));
         assert!(!derived_is_finite(&derived(clock(f64::NAN))));

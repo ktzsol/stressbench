@@ -399,6 +399,17 @@ pub(crate) fn run_body(r: &RunReport, system: bool) -> Vec<Block> {
             b.push(Block::Para(n));
         }
     }
+    if let Some(ts) = r.thermal.as_ref().filter(|ts| !ts.is_empty()) {
+        b.push(Block::Heading("Thermal".into()));
+        for t in ts {
+            b.push(Block::Para(t.label.clone()));
+            b.push(Block::KeyValues(t.key_values()));
+        }
+        b.push(Block::Para(store::THERMAL_NOTE.into()));
+        for w in ts.iter().filter_map(store::ThermalSubject::warning) {
+            b.push(Block::Warn(w));
+        }
+    }
     if let Some(m) = &r.core_map {
         if r.roles.as_ref().is_some_and(|rs| rs.iter().any(|x| x.role == "cpu")) {
             b.push(Block::Para(
@@ -562,6 +573,75 @@ mod tests {
         for j in ["[1]", "{"] {
             assert_eq!(config_rows(j), flatten(j));
         }
+    }
+
+    #[test]
+    fn thermal_section_is_rendered() {
+        use analysis::thermal::{BaselineKind, ThermalFit};
+        let fit = ThermalFit {
+            baseline_kind: BaselineKind::Idle,
+            baseline_temp_c: 40.0,
+            baseline_power_w: Some(20.0),
+            load_s: 600.0,
+            peak_temp_c: 81.0,
+            steady_window_s: 120.0,
+            steady_temp_c: 80.0,
+            steady_power_w: Some(120.0),
+            rise_c: 40.0,
+            slope_c_per_min: Some(0.05),
+            steady: true,
+            time_to_steady_s: Some(240.0),
+            c_per_w: Some(0.4),
+            cooldown: None,
+        };
+        let subject = store::ThermalSubject {
+            label: "CPU package".into(),
+            temp_channel: "amd.tctl".into(),
+            power_channel: Some("amd.package_power".into()),
+            fit,
+        };
+        let row = store::RunRow {
+            id: 1,
+            uuid: "u".into(),
+            workload_id: "cpu.mock".into(),
+            mode: "bench".into(),
+            label: None,
+            started_at: "2026-01-01T00:00:00Z".into(),
+            status: Some("completed".into()),
+            ops_per_sec_mean: None,
+            repeat_ops_per_sec: Vec::new(),
+            errors: None,
+        };
+        let detail = store::RunDetail {
+            row,
+            spec_json: SPEC.into(),
+            resolved_params_json: "{}".into(),
+            summary_json: None,
+            system_json: None,
+            affinity_json: None,
+            channels_json: "[]".into(),
+            devices_json: None,
+            crash: None,
+            derived_json: None,
+        };
+        let mut r = RunReport {
+            detail,
+            summary: None,
+            points: None,
+            core_map: None,
+            link: None,
+            roles: None,
+            role_points: None,
+            thermal: Some(vec![subject]),
+        };
+        let md = crate::render_run(&r, crate::Format::Markdown, &crate::Meta::now());
+        assert!(md.contains("## Thermal"), "{md}");
+        assert!(md.contains("Thermal resistance"), "{md}");
+        assert!(md.contains(store::THERMAL_NOTE), "{md}");
+        assert!(md.contains("0.400 °C/W"), "{md}");
+        r.thermal = None;
+        let md = crate::render_run(&r, crate::Format::Markdown, &crate::Meta::now());
+        assert!(!md.contains("## Thermal"), "{md}");
     }
 
     #[test]

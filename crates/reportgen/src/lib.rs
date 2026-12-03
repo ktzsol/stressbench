@@ -69,6 +69,8 @@ pub struct RunReport {
     pub roles: Option<Vec<store::RoleThroughput>>,
     /// Per-role clock points of a composite run (cpu./gpu. roles); None otherwise or on error.
     pub role_points: Option<Vec<store::RolePoints>>,
+    /// Thermal analysis of the stressed CPU package / GPU; None when there is no subject or on error.
+    pub thermal: Option<Vec<store::ThermalSubject>>,
 }
 
 /// Loads a run. `get_run` and the summary are fatal on error; the repeat points are optional.
@@ -80,7 +82,8 @@ pub fn gather_run(store: &store::Store, id: RunId) -> Result<RunReport, store::S
     let link = store.link_health(id).ok().flatten();
     let roles = store.role_throughput(id).ok().flatten();
     let role_points = store.role_points(id).ok().flatten();
-    Ok(RunReport { detail, summary, points, core_map, link, roles, role_points })
+    let thermal = store.thermal(id).ok().flatten();
+    Ok(RunReport { detail, summary, points, core_map, link, roles, role_points, thermal })
 }
 
 /// Header + rows of the per-role table of a composite run, shared with the GUI: one row per role with its own unit,
@@ -173,6 +176,7 @@ pub fn gather_suite(store: &store::Store, id: i64, with_runs: bool) -> Result<Su
                 link: None,
                 roles: None,
                 role_points: None,
+                thermal: None,
             }),
             None => None,
         };

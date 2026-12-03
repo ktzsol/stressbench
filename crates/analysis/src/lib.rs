@@ -6,6 +6,7 @@ use serde::Serialize;
 pub mod drift;
 pub mod longitudinal;
 mod progression;
+pub mod thermal;
 pub use progression::*;
 
 /// Descriptive statistics of one sample.

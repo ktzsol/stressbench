@@ -78,6 +78,8 @@ struct Detail {
     role_drift: Vec<String>,
     /// PCIe link health lines (summary, throughput %, notes); the warning, if any, is in `warnings`.
     link: Vec<String>,
+    /// Thermal analysis summary lines (one per subject); a still-heating warning, if any, is in `warnings`.
+    thermal: Vec<String>,
     repeats: Vec<RepeatSummary>,
     /// Per-role table (header, rows) of a composite (sys.*) run, each role in its own unit.
     roles: Option<(Vec<String>, Vec<Vec<String>>)>,
@@ -195,6 +197,17 @@ fn load_detail(db: &Path, id: i64) -> Result<Detail, store::StoreError> {
             warnings.push(w);
         }
     }
+    let mut thermal = Vec::new();
+    match store.thermal(id) {
+        Ok(Some(ts)) => {
+            for t in &ts {
+                thermal.push(t.summary_line());
+                warnings.extend(t.warning());
+            }
+        }
+        Ok(None) => {}
+        Err(e) => warnings.push(format!("Thermal analysis unavailable: {e}")),
+    }
     let (mut core_map, mut core_hint, mut core_note) = (None, None, None);
     let cpu_role = store::roles_of_json(d.devices_json.as_deref()).is_some_and(|rs| rs.iter().any(|x| x.role == "cpu"));
     if r.workload_id.starts_with("cpu.") || cpu_role {
@@ -228,6 +241,7 @@ fn load_detail(db: &Path, id: i64) -> Result<Detail, store::StoreError> {
         drift,
         role_drift,
         link,
+        thermal,
         repeats,
         roles,
         hw,
@@ -563,6 +577,9 @@ impl HistoryView {
             ui.weak(l);
         }
         for l in &d.link {
+            ui.weak(l);
+        }
+        for l in &d.thermal {
             ui.weak(l);
         }
         if !d.repeats.is_empty() {

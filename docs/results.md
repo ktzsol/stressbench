@@ -194,7 +194,7 @@ first repeat and a cooldown after the last. Telemetry and hardware-error polling
 keeps counting, but no worker exists, so no iterations are recorded. Each phase is 1 ms to 1 h.
 
 The start of each phase is stored as a `soak_phase` event (`idle_baseline`, `load`, `cooldown`) with its time since run start
-and the planned length. It is not an error and counts as nothing. A later release uses these markers to split a run's
+and the planned length. It is not an error and counts as nothing. The thermal analysis (below) uses these markers to split a run's
 telemetry into baseline, load and cooldown.
 
 - The baseline runs once before the first repeat and the cooldown once after the last, not around each repeat.
@@ -214,6 +214,46 @@ telemetry into baseline, load and cooldown.
 
 Without telemetry channels the phases record nothing, and the CLI and GUI warn. The run report shows a `Soak` configuration
 row (`idle baseline`, `cooldown`) when the phases were set.
+
+## Thermal analysis
+
+For a run of a `cpu.*` or `gpu.*` workload, and for every `sys.*` run (the CPU package, plus the GPU when it has a GPU
+role), Stressbench analyses the temperature of the stressed part: the CPU package (`amd.tctl`, else `intel.package_temp`, else
+`synthetic.package_temp`, with the matching `*.package_power` channel when present) and the stressed GPU (the telemetry
+device it was matched to: `<prefix>temp` and `<prefix>power`, never `<prefix>power_limit`). `mem.*` and `storage.*` runs
+have no thermal analysis. A run without the temperature channel, or with fewer than 3 temperature samples during the load,
+shows nothing.
+
+The result is computed when the run finishes and stored with the other derived results; older runs are analysed when you
+view them.
+
+**Windows.** The load is the time from the first repeat to the end of the run (to the start of the cooldown on a soak run).
+With `--idle-before` the idle baseline phase gives the baseline; without it the baseline is the median of the first 3 load
+samples, labelled "load start (probably warm)" because the part was likely already warm. The cooldown phase is the soak
+cooldown. A soak run stopped during the idle baseline has no load and no analysis.
+
+**Metrics.**
+
+- **Baseline:** median temperature (and power) over the idle phase, or the load-start fallback.
+- **Steady:** the median temperature and power over the steady window, the last 20% of the load but at least 120 s (or the
+  whole load when it is shorter than 120 s).
+- **Rise:** steady temperature minus baseline. **Peak:** the highest temperature in the load window.
+- **Steadiness:** the least-squares slope of temperature over the steady window. At most 0.3 °C/min counts as steady. A
+  slope above that on a load of at least 120 s adds a warning ("still changing, run longer"); shorter runs are expected to
+  still be heating and only say "NOT steady".
+- **Time to steady:** seconds from the load start until the 10 s trailing median of the temperature stays within 1 °C of the
+  steady temperature to the end of the load. Only given for a steady run.
+- **Thermal resistance (°C/W):** rise divided by the power rise (steady power minus idle power). Needs the idle baseline and a
+  power rise of at least 5 W.
+- **Cooldown:** the temperature at the end of the cooldown and, with the idle baseline, the time until it was back within
+  2 °C of the idle temperature; otherwise the summary shows the temperature the cooldown ended at.
+
+It appears in the run report (a `Thermal` section), the GUI History detail and the CLI summary of a stored run (`--no-store`
+runs print nothing, there is nothing to read).
+
+Caveats: temperatures and power are the sensors' readings, not wall power; AMD Tctl may include a vendor offset; °C/W needs an idle baseline (`--idle-before`) and a power rise of at least 5 W. The maximum
+temperature shown elsewhere (suite reports, `max_temperature`) is unchanged: it covers the whole run, including the idle and
+cooldown phases.
 
 ## PCIe link health
 
