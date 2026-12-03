@@ -159,12 +159,14 @@ During an idle the engine sleeps in steps of at most 250 ms, so a stop request i
 
 The reference clock of the regression analysis is the active clock (C0 frequency), so idle time does not lower it.
 
-The core map uses only telemetry ticks a core was busy for at least 90% of. Idles between a core's own iterations count as
-busy, but ticks that fall in a trailing idle are dropped, so a scheduled run can have fewer per-core clock, voltage and
-power samples. The idles inside a core's run are counted, though: per-core power is averaged over the whole tick, idle
-included, and voltage, like the requested clock, is a point sample that may be taken mid-idle. Ticks that lie wholly
-inside an idle count too. So the per-core clock, voltage and power of a scheduled run mix load and idle ticks and are
-not load-phase values.
+The core map uses only telemetry ticks a core was busy for at least 90% of. Short gaps between a core's own
+iterations count as busy, but on a scheduled run a gap of half the shortest idle or more does not. So a tick counts
+only when load fills at least 90% of it: per-core clock and power come from ticks that are at least 90% load.
+Voltage, like the requested clock, is sampled at the tick instant, so it can still land in a short idle. With the
+default 500 ms telemetry interval and 250 ms load window, a tick counts only when the idles inside it add up to
+50 ms or less, so a scheduled run has few per-core samples, and a schedule with only long idles (for example
+`--idle 200ms`) has none. For per-core values on a scheduled run, use a telemetry interval well under the load
+window, or idles short enough to fit inside a tick.
 
 The live ops/s readout averages over wall-clock time, idle included, so on a scheduled run it reads below the summary
 figure.

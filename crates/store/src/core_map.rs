@@ -301,6 +301,12 @@ pub(crate) struct CoreMapScan {
     any_mapped: bool,
     segs: HashMap<(i64, i64), Seg>,
     prev: Option<(i64, i64, LpKey, i64)>,
+    /// The longest gap between one worker's consecutive iterations (same repeat, worker, lp) that still counts as busy:
+    /// half the shortest scheduled idle, so verify/bookkeeping gaps inside a load window are still bridged but a
+    /// scheduled idle (and a worker parked waiting for the others before an idle, when that wait is longer) is not.
+    /// Accepted trade-off: on a scheduled run, a workload whose verify gaps reach the threshold (1 ms at the default
+    /// 2 ms shortest idle) loses those ticks when the gaps exceed 10% of a tick.
+    bridge_max_ns: i64,
 }
 
 impl CoreMapScan {
@@ -319,6 +325,13 @@ impl CoreMapScan {
         };
         let Some(sys) = parse_system(detail.system_json.as_deref())? else { return Ok(None) };
         let spec: serde_json::Value = serde_json::from_str(&detail.spec_json).unwrap_or_default();
+        let bridge_max_ns = if spec["load_schedule"].is_null() {
+            i64::MAX
+        } else {
+            let idle_ms = spec["load_schedule"]["idle_ms"].as_array();
+            let min_idle_ms = idle_ms.and_then(|a| a.iter().filter_map(|v| v.as_u64()).min());
+            min_idle_ms.map_or(0, |m| i64::try_from(m.saturating_mul(1_000_000) / 2).unwrap_or(i64::MAX))
+        };
         let pinning = spec["pinning"].as_str().map(str::to_owned);
         if pinning.as_deref() == Some("none") {
             return Ok(None);
@@ -374,6 +387,7 @@ impl CoreMapScan {
             any_mapped: false,
             segs: HashMap::new(),
             prev: None,
+            bridge_max_ns,
         }))
     }
 
@@ -403,7 +417,14 @@ impl CoreMapScan {
         let end = it.t_start_ns.saturating_add(it.duration_ns.max(0));
         let lp_key = it.lp_group.zip(it.lp_number);
         let span_start = match self.prev {
-            Some((r, w, l, pe)) if r == it.repeat && w == it.worker && l == lp_key => pe.min(it.t_start_ns),
+            Some((r, w, l, pe))
+                if r == it.repeat && w == it.worker && l == lp_key && {
+                    let gap = it.t_start_ns.saturating_sub(pe);
+                    gap <= 0 || gap < self.bridge_max_ns
+                } =>
+            {
+                pe.min(it.t_start_ns)
+            }
             _ => it.t_start_ns,
         };
         self.prev = Some((it.repeat, it.worker, lp_key, end));
@@ -466,6 +487,7 @@ impl CoreMapScan {
             any_mapped,
             segs,
             prev: _,
+            bridge_max_ns: _,
         } = self;
         if !any_mapped && !cycle_interrupted {
             return Ok(None);

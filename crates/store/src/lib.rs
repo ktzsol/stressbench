@@ -674,7 +674,7 @@ pub struct RunCounts {
 /// Version of the algorithms behind `runs.derived_json`. Bump it whenever repeat_points' clock extraction or
 /// core_map or the per-role throughput or per-role clocks change their output: stored results with another version
 /// are then ignored, and the reader rescans.
-pub(crate) const DERIVED_VERSION: u32 = 3;
+pub(crate) const DERIVED_VERSION: u32 = 4;
 
 /// Analysis results computed once when a run finishes. If this struct (or `RepeatClock`, `ClockStats`, `CoreMap`
 /// and their parts) gains f64 fields, extend `derived_is_finite`.

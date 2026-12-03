@@ -570,18 +570,14 @@ fn scheduled_run_has_no_stretch() {
 }
 
 #[test]
-fn scheduled_run_with_idles_drops_trailing_idle_ticks() {
-    // Telemetry every 500 ms; the core is loaded for 250 ms then idle for 200 ms. Idle gaps between one core's
-    // iterations are bridged (they count as covered), but the last load ends at 1600 so the tick at 2000 is not covered.
-    let ticks_500 = || {
-        let mut ev = ticks(2000, &chans_both());
-        ev.retain(|e| matches!(e, RunEvent::Telemetry { t_ns, .. } if t_ns % (500 * MS) == 0));
-        ev
-    };
-    let mut plain_ev = ticks_500();
-    plain_ev.extend(its(0, 2000, lp(0)));
-    let mut sched_ev = ticks_500();
-    for start in [0, 450, 900, 1350] {
+fn scheduled_run_idles_are_not_busy() {
+    // Telemetry every 100 ms; 250 ms of load then a 200 ms idle. Idles are not bridged, so only ticks that are at
+    // least 90% load count: tick ends 100, 200, 600, 700, 1000, 1100, 1500, 1600.
+    let starts = [0, 450, 900, 1350];
+    let mut plain_ev = ticks(2000, &chans_both());
+    plain_ev.extend(its(0, 1600, lp(0)));
+    let mut sched_ev = ticks(2000, &chans_both());
+    for start in starts {
         sched_ev.extend(its(start, start + 250, lp(0)));
     }
     let mut store = Store::open_in_memory().unwrap();
@@ -589,11 +585,61 @@ fn scheduled_run_with_idles_drops_trailing_idle_ticks() {
     let mut r = Rec::new(sched_ev);
     r.load_schedule = Some(engine::LoadSchedule::default());
     let m = rec_map(&mut store, r);
-    let n_plain = plain.cores[0].active_clock.as_ref().unwrap().samples;
-    assert_eq!(n_plain, 4);
+    let p0 = &plain.cores[0];
+    assert_eq!(p0.active_clock.as_ref().unwrap().samples, 16);
+    assert_eq!(p0.vid.as_ref().unwrap().samples, 16);
+    assert_eq!(p0.power.as_ref().unwrap().samples, 16);
     let c0 = &m.cores[0];
-    assert_eq!(c0.active_clock.as_ref().unwrap().samples, 3);
-    assert_eq!(c0.vid.as_ref().unwrap().samples, 3);
-    assert_eq!(c0.power.as_ref().unwrap().samples, 3);
+    assert_eq!(c0.active_clock.as_ref().unwrap().samples, 8);
+    assert_eq!(c0.vid.as_ref().unwrap().samples, 8);
+    assert_eq!(c0.power.as_ref().unwrap().samples, 8);
     assert!(c0.stretch_pct.is_none());
+}
+
+#[test]
+fn scheduled_run_at_500ms_ticks_has_no_mixed_samples() {
+    let mut ev = ticks(2000, &chans_both());
+    ev.retain(|e| matches!(e, RunEvent::Telemetry { t_ns, .. } if t_ns % (500 * MS) == 0));
+    for start in [0, 450, 900, 1350] {
+        ev.extend(its(start, start + 250, lp(0)));
+    }
+    let mut store = Store::open_in_memory().unwrap();
+    let mut r = Rec::new(ev);
+    r.load_schedule = Some(engine::LoadSchedule::default());
+    let m = rec_map(&mut store, r);
+    let c0 = &m.cores[0];
+    assert!(c0.active_clock.is_none() && c0.vid.is_none() && c0.power.is_none());
+}
+
+#[test]
+fn scheduled_run_bridges_gaps_shorter_than_half_the_shortest_idle() {
+    // 8 ms iterations every 10 ms: 2 ms gaps, 80% raw coverage.
+    let events = || {
+        let mut ev = ticks(1000, &chans_both());
+        ev.extend((0..1000).step_by(10).map(|t| {
+            RunEvent::Iteration(IterationRecord {
+                repeat: 0,
+                worker: 0,
+                index: t / 10,
+                t_start_ns: t * MS,
+                duration_ns: 8 * MS,
+                ops: 1,
+                bytes: 0,
+                extra: Vec::new(),
+                lp: lp(0),
+            })
+        }));
+        ev
+    };
+    let samples = |schedule: Option<engine::LoadSchedule>| {
+        let mut store = Store::open_in_memory().unwrap();
+        let mut r = Rec::new(events());
+        r.load_schedule = schedule;
+        let m = rec_map(&mut store, r);
+        m.cores[0].active_clock.as_ref().map(|s| s.samples)
+    };
+    let bridged = samples(Some(engine::LoadSchedule { load_ms: 250, idle_ms: vec![20, 200] }));
+    assert!(bridged.unwrap() >= 9);
+    assert_eq!(samples(Some(engine::LoadSchedule { load_ms: 250, idle_ms: vec![4] })), None);
+    assert_eq!(samples(None), bridged);
 }
