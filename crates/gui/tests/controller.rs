@@ -373,6 +373,20 @@ fn suite_invalid_preflight_errs_and_stores_nothing() {
 }
 
 #[test]
+fn suite_overlay_is_strict() {
+    let mut ctrl = RunController::new(default_registry().unwrap());
+    let opts = RunOptions { telemetry: TelemetryChoice::None, hw_errors: HwErrorsChoice::None, ..RunOptions::default() };
+    let temp = suite::AbortDef { temp_c: Some(90.0), ..Default::default() };
+    let err = ctrl.start_suite(suite_def(&[cpu_step(1)]), None, Some(temp), &opts).unwrap_err();
+    assert!(err.contains("step 1"), "{err}");
+    assert!(!ctrl.is_running());
+    let stall = suite::AbortDef { stall: Some(Duration::from_secs(30)), ..Default::default() };
+    ctrl.start_suite(suite_def(&[cpu_step(1)]), None, Some(stall), &opts).unwrap();
+    wait_idle(&mut ctrl, Duration::from_secs(60));
+    assert_eq!(suite_summary(&ctrl).status, RunStatus::Completed);
+}
+
+#[test]
 fn suite_and_run_exclude_each_other() {
     let mut ctrl = RunController::new(default_registry().unwrap());
     ctrl.start_suite(suite_def(&[cpu_step(30)]), None, None, &store_opts(None)).unwrap();

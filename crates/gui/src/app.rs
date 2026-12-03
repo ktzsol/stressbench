@@ -111,6 +111,7 @@ pub struct GuiApp {
     telemetry: TelemetryChoice,
     hw_errors: HwErrorsChoice,
     abort: settings::AbortSettings,
+    suite_abort: settings::AbortSettings,
     module_dir: String,
     store_enabled: bool,
     db_path: std::path::PathBuf,
@@ -280,6 +281,7 @@ impl GuiApp {
             telemetry: TelemetryChoice::Auto,
             hw_errors: HwErrorsChoice::Auto,
             abort: settings::AbortSettings::default(),
+            suite_abort: settings::AbortSettings::default(),
             module_dir: default_module_dir.clone(),
             store_enabled: true,
             db_path: default_db_path(),
@@ -340,6 +342,7 @@ impl GuiApp {
         self.telemetry = s.telemetry;
         self.hw_errors = s.hw_errors;
         self.abort = s.abort.clone();
+        self.suite_abort = s.suite_abort.clone();
         self.module_dir = s.module_dir.clone().unwrap_or_else(|| self.default_module_dir.clone());
         self.store_enabled = s.store_enabled;
         self.window = s.window;
@@ -391,6 +394,7 @@ impl GuiApp {
             telemetry: self.telemetry,
             hw_errors: self.hw_errors,
             abort: self.abort.clone(),
+            suite_abort: self.suite_abort.clone(),
             module_dir: if self.module_dir.trim() == self.default_module_dir {
                 None
             } else {
@@ -482,6 +486,7 @@ impl GuiApp {
 
     fn start_run(&mut self, spec: RunSpec, opts: RunOptions) {
         self.suite_export_result = None;
+        self.suite_export = None;
         self.last_error = self.ctrl.start_with(spec, &opts).err();
     }
 
@@ -668,7 +673,9 @@ impl GuiApp {
                         let label = (!label.is_empty()).then(|| label.to_string());
                         let opts = self.run_options();
                         self.suite_export_result = None;
-                        self.last_error = self.ctrl.start_suite(def, label, None, &opts).err();
+                        self.suite_export = None;
+                        let overlay = self.suite_abort.to_overlay();
+                        self.last_error = self.ctrl.start_suite(def, label, overlay, &opts).err();
                     }
                     if ui.add_enabled(running, egui::Button::new("Stop")).clicked() {
                         self.ctrl.stop();
@@ -715,14 +722,21 @@ impl GuiApp {
     }
 
     /// Collapsed-by-default abort limit rows (per-channel limits are CLI-only).
-    fn abort_section(&mut self, ui: &mut egui::Ui) {
-        let n = self.abort.enabled_count();
-        let title = if n > 0 { format!("Abort limits ({n} on)") } else { "Abort limits".to_string() };
+    /// `for_suite` edits the separate suite overlay limits instead of the single-run ones.
+    fn abort_section(&mut self, ui: &mut egui::Ui, for_suite: bool) {
         let needs_tele = self.telemetry == TelemetryChoice::None;
         let needs_hw = self.hw_errors == HwErrorsChoice::None;
-        let a = &mut self.abort;
+        let a = if for_suite { &mut self.suite_abort } else { &mut self.abort };
+        let n = a.enabled_count();
+        let base = if for_suite { "Extra abort limits" } else { "Abort limits" };
+        let title = if n > 0 { format!("{base} ({n} on)") } else { base.to_string() };
+        let sustain_hover = if for_suite {
+            "Consecutive telemetry samples at or over a temperature/power limit needed to stop the run. 1 = keep the suite's own sustain; above 1 replaces it for all temperature/power/channel limits."
+        } else {
+            "Consecutive telemetry samples at or over a temperature/power limit needed to stop the run."
+        };
         egui::CollapsingHeader::new(title)
-            .id_salt("abort-limits")
+            .id_salt(if for_suite { "suite-abort-limits" } else { "abort-limits" })
             .default_open(false)
             .show(ui, |ui| {
                 ui.horizontal(|ui| {
@@ -766,9 +780,7 @@ impl GuiApp {
                 });
                 ui.horizontal(|ui| {
                     ui.label("Sustain (samples)");
-                    ui.add(egui::DragValue::new(&mut a.sustain).range(1..=100)).on_hover_text(
-                        "Consecutive telemetry samples at or over a temperature/power limit needed to stop the run.",
-                    );
+                    ui.add(egui::DragValue::new(&mut a.sustain).range(1..=100)).on_hover_text(sustain_hover);
                 });
             });
     }
@@ -911,12 +923,15 @@ impl GuiApp {
         ui.add(
             egui::Label::new(
                 egui::RichText::new(
-                    "Abort limits come from the suite definition; the abort settings of a single run do not apply.",
+                    "Extra abort limits apply to every step on top of the suite's own; a limit set here replaces the \
+                     suite's value for that limit. They are strict: Start fails if a needed telemetry or hardware \
+                     error source is missing.",
                 )
                 .weak(),
             )
             .wrap(),
         );
+        self.abort_section(ui, true);
     }
 
     /// Telemetry, hardware-error and PawnIO module settings shared by both run kinds.
@@ -1106,7 +1121,7 @@ impl GuiApp {
         }
         ui.separator();
         self.sources_section(ui);
-        self.abort_section(ui);
+        self.abort_section(ui, false);
         ui.checkbox(&mut self.store_enabled, "Save run to history")
             .on_hover_text(self.db_path.display().to_string());
         ui.separator();
@@ -1765,6 +1780,47 @@ mod tests {
         // A stale cache of another suite never enables Start.
         a.suite_checks = Some((0, vec![suite::StepCheck::Ok]));
         assert!(!a.suite_start_enabled());
+        a.ctrl.shutdown();
+    }
+
+    #[test]
+    fn suite_abort_settings_persist_independently() {
+        let path = std::env::temp_dir().join(format!("sb-gui-settings-{}.json", uuid::Uuid::new_v4()));
+        let sa = crate::settings::AbortSettings { power_on: true, ..Default::default() };
+        let gs = GuiSettings { suite_abort: sa.clone(), run_kind: RunKind::Suite, ..GuiSettings::default() };
+        let mut a = app().with_settings(gs, path);
+        assert_eq!(a.settings_snapshot().suite_abort, sa);
+        assert_eq!(a.abort, crate::settings::AbortSettings::default());
+        render(&mut a, egui::vec2(960.0, 600.0));
+        a.ctrl.shutdown();
+    }
+
+    #[test]
+    fn suite_progress_header_renders() {
+        let mut a = app();
+        a.telemetry = crate::controller::TelemetryChoice::Synthetic;
+        a.hw_errors = crate::controller::HwErrorsChoice::None;
+        a.store_enabled = false;
+        a.run_kind = RunKind::Suite;
+        let text = r#"{"name": "hdr", "description": "d", "steps": [
+            {"workload": "cpu.int-mix", "mode": "stress", "duration": "1s", "threads": 1}]}"#;
+        let def = suite::SuiteDef::from_json(text, "test").unwrap();
+        a.ctrl.start_suite(def, None, None, &a.run_options()).unwrap();
+        let ctx = egui::Context::default();
+        let input = egui::RawInput {
+            screen_rect: Some(egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(960.0, 600.0))),
+            ..Default::default()
+        };
+        ctx.run_ui(input.clone(), |ui| a.run_view(ui)).drop_without_applying_deltas();
+        let t0 = std::time::Instant::now();
+        while a.ctrl.is_running() {
+            assert!(t0.elapsed() < std::time::Duration::from_secs(30), "suite did not finish");
+            a.ctrl.poll();
+            std::thread::sleep(std::time::Duration::from_millis(20));
+        }
+        ctx.run_ui(input, |ui| a.run_view(ui)).drop_without_applying_deltas();
+        let p = a.ctrl.suite_progress().expect("suite progress");
+        assert!(crate::suite_run::lock_suite(&p).summary.is_some());
         a.ctrl.shutdown();
     }
 

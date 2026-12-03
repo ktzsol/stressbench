@@ -74,6 +74,8 @@ pub struct GuiSettings {
     pub window: WindowChoice,
     /// Abort limits.
     pub abort: AbortSettings,
+    /// Abort limits added on top of a suite's own (Suite mode of the Run tab).
+    pub suite_abort: AbortSettings,
     /// Days after which the newest baseline series of a workload counts as overdue (Track tab and nav reminder); 0 = off.
     pub track_reminder_days: f64,
     /// Run tab mode: single workload or suite.
@@ -148,6 +150,25 @@ impl AbortSettings {
         }
     }
 
+    /// Strict suite overlay for the enabled rows (like `suite run --abort-*`); `None` when no row is enabled.
+    /// Values are sanitized first; `sustain` is only set when a temperature/power row is on and it is > 1
+    /// (an overlay sustain replaces the suite's own, so the form's default of 1 means "keep the suite's").
+    pub fn to_overlay(&self) -> Option<suite::AbortDef> {
+        let a = self.clone().sanitized();
+        if a.enabled_count() == 0 {
+            return None;
+        }
+        Some(suite::AbortDef {
+            temp_c: a.temp_on.then_some(a.temp_c),
+            power_w: a.power_on.then_some(a.power_w),
+            channels: Vec::new(),
+            hw_errors: a.hw_on.then_some(a.hw_errors),
+            stall: a.stall_on.then(|| std::time::Duration::from_secs_f64(a.stall_secs)),
+            sustain: ((a.temp_on || a.power_on) && a.sustain > 1).then_some(a.sustain),
+            best_effort: false,
+        })
+    }
+
     /// Number of enabled limits.
     pub fn enabled_count(&self) -> usize {
         [self.temp_on, self.power_on, self.hw_on, self.stall_on].iter().filter(|b| **b).count()
@@ -171,6 +192,7 @@ impl Default for GuiSettings {
             store_enabled: true,
             window: WindowChoice::Min1,
             abort: AbortSettings::default(),
+            suite_abort: AbortSettings::default(),
             track_reminder_days: 7.0,
             run_kind: RunKind::Workload,
             suite_name: None,
@@ -190,6 +212,7 @@ impl GuiSettings {
             self.cycle_dwell_secs.clamp(0.1, 3600.0)
         };
         self.abort = self.abort.sanitized();
+        self.suite_abort = self.suite_abort.sanitized();
         self.track_reminder_days = if self.track_reminder_days.is_finite() {
             self.track_reminder_days.clamp(0.0, 365.0)
         } else {
@@ -344,6 +367,39 @@ mod tests {
         assert_eq!(on.stall, Some(std::time::Duration::from_secs(60)));
         assert_eq!(on.hw_errors, None);
         assert_eq!(on.power_w, None);
+    }
+
+    #[test]
+    fn suite_overlay_from_rows() {
+        assert_eq!(AbortSettings::default().to_overlay(), None);
+        let t = AbortSettings { temp_on: true, temp_c: 90.0, sustain: 3, ..AbortSettings::default() }
+            .to_overlay()
+            .unwrap();
+        assert_eq!((t.temp_c, t.sustain), (Some(90.0), Some(3)));
+        assert_eq!((t.power_w, t.hw_errors, t.stall), (None, None, None));
+        assert!(t.channels.is_empty());
+        assert!(!t.best_effort);
+        let s = AbortSettings { stall_on: true, stall_secs: 30.0, sustain: 5, ..AbortSettings::default() }
+            .to_overlay()
+            .unwrap();
+        assert_eq!(s.stall, Some(std::time::Duration::from_secs(30)));
+        assert_eq!(s.sustain, None);
+        let p = AbortSettings { power_on: true, sustain: 1, ..AbortSettings::default() }.to_overlay().unwrap();
+        assert_eq!((p.power_w, p.sustain), (Some(250.0), None));
+        let n = AbortSettings { temp_on: true, temp_c: f64::NAN, ..AbortSettings::default() }.to_overlay().unwrap();
+        assert_eq!(n.temp_c, Some(95.0));
+    }
+
+    #[test]
+    fn suite_abort_round_trip_and_missing() {
+        let s = GuiSettings {
+            suite_abort: AbortSettings { temp_on: true, ..AbortSettings::default() },
+            ..GuiSettings::default()
+        };
+        let back: GuiSettings = serde_json::from_str(&serde_json::to_string(&s).unwrap()).unwrap();
+        assert_eq!(back, s);
+        let old: GuiSettings = serde_json::from_str(r#"{"repeats":5}"#).unwrap();
+        assert_eq!(old.suite_abort, AbortSettings::default());
     }
 
     #[test]
