@@ -808,7 +808,7 @@ fn kernel_whea_info_memory_pcie_rows() {
 
 #[test]
 fn kernel_whea_cleared_poison() {
-    let e = kfields(&[(32, &0xdead_beef_000u64.to_le_bytes())], 40, ID_CLEARED_POISON);
+    let e = kfields(&[(32, &0x0dea_dbee_f000u64.to_le_bytes())], 40, ID_CLEARED_POISON);
     assert_eq!((e.severity, e.component, e.counts()), (HwSeverity::Uncorrected, HwComponent::Memory, true));
     assert!(e.detail.contains("addr=0xdeadbeef000"), "{}", e.detail);
     assert_eq!(e.mci_addr, None);
