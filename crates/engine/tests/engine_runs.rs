@@ -805,6 +805,7 @@ fn hw(sev: HwSeverity, comp: HwComponent, pre: bool) -> HwError {
         error_type: None,
         mca_ipid: None,
         mci_synd: None,
+        entry_id: None,
         preexisting: pre,
         detail: "scripted".into(),
     }

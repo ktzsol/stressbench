@@ -1,4 +1,5 @@
 //! Hardware error detection: WHEA event log subscription and AMD SMCA MCA polling.
+pub mod kernel_whea;
 pub mod mca;
 pub mod postmortem;
 #[cfg(test)]
@@ -16,6 +17,8 @@ pub enum HwErrorOrigin {
     Whea,
     /// Polled machine-check banks.
     Mca,
+    /// Kernel-WHEA/Operational event 42 (WHEA event log entry).
+    KernelWhea,
 }
 
 /// Severity of a detection.
@@ -99,6 +102,9 @@ pub struct HwError {
     /// MCA_SYND, when STATUS.SyndV was set.
     #[serde(default)]
     pub mci_synd: Option<u64>,
+    /// WHEA_EVENT_LOG_ENTRY_ID of a Kernel-WHEA event 42 (0x8000_00xx).
+    #[serde(default)]
+    pub entry_id: Option<u32>,
     /// MCA baseline hit (taken before the run).
     #[serde(default)]
     pub preexisting: bool,

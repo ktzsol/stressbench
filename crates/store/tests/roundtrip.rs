@@ -212,6 +212,7 @@ fn hardware_error_event_is_stored() {
         error_type: None,
         mca_ipid: None,
         mci_synd: None,
+        entry_id: None,
         preexisting: false,
         detail: "x".into(),
     };

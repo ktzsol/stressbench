@@ -113,7 +113,7 @@ enum Cmd {
         #[arg(long, default_value_t = 3)]
         count: u32,
     },
-    /// Print recent WHEA-Logger events from the System log (no run).
+    /// Print recent WHEA-Logger events (or Kernel-WHEA entries, or MCA bank kinds) (no run).
     HwErrors {
         /// Maximum number of events.
         #[arg(long, default_value_t = 20)]
@@ -121,6 +121,9 @@ enum Cmd {
         /// List the MCA bank kinds (IPID) instead of WHEA events (needs PawnIO and elevation).
         #[arg(long)]
         banks: bool,
+        /// List Kernel-WHEA/Operational event 42 entries (decoded WHEA event log entries) instead of WHEA-Logger events.
+        #[arg(long, conflicts_with = "banks")]
+        kernel: bool,
         /// Directory with the PawnIO modules (with --banks).
         #[arg(long)]
         pawnio_modules: Option<PathBuf>,
@@ -477,6 +480,7 @@ fn main() -> ExitCode {
         Cmd::Cores { run_id } => cmd_cores(&db, run_id),
         Cmd::Sensors { pawnio_modules, interval, count } => cmd_sensors(pawnio_modules.as_deref(), interval, count),
         Cmd::HwErrors { banks: true, pawnio_modules, .. } => cmd_hw_banks(pawnio_modules.as_deref()),
+        Cmd::HwErrors { kernel: true, max, .. } => cmd_hw_kernel(max),
         Cmd::HwErrors { max, .. } => cmd_hw_errors(max),
         Cmd::Spd { pawnio_modules, port, json, raw, serial } => cmd_spd(pawnio_modules.as_deref(), port, json, raw, serial),
         Cmd::Nvme { json } => cmd_nvme(json),
@@ -1316,6 +1320,20 @@ fn cmd_hw_errors(max: usize) -> Result<u8, String> {
                 }
                 println!("{line}");
             }
+            Err(e) => println!("unparsed: {e}"),
+        }
+    }
+    Ok(0)
+}
+
+fn cmd_hw_kernel(max: usize) -> Result<u8, String> {
+    let entries = telemetry::hwerr::kernel_whea::recent_events(max).map_err(|e| e.to_string())?;
+    if entries.is_empty() {
+        println!("no Kernel-WHEA event 42 entries");
+    }
+    for ev in entries {
+        match ev {
+            Ok(e) => println!("{}  {}", e.time_created.as_deref().unwrap_or("-"), e.detail),
             Err(e) => println!("unparsed: {e}"),
         }
     }

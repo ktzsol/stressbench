@@ -369,6 +369,7 @@ impl<B: ZenBackend> McaPoller<B> {
                     error_type: None,
                     mca_ipid: ipid.map(|i| i.raw).filter(|&r| r != 0),
                     mci_synd: h.synd,
+                    entry_id: None,
                     preexisting: baseline,
                     detail,
                 }

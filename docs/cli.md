@@ -417,12 +417,14 @@ stressbench sensors --count 5 --interval 2s
 
 ## hw-errors
 
-Print recent WHEA-Logger events from the System log. It does not run a workload.
+Print recent WHEA-Logger events from the System log, or with `--kernel` the decoded Kernel-WHEA/Operational event 42
+entries. It does not run a workload.
 
 | Flag | Value | Default | Meaning |
 |---|---|---|---|
 | `--max` | N | `20` | Maximum number of events. |
 | `--banks` | | | List the MCA bank kinds (IPID) instead of WHEA events. Needs PawnIO and elevation. |
+| `--kernel` | | | List decoded Kernel-WHEA/Operational event 42 entries (WHEA event log entries) instead of WHEA-Logger events. |
 | `--pawnio-modules` | directory | | Directory with the PawnIO modules (with `--banks`). |
 
 ```

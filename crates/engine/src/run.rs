@@ -1417,6 +1417,7 @@ mod abort_tests {
             error_type: None,
             mca_ipid: None,
             mci_synd: None,
+            entry_id: None,
             preexisting: false,
             detail: "scripted".into(),
         }

@@ -351,9 +351,9 @@ how far the active clock sits below the clock the hardware P-state requested. It
 stays `n/a` there. A negative value means the active clock was above the requested one.
 
 Hardware errors are attributed to a core only when they are processor-core errors with a known logical processor.
-Memory, uncore and unlocated errors are listed on an "unattributed" line. A fault seen by both WHEA and MCA counts
-twice, the same as the run's hardware error total. Verify errors carry the logical processor of the worker that found
-them, including SMT siblings.
+Memory, uncore and unlocated errors are listed on an "unattributed" line. A fault reported by more than one source
+(WHEA-Logger, Kernel-WHEA, MCA) counts once per source, the same as the run's hardware error total. Verify errors
+carry the logical processor of the worker that found them, including SMT siblings.
 
 When a `core_cycle` run is interrupted (crash, power loss, killed process), the core that was loaded last is marked
 suspect. The engine re-pins to the next core before the first iteration on it is stored, and on a hard crash the last

@@ -91,7 +91,13 @@ During a run Stressbench watches for hardware errors from two sources. `--hw-err
 if available), `whea`, `mca` or `none`.
 
 - **WHEA**: events from the Windows Hardware Error Architecture (`Microsoft-Windows-WHEA-Logger` in the System log),
-  delivered while the run is active. Needs no PawnIO.
+  delivered while the run is active. Needs no PawnIO. WHEA also watches event 42 of
+  `Microsoft-Windows-Kernel-WHEA/Operational`, which carries WHEA's own event log entries. Only error-condition entries
+  count: memory page/row offlining, the bad-page limit being reached, cleared poison, recovery attempts, SRAR (an
+  error that requires action), corrected-error storms (CMCI switched to polling), dropped corrected errors and
+  uncorrected MCA bank hits. Boot and configuration entries are informational,
+  and PCIe entries are reported but never fail a run. If that channel is unavailable the run continues with
+  WHEA-Logger only.
 - **MCA**: on AMD Zen CPUs, the machine-check banks are polled read-only through PawnIO. Without PawnIO it is
   unavailable and the run continues with WHEA only; the CLI prints `hw-errors: whea on, mca off` (the PawnIO
   install hint is printed once per command, after the first PawnIO failure).
