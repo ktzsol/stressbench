@@ -3,7 +3,7 @@
 
 use crate::compare::{CompareNote, ConfigKey, config_summary, drop_unusable, fill_wildcards};
 use crate::{RunFilter, RunId, RunRow, Store, StoreError};
-use analysis::longitudinal::{LongParams, Point, SeriesAnalysis, analyze};
+use analysis::longitudinal::{LongParams, Point, SeriesAnalysis, ThermalAnalysis, ThermalPoint, analyze, analyze_thermal};
 use chrono::{DateTime, Utc};
 use serde::Serialize;
 
@@ -55,6 +55,19 @@ pub struct SeriesRun {
     pub point: Point,
 }
 
+/// °C/W series of one thermal subject ("CPU package", "GPU <name>") within a [`Series`].
+#[derive(Debug, Clone, Serialize)]
+pub struct ThermalSeries {
+    /// Thermal subject label.
+    pub subject: String,
+    /// Runs with a usable steady-state fit, ascending start time.
+    pub runs: Vec<ThermalPoint>,
+    /// °C/W trend and verdicts.
+    pub analysis: ThermalAnalysis,
+    /// Runs of the enclosing series without a usable fit for this subject.
+    pub excluded: usize,
+}
+
 /// Runs of one workload, configuration and hardware identity.
 #[derive(Debug, Clone, Serialize)]
 pub struct Series {
@@ -76,6 +89,9 @@ pub struct Series {
     pub clock_note: Option<String>,
     /// The series' runs saw different PCIe links under load (LinkChange text), else None.
     pub link_note: Option<String>,
+    /// °C/W series per thermal subject; empty when no run has a usable steady idle-baseline fit.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub thermal: Vec<ThermalSeries>,
 }
 
 /// Result of [`Store::track`].
@@ -231,6 +247,8 @@ impl Store {
         let mut runs = Vec::with_capacity(items.len());
         let mut first_reason = None;
         let mut with_clock = 0usize;
+        // Per thermal subject in first-appearance order.
+        let mut thermal: Vec<(String, Vec<ThermalPoint>)> = Vec::new();
         for it in items {
             let (mut clock_mhz, mut ops_per_mhz) = (None, None);
             if let Ok(rp) = self.repeat_points(it.id) {
@@ -254,6 +272,28 @@ impl Store {
                 None
             };
             let days = (it.at - first).num_milliseconds() as f64 / MS_PER_DAY;
+            // An error or no subjects both mean no thermal point for this run.
+            if let Ok(Some(subjects)) = self.thermal(it.id) {
+                for sub in subjects {
+                    let f = &sub.fit;
+                    let Some(c_per_w) = f.c_per_w.filter(|c| c.is_finite()) else { continue };
+                    if !f.steady || !f.steady_temp_c.is_finite() {
+                        continue;
+                    }
+                    let point = ThermalPoint {
+                        run_id: it.id,
+                        days,
+                        c_per_w,
+                        steady_temp_c: f.steady_temp_c,
+                        steady_power_w: f.steady_power_w,
+                        time_to_steady_s: f.time_to_steady_s,
+                    };
+                    match thermal.iter_mut().find(|(l, _)| *l == sub.label) {
+                        Some((_, v)) => v.push(point),
+                        None => thermal.push((sub.label.clone(), vec![point])),
+                    }
+                }
+            }
             runs.push(SeriesRun {
                 run_id: it.id,
                 started_at: it.started_at.clone(),
@@ -274,6 +314,15 @@ impl Store {
         let ids: Vec<RunId> = items.iter().map(|it| it.id).collect();
         let link_note = self.link_change(&ids).ok().flatten().map(|c| c.to_string());
         let age = ((req.now - last).num_milliseconds() as f64 / MS_PER_DAY).max(0.0);
+        let thermal: Vec<ThermalSeries> = thermal
+            .into_iter()
+            .map(|(subject, runs)| ThermalSeries {
+                subject,
+                analysis: analyze_thermal(&runs, p),
+                excluded: items.len().saturating_sub(runs.len()),
+                runs,
+            })
+            .collect();
         let series = Series {
             workload_id: workload_id.to_string(),
             config: config_summary(&items[0].key),
@@ -284,6 +333,7 @@ impl Store {
             overdue: false,
             clock_note,
             link_note,
+            thermal,
         };
         (series, last)
     }

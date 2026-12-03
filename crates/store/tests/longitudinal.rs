@@ -382,3 +382,180 @@ fn cpu_run_with_requested_clock_has_stretch() {
     let mem = r.series.iter().find(|s| s.workload_id == "test.mem").expect("mem series");
     assert_eq!(mem.runs[0].point.stretch_pct, None);
 }
+
+// ===== thermal (°C/W) tracking =====
+
+const S: u64 = 1_000_000_000;
+
+fn thermal_channels() -> Vec<telemetry::ChannelDesc> {
+    let chan = |id: &str, kind| telemetry::ChannelDesc { id: id.into(), name: id.into(), unit: "x".into(), kind };
+    vec![
+        chan("synthetic.package_temp", telemetry::ChannelKind::TemperatureC),
+        chan("synthetic.package_power", telemetry::ChannelKind::PowerW),
+    ]
+}
+
+fn tick(t_s: u64, temp: f64, power: f64) -> RunEvent {
+    RunEvent::Telemetry {
+        t_ns: t_s * S,
+        readings: vec![
+            telemetry::Reading { channel: "synthetic.package_temp".into(), value: temp },
+            telemetry::Reading { channel: "synthetic.package_power".into(), value: power },
+        ],
+    }
+}
+
+fn phase(t_s: u64, phase: engine::SoakPhase) -> RunEvent {
+    RunEvent::SoakPhase { t_ns: t_s * S, phase, planned_ms: 0 }
+}
+
+/// A finished Stress-mode `cpu.mock` run on `day`. `Some(steady)`: a soak run (idle 0..60 s at 40 °C / 20 W, load
+/// 60..660 s rising to `steady` °C at 120 W, cooldown 660..780 s); `None`: a plain run without an idle baseline.
+fn record_thermal(store: &mut Store, day: i64, steady: Option<f64>, ops: f64) -> i64 {
+    let mut spec = RunSpec::new("cpu.mock", Mode::Stress);
+    spec.label = Some(DEFAULT_TRACK_LABEL.into());
+    if steady.is_some() {
+        spec.soak = Some(engine::Soak { idle_before_ms: 60_000, cooldown_ms: 120_000 });
+    }
+    let mut w = store.recorder();
+    let id = w
+        .record(&RunEvent::Started {
+            run_id: uuid::Uuid::new_v4(),
+            started_at: base() + Duration::days(day),
+            spec,
+            descriptor: Descriptor { id: "cpu.mock".into(), class: WorkloadClass::Cpu, ..descriptor() },
+            resolved_params: json!({}),
+            threads: 1,
+            channels: thermal_channels(),
+            system: SystemInfo::default(),
+            affinity: Vec::new(),
+            cycle: Vec::new(),
+        })
+        .expect("started")
+        .expect("id");
+    let wall_s = match steady {
+        Some(steady) => {
+            w.record(&phase(0, engine::SoakPhase::IdleBaseline)).expect("idle");
+            for t in 0..60 {
+                w.record(&tick(t, 40.0, 20.0)).expect("tick");
+            }
+            w.record(&phase(60, engine::SoakPhase::Load)).expect("load");
+            w.record(&RunEvent::RepeatStarted { repeat: 0, t_ns: 60 * S }).expect("repeat");
+            for t in 60..660 {
+                let temp = steady - (steady - 40.0) * (-((t - 60) as f64) / 60.0).exp();
+                w.record(&tick(t, temp, 120.0)).expect("tick");
+            }
+            w.record(&phase(660, engine::SoakPhase::Cooldown)).expect("cooldown");
+            for t in 660..780 {
+                w.record(&tick(t, 40.0 + (steady - 40.0) * (-((t - 660) as f64) / 15.0).exp(), 20.0)).expect("tick");
+            }
+            780
+        }
+        None => {
+            for t in 0..5 {
+                w.record(&tick(t, 30.0, 10.0)).expect("tick");
+            }
+            w.record(&RunEvent::RepeatStarted { repeat: 0, t_ns: 5 * S }).expect("repeat");
+            for t in 5..305 {
+                w.record(&tick(t, 50.0 + 20.0 * (1.0 - (-((t - 5) as f64) / 40.0).exp()), 90.0)).expect("tick");
+            }
+            305
+        }
+    };
+    let repeats = vec![RepeatSummary {
+        repeat: 0,
+        wall_ns: wall_s * S,
+        busy_ns: wall_s * S,
+        ops: 1,
+        bytes: 0,
+        ops_per_sec: ops,
+        iterations: 1,
+        errors: 0,
+    }];
+    w.record(&RunEvent::Finished(RunSummary {
+        status: RunStatus::Completed,
+        wall_ns: wall_s * S,
+        iterations: 1,
+        errors: 0,
+        repeats,
+        failure: None,
+        hw_errors: 0,
+        hw_memory_errors: 0,
+        hw_sources: Vec::new(),
+        abort: None,
+        abandoned_workers: 0,
+    }))
+    .expect("finished");
+    w.finish().expect("finish");
+    id
+}
+
+/// Steady temperatures of the four soak runs: °C/W = (T - 40) / 100 W ≈ 0.30, 0.335, 0.358, 0.402.
+const STEADY: [f64; 4] = [70.0, 73.5, 75.8, 80.2];
+
+fn four_soaks(store: &mut Store) -> Vec<i64> {
+    STEADY.iter().enumerate().map(|(i, t)| record_thermal(store, i as i64 * 3, Some(*t), 100.0)).collect()
+}
+
+#[test]
+fn rising_c_per_w_is_cooling_degrading() {
+    use analysis::longitudinal::LongVerdict;
+    let mut store = Store::open_in_memory().unwrap();
+    let all = four_soaks(&mut store);
+    // The fixture itself: every run has a steady fit with a °C/W (a fault here is not the tracker's).
+    for (id, t) in all.iter().zip(STEADY) {
+        let subs = store.thermal(*id).unwrap().expect("thermal");
+        let f = &subs[0].fit;
+        assert!(f.steady, "{f:?}");
+        let c = f.c_per_w.expect("c_per_w");
+        assert!((c - (t - 40.0) / 100.0).abs() < 0.002, "{c} vs {t}");
+    }
+    let r = track(&store, &req(20));
+    assert!(r.skipped.is_empty(), "a Stress soak run must not be skipped: {:?}", r.skipped);
+    assert_eq!(r.series.len(), 1);
+    let s = &r.series[0];
+    assert_eq!(ids(s), all);
+    assert_eq!(s.thermal.len(), 1);
+    let t = &s.thermal[0];
+    assert_eq!(t.subject, "CPU package");
+    assert_eq!(t.excluded, 0);
+    assert_eq!(t.runs.iter().map(|p| p.run_id).collect::<Vec<_>>(), all);
+    assert_eq!(t.runs.iter().map(|p| p.days).collect::<Vec<_>>(), vec![0.0, 3.0, 6.0, 9.0]);
+    let cs: Vec<f64> = t.runs.iter().map(|p| p.c_per_w).collect();
+    assert!(cs.windows(2).all(|w| w[0] < w[1]), "{cs:?}");
+    assert!(t.runs.iter().all(|p| p.steady_power_w == Some(120.0)));
+    assert_eq!(t.analysis.verdicts, vec![LongVerdict::CoolingDegrading], "{:?}", t.analysis.c_per_w);
+    // The JSON carries the thermal block.
+    let v = serde_json::to_value(s).unwrap();
+    assert_eq!(v["thermal"][0]["subject"], json!("CPU package"));
+}
+
+#[test]
+fn run_without_idle_baseline_is_excluded_from_thermal_only() {
+    let mut store = Store::open_in_memory().unwrap();
+    four_soaks(&mut store);
+    let plain = record_thermal(&mut store, 12, None, 100.0);
+    let r = track(&store, &req(20));
+    assert_eq!(r.series.len(), 1, "the plain run shares the series: {:?}", r.series.iter().map(|s| &s.config).collect::<Vec<_>>());
+    let s = &r.series[0];
+    assert_eq!(s.runs.len(), 5);
+    assert!(ids(s).contains(&plain));
+    let t = &s.thermal[0];
+    assert_eq!(t.runs.len(), 4);
+    assert!(t.runs.iter().all(|p| p.run_id != plain));
+    assert_eq!(t.excluded, 1);
+}
+
+#[test]
+fn plain_runs_only_have_no_thermal_series() {
+    let mut store = Store::open_in_memory().unwrap();
+    for d in 0..4 {
+        record_thermal(&mut store, d * 3, None, 100.0);
+    }
+    let r = track(&store, &req(20));
+    assert_eq!(r.series.len(), 1);
+    assert_eq!(r.series[0].runs.len(), 4);
+    assert!(r.series[0].thermal.is_empty());
+    let v = serde_json::to_value(&r.series[0]).unwrap();
+    assert!(v.get("thermal").is_none(), "{v}");
+}

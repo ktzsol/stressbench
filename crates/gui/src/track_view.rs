@@ -32,9 +32,10 @@ pub fn verdict_tone(v: &LongVerdict) -> Tone {
         LongVerdict::ClockDrop
         | LongVerdict::ClockUnknownDrop
         | LongVerdict::EfficiencyDrop
-        | LongVerdict::StretchRising => Tone::Warn,
+        | LongVerdict::StretchRising
+        | LongVerdict::CoolingDegrading => Tone::Warn,
         LongVerdict::Unconfirmed | LongVerdict::Insufficient { .. } | LongVerdict::ShortSpan { .. } => Tone::Muted,
-        LongVerdict::Improved | LongVerdict::Stable => Tone::Good,
+        LongVerdict::Improved | LongVerdict::Stable | LongVerdict::CoolingImproved => Tone::Good,
     }
 }
 
@@ -105,6 +106,16 @@ pub fn default_open(se: &Series, n_series: usize) -> bool {
     n_series == 1
         || se.overdue
         || se.analysis.verdicts.iter().any(|v| matches!(verdict_tone(v), Tone::Bad | Tone::Warn))
+        || se.thermal.iter().flat_map(|t| &t.analysis.verdicts).any(|v| matches!(verdict_tone(v), Tone::Bad | Tone::Warn))
+}
+
+fn tone_colour(ui: &egui::Ui, v: &LongVerdict) -> egui::Color32 {
+    match verdict_tone(v) {
+        Tone::Bad => theme::error(ui),
+        Tone::Warn => theme::warn(ui),
+        Tone::Muted => theme::muted(ui),
+        Tone::Good => ui.visuals().text_color(),
+    }
 }
 
 /// Reminder check used by the app: None if `max_age_days <= 0`, the db file does not exist, the store fails or
@@ -369,6 +380,17 @@ fn series_ui(ui: &mut egui::Ui, se: &Series, ordinal: usize, n_series: usize, in
         header.push_str(" — ");
         header.push_str(&texts.join("; "));
     }
+    let flagged: Vec<String> = se
+        .thermal
+        .iter()
+        .flat_map(|t| t.analysis.verdicts.iter().map(move |v| (t, v)))
+        .filter(|(_, v)| matches!(verdict_tone(v), Tone::Bad | Tone::Warn))
+        .map(|(t, v)| format!("{}: {}", t.subject, long_verdict_text(v)))
+        .collect();
+    if !flagged.is_empty() {
+        header.push_str(if a.verdicts.is_empty() { " — " } else { "; " });
+        header.push_str(&flagged.join("; "));
+    }
     egui::CollapsingHeader::new(header).id_salt(sid).default_open(default_open(se, n_series)).show(ui, |ui| {
         let mut parts = vec![hw.cpu.clone()];
         parts.extend(hw.bios.as_ref().map(|b| format!("bios {b}")));
@@ -403,15 +425,28 @@ fn series_ui(ui: &mut egui::Ui, se: &Series, ordinal: usize, n_series: usize, in
                 ui.label(m.verdict.map_or("n/a", |v| v.key()));
                 ui.end_row();
             }
+            for t in &se.thermal {
+                let m = &t.analysis.c_per_w;
+                ui.label(format!("°C/W ({})", t.subject));
+                ui.label(m.n.to_string());
+                ui.label(change_text(m, "%", false));
+                ui.label(m.verdict.map_or("n/a", |v| v.key()));
+                ui.end_row();
+            }
         });
         for v in &a.verdicts {
-            let colour = match verdict_tone(v) {
-                Tone::Bad => theme::error(ui),
-                Tone::Warn => theme::warn(ui),
-                Tone::Muted => theme::muted(ui),
-                Tone::Good => ui.visuals().text_color(),
-            };
-            ui.colored_label(colour, long_verdict_text(v));
+            ui.colored_label(tone_colour(ui, v), long_verdict_text(v));
+        }
+        for t in &se.thermal {
+            for v in &t.analysis.verdicts {
+                ui.colored_label(tone_colour(ui, v), format!("{}: {}", t.subject, long_verdict_text(v)));
+            }
+            if t.excluded > 0 {
+                ui.colored_label(
+                    theme::muted(ui),
+                    format!("{}: {} run(s) without a steady idle-baseline fit", t.subject, t.excluded),
+                );
+            }
         }
         if let Some(note) = &se.clock_note {
             ui.colored_label(theme::muted(ui), note);
@@ -495,6 +530,7 @@ mod tests {
             overdue,
             clock_note: None,
             link_note: None,
+            thermal: vec![],
         }
     }
 
@@ -518,13 +554,13 @@ mod tests {
     fn tones_cover_all_variants() {
         use LongVerdict::*;
         assert_eq!(verdict_tone(&SameClockDrop), Tone::Bad);
-        for v in [ClockDrop, ClockUnknownDrop, EfficiencyDrop, StretchRising] {
+        for v in [ClockDrop, ClockUnknownDrop, EfficiencyDrop, StretchRising, CoolingDegrading] {
             assert_eq!(verdict_tone(&v), Tone::Warn);
         }
         for v in [Unconfirmed, Insufficient { n: 1, need: 3 }, ShortSpan { days: 0.5, need_days: 1.0 }] {
             assert_eq!(verdict_tone(&v), Tone::Muted);
         }
-        for v in [Improved, Stable] {
+        for v in [Improved, Stable, CoolingImproved] {
             assert_eq!(verdict_tone(&v), Tone::Good);
         }
     }
@@ -573,6 +609,36 @@ mod tests {
         let mut rising = two("a", false);
         rising.analysis.verdicts = vec![LongVerdict::StretchRising];
         assert!(default_open(&rising, 2));
+    }
+
+    fn thermal_with(verdict: LongVerdict) -> store::ThermalSeries {
+        use analysis::longitudinal::{ThermalAnalysis, ThermalPoint};
+        store::ThermalSeries {
+            subject: "CPU package".into(),
+            runs: vec![ThermalPoint {
+                run_id: 1,
+                days: 0.0,
+                c_per_w: 0.3,
+                steady_temp_c: 70.0,
+                steady_power_w: Some(120.0),
+                time_to_steady_s: None,
+            }],
+            analysis: ThermalAnalysis { c_per_w: metric_with(Some(12.0)), verdicts: vec![verdict] },
+            excluded: 0,
+        }
+    }
+
+    #[test]
+    fn cooling_degrading_opens_a_collapsed_series() {
+        let mut hot = two("a", false);
+        hot.thermal = vec![thermal_with(LongVerdict::CoolingDegrading)];
+        assert!(default_open(&hot, 2));
+        let mut fine = two("b", false);
+        fine.thermal = vec![thermal_with(LongVerdict::CoolingImproved)];
+        assert!(!default_open(&fine, 2));
+        let mut quiet = two("c", false);
+        quiet.thermal = vec![thermal_with(LongVerdict::Insufficient { n: 2, need: 3 })];
+        assert!(!default_open(&quiet, 2));
     }
 
     #[test]

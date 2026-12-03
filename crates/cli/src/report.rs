@@ -437,6 +437,9 @@ pub struct TrackArgs {
     /// The clock stretch counts as rising when it grew by at least this many percentage points.
     #[arg(long, default_value_t = 1.0)]
     pub stretch_pp: f64,
+    /// Thermal resistance (°C/W) counts as rising when it grew by at least this many percent.
+    #[arg(long, default_value_t = 10.0)]
+    pub cooling_pct: f64,
     /// A series needs to span at least this many days.
     #[arg(long, default_value_t = 1.0)]
     pub min_span_days: f64,
@@ -455,6 +458,28 @@ fn metric_line(name: &str, m: &analysis::longitudinal::Metric, unit: &str, negat
     };
     let verdict = m.verdict.map_or("n/a", |v| v.key());
     format!("  {name:<10} n {:<3} {change:<12} {verdict}\n", m.n)
+}
+
+/// The °C/W metric line and the steady-state detail of one thermal subject.
+fn thermal_lines(t: &store::ThermalSeries) -> String {
+    let m = &t.analysis.c_per_w;
+    let change = match &m.trend {
+        Some(tr) => format!("{:+.2} %", tr.total_pct),
+        None => "n/a".to_string(),
+    };
+    let verdict = m.verdict.map_or("n/a", |v| v.key());
+    let mut s = format!("  °C/W ({}) n {:<3} {change:<12} {verdict}\n", t.subject, m.n);
+    if let (Some(first), Some(last)) = (t.runs.first(), t.runs.last()) {
+        let at = last.steady_power_w.map(|p| format!(" at {p:.0} W")).unwrap_or_default();
+        s.push_str(&format!(
+            "    steady {:.1} °C{at} · °C/W {:.3} → {:.3}\n",
+            last.steady_temp_c, first.c_per_w, last.c_per_w
+        ));
+    }
+    if t.excluded > 0 {
+        s.push_str(&format!("    {} run(s) without a steady idle-baseline fit\n", t.excluded));
+    }
+    s
 }
 
 fn date_of(started_at: &str) -> &str {
@@ -488,8 +513,16 @@ fn track_text(r: &store::TrackReport, max_age_days: Option<f64>) -> String {
         s.push_str(&metric_line("clock MHz", &a.clock, "%", false));
         s.push_str(&metric_line("ops/MHz", &a.ops_per_mhz, "%", false));
         s.push_str(&metric_line("stretch", &a.stretch, "pp", true));
+        for t in &se.thermal {
+            s.push_str(&thermal_lines(t));
+        }
         for v in &a.verdicts {
             s.push_str(&format!("  => {}\n", analysis::longitudinal::long_verdict_text(v)));
+        }
+        for t in &se.thermal {
+            for v in &t.analysis.verdicts {
+                s.push_str(&format!("  => {}: {}\n", t.subject, analysis::longitudinal::long_verdict_text(v)));
+            }
         }
         if let Some(n) = &se.clock_note {
             s.push_str(&format!("  note: {n}\n"));
@@ -533,8 +566,8 @@ fn track_empty_text(r: &store::TrackReport) -> String {
 /// Runs `track` and prints the result to stdout. Always succeeds unless the store fails: it is a report, not a gate.
 pub fn run_track(store: &Store, a: &TrackArgs) -> Result<(), ReportError> {
     let positive = |v: f64| v.is_finite() && v > 0.0;
-    if !positive(a.drop_pct) || !positive(a.stretch_pp) {
-        return msg("--drop-pct and --stretch-pp must be finite numbers > 0");
+    if !positive(a.drop_pct) || !positive(a.stretch_pp) || !positive(a.cooling_pct) {
+        return msg("--drop-pct, --stretch-pp and --cooling-pct must be finite numbers > 0");
     }
     if !(a.clock_tol_pct.is_finite() && a.clock_tol_pct >= 0.0)
         || !(a.min_span_days.is_finite() && a.min_span_days >= 0.0)
@@ -558,6 +591,7 @@ pub fn run_track(store: &Store, a: &TrackArgs) -> Result<(), ReportError> {
         stretch_pp: a.stretch_pp,
         min_points: 3,
         min_span_days: a.min_span_days,
+        cooling_pct: a.cooling_pct,
     };
     let report = store.track(&req, &params)?;
     report.notes.iter().for_each(print_note);
@@ -1348,7 +1382,61 @@ mod tests {
             overdue,
             clock_note: None,
             link_note: None,
+            thermal: vec![],
         }
+    }
+
+    fn thermal_series(cs: &[f64]) -> store::ThermalSeries {
+        use analysis::longitudinal::{LongParams, ThermalPoint, analyze_thermal};
+        let runs: Vec<ThermalPoint> = cs
+            .iter()
+            .enumerate()
+            .map(|(i, c)| ThermalPoint {
+                run_id: i as i64 + 1,
+                days: i as f64 * 3.0,
+                c_per_w: *c,
+                steady_temp_c: 40.0 + 100.0 * c,
+                steady_power_w: Some(120.0),
+                time_to_steady_s: Some(200.0),
+            })
+            .collect();
+        store::ThermalSeries {
+            subject: "CPU package".into(),
+            analysis: analyze_thermal(&runs, &LongParams::default()),
+            excluded: 1,
+            runs,
+        }
+    }
+
+    fn thermal_report() -> store::TrackReport {
+        let mut se = track_series(5, false);
+        se.thermal = vec![thermal_series(&[0.30, 0.33, 0.36, 0.40])];
+        track_report(vec![se])
+    }
+
+    #[test]
+    fn track_text_thermal_lines_and_verdict() {
+        let r = thermal_report();
+        let t = track_text(&r, Some(7.0));
+        let metric = t.lines().find(|l| l.starts_with("  °C/W (CPU package) n 4")).unwrap_or_else(|| panic!("{t}"));
+        assert!(metric.trim_end().ends_with("up"), "{t}");
+        assert!(t.contains("    steady 80.0 °C at 120 W · °C/W 0.300 → 0.400\n"), "{t}");
+        assert!(t.contains("    1 run(s) without a steady idle-baseline fit\n"), "{t}");
+        assert!(t.contains("  => CPU package: COOLING DEGRADING: °C/W rising\n"), "{t}");
+        // Metric lines come before the series verdict lines, the thermal verdict after them.
+        let (m, v, tv) = (t.find("°C/W (CPU").unwrap(), t.find("  => DEGRADATION").unwrap(), t.find("=> CPU package").unwrap());
+        assert!(m < v && v < tv, "{t}");
+        let j: Value = serde_json::from_str(&serde_json::to_string(&r).unwrap()).unwrap();
+        assert_eq!(j["series"][0]["thermal"][0]["subject"], "CPU package");
+    }
+
+    #[test]
+    fn track_text_without_thermal_has_no_c_per_w_line() {
+        let r = track_report(vec![track_series(5, false)]);
+        let t = track_text(&r, Some(7.0));
+        assert!(!t.contains("°C/W"), "{t}");
+        let j: Value = serde_json::from_str(&serde_json::to_string(&r).unwrap()).unwrap();
+        assert!(j["series"][0].get("thermal").is_none());
     }
 
     fn track_report(series: Vec<store::Series>) -> store::TrackReport {
@@ -1395,5 +1483,6 @@ mod tests {
         }
         let w = W::try_parse_from(["t"]).unwrap();
         assert_eq!((w.a.label.as_str(), w.a.last, w.a.max_age_days), ("baseline", 30, 7.0));
+        assert_eq!(w.a.cooling_pct, 10.0);
     }
 }

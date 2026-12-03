@@ -34,11 +34,20 @@ pub struct LongParams {
     pub min_points: usize,
     /// Minimum span of the series in days.
     pub min_span_days: f64,
+    /// Total °C/W rise in percent that counts as cooling getting worse.
+    pub cooling_pct: f64,
 }
 
 impl Default for LongParams {
     fn default() -> Self {
-        LongParams { drop_pct: 2.0, clock_tol_pct: 1.0, stretch_pp: 1.0, min_points: 3, min_span_days: 1.0 }
+        LongParams {
+            drop_pct: 2.0,
+            clock_tol_pct: 1.0,
+            stretch_pp: 1.0,
+            min_points: 3,
+            min_span_days: 1.0,
+            cooling_pct: 10.0,
+        }
     }
 }
 
@@ -87,6 +96,10 @@ pub enum LongVerdict {
     Stable,
     /// Only unconfirmed (not significant) drops.
     Unconfirmed,
+    /// °C/W rising: cooling getting worse.
+    CoolingDegrading,
+    /// °C/W falling.
+    CoolingImproved,
 }
 
 /// Result of [`analyze`].
@@ -171,6 +184,57 @@ pub fn analyze(points: &[Point], p: &LongParams) -> SeriesAnalysis {
     SeriesAnalysis { ops, clock, ops_per_mhz, stretch, verdicts }
 }
 
+/// One run's steady-state thermal numbers for one subject.
+#[derive(Debug, Clone, Serialize)]
+pub struct ThermalPoint {
+    /// Run id.
+    pub run_id: i64,
+    /// Days since the first run of the enclosing (workload) series — same x as `Point::days`.
+    pub days: f64,
+    /// Steady rise over the idle baseline per watt of added power (`ThermalFit::c_per_w`).
+    pub c_per_w: f64,
+    /// Steady temperature, °C.
+    pub steady_temp_c: f64,
+    /// Steady power, W.
+    pub steady_power_w: Option<f64>,
+    /// Seconds from load start to settling.
+    pub time_to_steady_s: Option<f64>,
+}
+
+/// Result of [`analyze_thermal`].
+#[derive(Debug, Clone, Serialize)]
+pub struct ThermalAnalysis {
+    /// °C/W trend; a rising trend (Up) means the cooling is getting worse.
+    pub c_per_w: Metric,
+    /// Verdicts.
+    pub verdicts: Vec<LongVerdict>,
+}
+
+/// Analyses the °C/W series of one thermal subject; `points` are in ascending `days` order.
+pub fn analyze_thermal(points: &[ThermalPoint], p: &LongParams) -> ThermalAnalysis {
+    let need = p.min_points.max(3);
+    let pts: Vec<(f64, f64)> = points.iter().map(|t| (t.days, t.c_per_w)).collect();
+    // Higher °C/W is worse and the values are positive, so `trend` needs no negation.
+    let c_per_w = metric(&pts, p.cooling_pct, need);
+    let verdicts = if points.len() < need {
+        vec![LongVerdict::Insufficient { n: points.len(), need }]
+    } else {
+        let lo = points.iter().map(|t| t.days).fold(f64::INFINITY, f64::min);
+        let hi = points.iter().map(|t| t.days).fold(f64::NEG_INFINITY, f64::max);
+        if hi - lo < p.min_span_days {
+            vec![LongVerdict::ShortSpan { days: hi - lo, need_days: p.min_span_days }]
+        } else {
+            vec![match c_per_w.verdict {
+                Some(DriftVerdict::Up) => LongVerdict::CoolingDegrading,
+                Some(DriftVerdict::Down) => LongVerdict::CoolingImproved,
+                Some(DriftVerdict::UpUnconfirmed) => LongVerdict::Unconfirmed,
+                Some(DriftVerdict::DownUnconfirmed) | Some(DriftVerdict::Stable) | None => LongVerdict::Stable,
+            }]
+        }
+    };
+    ThermalAnalysis { c_per_w, verdicts }
+}
+
 /// One-line text of a verdict.
 pub fn long_verdict_text(v: &LongVerdict) -> String {
     match v {
@@ -184,6 +248,8 @@ pub fn long_verdict_text(v: &LongVerdict) -> String {
         LongVerdict::Improved => "improved".into(),
         LongVerdict::Stable => "stable".into(),
         LongVerdict::Unconfirmed => "possible drift (not significant yet)".into(),
+        LongVerdict::CoolingDegrading => "COOLING DEGRADING: °C/W rising".into(),
+        LongVerdict::CoolingImproved => "cooling improved: °C/W falling".into(),
     }
 }
 
@@ -328,9 +394,78 @@ mod tests {
             LongVerdict::Improved,
             LongVerdict::Stable,
             LongVerdict::Unconfirmed,
+            LongVerdict::CoolingDegrading,
+            LongVerdict::CoolingImproved,
         ];
         for v in &all {
             assert!(!long_verdict_text(v).is_empty());
         }
+    }
+
+    fn tp(i: usize, days: f64, c: f64) -> ThermalPoint {
+        ThermalPoint {
+            run_id: i as i64,
+            days,
+            c_per_w: c,
+            steady_temp_c: 40.0 + 100.0 * c,
+            steady_power_w: Some(120.0),
+            time_to_steady_s: Some(200.0),
+        }
+    }
+
+    fn thermal(days: &[f64], cs: &[f64]) -> Vec<ThermalPoint> {
+        days.iter().zip(cs).enumerate().map(|(i, (d, c))| tp(i, *d, *c)).collect()
+    }
+
+    #[test]
+    fn thermal_rising_is_cooling_degrading() {
+        let pts = thermal(&[0.0, 3.0, 6.0, 9.0], &[0.30, 0.33, 0.36, 0.40]);
+        let a = analyze_thermal(&pts, &LongParams::default());
+        assert_eq!(a.verdicts, vec![LongVerdict::CoolingDegrading], "{:?}", a.c_per_w);
+        assert_eq!(a.c_per_w.n, 4);
+    }
+
+    #[test]
+    fn thermal_flat_with_noise_is_stable() {
+        let cs: Vec<f64> = NOISE.iter().map(|n| 0.30 + n * 0.01).collect();
+        let pts = thermal(&[0.0, 3.0, 6.0, 9.0, 12.0], &cs);
+        let a = analyze_thermal(&pts, &LongParams::default());
+        assert_eq!(a.verdicts, vec![LongVerdict::Stable], "{:?}", a.c_per_w);
+    }
+
+    #[test]
+    fn thermal_falling_is_cooling_improved() {
+        let pts = thermal(&[0.0, 3.0, 6.0, 9.0], &[0.40, 0.36, 0.33, 0.30]);
+        let a = analyze_thermal(&pts, &LongParams::default());
+        assert_eq!(a.verdicts, vec![LongVerdict::CoolingImproved], "{:?}", a.c_per_w);
+    }
+
+    #[test]
+    fn thermal_two_points_insufficient() {
+        let pts = thermal(&[0.0, 9.0], &[0.30, 0.40]);
+        let a = analyze_thermal(&pts, &LongParams::default());
+        assert_eq!(a.verdicts, vec![LongVerdict::Insufficient { n: 2, need: 3 }]);
+        assert_eq!(analyze_thermal(&[], &LongParams::default()).verdicts, vec![LongVerdict::Insufficient { n: 0, need: 3 }]);
+    }
+
+    #[test]
+    fn thermal_same_day_is_short_span() {
+        let pts = thermal(&[0.0, 0.2, 0.5], &[0.30, 0.35, 0.40]);
+        let a = analyze_thermal(&pts, &LongParams::default());
+        assert!(matches!(a.verdicts.as_slice(), [LongVerdict::ShortSpan { .. }]), "{:?}", a.verdicts);
+    }
+
+    #[test]
+    fn thermal_rise_below_threshold_is_stable() {
+        // +5 % overall is below the 10 % default.
+        let pts = thermal(&[0.0, 3.0, 6.0, 9.0], &[0.300, 0.305, 0.310, 0.315]);
+        let a = analyze_thermal(&pts, &LongParams::default());
+        assert_eq!(a.verdicts, vec![LongVerdict::Stable], "{:?}", a.c_per_w);
+    }
+
+    #[test]
+    fn analyze_output_is_unchanged_by_cooling_params() {
+        let a = analyze(&weekly(-1.0, Some(0.0)), &LongParams { cooling_pct: 99.0, ..LongParams::default() });
+        assert!(has(&a, &LongVerdict::SameClockDrop), "{:?}", a.verdicts);
     }
 }

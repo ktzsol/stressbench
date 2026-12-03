@@ -347,7 +347,18 @@ the change is in percentage points). The verdicts are:
 - throughput falling at the same clock (the headline DEGRADATION), falling with a lower clock, or falling with an
   unknown clock (also used when only some runs have a clock);
 - efficiency drop (ops/MHz falling), clock stretch rising, improved, stable, or a possible drift that is not significant
-  yet.
+  yet;
+- `COOLING DEGRADING: °C/W rising` or `cooling improved: °C/W falling` (see "Thermal resistance" below).
+
+**Thermal resistance.** For runs with a soak idle baseline and a steady load, each thermal subject ("CPU package",
+"GPU <name>") gets a °C/W series: the steady temperature rise over the idle baseline per added watt, so the room
+temperature mostly cancels. The verdict is `COOLING DEGRADING` when °C/W rose by at least `--cooling-pct` (default 10 %)
+over the span and the rise is significant; this catches dried-out paste, dust and a failing pump over weeks. Runs
+without an idle baseline or without a steady state are not part of the series; they are counted as excluded ("N run(s)
+without a steady idle-baseline fit"). The built-in `thermal-soak` suite (label `thermal-soak`) produces such runs:
+`stressbench track --label thermal-soak`, or the GUI Track view with the label `thermal-soak`. Values are comparable only
+when each run starts from a cooled system with the same idle-before length and the same fan profile. The suite's CPU
+step does this; a GPU step right after a CPU cooldown starts warmer.
 
 The "baseline overdue" reminder appears for the newest series of each workload when its last run is older than
 `--max-age-days`. Older series (orphaned by a hardware or configuration change) never remind. The reminder is advisory
