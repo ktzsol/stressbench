@@ -170,9 +170,9 @@ pub(crate) struct ConfigKey {
     pages: Value,
     /// Hypervisor present at run start (`system.cpu.hypervisor`, Bool); `Null` = unknown (run predates the field or has no system_json).
     hypervisor: Value,
-    /// Stressed GPU identity for gpu.* workloads; `Null` for other workloads. Deliberately NOT wildcard-filled, unlike
-    /// pages/hypervisor: there is no evidence which GPU an unresolved run used, so an unresolved run vs a resolved one IS
-    /// mixed (the user passes allow_mixed); two unresolved runs with the same device param match.
+    /// Stressed GPU identity for gpu.* workloads and the GPU role of sys.* runs; `Null` otherwise. Deliberately NOT
+    /// wildcard-filled, unlike pages/hypervisor: there is no evidence which GPU an unresolved run used, so an unresolved
+    /// run vs a resolved one IS mixed (the user passes allow_mixed); two unresolved runs with the same device param match.
     gpu: Value,
 }
 
@@ -237,6 +237,53 @@ fn gpu_identity(gpu: Option<&crate::devices::StressedGpu>, params: &Value) -> Va
         return Value::String(format!("{name} ({api} {index})"));
     }
     Value::String(format!("{name} (device param {})", device_param()))
+}
+
+/// True when the effective page kind must come from the samples: top-level params.pages == "auto", or a normalized sys
+/// key whose params.roles[] has an entry with role "mem" and params.pages == "auto".
+fn pages_auto(params: &Value) -> bool {
+    let auto = |p: &Value| p.get("pages").and_then(Value::as_str) == Some("auto");
+    auto(params)
+        || params.get("roles").and_then(Value::as_array).is_some_and(|rs| {
+            rs.iter().any(|r| r.get("role").and_then(Value::as_str) == Some("mem") && r.get("params").is_some_and(auto))
+        })
+}
+
+/// Normalizes the key of a sys.* run: the role-resolved sub-params replace the raw user sub-params, and the identity
+/// of the stressed GPU replaces the raw `gpu_device` selector. `roles` = None for a run without a roles description.
+fn sys_key(key: &mut ConfigKey, roles: Option<&[crate::devices::RoleInfo]>, gpu: Option<&crate::devices::StressedGpu>) {
+    let has_gpu = roles.map_or_else(
+        || key.params.get("gpu_workload").and_then(Value::as_str).is_some_and(|w| w != "none"),
+        |rs| rs.iter().any(|r| r.role == "gpu"),
+    );
+    if has_gpu {
+        let device_src = match roles.and_then(|rs| rs.iter().find(|r| r.role == "gpu")) {
+            Some(r) => r.params.clone(),
+            None => json!({"device": key.params.get("gpu_device").cloned().unwrap_or(Value::Null)}),
+        };
+        key.gpu = gpu_identity(gpu, &device_src);
+    }
+    if let Some(m) = key.params.as_object_mut() {
+        m.remove("gpu_device");
+        if let Some(rs) = roles {
+            for k in ["cpu_params", "mem_params", "gpu_params"] {
+                m.remove(k);
+            }
+            let list = rs
+                .iter()
+                .map(|r| {
+                    let mut p = r.params.clone();
+                    if r.role == "gpu"
+                        && let Some(po) = p.as_object_mut()
+                    {
+                        po.remove("device");
+                    }
+                    json!({"role": r.role, "workload": r.workload, "params": p})
+                })
+                .collect();
+            m.insert("roles".into(), Value::Array(list));
+        }
+    }
 }
 
 fn config_key(spec_json: &str, resolved_params_json: &str, mode: &str, run_id: RunId) -> ConfigKey {
@@ -416,7 +463,7 @@ pub(crate) struct Loaded {
 /// `keys`, so a run without evidence does not by itself count as a different configuration.
 pub(crate) fn fill_wildcards(keys: &mut [(RunId, ConfigKey)]) {
     // A run without samples has no evidence of its page kind and must not by itself trigger MixedConfigs.
-    let is_auto = |k: &ConfigKey| k.params.get("pages").and_then(Value::as_str) == Some("auto");
+    let is_auto = |k: &ConfigKey| pages_auto(&k.params);
     if let Some(fill) = keys.iter().map(|(_, k)| &k.pages).find(|p| !p.is_null()).cloned() {
         for (_, k) in keys.iter_mut().filter(|(_, k)| is_auto(k) && k.pages.is_null()) {
             k.pages = fill.clone();
@@ -474,8 +521,14 @@ impl Store {
     pub(crate) fn run_key(&self, r: &RunRow) -> Result<ConfigKey, StoreError> {
         let (spec, params) = self.run_config(r.id)?;
         let mut key = config_key(&spec, &params, &r.mode, r.id);
-        // "auto" records only the request, so the page kind actually obtained comes from the samples.
-        if key.params.get("pages").and_then(Value::as_str) == Some("auto") {
+        if r.workload_id.starts_with("sys.") {
+            let dj = self.run_devices_json(r.id)?;
+            let roles = crate::devices::roles_of_json(dj.as_deref());
+            sys_key(&mut key, roles.as_deref(), crate::devices::stressed_gpu_json(dj.as_deref()).as_ref());
+        }
+        // "auto" records only the request, so the page kind actually obtained comes from the samples (for a sys run
+        // that is its memory role's: only mem workloads emit large_pages).
+        if pages_auto(&key.params) {
             key.pages = self.effective_page_kind(r)?.map_or(Value::Null, Value::String);
         }
         key.hypervisor = self.run_hypervisor(r.id)?.map_or(Value::Null, Value::Bool);

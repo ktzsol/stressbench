@@ -35,6 +35,8 @@ pub enum NoClockReason {
     TooFewSamples,
     /// A GPU run whose stressed device could not be matched to an NVML telemetry device.
     GpuUnmapped,
+    /// A composite (sys.*) run: its workers run different sub-workloads, so one reference clock is not meaningful.
+    MixedWorkload,
 }
 
 /// Reference clock of one repeat.
@@ -481,6 +483,7 @@ pub fn reason_text(r: NoClockReason) -> &'static str {
         NoClockReason::NoClockChannel => "no clock telemetry channel",
         NoClockReason::TooFewSamples => "too few samples",
         NoClockReason::GpuUnmapped => "GPU not matched to an NVML device",
+        NoClockReason::MixedWorkload => "not applicable (mixed workload)",
     }
 }
 
@@ -601,6 +604,7 @@ impl NoClockReason {
             Self::NoClockChannel => "no_clock_channel",
             Self::TooFewSamples => "too_few_samples",
             Self::GpuUnmapped => "gpu_unmapped",
+            Self::MixedWorkload => "mixed_workload",
         }
     }
 }
@@ -660,13 +664,23 @@ impl Store {
         summary: Option<&engine::RunSummary>,
         want_core_map: bool,
     ) -> Result<(Vec<RepeatClock>, Option<CoreMap>), StoreError> {
+        // A composite run has no meaningful reference clock: every repeat gets MixedWorkload and no scan is built.
+        let mixed = detail.row.workload_id.starts_with("sys.");
+        let mixed_clocks: Vec<RepeatClock> = match summary {
+            Some(s) if mixed => s
+                .repeats
+                .iter()
+                .map(|rs| RepeatClock { repeat: rs.repeat, clock: Err(NoClockReason::MixedWorkload) })
+                .collect(),
+            _ => Vec::new(),
+        };
         let mut rc = match summary {
-            Some(s) if !s.repeats.is_empty() => Some(RepeatClockScan::new(detail)?),
+            Some(s) if !s.repeats.is_empty() && !mixed => Some(RepeatClockScan::new(detail)?),
             _ => None,
         };
         let mut cm = if want_core_map { CoreMapScan::new(id, detail)? } else { None };
         if rc.is_none() && cm.is_none() {
-            return Ok((Vec::new(), None));
+            return Ok((mixed_clocks, None));
         }
         self.for_each_telemetry::<StoreError>(id, |r| {
             if let Some(s) = rc.as_mut() {
@@ -702,7 +716,7 @@ impl Store {
                     })
                     .collect()
             }
-            _ => Vec::new(),
+            _ => mixed_clocks,
         };
         let core_map = match cm {
             Some(c) => c.finish(self)?,

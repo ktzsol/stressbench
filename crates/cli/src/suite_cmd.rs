@@ -563,6 +563,31 @@ mod tests {
         assert_eq!(roles[1]["workload"].as_str(), Some("cpu.fft"));
         assert_eq!(roles[1]["version"].as_str(), Some(fft_version.as_str()));
 
+        // The per-role throughput computed from the stored iterations adds up to the engine's run total.
+        let mut store = store::Store::open_in_memory().expect("store");
+        let mut rec = store.recorder();
+        let mut run_id = None;
+        for ev in &evs {
+            if let Some(id) = rec.record(ev).expect("record") {
+                run_id = Some(id);
+            }
+        }
+        rec.finish().expect("finish");
+        let run_id = run_id.expect("run id");
+        let rt = store.role_throughput(run_id).expect("role_throughput").expect("roles");
+        assert_eq!(rt.iter().map(|r| r.role.as_str()).collect::<Vec<_>>(), ["mem", "cpu"]);
+        let stored = store.summary(run_id).expect("summary").expect("stored summary");
+        assert_eq!(stored.repeats.len(), sum.repeats.len());
+        for (i, rs) in stored.repeats.iter().enumerate() {
+            let total: f64 = rt.iter().map(|r| r.repeats[i].ops_per_sec).sum();
+            assert!(
+                (total - rs.ops_per_sec).abs() <= 1e-6 * rs.ops_per_sec.max(1.0),
+                "repeat {}: role sum {total} vs summary {}",
+                rs.repeat,
+                rs.ops_per_sec
+            );
+        }
+
         // One worker cannot host a memory role plus a CPU role.
         let (evs, sum) = drain(e.start(sys_combined_spec(1), vec![]).expect("start"));
         assert_eq!(sum.status, RunStatus::Failed);

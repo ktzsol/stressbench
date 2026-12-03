@@ -195,7 +195,8 @@ impl LiveRun {
                 self.workers = vec![0; *threads as usize];
                 self.workload_name = descriptor.name.clone();
                 self.workload_id = spec.workload_id.clone();
-                self.ops_unit = descriptor.ops_unit.clone();
+                // Mixed units (a composite run) are summed, so show plain ops.
+                self.ops_unit = if descriptor.ops_unit == "mixed" { "ops".to_string() } else { descriptor.ops_unit.clone() };
                 let secs = spec.telemetry_interval.as_secs_f64().max(1e-3);
                 let cap = ((RETENTION_SECS / secs).ceil() as usize).clamp(1_000, 36_000);
                 for (i, c) in channels.iter().enumerate() {

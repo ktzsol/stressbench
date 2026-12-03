@@ -295,10 +295,13 @@ pub(crate) fn run_body(r: &RunReport, system: bool) -> Vec<Block> {
                 }
                 b.push(Block::KeyValues(kv));
             }
-            let head: Vec<String> = ["repeat", "ops/s", "ops", "iterations", "errors", "wall s", "clock MHz", "ops/MHz"]
-                .iter()
-                .map(|h| (*h).to_string())
-                .collect();
+            // A composite run has no reference clock: its clock columns are omitted.
+            let mixed = r.detail.row.workload_id.starts_with("sys.");
+            let mut head: Vec<String> =
+                ["repeat", "ops/s", "ops", "iterations", "errors", "wall s"].iter().map(|h| (*h).to_string()).collect();
+            if !mixed {
+                head.extend(["clock MHz", "ops/MHz"].iter().map(|h| (*h).to_string()));
+            }
             let mut rows = Vec::new();
             let mut bars = Vec::new();
             for rep in &s.repeats {
@@ -313,16 +316,19 @@ pub(crate) fn run_body(r: &RunReport, system: bool) -> Vec<Block> {
                         p.ops_per_mhz.map_or_else(|| "-".to_string(), |v| format!("{v:.4e}")),
                     ),
                 };
-                rows.push(vec![
+                let mut row = vec![
                     rep.repeat.to_string(),
                     format!("{:.4e}", rep.ops_per_sec),
                     rep.ops.to_string(),
                     rep.iterations.to_string(),
                     rep.errors.to_string(),
                     format!("{:.2}", rep.wall_ns as f64 / 1e9),
-                    clock,
-                    per_mhz,
-                ]);
+                ];
+                if !mixed {
+                    row.push(clock);
+                    row.push(per_mhz);
+                }
+                rows.push(row);
                 bars.push(Bar { label: format!("repeat {}", rep.repeat), value: rep.ops_per_sec, ci: None });
             }
             if rows.is_empty() {
@@ -330,6 +336,13 @@ pub(crate) fn run_body(r: &RunReport, system: bool) -> Vec<Block> {
             } else {
                 b.push(Block::Table { head, rows, numeric_from: 1 });
                 b.push(Block::Bars { title: "Ops/s per repeat".into(), unit: "ops/s".into(), items: bars });
+            }
+            if let Some(roles) = r.roles.as_ref().filter(|rs| !rs.is_empty()) {
+                let (head, rows) = crate::role_table(roles);
+                b.push(Block::Para(
+                    "Per-role throughput: each role in its own unit (the run total above adds up different units).".into(),
+                ));
+                b.push(Block::Table { head, rows, numeric_from: 3 });
             }
             let drift = store::drift::run_drift(
                 &r.detail.row.workload_id,

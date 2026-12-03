@@ -1616,7 +1616,8 @@ impl Live {
                     eprintln!("{n}");
                 }
                 self.units = channels.iter().map(|c| (c.id.clone(), c.unit.clone())).collect();
-                self.unit = descriptor.ops_unit.clone();
+                // Mixed units (a composite run) are summed, so show plain ops.
+                self.unit = if descriptor.ops_unit == "mixed" { "ops".to_string() } else { descriptor.ops_unit.clone() };
                 self.repeats_total = spec.repeats;
                 self.started = Some(Instant::now());
                 let n = cycle.len();

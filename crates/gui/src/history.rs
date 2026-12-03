@@ -77,6 +77,8 @@ struct Detail {
     /// PCIe link health lines (summary, throughput %, notes); the warning, if any, is in `warnings`.
     link: Vec<String>,
     repeats: Vec<RepeatSummary>,
+    /// Per-role table (header, rows) of a composite (sys.*) run, each role in its own unit.
+    roles: Option<(Vec<String>, Vec<Vec<String>>)>,
     hw: Option<String>,
     failure: Option<String>,
     warnings: Vec<String>,
@@ -149,6 +151,15 @@ fn load_detail(db: &Path, id: i64) -> Result<Detail, store::StoreError> {
         }
         None => (Vec::new(), None),
     };
+    // Ok(None) for a run without roles or without a summary.
+    let roles = match store.role_throughput(id) {
+        Ok(Some(v)) if !v.is_empty() => Some(reportgen::role_table(&v)),
+        Ok(_) => None,
+        Err(e) => {
+            warnings.push(format!("Per-role throughput unavailable: {e}"));
+            None
+        }
+    };
     if let Some(c) = &d.crash {
         warnings.push(format!("Interrupted: {}", c.summary_line()));
     }
@@ -184,6 +195,7 @@ fn load_detail(db: &Path, id: i64) -> Result<Detail, store::StoreError> {
         drift,
         link,
         repeats,
+        roles,
         hw,
         failure,
         warnings,
@@ -527,6 +539,21 @@ impl HistoryView {
                     ui.label(r.iterations.to_string());
                     ui.label(r.errors.to_string());
                     ui.label(format!("{:.2}", r.wall_ns as f64 / 1e9));
+                    ui.end_row();
+                }
+            });
+        }
+        if let Some((head, rows)) = &d.roles {
+            ui.weak("Per-role throughput (each role in its own unit):");
+            egui::Grid::new("history-roles").striped(true).show(ui, |ui| {
+                for h in head {
+                    ui.strong(h);
+                }
+                ui.end_row();
+                for row in rows {
+                    for c in row {
+                        ui.label(c);
+                    }
                     ui.end_row();
                 }
             });

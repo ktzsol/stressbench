@@ -1,4 +1,5 @@
 //! Interpretation of `runs.devices_json`: which GPU a run stressed and which telemetry device reads it.
+use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
 /// The GPU a run stressed, with the telemetry device it was matched to.
@@ -53,10 +54,66 @@ pub(crate) fn parse_pci_bus_id(s: &str) -> Option<(u32, u32, u32, u32)> {
     Some((hex(domain)?, hex(bus)?, hex(dev)?, hex(func)?))
 }
 
+/// One role of a composite (sys.*) run, from devices_json "workload"."roles"[] (workloads-sys describe(), lib.rs:482-506).
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct RoleInfo {
+    /// "gpu" | "mem" | "cpu".
+    pub role: String,
+    /// Sub-workload id.
+    pub workload: String,
+    /// First worker index running this role.
+    pub first_worker: u32,
+    /// Number of workers running this role.
+    pub workers: u32,
+    /// Unit of the role's ops.
+    pub ops_unit: String,
+    /// Resolved sub params (gpu: includes the injected "device").
+    pub params: Value,
+}
+
+/// `devices` = devices_json object. Some(roles in stored order) iff "workload"."roles" is a non-empty array whose every
+/// entry has string role/workload/ops_unit, u32 first_worker/workers, and any `params` (missing -> Value::Null).
+/// Any malformed entry gives None (the whole parse fails). Extra keys (e.g. "version") are ignored.
+pub fn roles_of(devices: &Value) -> Option<Vec<RoleInfo>> {
+    let arr = devices.get("workload")?.get("roles")?.as_array()?;
+    if arr.is_empty() {
+        return None;
+    }
+    let u32_of = |e: &Value, k: &str| e.get(k).and_then(Value::as_u64).and_then(|v| u32::try_from(v).ok());
+    let str_of = |e: &Value, k: &str| e.get(k).and_then(Value::as_str).map(str::to_string);
+    arr.iter()
+        .map(|e| {
+            Some(RoleInfo {
+                role: str_of(e, "role")?,
+                workload: str_of(e, "workload")?,
+                first_worker: u32_of(e, "first_worker")?,
+                workers: u32_of(e, "workers")?,
+                ops_unit: str_of(e, "ops_unit")?,
+                params: e.get("params").cloned().unwrap_or(Value::Null),
+            })
+        })
+        .collect()
+}
+
+/// Parse `runs.devices_json` and call [`roles_of`]; NULL or a parse error gives None.
+pub fn roles_of_json(devices_json: Option<&str>) -> Option<Vec<RoleInfo>> {
+    let v: Value = serde_json::from_str(devices_json?).ok()?;
+    roles_of(&v)
+}
+
 /// `devices` is the devices_json object {"telemetry": [TelemetryDevice..], "workload": {..}}.
-/// None unless "workload"."kind" == "gpu".
+/// None unless "workload"."kind" == "gpu"; for a composite (sys.*) workload (has "roles") the GPU role's description
+/// ("workload"."info", worker 0 = the GPU worker) is used, and None when there is no GPU role.
 pub fn stressed_gpu(devices: &Value) -> Option<StressedGpu> {
-    let w = devices.get("workload")?.as_object()?;
+    let wl = devices.get("workload")?;
+    let w = if wl.get("roles").is_some() {
+        if !roles_of(devices)?.iter().any(|r| r.role == "gpu") {
+            return None;
+        }
+        wl.get("info")?.as_object()?
+    } else {
+        wl.as_object()?
+    };
     if w.get("kind")?.as_str()? != "gpu" {
         return None;
     }

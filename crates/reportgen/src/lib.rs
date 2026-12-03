@@ -65,6 +65,8 @@ pub struct RunReport {
     pub core_map: Option<store::CoreMap>,
     /// PCIe link health of the stressed GPU / NVMe drives (None for other workloads or when unavailable).
     pub link: Option<store::LinkHealth>,
+    /// Per-role throughput of a composite (sys.*) run; None otherwise or on error.
+    pub roles: Option<Vec<store::RoleThroughput>>,
 }
 
 /// Loads a run. `get_run` and the summary are fatal on error; the repeat points are optional.
@@ -74,7 +76,27 @@ pub fn gather_run(store: &store::Store, id: RunId) -> Result<RunReport, store::S
     let points = store.repeat_points(id).ok();
     let core_map = store.core_map(id).ok().flatten();
     let link = store.link_health(id).ok().flatten();
-    Ok(RunReport { detail, summary, points, core_map, link })
+    let roles = store.role_throughput(id).ok().flatten();
+    Ok(RunReport { detail, summary, points, core_map, link, roles })
+}
+
+/// Header + rows of the per-role table of a composite run, shared with the GUI: one row per role with its own unit,
+/// the mean ops/s over the repeats and the CV.
+pub fn role_table(roles: &[store::RoleThroughput]) -> (Vec<String>, Vec<Vec<String>>) {
+    let head = ["role", "workload", "unit", "workers", "mean", "CV"].iter().map(|h| (*h).to_string()).collect();
+    let rows = roles
+        .iter()
+        .map(|r| {
+            let st = analysis::sample_stats(&r.ops_per_sec());
+            let mean = st.as_ref().map_or_else(|| "-".to_string(), |s| format!("{:.4e}", s.mean));
+            let cv = match &st {
+                Some(s) if s.n >= 2 && s.mean > 0.0 => format!("{:.2}%", s.cv_pct),
+                _ => "-".to_string(),
+            };
+            vec![r.role.clone(), r.workload.clone(), format!("{}/s", r.ops_unit), r.workers.to_string(), mean, cv]
+        })
+        .collect();
+    (head, rows)
 }
 
 /// Everything a suite report shows.
@@ -146,6 +168,7 @@ pub fn gather_suite(store: &store::Store, id: i64, with_runs: bool) -> Result<Su
                 points: None,
                 core_map: None,
                 link: None,
+                roles: None,
             }),
             None => None,
         };
@@ -525,6 +548,49 @@ mod tests {
         assert!(out.contains("Gen3 x16 under load"), "{out}");
         let cpu = gather_run(&seeded_store(), 1).unwrap();
         assert!(!render_run(&cpu, Format::Markdown, &meta()).contains("PCIe link"));
+    }
+
+    fn role_tp(role: &str, workload: &str, unit: &str, ops: &[f64]) -> store::RoleThroughput {
+        store::RoleThroughput {
+            role: role.into(),
+            workload: workload.into(),
+            first_worker: 0,
+            workers: 2,
+            ops_unit: unit.into(),
+            repeats: ops
+                .iter()
+                .enumerate()
+                .map(|(i, o)| store::RoleRepeat { repeat: i as u32, ops_per_sec: *o, ops: 10, iterations: 2 })
+                .collect(),
+        }
+    }
+
+    #[test]
+    fn composite_run_report_has_role_table_and_no_clock_columns() {
+        let store = seeded_store();
+        let mut r = gather_run(&store, 1).unwrap();
+        let cpu_out = render_run(&r, Format::Markdown, &meta());
+        assert!(cpu_out.contains("clock MHz") && !cpu_out.contains("Per-role throughput"), "{cpu_out}");
+        r.detail.row.workload_id = "sys.combined".into();
+        r.roles = Some(vec![role_tp("mem", "mem.stream", "B", &[2000.0, 2200.0]), role_tp("cpu", "cpu.fp64", "ops", &[50.0, 50.0])]);
+        for fmt in [Format::Markdown, Format::Html] {
+            let out = render_run(&r, fmt, &meta());
+            assert!(out.contains("Per-role throughput"), "{out}");
+            assert!(out.contains("mem.stream") && out.contains("B/s") && out.contains("ops/s"), "{out}");
+            assert!(!out.contains("clock MHz") && !out.contains("ops/MHz"), "{out}");
+        }
+        r.roles = None;
+        assert!(!render_run(&r, Format::Markdown, &meta()).contains("Per-role throughput"));
+    }
+
+    #[test]
+    fn role_table_formats_mean_and_cv() {
+        let (head, rows) = role_table(&[role_tp("mem", "mem.stream", "B", &[100.0, 200.0]), role_tp("cpu", "cpu.fp64", "ops", &[5.0])]);
+        assert_eq!(head, ["role", "workload", "unit", "workers", "mean", "CV"]);
+        assert_eq!(rows[0][..4], ["mem", "mem.stream", "B/s", "2"]);
+        assert_eq!(rows[0][4], format!("{:.4e}", 150.0));
+        assert!(rows[0][5].ends_with('%'), "{:?}", rows[0]);
+        assert_eq!(rows[1][5], "-");
     }
 
     /// Core 0 = LPs 0,1; core 1 = LPs 2,3.

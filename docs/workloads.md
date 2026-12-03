@@ -365,10 +365,11 @@ The GPU device is set with `gpu_device` (passed to the GPU sub-workload as its `
 
 Throughput unit: `mixed`.
 
-The run throughput adds up different units. A role's throughput is the ops of its workers (the `worker` column of the
-iteration records). The worker-to-role map, each role's unit, version and the resolved sub-parameters are stored in the run's
-workload info (`roles[]` under the `workload` key of the run's devices). With pinning, the GPU worker's host thread is
-pinned like any other worker.
+The run total adds up different units (shown as ops/s live and in History). Reports and the History run detail add a
+per-role throughput table (role, workload, unit, workers, mean, CV) computed from each role's workers (the `worker`
+column of the iteration records). The worker-to-role map, each role's unit, version and the resolved sub-parameters are
+stored in the run's workload info (`roles[]` under the `workload` key of the run's devices). With pinning, the GPU
+worker's host thread is pinned like any other worker.
 
 Failure modes:
 
@@ -379,12 +380,12 @@ Failure modes:
 
 Limitations:
 
-- Clock-stretch and core-map analysis are not applied to `sys.*` runs; throughput-based drift, compare and regression
-  use the mixed total of all roles and are indicative only (a change in one role is diluted by the others).
-- In `compare`, the configuration key holds only the top-level parameters: leaving a sub-parameter out and setting it
-  explicitly to its default count as different configurations, and the GPU identity is not part of the key. The
-  effective page kind of the memory role is not part of the key either, because it is derived only from a top-level
-  `pages` parameter.
+- There is no reference clock for `sys.*` runs: the clock MHz and ops-per-MHz columns are omitted, drift classifies a
+  throughput drop as clock unknown, and the core map is not applied.
+- Compare and regression use the run total of all roles, so a change in one role is diluted by the others. The
+  configuration key uses each role's resolved sub-parameters (an omitted sub-parameter equals its default set
+  explicitly), the stressed GPU's identity (`gpu_device` itself is not compared) and the memory role's effective page
+  kind.
 
 Example with a params file (`sys.json`):
 
