@@ -239,6 +239,12 @@ pub struct StepDef {
     /// Idle lengths cycled after each load window (default 2 ms, 20 ms, 200 ms, 2 s), humantime strings.
     #[serde(default, skip_serializing_if = "Vec::is_empty", with = "vec_hdur")]
     pub idle: Vec<Duration>,
+    /// Idle before the step's load with telemetry recording (humantime). Enables the soak phases.
+    #[serde(default, skip_serializing_if = "Option::is_none", with = "opt_hdur")]
+    pub idle_before: Option<Duration>,
+    /// Idle after the step's load with telemetry recording (humantime). Enables the soak phases.
+    #[serde(default, skip_serializing_if = "Option::is_none", with = "opt_hdur")]
+    pub cooldown: Option<Duration>,
     /// Verify after every Nth iteration.
     #[serde(default = "one")]
     pub verify_every: u32,
@@ -710,6 +716,9 @@ impl SuiteDef {
         if step.schedule_enabled() {
             spec.load_schedule = Some(engine::LoadSchedule::from_parts(step.load, &step.idle));
         }
+        if step.idle_before.is_some() || step.cooldown.is_some() {
+            spec.soak = Some(engine::Soak::from_parts(step.idle_before, step.cooldown));
+        }
         spec.label = label_override.map(String::from).or_else(|| self.label.clone());
         spec.abort = self.effective_abort(i);
         spec
@@ -765,8 +774,8 @@ impl SuiteDef {
     }
 
     /// Estimated total run time: the sum over steps of duration times effective repeats (stress 1, bench 3 unless
-    /// set). The flag is true when some step is bounded by iterations only (duration 0), making the estimate a lower
-    /// bound.
+    /// set) plus the step's idle baseline and cooldown, once each. The flag is true when some step is bounded by
+    /// iterations only (duration 0), making the estimate a lower bound.
     pub fn estimated(&self) -> (Duration, bool) {
         let mut total = Duration::ZERO;
         let mut lower_bound = false;
@@ -776,6 +785,8 @@ impl SuiteDef {
                 workload_api::Mode::Bench => s.repeats.unwrap_or(3),
             };
             total = total.saturating_add(s.duration.saturating_mul(repeats));
+            // The soak phases wrap the step once, not each repeat.
+            total = total.saturating_add(s.idle_before.unwrap_or_default()).saturating_add(s.cooldown.unwrap_or_default());
             lower_bound |= s.duration.is_zero();
         }
         (total, lower_bound)

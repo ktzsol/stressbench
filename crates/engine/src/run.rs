@@ -2,7 +2,7 @@
 use crate::abort::{self, AbortInfo, Watch};
 use crate::{
     EngineError, IDLE_BEFORE_METRIC, IterationRecord, LoadSchedule, Pinning, Registry, RepeatSummary, RunEvent, RunSpec,
-    RunStatus, RunSummary,
+    RunStatus, RunSummary, Soak, SoakPhase,
 };
 use crossbeam_channel::{Receiver, RecvTimeoutError, Sender, unbounded};
 use serde_json::Value;
@@ -287,6 +287,14 @@ impl Engine {
             }
             if ls.idle_ms.iter().any(|ms| !(1..=600_000).contains(ms)) {
                 return Err(EngineError::InvalidSpec("load_schedule idle must be 1 ms..10 min".into()));
+            }
+        }
+        if let Some(s) = &spec.soak {
+            if s.idle_before_ms == 0 && s.cooldown_ms == 0 {
+                return Err(EngineError::InvalidSpec("soak needs an idle baseline or a cooldown".into()));
+            }
+            if s.idle_before_ms > Soak::MAX_MS || s.cooldown_ms > Soak::MAX_MS {
+                return Err(EngineError::InvalidSpec("soak phases must be at most 1 h".into()));
             }
         }
         abort::validate_static(&spec.abort)?;
@@ -1119,6 +1127,18 @@ fn run_repeats(st: &Arc<RunState>, spec: &Arc<RunSpec>, factory: &Arc<dyn Worklo
     }
 }
 
+/// Sleep `d` in <= 20 ms slices; returns early when the run stops (cancel, abort, stop_on_error).
+fn wait_phase(st: &RunState, d: Duration) {
+    let end = Instant::now() + d;
+    while !st.should_stop() {
+        let left = end.saturating_duration_since(Instant::now());
+        if left.is_zero() {
+            break;
+        }
+        thread::sleep(left.min(Duration::from_millis(20)));
+    }
+}
+
 fn coordinator(
     st: Arc<RunState>,
     spec: Arc<RunSpec>,
@@ -1175,8 +1195,35 @@ fn coordinator(
         }
     }
 
-    let body = catch_unwind(AssertUnwindSafe(|| run_repeats(&st, &spec, &factory, &params, threads)));
+    let soak = spec.soak;
+    let body = catch_unwind(AssertUnwindSafe(|| {
+        if let Some(s) = soak {
+            if s.idle_before_ms > 0 {
+                st.send(RunEvent::SoakPhase {
+                    t_ns: st.now_ns(),
+                    phase: SoakPhase::IdleBaseline,
+                    planned_ms: s.idle_before_ms,
+                });
+                wait_phase(&st, Duration::from_millis(s.idle_before_ms));
+            }
+            if !st.should_stop() {
+                st.send(RunEvent::SoakPhase { t_ns: st.now_ns(), phase: SoakPhase::Load, planned_ms: 0 });
+            }
+        }
+        run_repeats(&st, &spec, &factory, &params, threads)
+    }));
+    // Abort limits watch the baseline and the load only; from here a trip is refused.
     st.body_done.store(true, Ordering::SeqCst);
+    // A user cancel during a cooldown only ends the cooldown: the status comes from the load, so the value is
+    // captured just before the cooldown starts. Without a cooldown the cancel is read at status time as always.
+    let mut cancelled_at_cooldown: Option<bool> = None;
+    if let Some(s) = soak.filter(|s| s.cooldown_ms > 0) {
+        if body.is_ok() && !st.should_stop() {
+            cancelled_at_cooldown = Some(st.user.is_cancelled());
+            st.send(RunEvent::SoakPhase { t_ns: st.now_ns(), phase: SoakPhase::Cooldown, planned_ms: s.cooldown_ms });
+            wait_phase(&st, Duration::from_millis(s.cooldown_ms));
+        }
+    }
 
     sampler_stop.store(true, Ordering::Relaxed);
     if let Some(h) = sampler {
@@ -1204,7 +1251,7 @@ fn coordinator(
         RunStatus::Aborted
     } else if st.failed() {
         RunStatus::Failed
-    } else if st.user.is_cancelled() {
+    } else if cancelled_at_cooldown.unwrap_or_else(|| st.user.is_cancelled()) {
         RunStatus::Cancelled
     } else if errors > 0 || hw_errors > 0 {
         RunStatus::CompletedWithErrors
@@ -1727,6 +1774,62 @@ mod abort_tests {
         assert_eq!(o.sum.hw_errors, 2);
         assert!(o.sum.abort.is_none());
         assert!(aborts(&o).is_empty());
+    }
+
+    /// Reports one counted error once `at` has passed (test-only: times an emission into a soak phase).
+    struct ErrorAt {
+        at: Instant,
+        fired: bool,
+    }
+
+    impl HwErrorSource for ErrorAt {
+        fn name(&self) -> &str {
+            "error-at"
+        }
+        fn poll(&mut self) -> Vec<HwError> {
+            if !self.fired && Instant::now() >= self.at {
+                self.fired = true;
+                return vec![hw_err()];
+            }
+            Vec::new()
+        }
+        fn finish(&mut self) -> Vec<HwError> {
+            Vec::new()
+        }
+    }
+
+    #[test]
+    fn soak_cooldown_hw_error_counts_ends_it_early_and_never_aborts() {
+        let mut s = spec(AbortLimits::default());
+        s.duration = Duration::from_millis(300);
+        s.stop_on_error = true;
+        s.soak = Some(Soak { idle_before_ms: 0, cooldown_ms: 10_000 });
+        let src = ErrorAt { at: Instant::now() + Duration::from_millis(2_000), fired: false };
+        let o = go(K::Spin, s, vec![], vec![Box::new(src)]);
+        assert_eq!(o.sum.status, RunStatus::CompletedWithErrors);
+        assert_eq!(o.sum.hw_errors, 1);
+        assert!(o.sum.abort.is_none());
+        assert!(aborts(&o).is_empty());
+        assert!(o.at_finished < Duration::from_secs(6), "cooldown not cut short: {:?}", o.at_finished);
+        let cd = o.evs.iter().position(|e| matches!(e, RunEvent::SoakPhase { phase: SoakPhase::Cooldown, .. }));
+        let hw = o.evs.iter().position(|e| matches!(e, RunEvent::HardwareError { .. }));
+        assert!(cd.is_some() && hw.is_some() && cd < hw, "error during the cooldown: {cd:?} {hw:?}");
+    }
+
+    #[test]
+    fn soak_idle_hw_error_counts_and_stop_on_error_ends_before_load() {
+        let mut s = spec(AbortLimits::default());
+        s.stop_on_error = true;
+        s.soak = Some(Soak { idle_before_ms: 10_000, cooldown_ms: 0 });
+        let src = ErrorAt { at: Instant::now() + Duration::from_millis(500), fired: false };
+        let o = go(K::Spin, s, vec![], vec![Box::new(src)]);
+        assert_eq!(o.sum.status, RunStatus::CompletedWithErrors);
+        assert_eq!(o.sum.hw_errors, 1);
+        assert!(o.sum.abort.is_none());
+        assert!(aborts(&o).is_empty());
+        assert!(o.at_finished < Duration::from_secs(5), "idle baseline not cut short: {:?}", o.at_finished);
+        assert!(!o.evs.iter().any(|e| matches!(e, RunEvent::SoakPhase { phase: SoakPhase::Load, .. })));
+        assert!(!o.evs.iter().any(|e| matches!(e, RunEvent::RepeatStarted { .. })));
     }
 
     #[test]

@@ -98,6 +98,15 @@ Threads and affinity:
 | `--transitions` | flag | off | Idle↔load schedule: a load window of 250 ms, then all workers idle together for 2 ms, 20 ms, 200 ms and 2 s in turn. See [results.md](results.md#load-transitions). |
 | `--load` | duration | `250ms` | Load window per cycle. Implies `--transitions`. |
 | `--idle` | comma-separated durations | `2ms,20ms,200ms,2s` | Idle lengths cycled after each load window, 1 to 16 entries of 1 ms to 10 min. Implies `--transitions`. |
+| `--idle-before` | duration | none | Idle baseline before the load, with telemetry and hardware-error recording but no workers. Enables the soak phases. See [results.md](results.md#soak-phases). |
+| `--cooldown` | duration | none | Cooldown after the last repeat, recorded the same way. Enables the soak phases. |
+
+The soak phases (each 1 ms to 1 h) add wall time to the run and are recorded as `soak_phase` events. Abort limits watch the baseline and
+the load only; a limit cannot trip during the cooldown. The cooldown is skipped when the load stops early (Ctrl+C, an abort, a failure, or
+a first error under `--stop-on-error`). Ctrl+C during the cooldown ends it early and keeps the load's status, so the exit code is the
+load's (0 for Completed); the CLI then prints `cooldown cut short`. Hardware errors seen during the cooldown still count: they make the
+run `CompletedWithErrors` (never `Aborted`) and, under stop-on-error, end the cooldown early. With soak phases the `telemetry summary
+(load phase)` covers the load only. Without telemetry channels the phases record nothing, and the CLI warns.
 
 Telemetry and hardware errors:
 

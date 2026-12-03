@@ -8,7 +8,7 @@ mod report_cmd;
 mod suite_cmd;
 
 use clap::{Args, Parser, Subcommand, ValueEnum};
-use engine::{Engine, LoadSchedule, Pinning, Registry, RunEvent, RunSpec, RunStatus, RunSummary, SystemInfo};
+use engine::{Engine, LoadSchedule, Pinning, Registry, RunEvent, RunSpec, RunStatus, RunSummary, Soak, SoakPhase, SystemInfo};
 use serde_json::Value;
 use std::collections::{BTreeMap, HashMap, VecDeque};
 use std::path::{Path, PathBuf};
@@ -262,6 +262,12 @@ struct RunArgs {
     /// Idle lengths cycled after each load window, comma-separated (implies --transitions).
     #[arg(long, value_delimiter = ',', value_parser = humantime::parse_duration)]
     idle: Vec<Duration>,
+    /// Idle before the load with telemetry recording, a humantime duration (e.g. 2m); enables the soak phases.
+    #[arg(long, value_parser = humantime::parse_duration)]
+    idle_before: Option<Duration>,
+    /// Idle after the load with telemetry recording, a humantime duration; enables the soak phases.
+    #[arg(long, value_parser = humantime::parse_duration)]
+    cooldown: Option<Duration>,
     /// Do not store the run.
     #[arg(long)]
     no_store: bool,
@@ -269,6 +275,11 @@ struct RunArgs {
     src: SourceArgs,
     #[command(flatten)]
     abort: AbortArgs,
+}
+
+/// The soak phases the run flags ask for; either `--idle-before` or `--cooldown` enables them.
+fn soak_of(a: &RunArgs) -> Option<Soak> {
+    (a.idle_before.is_some() || a.cooldown.is_some()).then(|| Soak::from_parts(a.idle_before, a.cooldown))
 }
 
 /// The idle↔load schedule the run flags ask for; any of `--transitions`, `--load`, `--idle` enables it.
@@ -1351,6 +1362,7 @@ fn cmd_run(a: RunArgs, db: &std::path::Path) -> Result<u8, String> {
     spec.cores = a.cores.clone();
     spec.cycle_dwell = a.dwell;
     spec.load_schedule = load_schedule_of(&a);
+    spec.soak = soak_of(&a);
     spec.abort = a.abort.limits()?;
 
     let threads = resolve_threads(a.threads);
@@ -1588,6 +1600,12 @@ struct Live {
     extra_max: BTreeMap<String, f64>,
     /// (sum, count) of the gpu.pcie `result.*_gbs` iteration extras.
     result_acc: BTreeMap<String, (f64, u64)>,
+    /// The run has soak phases: telemetry statistics count only the load phase.
+    soak: bool,
+    /// Between the `Load` and `Cooldown` markers of a soak run.
+    in_load: bool,
+    /// (t_ns, planned_ms) of the `Cooldown` marker, if one was seen.
+    cooldown: Option<(u64, u64)>,
 }
 
 #[derive(Clone, Copy)]
@@ -1654,6 +1672,43 @@ impl Live {
                     let idle: Vec<String> = ls.idle_ms.iter().map(|&v| ms(v)).collect();
                     eprintln!("load schedule: load {}, then all workers idle {} in turn", ms(ls.load_ms), idle.join(", "));
                 }
+                self.soak = spec.soak.is_some();
+                if let Some(s) = &spec.soak {
+                    let ms = |v: u64| humantime::format_duration(Duration::from_millis(v)).to_string();
+                    let mut parts = Vec::new();
+                    if s.idle_before_ms > 0 {
+                        parts.push(format!("idle baseline {}", ms(s.idle_before_ms)));
+                    }
+                    if s.cooldown_ms > 0 {
+                        parts.push(format!("cooldown {}", ms(s.cooldown_ms)));
+                    }
+                    eprintln!("soak: {}", parts.join(", "));
+                    if channels.is_empty() {
+                        eprintln!("warning: no telemetry channels; the soak phases record nothing");
+                    }
+                }
+            }
+            RunEvent::SoakPhase { t_ns, phase, planned_ms } => {
+                let ms = |v: u64| humantime::format_duration(Duration::from_millis(v)).to_string();
+                match phase {
+                    SoakPhase::IdleBaseline => eprintln!("idle baseline {} (telemetry only)...", ms(*planned_ms)),
+                    SoakPhase::Load => {
+                        self.in_load = true;
+                        eprintln!("load...");
+                    }
+                    SoakPhase::Cooldown => {
+                        self.in_load = false;
+                        self.cooldown = Some((*t_ns, *planned_ms));
+                        eprintln!("cooldown {} (telemetry only)...", ms(*planned_ms));
+                    }
+                }
+            }
+            RunEvent::Finished(s) => {
+                if let Some((t_ns, planned_ms)) = self.cooldown
+                    && s.wall_ns < t_ns.saturating_add(planned_ms.saturating_mul(1_000_000))
+                {
+                    eprintln!("cooldown cut short");
+                }
             }
             RunEvent::TelemetryDevices { devices, .. } => self.tele_devices.clone_from(devices),
             RunEvent::WorkloadInfo { info, .. } => {
@@ -1675,12 +1730,15 @@ impl Live {
                 }
             }
             RunEvent::Telemetry { readings, .. } => {
-                for r in readings {
-                    let e = self.stats.entry(r.channel.clone()).or_insert(Stat { count: 0, min: r.value, max: r.value, sum: 0.0 });
-                    e.count += 1;
-                    e.min = e.min.min(r.value);
-                    e.max = e.max.max(r.value);
-                    e.sum += r.value;
+                // With soak phases the summary covers the load phase only.
+                if !self.soak || self.in_load {
+                    for r in readings {
+                        let e = self.stats.entry(r.channel.clone()).or_insert(Stat { count: 0, min: r.value, max: r.value, sum: 0.0 });
+                        e.count += 1;
+                        e.min = e.min.min(r.value);
+                        e.max = e.max.max(r.value);
+                        e.sum += r.value;
+                    }
                 }
             }
             RunEvent::RepeatStarted { repeat, .. } => self.repeat = *repeat,
@@ -1760,7 +1818,7 @@ impl Live {
             return;
         }
         let unit = |id: &str| self.units.get(id).map_or("", String::as_str);
-        println!("telemetry summary:");
+        println!("telemetry summary{}:", if self.soak { " (load phase)" } else { "" });
         // suffix -> (min of mins, sum of means, max of maxes, cores, unit)
         let mut agg: BTreeMap<&str, (f64, f64, f64, u32, &str)> = BTreeMap::new();
         for (id, s) in &self.stats {
@@ -1881,7 +1939,7 @@ impl Live {
 mod tests {
     use super::{
         Cli, Cmd, LoadSchedule, PcieRow, build_rows, describe_json, exit_code, list_row, load_schedule_of,
-        nvme_health_lines, parse_channel_limit, pcie_row_lines, spd_port_note, take_hint_with,
+        nvme_health_lines, parse_channel_limit, pcie_row_lines, soak_of, spd_port_note, take_hint_with,
     };
     use clap::{CommandFactory, Parser};
     use std::sync::atomic::AtomicBool;
@@ -1973,6 +2031,27 @@ mod tests {
             of(&["--load", "100ms"]),
             Some(LoadSchedule { load_ms: 100, idle_ms: LoadSchedule::DEFAULT_IDLE_MS.to_vec() })
         );
+    }
+
+    #[test]
+    fn soak_flags_build_the_soak() {
+        let of = |flags: &[&str]| {
+            let mut v = vec!["stressbench", "run", "X"];
+            v.extend_from_slice(flags);
+            match Cli::try_parse_from(v).unwrap().cmd {
+                Cmd::Run(r) => soak_of(&r),
+                _ => panic!("not run"),
+            }
+        };
+        assert_eq!(of(&[]), None);
+        assert_eq!(of(&["--cooldown", "2m"]), Some(engine::Soak { idle_before_ms: 0, cooldown_ms: 120_000 }));
+        assert_eq!(of(&["--idle-before", "30s"]), Some(engine::Soak { idle_before_ms: 30_000, cooldown_ms: 0 }));
+        assert_eq!(
+            of(&["--idle-before", "1m", "--cooldown", "5m"]),
+            Some(engine::Soak { idle_before_ms: 60_000, cooldown_ms: 300_000 })
+        );
+        // --idle (transition idle lengths) is a different flag and does not enable the soak.
+        assert_eq!(of(&["--idle", "5ms"]), None);
     }
 
     #[test]

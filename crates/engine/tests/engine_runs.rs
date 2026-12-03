@@ -1435,3 +1435,221 @@ fn sched_h_measure_short_idle() {
     v.sort_by(f64::total_cmp);
     println!("idle_before samples {} median {:.3} ms min {:.3} max {:.3}", v.len(), v[v.len() / 2], v[0], v[v.len() - 1]);
 }
+
+// ---- soak phases (idle baseline / cooldown) ----
+
+fn soak_spec(idle_before_ms: u64, cooldown_ms: u64, duration_ms: u64) -> RunSpec {
+    let mut s = spec(Mode::Stress, 1);
+    s.duration = Duration::from_millis(duration_ms);
+    s.soak = Some(engine::Soak { idle_before_ms, cooldown_ms });
+    s
+}
+
+fn tele() -> Vec<Box<dyn TelemetryProvider>> {
+    vec![Box::new(SyntheticProvider::new(1, 2))]
+}
+
+/// (index, t_ns, planned_ms) of the soak marker for `phase`.
+fn soak_marker(evs: &[RunEvent], phase: engine::SoakPhase) -> Option<(usize, u64, u64)> {
+    evs.iter().enumerate().find_map(|(i, e)| match e {
+        RunEvent::SoakPhase { t_ns, phase: p, planned_ms } if *p == phase => Some((i, *t_ns, *planned_ms)),
+        _ => None,
+    })
+}
+
+fn soak_markers(evs: &[RunEvent]) -> usize {
+    count(evs, |e| matches!(e, RunEvent::SoakPhase { .. }))
+}
+
+fn tele_in(evs: &[RunEvent], from: usize, to: usize) -> usize {
+    evs[from..to].iter().filter(|e| matches!(e, RunEvent::Telemetry { .. })).count()
+}
+
+/// The phases wrap the load: marker order, spacing, telemetry on both sides and iterations inside the load window.
+fn assert_wraps(evs: &[RunEvent], sum: &RunSummary, idle_ms: u64, cool_ms: u64) {
+    use engine::SoakPhase as P;
+    let (ib_i, ib_t, ib_ms) = soak_marker(evs, P::IdleBaseline).expect("idle baseline marker");
+    let (ld_i, ld_t, ld_ms) = soak_marker(evs, P::Load).expect("load marker");
+    let (cd_i, cd_t, cd_ms) = soak_marker(evs, P::Cooldown).expect("cooldown marker");
+    assert_eq!((ib_ms, ld_ms, cd_ms), (idle_ms, 0, cool_ms));
+    let first_rep = evs.iter().position(|e| matches!(e, RunEvent::RepeatStarted { .. })).expect("repeat started");
+    let last_rep = evs.iter().rposition(|e| matches!(e, RunEvent::RepeatFinished(_))).expect("repeat finished");
+    let fin = evs.len() - 1;
+    assert!(matches!(evs[fin], RunEvent::Finished(_)));
+    assert!(ib_i < ld_i && ld_i < first_rep && first_rep < last_rep && last_rep < cd_i && cd_i < fin);
+    assert!(ld_t >= ib_t + idle_ms * 1_000_000, "load {ld_t} idle {ib_t}");
+    assert!(tele_in(evs, ib_i, ld_i) >= 2, "telemetry in the baseline");
+    assert!(tele_in(evs, cd_i, fin) >= 2, "telemetry in the cooldown");
+    for it in iterations(evs) {
+        assert!(it.t_start_ns >= ld_t, "iteration before the load marker");
+        assert!(it.t_start_ns + it.duration_ns <= cd_t, "iteration after the cooldown marker");
+    }
+    assert!(sum.wall_ns >= cd_t + cool_ms * 1_000_000, "wall {} cooldown {cd_t}", sum.wall_ns);
+}
+
+#[test]
+fn soak_phases_wrap_the_load() {
+    let (evs, sum, _) = run(B::Ok, soak_spec(300, 300, 300), tele());
+    assert_eq!(sum.status, RunStatus::Completed);
+    assert_wraps(&evs, &sum, 300, 300);
+}
+
+#[test]
+fn soak_phases_wrap_a_load_schedule() {
+    let mut s = soak_spec(300, 300, 300);
+    s.load_schedule = Some(engine::LoadSchedule::default());
+    let (evs, sum, _) = run(B::Ok, s, tele());
+    assert_eq!(sum.status, RunStatus::Completed);
+    assert_wraps(&evs, &sum, 300, 300);
+}
+
+#[test]
+fn soak_phases_wrap_an_iteration_bounded_run() {
+    let mut s = soak_spec(300, 300, 0);
+    s.max_iterations = Some(5);
+    let (evs, sum, _) = run(B::Ok, s, tele());
+    assert_eq!(sum.status, RunStatus::Completed);
+    assert_wraps(&evs, &sum, 300, 300);
+}
+
+#[test]
+fn soak_phases_wrap_every_repeat_of_a_bench_run() {
+    let mut s = soak_spec(200, 200, 150);
+    s.mode = Mode::Bench;
+    s.repeats = 2;
+    let (evs, sum, _) = run(B::Ok, s, tele());
+    assert_eq!(sum.status, RunStatus::Completed);
+    assert_eq!(sum.repeats.len(), 2);
+    assert_eq!(soak_markers(&evs), 3, "one baseline, one load, one cooldown for the whole run");
+    assert_wraps(&evs, &sum, 200, 200);
+}
+
+#[test]
+fn soak_idle_only_and_cooldown_only() {
+    use engine::SoakPhase as P;
+    let (evs, sum, _) = run(B::Ok, soak_spec(200, 0, 100), tele());
+    assert_eq!(sum.status, RunStatus::Completed);
+    assert_eq!(soak_markers(&evs), 2);
+    assert!(soak_marker(&evs, P::IdleBaseline).is_some() && soak_marker(&evs, P::Load).is_some());
+    let (evs, sum, _) = run(B::Ok, soak_spec(0, 200, 100), tele());
+    assert_eq!(sum.status, RunStatus::Completed);
+    assert_eq!(soak_markers(&evs), 2);
+    let (_, ld_t, _) = soak_marker(&evs, P::Load).expect("load");
+    let (_, cd_t, cd_ms) = soak_marker(&evs, P::Cooldown).expect("cooldown");
+    assert_eq!(cd_ms, 200);
+    assert!(ld_t < 100_000_000, "load starts at once without a baseline: {ld_t}");
+    assert!(sum.wall_ns >= cd_t + 200_000_000);
+}
+
+#[test]
+fn cancel_during_idle_baseline() {
+    let h = engine(B::Ok).start(soak_spec(10_000, 0, 300), tele()).expect("start");
+    let mut cancelled_at = None;
+    let (evs, sum, _) = collect(h, |ev, h| {
+        if matches!(ev, RunEvent::SoakPhase { .. }) && cancelled_at.is_none() {
+            std::thread::sleep(Duration::from_millis(200));
+            cancelled_at = Some(Instant::now());
+            h.cancel();
+        }
+    });
+    assert!(cancelled_at.expect("cancelled").elapsed() < Duration::from_secs(1));
+    assert_eq!(sum.status, RunStatus::Cancelled);
+    assert_eq!(count(&evs, |e| matches!(e, RunEvent::RepeatStarted { .. })), 0);
+    assert!(soak_marker(&evs, engine::SoakPhase::Load).is_none());
+    assert!(soak_marker(&evs, engine::SoakPhase::Cooldown).is_none());
+}
+
+#[test]
+fn cancel_during_cooldown_keeps_load_status() {
+    let h = engine(B::Ok).start(soak_spec(0, 10_000, 200), tele()).expect("start");
+    let mut cancelled_at = None;
+    let (evs, sum, _) = collect(h, |ev, h| {
+        if matches!(ev, RunEvent::SoakPhase { phase: engine::SoakPhase::Cooldown, .. }) && cancelled_at.is_none() {
+            std::thread::sleep(Duration::from_millis(100));
+            cancelled_at = Some(Instant::now());
+            h.cancel();
+        }
+    });
+    assert!(cancelled_at.expect("cancelled").elapsed() < Duration::from_secs(1));
+    assert_eq!(sum.status, RunStatus::Completed);
+    assert_eq!(sum.repeats.len(), 1);
+    assert!(soak_marker(&evs, engine::SoakPhase::Cooldown).is_some());
+}
+
+#[test]
+fn cancel_during_the_load_skips_the_cooldown() {
+    let h = engine(B::Ok).start(soak_spec(0, 10_000, 30_000), tele()).expect("start");
+    let (evs, sum, _) = collect(h, |ev, h| {
+        if matches!(ev, RunEvent::Iteration(_)) {
+            h.cancel();
+        }
+    });
+    assert_eq!(sum.status, RunStatus::Cancelled);
+    assert!(soak_marker(&evs, engine::SoakPhase::Cooldown).is_none());
+}
+
+#[test]
+fn no_soak_emits_no_soak_events() {
+    let mut s = spec(Mode::Stress, 1);
+    s.duration = Duration::from_millis(200);
+    let (evs, sum, _) = run(B::Ok, s, tele());
+    assert_eq!(sum.status, RunStatus::Completed);
+    assert_eq!(soak_markers(&evs), 0);
+}
+
+#[test]
+fn soak_validation() {
+    let e = engine(B::Ok);
+    let with = |idle_before_ms: u64, cooldown_ms: u64| {
+        let mut s = spec(Mode::Stress, 1);
+        s.soak = Some(engine::Soak { idle_before_ms, cooldown_ms });
+        e.validate(&s)
+    };
+    assert!(matches!(with(0, 0), Err(EngineError::InvalidSpec(m)) if m.contains("soak")));
+    assert!(matches!(with(engine::Soak::MAX_MS + 1, 0), Err(EngineError::InvalidSpec(m)) if m.contains("soak")));
+    assert!(matches!(with(0, engine::Soak::MAX_MS + 1), Err(EngineError::InvalidSpec(m)) if m.contains("soak")));
+    assert!(with(engine::Soak::MAX_MS, engine::Soak::MAX_MS).is_ok());
+    assert!(with(1, 0).is_ok() && with(0, 1).is_ok());
+}
+
+#[test]
+fn soak_serde() {
+    let s = RunSpec::new("x", Mode::Stress);
+    let v = serde_json::to_value(&s).unwrap();
+    assert!(v.get("soak").is_none());
+    assert!(serde_json::from_value::<RunSpec>(v).unwrap().soak.is_none());
+    let mut s = s;
+    s.soak = Some(engine::Soak { idle_before_ms: 1000, cooldown_ms: 2000 });
+    let v = serde_json::to_value(&s).unwrap();
+    assert_eq!(v["soak"], json!({"idle_before_ms": 1000, "cooldown_ms": 2000}));
+    assert_eq!(serde_json::from_value::<RunSpec>(v).unwrap().soak, s.soak);
+    let c: engine::Soak = serde_json::from_value(json!({"cooldown_ms": 5})).unwrap();
+    assert_eq!(c, engine::Soak { idle_before_ms: 0, cooldown_ms: 5 });
+    let ev = RunEvent::SoakPhase { t_ns: 7, phase: engine::SoakPhase::IdleBaseline, planned_ms: 9 };
+    let v = serde_json::to_value(&ev).unwrap();
+    assert!(v.to_string().contains("idle_baseline"), "{v}");
+    assert!(matches!(
+        serde_json::from_value::<RunEvent>(v).unwrap(),
+        RunEvent::SoakPhase { t_ns: 7, phase: engine::SoakPhase::IdleBaseline, planned_ms: 9 }
+    ));
+}
+
+#[test]
+fn soak_from_parts_and_total() {
+    let s = engine::Soak::from_parts(Some(Duration::from_micros(2500)), None);
+    assert_eq!(s, engine::Soak { idle_before_ms: 2, cooldown_ms: 0 });
+    let s = engine::Soak::from_parts(Some(Duration::from_secs(120)), Some(Duration::from_secs(300)));
+    assert_eq!(s, engine::Soak { idle_before_ms: 120_000, cooldown_ms: 300_000 });
+    assert_eq!(s.total(), Duration::from_secs(420));
+    assert_eq!(engine::Soak::from_parts(Some(Duration::MAX), None).idle_before_ms, u64::MAX);
+}
+
+#[test]
+fn soak_idle_phases_are_not_a_stall() {
+    let mut s = soak_spec(1200, 1200, 300);
+    s.abort.stall = Some(Duration::from_secs(1));
+    let (evs, sum, _) = run(B::Ok, s, tele());
+    assert!(sum.abort.is_none(), "{:?}", sum.abort);
+    assert_eq!(sum.status, RunStatus::Completed);
+    assert_wraps(&evs, &sum, 1200, 1200);
+}

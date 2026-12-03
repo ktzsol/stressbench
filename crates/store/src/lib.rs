@@ -858,6 +858,10 @@ impl Recorder<'_> {
             RunEvent::WorkloadError { t_ns, .. } => self.push_event(*t_ns, "workload_error", ev)?,
             RunEvent::HardwareError { t_ns, .. } => self.push_event(*t_ns, "hardware_error", ev)?,
             RunEvent::AbortLimit { t_ns, .. } => self.push_event(*t_ns, "abort_limit", ev)?,
+            RunEvent::SoakPhase { t_ns, .. } => {
+                self.push_event(*t_ns, "soak_phase", ev)?;
+                force = true;
+            }
             RunEvent::RepeatStarted { t_ns, .. } => {
                 // Flush now: shrinks the window in which a crash loses the marker (and the previous repeat's tail).
                 self.push_event(*t_ns, "repeat_started", ev)?;

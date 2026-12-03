@@ -37,7 +37,7 @@ fn ms_text(ms: u64) -> String {
 fn config_rows(spec_json: &str) -> Vec<(String, String)> {
     let Ok(Value::Object(m)) = serde_json::from_str::<Value>(spec_json) else { return flatten(spec_json) };
     const SKIP: [&str; 4] = ["workload_id", "mode", "label", "params"];
-    const KNOWN: [(&str, &str); 12] = [
+    const KNOWN: [(&str, &str); 13] = [
         ("threads", "Threads"),
         ("duration", "Duration per repeat"),
         ("repeats", "Repeats"),
@@ -48,6 +48,7 @@ fn config_rows(spec_json: &str) -> Vec<(String, String)> {
         ("cores", "Cores"),
         ("cycle_dwell", "Core cycle dwell"),
         ("load_schedule", "Load schedule"),
+        ("soak", "Soak"),
         ("telemetry_interval", "Telemetry interval"),
         ("seed", "Seed"),
     ];
@@ -73,6 +74,14 @@ fn config_rows(spec_json: &str) -> Vec<(String, String)> {
                     .map(|a| a.iter().map(|v| ms(Some(v))).collect())
                     .unwrap_or_default();
                 format!("load {} · idle {}", ms(o.get("load_ms")), idle.join(", "))
+            }
+            Value::Object(o) if key == "soak" => {
+                let part = |label: &str, k: &str| {
+                    o.get(k).and_then(Value::as_u64).filter(|&v| v > 0).map(|v| format!("{label} {}", ms_text(v)))
+                };
+                let parts: Vec<String> =
+                    [part("idle baseline", "idle_before_ms"), part("cooldown", "cooldown_ms")].into_iter().flatten().collect();
+                if parts.is_empty() { "none".to_string() } else { parts.join(" · ") }
             }
             other => val_text(other),
         }
@@ -513,6 +522,22 @@ mod tests {
         assert!(rows.iter().all(|(n, _)| n != "load_schedule"), "{rows:?}");
         assert!(pos(&rows, "Core cycle dwell") < pos(&rows, "Load schedule"));
         assert!(pos(&rows, "Load schedule") < pos(&rows, "Telemetry interval"));
+    }
+
+    #[test]
+    fn config_rows_show_the_soak_only_when_set() {
+        let rows = config_rows(SPEC);
+        assert!(rows.iter().all(|(n, _)| n != "Soak" && n != "soak"), "{rows:?}");
+        let both = SPEC.replace(r#""seed":7"#, r#""seed":7,"soak":{"idle_before_ms":120000,"cooldown_ms":300000}"#);
+        let rows = config_rows(&both);
+        assert!(has(&rows, "Soak", "idle baseline 120 s · cooldown 300 s"), "{rows:?}");
+        assert!(rows.iter().all(|(n, _)| n != "soak"), "{rows:?}");
+        assert!(pos(&rows, "Core cycle dwell") < pos(&rows, "Soak"));
+        assert!(pos(&rows, "Soak") < pos(&rows, "Telemetry interval"));
+        let cool = SPEC.replace(r#""seed":7"#, r#""seed":7,"soak":{"cooldown_ms":1500}"#);
+        assert!(has(&config_rows(&cool), "Soak", "cooldown 1.5 s"));
+        let idle = SPEC.replace(r#""seed":7"#, r#""seed":7,"soak":{"idle_before_ms":500}"#);
+        assert!(has(&config_rows(&idle), "Soak", "idle baseline 500 ms"));
     }
 
     #[test]

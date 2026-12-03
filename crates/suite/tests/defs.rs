@@ -456,3 +456,37 @@ fn load_schedule_rejects_bad_input() {
     let checks = d.validate(&engine());
     assert!(matches!(&checks[0], StepCheck::Invalid(m) if m.contains("load_schedule")), "{checks:?}");
 }
+
+#[test]
+fn soak_fields() {
+    let spec_of = |step: &str| parse(&one_step(step)).expect("parse").run_spec(0, None);
+    assert_eq!(spec_of(r#"{"workload": "cpu.fft"}"#).soak, None);
+    assert_eq!(
+        spec_of(r#"{"workload": "cpu.fft", "idle_before": "2m", "cooldown": "5m"}"#).soak,
+        Some(engine::Soak { idle_before_ms: 120_000, cooldown_ms: 300_000 })
+    );
+    assert_eq!(
+        spec_of(r#"{"workload": "cpu.fft", "cooldown": "30s"}"#).soak,
+        Some(engine::Soak { idle_before_ms: 0, cooldown_ms: 30_000 })
+    );
+    // Round trips, and a plain step does not write the new keys.
+    let d = parse(&one_step(r#"{"workload": "cpu.fft", "idle_before": "2m", "cooldown": "5m"}"#)).expect("parse");
+    assert_eq!(SuiteDef::from_json(&d.to_json(), "rt").expect("round trip"), d);
+    let plain = parse(&one_step(r#"{"workload": "cpu.fft"}"#)).expect("parse").to_json();
+    assert!(!plain.contains("idle_before") && !plain.contains("cooldown"), "{plain}");
+    // Engine limits come from engine validation.
+    let d = parse(&one_step(r#"{"workload": "cpu.fft", "idle_before": "0s"}"#)).expect("parse");
+    let checks = d.validate(&engine());
+    assert!(matches!(&checks[0], StepCheck::Invalid(m) if m.contains("soak")), "{checks:?}");
+}
+
+#[test]
+fn estimate_adds_the_soak_phases_once_per_step() {
+    let d = parse(&one_step(
+        r#"{"workload": "cpu.fft", "mode": "bench", "duration": "10s", "repeats": 3, "idle_before": "2m", "cooldown": "5m"}"#,
+    ))
+    .expect("parse");
+    assert_eq!(d.estimated(), (Duration::from_secs(30 + 7 * 60), false));
+    let d = parse(&one_step(r#"{"workload": "cpu.fft", "mode": "bench", "duration": "10s", "repeats": 3}"#)).expect("parse");
+    assert_eq!(d.estimated(), (Duration::from_secs(30), false));
+}

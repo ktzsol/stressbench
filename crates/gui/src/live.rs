@@ -247,6 +247,27 @@ impl LiveRun {
                     ));
                     self.push_log("live ops/s includes the idle time and reads below the summary figure".into());
                 }
+                if let Some(s) = &spec.soak {
+                    let mut parts = Vec::new();
+                    if s.idle_before_ms > 0 {
+                        parts.push(format!("idle baseline {}", ms(s.idle_before_ms)));
+                    }
+                    if s.cooldown_ms > 0 {
+                        parts.push(format!("cooldown {}", ms(s.cooldown_ms)));
+                    }
+                    self.push_log(format!("soak: {}", parts.join(", ")));
+                    if channels.is_empty() {
+                        self.push_log("warning: no telemetry channels; the soak phases record nothing".into());
+                    }
+                }
+            }
+            RunEvent::SoakPhase { phase, planned_ms, .. } => {
+                let line = match phase {
+                    engine::SoakPhase::IdleBaseline => format!("idle baseline {} (telemetry only)…", ms(*planned_ms)),
+                    engine::SoakPhase::Load => "load…".to_string(),
+                    engine::SoakPhase::Cooldown => format!("cooldown {} (telemetry only)…", ms(*planned_ms)),
+                };
+                self.push_log(line);
             }
             RunEvent::TelemetryDevices { .. } | RunEvent::WorkloadInfo { .. } => {}
             RunEvent::Telemetry { t_ns, readings } => {

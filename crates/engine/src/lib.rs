@@ -146,6 +146,49 @@ pub struct RunSpec {
     /// Idle↔load schedule; `None` = continuous load.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub load_schedule: Option<LoadSchedule>,
+    /// Idle baseline / cooldown around the load; `None` = neither.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub soak: Option<Soak>,
+}
+
+/// Soak phases around the load: an idle baseline before the first repeat and a cooldown after the last.
+/// Telemetry and hardware-error polling run through both; no worker exists during them.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Soak {
+    /// Idle before the first repeat, milliseconds (0 = none).
+    #[serde(default)]
+    pub idle_before_ms: u64,
+    /// Idle after the last repeat, milliseconds (0 = none).
+    #[serde(default)]
+    pub cooldown_ms: u64,
+}
+
+impl Soak {
+    /// Longest phase accepted by validation (1 h).
+    pub const MAX_MS: u64 = 3_600_000;
+
+    /// `None` parts → 0; durations truncated to whole ms (saturating).
+    pub fn from_parts(idle_before: Option<Duration>, cooldown: Option<Duration>) -> Self {
+        let ms = |d: Option<Duration>| d.map_or(0, |d| u64::try_from(d.as_millis()).unwrap_or(u64::MAX));
+        Self { idle_before_ms: ms(idle_before), cooldown_ms: ms(cooldown) }
+    }
+
+    /// Total extra wall time of the phases.
+    pub fn total(&self) -> Duration {
+        Duration::from_millis(self.idle_before_ms.saturating_add(self.cooldown_ms))
+    }
+}
+
+/// Which soak phase starts.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum SoakPhase {
+    /// Idle before the first repeat.
+    IdleBaseline,
+    /// The repeats start.
+    Load,
+    /// Idle after the last repeat.
+    Cooldown,
 }
 
 /// Idle↔load schedule: `load_ms` of back-to-back iterations, then all workers idle together for `idle_ms[k % len]`
@@ -205,6 +248,7 @@ impl RunSpec {
             cycle_dwell: default_cycle_dwell(),
             abort: AbortLimits::default(),
             load_schedule: None,
+            soak: None,
         }
     }
 }
@@ -413,6 +457,15 @@ pub enum RunEvent {
         t_ns: u64,
         /// Why the run is aborting.
         abort: AbortInfo,
+    },
+    /// A soak phase began (only for runs with `RunSpec::soak`).
+    SoakPhase {
+        /// Nanoseconds since run start.
+        t_ns: u64,
+        /// The phase.
+        phase: SoakPhase,
+        /// Planned length, milliseconds (0 for `Load`, whose length is the repeats').
+        planned_ms: u64,
     },
     /// A repeat finished.
     RepeatFinished(RepeatSummary),

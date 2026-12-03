@@ -63,12 +63,18 @@ Durations are strings in humantime syntax such as `"20s"`, `"3m"`, `"1h 30m"` or
 | `transitions`        | boolean | `false`    | Idle↔load schedule with the default load window and idle lengths (see `load`, `idle`). |
 | `load`               | string  | `"250ms"`  | Load window per cycle, 10 ms to 10 min. Implies `transitions`. |
 | `idle`               | array   | `["2ms","20ms","200ms","2s"]` | Idle lengths cycled after each load window, 1 to 16 strings of 1 ms to 10 min. Implies `transitions`. |
+| `idle_before`        | string  | none       | Idle baseline before the step's load, with telemetry and hardware-error recording (1 ms to 1 h). Enables the soak phases. |
+| `cooldown`           | string  | none       | Cooldown after the step's last repeat, recorded the same way (1 ms to 1 h). Enables the soak phases. |
 | `verify_every`       | integer | `1`        | Verify after every Nth iteration. |
 | `stop_on_error`      | boolean | stress: true, bench: false | Cancel the step on the first verify failure or workload error. |
 | `seed`               | integer | `24301`    | Run seed. |
 | `telemetry_interval` | string  | `"500ms"`  | Sampling interval, at least 50 ms. |
 | `abort`              | object  | none       | Abort limits of this step. |
 | `optional`           | boolean | `false`    | See below. |
+
+`idle_before` and `cooldown` add the soak phases around a step's load, once per step and not once per repeat. The estimated
+suite time includes them. The cooldown is skipped when the step's load stops early, and a hardware error during the cooldown
+still counts for the step. See [results.md](results.md#soak-phases).
 
 `optional`: an optional step is skipped when its workload or device is unavailable; errors from a step that actually
 ran always count. A missing device is detected when the step starts; `suite validate` checks only that the workload is

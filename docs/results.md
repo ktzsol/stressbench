@@ -12,7 +12,8 @@ status and `history` shows it as `unfinished`. See [safety.md](safety.md) for ab
 
 Besides the summary, a run keeps the full run options and resolved workload parameters, the system information
 captured at the start (CPU, topology, firmware, memory modules, GPUs, operating system, PawnIO state), the
-per-iteration timings, the telemetry readings and the run events (hardware errors, verification failures, aborts).
+per-iteration timings, the telemetry readings and the run events (hardware errors, verification failures, aborts, and
+the soak phase markers).
 
 The default database is `%LOCALAPPDATA%\Stressbench\stressbench.db`. Use `--db <path>` to work with another file.
 
@@ -185,6 +186,34 @@ at the transitions. It does not plot them. A longer telemetry interval disturbs 
 The schedule is part of the configuration key for `compare`, `regress` and `track`: runs with and without it, or with
 different schedules, are not the same configuration. The core map shows no clock stretch for a scheduled run, because
 the requested clock is a point sample that is often taken in the middle of an idle.
+
+## Soak phases
+
+With `--idle-before` and `--cooldown` (suite steps use `idle_before` and `cooldown`) a run gets an idle baseline before the
+first repeat and a cooldown after the last. Telemetry and hardware-error polling run through both phases and the run clock
+keeps counting, but no worker exists, so no iterations are recorded. Each phase is 1 ms to 1 h.
+
+The start of each phase is stored as a `soak_phase` event (`idle_baseline`, `load`, `cooldown`) with its time since run start
+and the planned length. It is not an error and counts as nothing. A later release uses these markers to split a run's
+telemetry into baseline, load and cooldown.
+
+- The baseline runs once before the first repeat and the cooldown once after the last, not around each repeat.
+- Abort limits watch the baseline and the load only. Nothing can abort the run during the cooldown.
+- The cooldown is skipped when the load stops early (cancel, abort, failure, or a first error under stop-on-error). A cancel
+  during the baseline ends the run as `cancelled` with no load.
+- Cancelling during the cooldown only ends the cooldown: the status stays that of the load.
+- A hardware error detected during the cooldown still counts (`completed_with_errors`) and, under stop-on-error, ends the
+  cooldown early. It never turns the run into `aborted`.
+- A hardware error during the idle baseline counts and, under stop-on-error, ends the run before the load
+  (`completed_with_errors`, no repeats).
+- The reported wall time includes both phases. The per-repeat throughput, clocks and the core map use only the iterations,
+  so idle-phase telemetry does not change them. The suite report's peak temperature may still include a reading from the
+  cooldown; it is not clipped yet.
+- `soak` is not part of the configuration key for `compare`, `regress` and `track`, because it does not change throughput.
+- The CLI `telemetry summary (load phase)` covers the load only; the GUI charts show everything.
+
+Without telemetry channels the phases record nothing, and the CLI and GUI warn. The run report shows a `Soak` configuration
+row (`idle baseline`, `cooldown`) when the phases were set.
 
 ## PCIe link health
 
