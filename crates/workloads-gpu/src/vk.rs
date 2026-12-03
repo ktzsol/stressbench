@@ -6,8 +6,8 @@
 use ash::{Device, Entry, Instance, vk};
 use crate::backend::{self, Caps, GpuAccel, GpuBackend, GpuBuffer, Shader, check_frame_times};
 use std::io::Cursor;
-use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::sync::{Arc, Mutex};
 use std::time::Duration;
 use workload_api::{ErrorKind, WlError};
 
@@ -78,6 +78,102 @@ pub(crate) struct VramBudget {
     pub usage_bytes: u64,
 }
 
+/// How many validation messages are stored per drain (the rest are only counted).
+const VALIDATION_KEEP: usize = 8;
+/// Longest stored validation message, in chars.
+const VALIDATION_MSG_CHARS: usize = 600;
+
+/// Collects validation-layer ERROR messages for one instance. Shared by the messenger callback (via user_data) and Ctx.
+#[derive(Default)]
+struct ValidationSink {
+    /// Every ERROR message, including ones not stored. Only modified under the `messages` lock.
+    count: AtomicUsize,
+    /// The first `VALIDATION_KEEP` messages since the last drain.
+    messages: Mutex<Vec<String>>,
+}
+
+impl ValidationSink {
+    /// Counts the message and stores it while fewer than `VALIDATION_KEEP` are held. Never panics.
+    fn push(&self, msg: String) {
+        let mut stored = self.messages.lock().unwrap_or_else(|p| p.into_inner());
+        self.count.fetch_add(1, Ordering::SeqCst);
+        if stored.len() < VALIDATION_KEEP {
+            stored.push(msg);
+        }
+    }
+
+    /// Takes the stored messages and the count since the last drain (resets both). None when the count was 0.
+    fn drain(&self) -> Option<String> {
+        let mut stored = self.messages.lock().unwrap_or_else(|p| p.into_inner());
+        let count = self.count.swap(0, Ordering::SeqCst);
+        if count == 0 {
+            stored.clear();
+            return None;
+        }
+        let msgs = std::mem::take(&mut *stored);
+        let mut text = msgs.join(" | ");
+        let more = count.saturating_sub(msgs.len());
+        if more > 0 {
+            text.push_str(&format!(" (+{more} more)"));
+        }
+        Some(text)
+    }
+}
+
+/// Messenger state kept for the instance's lifetime (None unless validation is on).
+struct Validation {
+    loader: ash::ext::debug_utils::Instance,
+    messenger: vk::DebugUtilsMessengerEXT,
+    sink: Arc<ValidationSink>,
+}
+
+/// VK_EXT_debug_utils callback: records validation ERRORs in the `ValidationSink` behind `user`. Always returns FALSE
+/// (never aborts the call that triggered it) and never unwinds into the driver.
+unsafe extern "system" fn validation_callback(
+    severity: vk::DebugUtilsMessageSeverityFlagsEXT,
+    types: vk::DebugUtilsMessageTypeFlagsEXT,
+    data: *const vk::DebugUtilsMessengerCallbackDataEXT<'_>,
+    user: *mut std::ffi::c_void,
+) -> vk::Bool32 {
+    // A panic must never unwind across the FFI boundary; its result is deliberately ignored.
+    let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        if user.is_null() || data.is_null() {
+            return;
+        }
+        // GENERAL-type loader noise (stale ICD / implicit-layer manifests) must never fail a run.
+        if !severity.contains(vk::DebugUtilsMessageSeverityFlagsEXT::ERROR)
+            || !types.contains(vk::DebugUtilsMessageTypeFlagsEXT::VALIDATION)
+        {
+            return;
+        }
+        // SAFETY: `data` is non-null and valid for the duration of the callback per the Vulkan spec; its string
+        // pointers are null or NUL-terminated.
+        let (id, text) = unsafe {
+            let d = &*data;
+            (d.message_id_name_as_c_str().map(|s| s.to_string_lossy().into_owned()), d.message_as_c_str())
+        };
+        let text = text.map_or_else(|| String::from("<no message>"), |s| s.to_string_lossy().into_owned());
+        let full = match id {
+            Some(id) if !id.is_empty() => format!("{id}: {text}"),
+            _ => text,
+        };
+        let msg = match full.char_indices().nth(VALIDATION_MSG_CHARS) {
+            Some((end, _)) => full[..end].to_owned(),
+            None => full,
+        };
+        // SAFETY: `user` is the `Arc::as_ptr` of the `ValidationSink` registered with the messenger; the sink is also
+        // held by `Validation`/`Ctx`, which outlive the instance and therefore every callback invocation.
+        let sink = unsafe { &*(user as *const ValidationSink) };
+        sink.push(msg);
+    }));
+    vk::FALSE
+}
+
+/// Dev-only opt-in: `STRESSBENCH_VK_VALIDATION=1` enables the Khronos validation layer plus a debug-utils messenger.
+fn validation_requested() -> bool {
+    std::env::var("STRESSBENCH_VK_VALIDATION").is_ok_and(|v| v == "1")
+}
+
 /// Instance + device, shared by everything created from them. Field order matters only through `Drop` below.
 struct Ctx {
     /// Set by `Gpu::drop` when the device is hung: Buffer/Kernel drops then leak their handles instead of destroying
@@ -85,16 +181,32 @@ struct Ctx {
     leak: AtomicBool,
     device: Device,
     instance: Instance,
+    /// Validation messenger + sink (None unless validation was requested). Declared before `_entry` so the sink Arc
+    /// outlives the instance-destroy callback (fields drop after `Ctx::drop`'s body).
+    validation: Option<Validation>,
     _entry: Entry,
 }
 
 impl Drop for Ctx {
     fn drop(&mut self) {
         // SAFETY: the device and instance were created by this Ctx, every child object holds an Arc<Ctx> and has been
-        // destroyed (or is being destroyed by its own Drop before this one runs), and they are destroyed once.
+        // destroyed (or is being destroyed by its own Drop before this one runs), and they are destroyed once. The
+        // messenger (if any) was created on this instance and is destroyed once, before the instance; the sink it
+        // points to is held by `self.validation` until the fields drop, after the instance-destroy callback.
         unsafe {
             self.device.destroy_device(None);
+            if let Some(v) = &self.validation {
+                v.loader.destroy_debug_utils_messenger(v.messenger, None);
+            }
             self.instance.destroy_instance(None);
+        }
+        // Errors raised after the last submit (undestroyed objects etc.) would otherwise vanish.
+        if let Some(text) = self.validation.as_ref().and_then(|v| v.sink.drain()) {
+            // writeln! (not eprintln!) so a closed stderr cannot panic in a destructor.
+            let _ = std::io::Write::write_fmt(
+                &mut std::io::stderr(),
+                format_args!("Vulkan validation errors at teardown: {text}\n"),
+            );
         }
     }
 }
@@ -354,6 +466,11 @@ impl Gpu {
 
     /// Like `open`, with the queue/feature requirement of the workload (see `QueueNeed`).
     pub(crate) fn open_with(device: Option<u32>, need: QueueNeed) -> Result<Gpu, WlError> {
+        Self::open_inner(device, need, validation_requested())
+    }
+
+    /// `open_with` with the validation switch passed in (tests use it instead of the process-wide env var).
+    pub(crate) fn open_inner(device: Option<u32>, need: QueueNeed, validate: bool) -> Result<Gpu, WlError> {
         let entry = load_entry()?;
         let v12 = vk::make_api_version(0, 1, 2, 0);
         let v13 = vk::make_api_version(0, 1, 3, 0);
@@ -361,37 +478,95 @@ impl Gpu {
         let loader_version = unsafe { entry.try_enumerate_instance_version() }.ok().flatten().unwrap_or(v12);
         let inst_version = if loader_version >= v13 { v13 } else { v12 };
         let app = vk::ApplicationInfo::default().api_version(inst_version);
-        // Dev-only opt-in: STRESSBENCH_VK_VALIDATION=1 enables the Khronos validation layer if it is installed.
-        let want_layer = std::env::var("STRESSBENCH_VK_VALIDATION").is_ok_and(|v| v == "1") && {
+        // Dev-only opt-in (`validate`, normally STRESSBENCH_VK_VALIDATION=1): the Khronos validation layer plus a
+        // VK_EXT_debug_utils messenger. Declared before the guard below so the sink drops after the instance.
+        let sink = Arc::new(ValidationSink::default());
+        let msgr_info = vk::DebugUtilsMessengerCreateInfoEXT::default()
+            .message_severity(vk::DebugUtilsMessageSeverityFlagsEXT::ERROR)
+            .message_type(vk::DebugUtilsMessageTypeFlagsEXT::VALIDATION)
+            .pfn_user_callback(Some(validation_callback))
+            .user_data(Arc::as_ptr(&sink) as *mut std::ffi::c_void);
+        // A copy chained into the InstanceCreateInfo covers vkCreateInstance/vkDestroyInstance.
+        let mut msgr_chain = msgr_info;
+        let layer_names = [c"VK_LAYER_KHRONOS_validation".as_ptr()];
+        let ext_names = [ash::ext::debug_utils::NAME.as_ptr()];
+        let mut create = vk::InstanceCreateInfo::default().application_info(&app);
+        if validate {
             // SAFETY: plain query on a loaded entry; an error is treated as "no layers".
             let layers = unsafe { entry.enumerate_instance_layer_properties() }.unwrap_or_default();
-            layers.iter().any(|l| l.layer_name_as_c_str().is_ok_and(|n| n == c"VK_LAYER_KHRONOS_validation"))
-        };
-        let layer_names = [c"VK_LAYER_KHRONOS_validation".as_ptr()];
-        let mut create = vk::InstanceCreateInfo::default().application_info(&app);
-        if want_layer {
-            create = create.enabled_layer_names(&layer_names);
+            let has_layer =
+                layers.iter().any(|l| l.layer_name_as_c_str().is_ok_and(|n| n == c"VK_LAYER_KHRONOS_validation"));
+            // SAFETY: plain queries on a loaded entry (the second one names the layer, which may provide the extension
+            // itself); an error is treated as "no extensions".
+            let (own, from_layer) = unsafe {
+                (
+                    entry.enumerate_instance_extension_properties(None).unwrap_or_default(),
+                    entry
+                        .enumerate_instance_extension_properties(Some(c"VK_LAYER_KHRONOS_validation"))
+                        .unwrap_or_default(),
+                )
+            };
+            let has_ext = own
+                .iter()
+                .chain(from_layer.iter())
+                .any(|e| e.extension_name_as_c_str().is_ok_and(|n| n == ash::ext::debug_utils::NAME));
+            if !has_layer || !has_ext {
+                // Config, not Unsupported: the suite skips optional steps on Unsupported, which would turn a requested
+                // validation run into a silent false pass.
+                return Err(WlError::new(
+                    ErrorKind::Config,
+                    "STRESSBENCH_VK_VALIDATION=1 but VK_LAYER_KHRONOS_validation (with VK_EXT_debug_utils) is not \
+                     installed; install the LunarG Vulkan SDK or point VK_ADD_LAYER_PATH at the layer's JSON",
+                ));
+            }
+            create = create
+                .enabled_layer_names(&layer_names)
+                .enabled_extension_names(&ext_names)
+                .push_next(&mut msgr_chain);
         }
-        // SAFETY: `create` and everything it points to outlive the call; the only layer requested (when any) is the
-        // validation layer, which was listed as installed, and no extensions are requested.
+        // SAFETY: `create` and everything it points to (layer/extension names, the chained messenger info whose
+        // user_data is the sink kept alive by `sink`) outlive the call; the only layer and extension requested (when
+        // any) were listed as installed above.
         let instance = unsafe { entry.create_instance(&create, None) }.map_err(|e| match e {
             vk::Result::ERROR_INCOMPATIBLE_DRIVER => {
                 WlError::new(ErrorKind::Unsupported, "no Vulkan 1.2 driver available (VK_ERROR_INCOMPATIBLE_DRIVER)")
             }
             other => vk_err("vkCreateInstance", other),
         })?;
+        let validation = if validate {
+            let loader = ash::ext::debug_utils::Instance::new(&entry, &instance);
+            // SAFETY: valid instance created with VK_EXT_debug_utils enabled; `msgr_info` and its user_data (the sink,
+            // also held by the returned `Validation`) are valid for the call and the messenger's lifetime.
+            match unsafe { loader.create_debug_utils_messenger(&msgr_info, None) } {
+                Ok(messenger) => Some(Validation { loader, messenger, sink: Arc::clone(&sink) }),
+                Err(e) => {
+                    // SAFETY: the instance has no children yet.
+                    unsafe { instance.destroy_instance(None) };
+                    return Err(vk_err("vkCreateDebugUtilsMessengerEXT", e));
+                }
+            }
+        } else {
+            None
+        };
         // From here the instance is owned by `ctx_pre` so early returns destroy it.
-        struct InstanceGuard(Option<(Entry, Instance)>);
+        struct InstanceGuard(Option<(Entry, Instance, Option<Validation>)>);
         impl Drop for InstanceGuard {
             fn drop(&mut self) {
-                if let Some((_, i)) = self.0.take() {
-                    // SAFETY: the instance has no children left when the guard drops on an error path.
-                    unsafe { i.destroy_instance(None) };
+                if let Some((_, i, v)) = self.0.take() {
+                    // SAFETY: the instance has no children left when the guard drops on an error path; the messenger
+                    // (if any) belongs to it and is destroyed first.
+                    unsafe {
+                        if let Some(v) = &v {
+                            v.loader.destroy_debug_utils_messenger(v.messenger, None);
+                        }
+                        i.destroy_instance(None);
+                    }
                 }
             }
         }
-        let mut guard = InstanceGuard(Some((entry, instance)));
-        let instance = guard.0.as_ref().map(|(_, i)| i.clone()).ok_or_else(|| WlError::new(ErrorKind::Internal, "instance"))?;
+        let mut guard = InstanceGuard(Some((entry, instance, validation)));
+        let instance =
+            guard.0.as_ref().map(|(_, i, _)| i.clone()).ok_or_else(|| WlError::new(ErrorKind::Internal, "instance"))?;
 
         // SAFETY: valid instance handle.
         let devices = unsafe { instance.enumerate_physical_devices() }.map_err(|e| vk_err("vkEnumeratePhysicalDevices", e))?;
@@ -617,8 +792,10 @@ impl Gpu {
         // accelerationStructure, rayQuery and the three extension names (all supported, as queried above) and the
         // arrays they point to outlive the call.
         let device_h = unsafe { instance.create_device(pd, &dinfo, None) }.map_err(|e| vk_err("vkCreateDevice", e))?;
-        let (entry, instance) = guard.0.take().ok_or_else(|| WlError::new(ErrorKind::Internal, "instance guard"))?;
-        let ctx = Arc::new(Ctx { leak: AtomicBool::new(false), device: device_h, instance, _entry: entry });
+        let (entry, instance, validation) =
+            guard.0.take().ok_or_else(|| WlError::new(ErrorKind::Internal, "instance guard"))?;
+        let ctx =
+            Arc::new(Ctx { leak: AtomicBool::new(false), device: device_h, instance, validation, _entry: entry });
         let accel = (need == QueueNeed::RayQuery)
             .then(|| ash::khr::acceleration_structure::Device::new(&ctx.instance, &ctx.device));
         // SAFETY: family index was validated to have at least one queue and the device was created with one.
@@ -1868,7 +2045,7 @@ impl Gpu {
         let submit = [vk::SubmitInfo::default().command_buffers(&cmds)];
         // SAFETY: queue, fence and command buffer belong to this device; the fence is unsignaled and unused.
         unsafe { d.queue_submit(self.queue, &submit, self.fence) }.map_err(|e| {
-            let e = vk_err("vkQueueSubmit", e);
+            let e = self.with_validation(vk_err("vkQueueSubmit", e));
             self.poison(e)
         })?;
         self.in_flight = true;
@@ -1882,10 +2059,11 @@ impl Gpu {
                     ErrorKind::HardwareFault,
                     format!("GPU hang: submit did not finish within {timeout:?}"),
                 );
+                let e = self.with_validation(e);
                 return Err(self.poison(e));
             }
             Err(e) => {
-                let e = vk_err("vkWaitForFences", e);
+                let e = self.with_validation(vk_err("vkWaitForFences", e));
                 return Err(self.poison(e));
             }
         }
@@ -1894,7 +2072,20 @@ impl Gpu {
             let e = vk_err("vkResetFences", e);
             self.poison(e)
         })?;
+        // Dev-only validation (STRESSBENCH_VK_VALIDATION=1): any layer ERROR since the last check fails this submit.
+        // Not poisoned: the GPU work completed, the same as STRESSBENCH_D3D12_DEBUG.
+        if let Some(text) = self.ctx.validation.as_ref().and_then(|v| v.sink.drain()) {
+            return Err(internal(format!("Vulkan validation errors: {text}")));
+        }
         Ok(())
+    }
+
+    /// Appends pending validation-layer errors (if validation is on) to an error that is about to poison the Gpu.
+    fn with_validation(&self, e: WlError) -> WlError {
+        match self.ctx.validation.as_ref().and_then(|v| v.sink.drain()) {
+            Some(text) => WlError::new(e.kind, format!("{} [Vulkan validation: {text}]", e.message)),
+            None => e,
+        }
     }
 }
 
@@ -2278,6 +2469,85 @@ mod tests {
         );
         assert!(after.usage_bytes >= before.usage_bytes + (128 << 20), "{before:?} -> {after:?}");
         drop(big);
+    }
+
+    #[test]
+    fn validation_sink_caps_and_counts() {
+        let sink = ValidationSink::default();
+        assert_eq!(sink.drain(), None);
+        for i in 0..10 {
+            sink.push(format!("m{i}"));
+        }
+        assert_eq!(sink.drain().as_deref(), Some("m0 | m1 | m2 | m3 | m4 | m5 | m6 | m7 (+2 more)"));
+        assert_eq!(sink.drain(), None);
+        sink.push(String::from("again"));
+        assert_eq!(sink.drain().as_deref(), Some("again"));
+    }
+
+    #[test]
+    fn validation_callback_records_errors_only() {
+        use vk::{DebugUtilsMessageSeverityFlagsEXT as Sev, DebugUtilsMessageTypeFlagsEXT as Ty};
+        let sink = ValidationSink::default();
+        let user = &sink as *const ValidationSink as *mut std::ffi::c_void;
+        let data = vk::DebugUtilsMessengerCallbackDataEXT::default()
+            .message_id_name(c"VUID-test")
+            .message(c"something is wrong");
+        let call = |sev: Sev, ty: Ty, d: *const vk::DebugUtilsMessengerCallbackDataEXT<'_>, u: *mut std::ffi::c_void| {
+            // SAFETY: `d` is null or points to `data`, which outlives the call; `u` is null or points to `sink`, which
+            // outlives the call; the callback only reads `d` and pushes into the sink.
+            unsafe { validation_callback(sev, ty, d, u) }
+        };
+        assert_eq!(call(Sev::WARNING, Ty::VALIDATION, &data, user), vk::FALSE);
+        assert_eq!(sink.drain(), None);
+        assert_eq!(call(Sev::ERROR, Ty::GENERAL, &data, user), vk::FALSE);
+        assert_eq!(sink.drain(), None);
+        assert_eq!(call(Sev::ERROR, Ty::VALIDATION, &data, user), vk::FALSE);
+        let text = sink.drain().expect("one ERROR/VALIDATION message");
+        assert!(text.contains("VUID-test") && text.contains("something is wrong"), "{text}");
+        assert!(!text.contains(" | "), "exactly one message: {text}");
+        assert_eq!(call(Sev::ERROR, Ty::VALIDATION, &data, std::ptr::null_mut()), vk::FALSE);
+        assert_eq!(call(Sev::ERROR, Ty::VALIDATION, std::ptr::null(), user), vk::FALSE);
+        assert_eq!(sink.drain(), None);
+    }
+
+    #[test]
+    #[ignore = "needs a Vulkan GPU and the Khronos validation layer (LunarG SDK)"]
+    fn validation_reports_invalid_usage() {
+        let mut gpu = Gpu::open_inner(None, QueueNeed::Compute, true).unwrap();
+        // An empty usage mask violates VUID-VkBufferCreateInfo-usage-requiredbitmask (the VUID number varies by layer
+        // version, so the assertion below only pins the structure name).
+        let bad = vk::BufferCreateInfo::default().size(256).usage(vk::BufferUsageFlags::empty());
+        let bad = bad.sharing_mode(vk::SharingMode::EXCLUSIVE);
+        // SAFETY: valid device and create info; the call is deliberately invalid to provoke a validation ERROR. If the
+        // driver nevertheless returns a buffer, it belongs to this device and is destroyed once.
+        unsafe {
+            if let Ok(b) = gpu.ctx.device.create_buffer(&bad, None) {
+                gpu.ctx.device.destroy_buffer(b, None);
+            }
+        }
+        let up = gpu.buffer(WORDS as u64 * 4, BufKind::Upload).unwrap();
+        gpu.write(&up, &pattern()).unwrap();
+        let dev = gpu.buffer(WORDS as u64 * 4, BufKind::Device).unwrap();
+        let r = gpu.transfer(&[], &[BufCopy { src: &up, dst: &dev }], T);
+        let e = r.expect_err("validation error must fail the submit");
+        assert_eq!(e.kind, ErrorKind::Internal, "{e}");
+        assert!(e.message.contains("Vulkan validation errors"), "{e}");
+        assert!(e.message.contains("VkBufferCreateInfo"), "{e}");
+        // Drained and not poisoned: the next valid round trip succeeds.
+        gpu.transfer(&[], &[BufCopy { src: &up, dst: &dev }], T).unwrap();
+    }
+
+    #[test]
+    #[ignore = "needs a Vulkan GPU and the Khronos validation layer (LunarG SDK)"]
+    fn validation_clean_run() {
+        let mut gpu = Gpu::open_inner(None, QueueNeed::Compute, true).unwrap();
+        let data = pattern();
+        let dev = device_with(&mut gpu, &data);
+        let rb = gpu.buffer(WORDS as u64 * 4, BufKind::Readback).unwrap();
+        gpu.transfer(&[], &[BufCopy { src: &dev, dst: &rb }], T).unwrap();
+        let mut got = vec![0u32; WORDS];
+        gpu.read(&rb, &mut got).unwrap();
+        assert_eq!(got, data);
     }
 
     #[test]

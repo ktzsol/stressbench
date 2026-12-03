@@ -65,6 +65,23 @@ Set `STRESSBENCH_D3D12_DEBUG=1` to turn on the D3D12 debug layer for the `.d3d12
 set STRESSBENCH_D3D12_DEBUG=1
 ```
 
+### Vulkan validation layer
+
+Set `STRESSBENCH_VK_VALIDATION=1` to run the Vulkan workloads with the Khronos validation layer
+(`VK_LAYER_KHRONOS_validation`) and a debug messenger. This is a developer switch only. The layer comes with the
+LunarG Vulkan SDK and is not shipped with Stressbench. As an alternative to installing the SDK, point
+`VK_ADD_LAYER_PATH` at a folder that holds `VkLayer_khronos_validation.json` and its DLL.
+
+Unlike the Direct3D 12 switch, this one is not ignored when the layer is missing: opening a Vulkan device then fails
+with a configuration error, so a validation run can never pass without validating. Any validation ERROR fails the next
+GPU submit with an `Internal` error that lists the first messages. Errors raised after the last submit are printed to
+stderr as "Vulkan validation errors at teardown" when the device is destroyed (visible with `--nocapture`).
+
+```
+set STRESSBENCH_VK_VALIDATION=1
+cargo test -p workloads-gpu -- --ignored --test-threads=1
+```
+
 ## GPU shaders
 
 The shaders are HLSL sources in `crates/workloads-gpu/shaders`, with the compiled SPIR-V (`.spv`) and, for the
