@@ -37,7 +37,7 @@ fn ms_text(ms: u64) -> String {
 fn config_rows(spec_json: &str) -> Vec<(String, String)> {
     let Ok(Value::Object(m)) = serde_json::from_str::<Value>(spec_json) else { return flatten(spec_json) };
     const SKIP: [&str; 4] = ["workload_id", "mode", "label", "params"];
-    const KNOWN: [(&str, &str); 11] = [
+    const KNOWN: [(&str, &str); 12] = [
         ("threads", "Threads"),
         ("duration", "Duration per repeat"),
         ("repeats", "Repeats"),
@@ -47,6 +47,7 @@ fn config_rows(spec_json: &str) -> Vec<(String, String)> {
         ("pinning", "Pinning"),
         ("cores", "Cores"),
         ("cycle_dwell", "Core cycle dwell"),
+        ("load_schedule", "Load schedule"),
         ("telemetry_interval", "Telemetry interval"),
         ("seed", "Seed"),
     ];
@@ -64,6 +65,15 @@ fn config_rows(spec_json: &str) -> Vec<(String, String)> {
             }
             Value::Number(_) if key == "threads" && v.as_u64() == Some(0) => "0 (auto)".to_string(),
             Value::Array(a) if key == "cores" && a.is_empty() => "all".to_string(),
+            Value::Object(o) if key == "load_schedule" => {
+                let ms = |v: Option<&Value>| v.and_then(Value::as_u64).map_or_else(|| "?".to_string(), ms_text);
+                let idle: Vec<String> = o
+                    .get("idle_ms")
+                    .and_then(Value::as_array)
+                    .map(|a| a.iter().map(|v| ms(Some(v))).collect())
+                    .unwrap_or_default();
+                format!("load {} · idle {}", ms(o.get("load_ms")), idle.join(", "))
+            }
             other => val_text(other),
         }
     };
@@ -488,6 +498,21 @@ mod tests {
         assert!(pos(&rows, "Threads") < pos(&rows, "Duration per repeat"));
         assert!(pos(&rows, "Duration per repeat") < pos(&rows, "Seed"));
         assert!(pos(&rows, "Seed") < pos(&rows, "future_field"));
+    }
+
+    #[test]
+    fn config_rows_show_the_load_schedule_only_when_set() {
+        let rows = config_rows(SPEC);
+        assert!(rows.iter().all(|(n, _)| n != "Load schedule" && n != "load_schedule"), "{rows:?}");
+        let with = SPEC.replace(
+            r#""seed":7"#,
+            r#""seed":7,"load_schedule":{"load_ms":250,"idle_ms":[2,20,200,2000]}"#,
+        );
+        let rows = config_rows(&with);
+        assert!(has(&rows, "Load schedule", "load 250 ms · idle 2 ms, 20 ms, 200 ms, 2 s"), "{rows:?}");
+        assert!(rows.iter().all(|(n, _)| n != "load_schedule"), "{rows:?}");
+        assert!(pos(&rows, "Core cycle dwell") < pos(&rows, "Load schedule"));
+        assert!(pos(&rows, "Load schedule") < pos(&rows, "Telemetry interval"));
     }
 
     #[test]

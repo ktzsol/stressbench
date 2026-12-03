@@ -95,6 +95,9 @@ Threads and affinity:
 | `--pin` | `none`, `physical-first`, `cores`, `core-cycle` | `none` | Thread pinning policy. |
 | `--cores` | comma-separated core ids | all cores | Core ids for `--pin cores` and `--pin core-cycle`. Single core: `--pin cores --cores N`. |
 | `--dwell` | duration | `30s` | Time per core with `--pin core-cycle`. |
+| `--transitions` | flag | off | Idle↔load schedule: a load window of 250 ms, then all workers idle together for 2 ms, 20 ms, 200 ms and 2 s in turn. See [results.md](results.md#load-transitions). |
+| `--load` | duration | `250ms` | Load window per cycle. Implies `--transitions`. |
+| `--idle` | comma-separated durations | `2ms,20ms,200ms,2s` | Idle lengths cycled after each load window, 1 to 16 entries of 1 ms to 10 min. Implies `--transitions`. |
 
 Telemetry and hardware errors:
 

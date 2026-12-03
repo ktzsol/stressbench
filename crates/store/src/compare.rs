@@ -174,6 +174,8 @@ pub(crate) struct ConfigKey {
     /// wildcard-filled, unlike pages/hypervisor: there is no evidence which GPU an unresolved run used, so an unresolved
     /// run vs a resolved one IS mixed (the user passes allow_mixed); two unresolved runs with the same device param match.
     gpu: Value,
+    /// Idle↔load schedule (`RunSpec.load_schedule`); `Null` = continuous load. Not wildcard-filled.
+    load_schedule: Value,
 }
 
 impl ConfigKey {
@@ -185,6 +187,7 @@ impl ConfigKey {
             && self.pinning == o.pinning
             && self.cores == o.cores
             && self.gpu == o.gpu
+            && self.load_schedule == o.load_schedule
     }
 
     fn diff(&self, o: &Self) -> Vec<&'static str> {
@@ -212,6 +215,9 @@ impl ConfigKey {
         }
         if self.gpu != o.gpu {
             d.push("stressed GPU");
+        }
+        if self.load_schedule != o.load_schedule {
+            d.push("load schedule");
         }
         d
     }
@@ -297,6 +303,7 @@ fn config_key(spec_json: &str, resolved_params_json: &str, mode: &str, run_id: R
             pages: Value::Null,
             hypervisor: Value::Null,
             gpu: Value::Null,
+            load_schedule: serde_json::to_value(&spec.load_schedule).unwrap_or(Value::Null),
         },
         Err(_) => ConfigKey {
             mode: mode.to_string(),
@@ -307,6 +314,7 @@ fn config_key(spec_json: &str, resolved_params_json: &str, mode: &str, run_id: R
             pages: Value::Null,
             hypervisor: Value::Null,
             gpu: Value::Null,
+            load_schedule: Value::Null,
         },
     }
 }
@@ -506,6 +514,15 @@ pub(crate) fn config_summary(k: &ConfigKey) -> String {
     if let Some(g) = k.gpu.as_str() {
         part(format!("gpu {g}"));
     }
+    if let Some(ls) = k.load_schedule.as_object() {
+        let idle: Vec<String> = ls
+            .get("idle_ms")
+            .and_then(Value::as_array)
+            .map(|a| a.iter().map(|v| v.as_u64().map_or("?".to_string(), |ms| ms.to_string())).collect())
+            .unwrap_or_default();
+        let load = ls.get("load_ms").and_then(Value::as_u64).map_or("?".to_string(), |ms| ms.to_string());
+        part(format!("load {load} ms / idle {} ms", idle.join(",")));
+    }
     if let Some(p) = k.pages.as_str() {
         part(format!("pages {p}"));
     }
@@ -703,6 +720,7 @@ mod tests {
             pages: Value::Null,
             hypervisor: Value::Null,
             gpu: Value::Null,
+            load_schedule: Value::Null,
         };
         assert!(mixed_description(&[(1, k(2, json!({"a": 1}))), (2, k(2, json!({"a": 1})))]).is_none());
         let kp = |pages: Value| ConfigKey { pages, ..k(2, json!({"pages": "auto"})) };
@@ -726,6 +744,7 @@ mod tests {
             pages: Value::Null,
             hypervisor,
             gpu: Value::Null,
+            load_schedule: Value::Null,
         };
         let d = mixed_description(&[(1, k(json!(true), 2)), (2, k(json!(false), 2))]).unwrap();
         let lines: Vec<&str> = d.lines().collect();
@@ -788,6 +807,7 @@ mod tests {
             pages: Value::Null,
             hypervisor: Value::Null,
             gpu: json!(gpu),
+            load_schedule: Value::Null,
         };
         let d = mixed_description(&[(1, k("A", 2)), (2, k("B", 2))]).unwrap();
         let lines: Vec<&str> = d.lines().collect();
@@ -795,6 +815,29 @@ mod tests {
         assert!(lines[2].contains("differs in stressed GPU (gpu: B)"), "{d}");
         let d = mixed_description(&[(1, k("A", 2)), (2, k("A", 4))]).unwrap();
         assert!(!d.contains("(gpu:"), "{d}");
+    }
+
+    #[test]
+    fn load_schedule_is_part_of_the_key() {
+        let plain = serde_json::to_value(RunSpec::new("w", Mode::Bench)).unwrap();
+        assert!(plain.get("load_schedule").is_none());
+        let mut sched = RunSpec::new("w", Mode::Bench);
+        sched.load_schedule = Some(engine::LoadSchedule::default());
+        let sched = serde_json::to_value(&sched).unwrap();
+        let a = config_key(&plain.to_string(), "{}", "bench", 1);
+        let b = config_key(&sched.to_string(), "{}", "bench", 2);
+        assert_eq!(a.load_schedule, Value::Null);
+        assert_eq!(b.load_schedule, json!({"load_ms": 250, "idle_ms": [2, 20, 200, 2000]}));
+        assert_ne!(a, b);
+        assert!(!a.eq_ignoring_wildcards(&b));
+        assert!(a.diff(&b).contains(&"load schedule"));
+        let c = config_key(&sched.to_string(), "{}", "bench", 3);
+        assert!(b.eq_ignoring_wildcards(&c));
+        assert!(b.diff(&c).is_empty());
+        assert!(config_summary(&b).contains("load 250 ms / idle 2,20,200,2000 ms"), "{}", config_summary(&b));
+        assert!(!config_summary(&a).contains("load"), "{}", config_summary(&a));
+        let d = mixed_description(&[(1, a), (2, b)]).unwrap();
+        assert!(d.contains("differs in load schedule"), "{d}");
     }
 
     #[test]

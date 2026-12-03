@@ -8,7 +8,7 @@ mod report_cmd;
 mod suite_cmd;
 
 use clap::{Args, Parser, Subcommand, ValueEnum};
-use engine::{Engine, Pinning, Registry, RunEvent, RunSpec, RunStatus, RunSummary, SystemInfo};
+use engine::{Engine, LoadSchedule, Pinning, Registry, RunEvent, RunSpec, RunStatus, RunSummary, SystemInfo};
 use serde_json::Value;
 use std::collections::{BTreeMap, HashMap, VecDeque};
 use std::path::{Path, PathBuf};
@@ -253,6 +253,15 @@ struct RunArgs {
     /// Time per core with --pin core-cycle.
     #[arg(long, default_value = "30s", value_parser = humantime::parse_duration)]
     dwell: Duration,
+    /// Idle↔load transition schedule: load 250ms, then all workers idle 2ms, 20ms, 200ms, 2s in turn.
+    #[arg(long)]
+    transitions: bool,
+    /// Load window per cycle (implies --transitions).
+    #[arg(long, value_parser = humantime::parse_duration)]
+    load: Option<Duration>,
+    /// Idle lengths cycled after each load window, comma-separated (implies --transitions).
+    #[arg(long, value_delimiter = ',', value_parser = humantime::parse_duration)]
+    idle: Vec<Duration>,
     /// Do not store the run.
     #[arg(long)]
     no_store: bool,
@@ -260,6 +269,11 @@ struct RunArgs {
     src: SourceArgs,
     #[command(flatten)]
     abort: AbortArgs,
+}
+
+/// The idle↔load schedule the run flags ask for; any of `--transitions`, `--load`, `--idle` enables it.
+fn load_schedule_of(a: &RunArgs) -> Option<LoadSchedule> {
+    (a.transitions || a.load.is_some() || !a.idle.is_empty()).then(|| LoadSchedule::from_parts(a.load, &a.idle))
 }
 
 // Telemetry and hardware-error source options shared by `run` and `suite run`.
@@ -1336,6 +1350,7 @@ fn cmd_run(a: RunArgs, db: &std::path::Path) -> Result<u8, String> {
     };
     spec.cores = a.cores.clone();
     spec.cycle_dwell = a.dwell;
+    spec.load_schedule = load_schedule_of(&a);
     spec.abort = a.abort.limits()?;
 
     let threads = resolve_threads(a.threads);
@@ -1634,6 +1649,11 @@ impl Live {
                         humantime::format_duration(spec.cycle_dwell)
                     );
                 }
+                if let Some(ls) = &spec.load_schedule {
+                    let ms = |v: u64| humantime::format_duration(Duration::from_millis(v)).to_string();
+                    let idle: Vec<String> = ls.idle_ms.iter().map(|&v| ms(v)).collect();
+                    eprintln!("load schedule: load {}, then all workers idle {} in turn", ms(ls.load_ms), idle.join(", "));
+                }
             }
             RunEvent::TelemetryDevices { devices, .. } => self.tele_devices.clone_from(devices),
             RunEvent::WorkloadInfo { info, .. } => {
@@ -1860,8 +1880,8 @@ impl Live {
 #[cfg(test)]
 mod tests {
     use super::{
-        Cli, Cmd, PcieRow, build_rows, describe_json, exit_code, list_row, nvme_health_lines, parse_channel_limit,
-        pcie_row_lines, spd_port_note, take_hint_with,
+        Cli, Cmd, LoadSchedule, PcieRow, build_rows, describe_json, exit_code, list_row, load_schedule_of,
+        nvme_health_lines, parse_channel_limit, pcie_row_lines, spd_port_note, take_hint_with,
     };
     use clap::{CommandFactory, Parser};
     use std::sync::atomic::AtomicBool;
@@ -1934,6 +1954,25 @@ mod tests {
         let a = Cli::try_parse_from(["stressbench", "run", "X", "--plugin", "C:\\a.dll", "--plugin", "C:\\b.dll"]).unwrap();
         assert!(matches!(a.cmd, Cmd::Run(ref r) if r.plugins.len() == 2));
         assert!(Cli::try_parse_from(["stressbench", "history", "--plugin", "C:\\a.dll"]).is_err());
+    }
+
+    #[test]
+    fn transitions_flags_build_the_schedule() {
+        let of = |flags: &[&str]| {
+            let mut v = vec!["stressbench", "run", "X"];
+            v.extend_from_slice(flags);
+            match Cli::try_parse_from(v).unwrap().cmd {
+                Cmd::Run(r) => load_schedule_of(&r),
+                _ => panic!("not run"),
+            }
+        };
+        assert_eq!(of(&[]), None);
+        assert_eq!(of(&["--transitions"]), Some(LoadSchedule::default()));
+        assert_eq!(of(&["--idle", "5ms,50ms"]), Some(LoadSchedule { load_ms: 250, idle_ms: vec![5, 50] }));
+        assert_eq!(
+            of(&["--load", "100ms"]),
+            Some(LoadSchedule { load_ms: 100, idle_ms: LoadSchedule::DEFAULT_IDLE_MS.to_vec() })
+        );
     }
 
     #[test]

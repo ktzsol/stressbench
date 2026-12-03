@@ -1219,3 +1219,219 @@ fn unsatisfied_limits_order_and_without() {
     assert_eq!(engine::unsatisfied_limits(&p, &only_limit, true), vec![U::Power]);
     assert_eq!(U::Power.to_string(), "abort power limit set but no measured power channel is available (enable telemetry)");
 }
+
+// ---- idle<->load schedule ----
+
+/// Sleeps `iter_ms` per iteration; verify fails from iteration `fail_from` on (0 = never).
+struct Sleepy {
+    iter_ms: u64,
+    fail_from: u64,
+}
+
+impl WorkloadFactory for Sleepy {
+    fn descriptor(&self) -> Descriptor {
+        Descriptor {
+            id: "test.sleepy".into(),
+            version: "1.0.0".into(),
+            class: WorkloadClass::Cpu,
+            name: "sleepy".into(),
+            description: "sleepy".into(),
+            params_schema: json!({"type":"object"}),
+            default_params: json!({}),
+            ops_unit: "ops".into(),
+            requirements: Requirements::default(),
+            contract_version: CONTRACT_VERSION,
+        }
+    }
+    fn create(&self) -> Box<dyn Workload> {
+        Box::new(SleepyWl { iter_ms: self.iter_ms, fail_from: self.fail_from, count: 0 })
+    }
+}
+
+struct SleepyWl {
+    iter_ms: u64,
+    fail_from: u64,
+    count: u64,
+}
+
+impl Workload for SleepyWl {
+    fn prepare(&mut self, _ctx: &WorkerCtx, _p: &serde_json::Value) -> Result<(), WlError> {
+        Ok(())
+    }
+    fn run_iteration(&mut self, _ctx: &WorkerCtx) -> Result<IterationResult, WlError> {
+        std::thread::sleep(Duration::from_millis(self.iter_ms));
+        self.count += 1;
+        Ok(IterationResult { ops: 10, bytes: 80, extra: vec![] })
+    }
+    fn verify(&mut self, _ctx: &WorkerCtx, _l: VerifyLevel) -> VerifyOutcome {
+        if self.fail_from > 0 && self.count >= self.fail_from {
+            VerifyOutcome::Fail { errors: 1, detail: "sleepy".into() }
+        } else {
+            VerifyOutcome::Pass
+        }
+    }
+}
+
+fn sleepy_spec(threads: u32, duration_ms: u64, load_ms: u64, idle_ms: &[u64]) -> RunSpec {
+    let mut s = RunSpec::new("test.sleepy", Mode::Stress);
+    s.threads = threads;
+    s.duration = Duration::from_millis(duration_ms);
+    s.telemetry_interval = Duration::from_millis(50);
+    s.stop_on_error = false;
+    s.load_schedule = Some(engine::LoadSchedule { load_ms, idle_ms: idle_ms.to_vec() });
+    s
+}
+
+fn run_sleepy(iter_ms: u64, fail_from: u64, s: RunSpec) -> (Vec<RunEvent>, RunSummary, Duration) {
+    let mut r = Registry::new();
+    r.register(Arc::new(Sleepy { iter_ms, fail_from })).expect("register");
+    let h = Engine::new(r).start(s, vec![]).expect("start");
+    collect(h, |_, _| {})
+}
+
+fn iterations(evs: &[RunEvent]) -> Vec<&engine::IterationRecord> {
+    evs.iter()
+        .filter_map(|e| if let RunEvent::Iteration(it) = e { Some(it) } else { None })
+        .collect()
+}
+
+fn idle_before(it: &engine::IterationRecord) -> Option<f64> {
+    it.extra.iter().find(|m| m.name == engine::IDLE_BEFORE_METRIC).map(|m| m.value)
+}
+
+#[test]
+fn sched_a_all_workers_idle_together() {
+    let (evs, sum, _) = run_sleepy(40, 0, sleepy_spec(2, 600, 20, &[5]));
+    assert_eq!(sum.status, RunStatus::Completed);
+    let its = iterations(&evs);
+    let mut per_worker: Vec<Vec<&engine::IterationRecord>> = vec![vec![], vec![]];
+    for it in &its {
+        per_worker[it.worker as usize].push(it);
+    }
+    for w in &mut per_worker {
+        w.sort_by_key(|it| it.index);
+        assert!(w.iter().filter(|it| idle_before(it).is_some()).count() >= 3, "too few idles");
+        assert!(w[0].extra.is_empty(), "no idle before the first window");
+        for it in w.iter() {
+            if let Some(ms) = idle_before(it) {
+                assert!(ms >= 5.0, "idle_before {ms}");
+            }
+        }
+    }
+    // One iteration per window (iteration 40 ms > load 20 ms): window c is iteration c of every worker.
+    let cycles = per_worker.iter().map(Vec::len).min().unwrap();
+    assert!(cycles >= 4);
+    for c in 1..cycles {
+        let restart = per_worker.iter().map(|w| w[c].t_start_ns).min().unwrap();
+        let prev_end = per_worker.iter().map(|w| w[c - 1].t_start_ns + w[c - 1].duration_ns).max().unwrap();
+        assert!(restart >= prev_end + 5_000_000, "cycle {c}: restart {restart} prev_end {prev_end}");
+    }
+    assert!(sum.repeats[0].ops_per_sec > 0.0);
+}
+
+#[test]
+fn sched_b_idle_is_not_busy_time() {
+    let (evs, sum, _) = run_sleepy(10, 0, sleepy_spec(1, 400, 20, &[30]));
+    let busy: u64 = iterations(&evs).iter().map(|it| it.duration_ns).sum();
+    assert!(busy > 0);
+    assert!((busy as f64) < 0.8 * sum.repeats[0].wall_ns as f64, "busy {busy} wall {}", sum.repeats[0].wall_ns);
+}
+
+#[test]
+fn sched_c_validation() {
+    let e = engine(B::Ok);
+    let bad = |load_ms: u64, idle_ms: Vec<u64>| {
+        let mut s = spec(Mode::Stress, 1);
+        s.load_schedule = Some(engine::LoadSchedule { load_ms, idle_ms });
+        matches!(e.validate(&s), Err(EngineError::InvalidSpec(m)) if m.contains("load_schedule"))
+    };
+    assert!(bad(5, vec![5]));
+    assert!(bad(250, vec![]));
+    assert!(bad(250, vec![0]));
+    assert!(bad(250, vec![1; 17]));
+    assert!(bad(250, vec![600_001]));
+    assert!(bad(600_001, vec![5]));
+    let mut s = spec(Mode::Stress, 1);
+    s.load_schedule = Some(engine::LoadSchedule::default());
+    assert!(e.validate(&s).is_ok());
+    s.load_schedule = Some(engine::LoadSchedule { load_ms: 10, idle_ms: vec![1; 16] });
+    assert!(e.validate(&s).is_ok());
+}
+
+#[test]
+fn sched_d_cancel_during_idle() {
+    let mut s = spec(Mode::Stress, 2);
+    s.duration = Duration::from_secs(60);
+    s.load_schedule = Some(engine::LoadSchedule { load_ms: 10, idle_ms: vec![10_000] });
+    let h = engine(B::Ok).start(s, vec![]).expect("start");
+    let mut cancelled_at = None;
+    let (_, sum, _) = collect(h, |ev, h| {
+        if matches!(ev, RunEvent::Iteration(_)) && cancelled_at.is_none() {
+            std::thread::sleep(Duration::from_millis(200));
+            cancelled_at = Some(Instant::now());
+            h.cancel();
+        }
+    });
+    assert_eq!(sum.status, RunStatus::Cancelled);
+    assert!(cancelled_at.expect("cancelled").elapsed() < Duration::from_secs(2));
+}
+
+#[test]
+fn sched_e_idle_is_not_a_stall() {
+    let mut s = spec(Mode::Stress, 1);
+    s.duration = Duration::from_millis(3500);
+    s.abort.stall = Some(Duration::from_secs(1));
+    s.load_schedule = Some(engine::LoadSchedule { load_ms: 10, idle_ms: vec![1500] });
+    let (_, sum, _) = run(B::Ok, s, vec![]);
+    assert!(sum.abort.is_none(), "{:?}", sum.abort);
+    assert_eq!(sum.status, RunStatus::Completed);
+}
+
+#[test]
+fn sched_f_verify_failure_names_the_idle() {
+    let mut s = sleepy_spec(1, 5000, 10, &[5]);
+    s.stop_on_error = true;
+    let (evs, sum, _) = run_sleepy(4, 30, s);
+    assert_eq!(sum.status, RunStatus::CompletedWithErrors);
+    let detail = evs
+        .iter()
+        .find_map(|e| if let RunEvent::VerifyFailed { detail, .. } = e { Some(detail.clone()) } else { None })
+        .expect("verify failure");
+    assert!(detail.starts_with("sleepy (load window after "), "{detail}");
+    assert!(detail.ends_with(" ms idle)"), "{detail}");
+}
+
+#[test]
+fn sched_g_serde() {
+    let s = RunSpec::new("x", Mode::Stress);
+    assert!(s.load_schedule.is_none());
+    let v = serde_json::to_value(&s).unwrap();
+    assert!(v.get("load_schedule").is_none());
+    let back: RunSpec = serde_json::from_value(v).unwrap();
+    assert!(back.load_schedule.is_none());
+
+    let mut s = s;
+    s.load_schedule = Some(engine::LoadSchedule::default());
+    let v = serde_json::to_value(&s).unwrap();
+    assert_eq!(v["load_schedule"], json!({"load_ms": 250, "idle_ms": [2, 20, 200, 2000]}));
+    let back: RunSpec = serde_json::from_value(v).unwrap();
+    assert_eq!(back.load_schedule, s.load_schedule);
+
+    let ls = engine::LoadSchedule::from_parts(None, &[]);
+    assert_eq!(ls, engine::LoadSchedule::default());
+    let ls = engine::LoadSchedule::from_parts(Some(Duration::from_millis(100)), &[Duration::from_micros(5500)]);
+    assert_eq!(ls, engine::LoadSchedule { load_ms: 100, idle_ms: vec![5] });
+}
+
+/// Measurement, not an assertion: median idle_before for a 2 ms idle. Run with
+/// `cargo test -p engine --test engine_runs sched_h -- --ignored --nocapture`.
+#[test]
+#[ignore]
+fn sched_h_measure_short_idle() {
+    let mut s = sleepy_spec(1, 1000, 10, &[2]);
+    s.telemetry_interval = Duration::from_millis(500);
+    let (evs, _, _) = run_sleepy(1, 0, s);
+    let mut v: Vec<f64> = iterations(&evs).iter().filter_map(|it| idle_before(it)).collect();
+    v.sort_by(f64::total_cmp);
+    println!("idle_before samples {} median {:.3} ms min {:.3} max {:.3}", v.len(), v[v.len() / 2], v[0], v[v.len() - 1]);
+}

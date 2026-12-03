@@ -471,6 +471,9 @@ impl CoreMapScan {
             return Ok(None);
         }
 
+        // The requested clock is a point sample at tick time, so on an idle<->load run it is often taken mid-idle and
+        // would understate the stretch against the tick-averaged active clock: no stretch for scheduled runs.
+        let scheduled = !spec["load_schedule"].is_null();
         // Channel stats over covered ticks.
         for c in &mut cores {
             let covered: Vec<i64> = (1..ticks.len())
@@ -485,7 +488,7 @@ impl CoreMapScan {
             c.req_clock = stats(get(Kind::Req), &covered);
             c.vid = stats(get(Kind::Vid), &covered);
             c.power = stats(get(Kind::Power), &covered);
-            c.stretch_pct = stretch(get(Kind::Active), get(Kind::Req), &covered);
+            c.stretch_pct = if scheduled { None } else { stretch(get(Kind::Active), get(Kind::Req), &covered) };
             c.ops_per_sec = (c.busy_ns > 0).then(|| c.ops as f64 / (c.busy_ns as f64 / 1e9));
         }
 

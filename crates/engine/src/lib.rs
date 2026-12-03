@@ -143,7 +143,46 @@ pub struct RunSpec {
     /// Abort limits (all off by default).
     #[serde(default)]
     pub abort: AbortLimits,
+    /// Idle↔load schedule; `None` = continuous load.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub load_schedule: Option<LoadSchedule>,
 }
+
+/// Idle↔load schedule: `load_ms` of back-to-back iterations, then all workers idle together for `idle_ms[k % len]`
+/// (cycle k), then the next load window starts for all of them at once.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct LoadSchedule {
+    /// Load window per cycle, milliseconds.
+    pub load_ms: u64,
+    /// Idle lengths cycled after each load window, milliseconds.
+    pub idle_ms: Vec<u64>,
+}
+
+impl LoadSchedule {
+    /// Default load window, milliseconds.
+    pub const DEFAULT_LOAD_MS: u64 = 250;
+    /// Default idle lengths, milliseconds.
+    pub const DEFAULT_IDLE_MS: [u64; 4] = [2, 20, 200, 2000];
+
+    /// Defaults for missing parts (load `None` → 250 ms; idle empty → `DEFAULT_IDLE_MS`); durations are truncated to
+    /// whole milliseconds (validation rejects 0).
+    pub fn from_parts(load: Option<Duration>, idle: &[Duration]) -> Self {
+        let ms = |d: &Duration| u64::try_from(d.as_millis()).unwrap_or(u64::MAX);
+        Self {
+            load_ms: load.as_ref().map_or(Self::DEFAULT_LOAD_MS, ms),
+            idle_ms: if idle.is_empty() { Self::DEFAULT_IDLE_MS.to_vec() } else { idle.iter().map(ms).collect() },
+        }
+    }
+}
+
+impl Default for LoadSchedule {
+    fn default() -> Self {
+        Self { load_ms: Self::DEFAULT_LOAD_MS, idle_ms: Self::DEFAULT_IDLE_MS.to_vec() }
+    }
+}
+
+/// Extra metric on the first successful iteration after an engine idle; value = measured idle of that worker, ms.
+pub const IDLE_BEFORE_METRIC: &str = "idle_before";
 
 impl RunSpec {
     /// Spec with the default settings for `mode`.
@@ -165,6 +204,7 @@ impl RunSpec {
             cores: Vec::new(),
             cycle_dwell: default_cycle_dwell(),
             abort: AbortLimits::default(),
+            load_schedule: None,
         }
     }
 }

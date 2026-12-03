@@ -413,3 +413,46 @@ fn builtin_preset_abort_defaults_and_preflight() {
         assert!(checks.iter().all(|c| matches!(c, StepCheck::Invalid(m) if m.contains("stall"))), "{}: {checks:?}", d.name);
     }
 }
+
+#[test]
+fn load_schedule_fields() {
+    let spec_of = |step: &str| parse(&one_step(step)).expect("parse").run_spec(0, None);
+    assert_eq!(spec_of(r#"{"workload": "cpu.fft"}"#).load_schedule, None);
+    assert_eq!(
+        spec_of(r#"{"workload": "cpu.fft", "transitions": true}"#).load_schedule,
+        Some(engine::LoadSchedule::default())
+    );
+    assert_eq!(spec_of(r#"{"workload": "cpu.fft", "transitions": false}"#).load_schedule, None);
+    assert_eq!(
+        spec_of(r#"{"workload": "cpu.fft", "load": "100ms", "idle": ["5ms", "1s"]}"#).load_schedule,
+        Some(engine::LoadSchedule { load_ms: 100, idle_ms: vec![5, 1000] })
+    );
+    assert_eq!(
+        spec_of(r#"{"workload": "cpu.fft", "idle": ["5ms"]}"#).load_schedule,
+        Some(engine::LoadSchedule { load_ms: 250, idle_ms: vec![5] })
+    );
+    // Round trips, and the default step does not write the new keys.
+    let d = parse(&one_step(r#"{"workload": "cpu.fft", "transitions": true, "load": "100ms", "idle": ["5ms", "1s"]}"#))
+        .expect("parse");
+    assert_eq!(SuiteDef::from_json(&d.to_json(), "rt").expect("round trip"), d);
+    let plain = parse(&one_step(r#"{"workload": "cpu.fft"}"#)).expect("parse").to_json();
+    assert!(!plain.contains("transitions") && !plain.contains("\"load\"") && !plain.contains("\"idle\""), "{plain}");
+}
+
+#[test]
+fn load_schedule_rejects_bad_input() {
+    let e = parse(&one_step(r#"{"workload": "cpu.fft", "idle": ["0s"]}"#)).unwrap_err();
+    assert!(matches!(&e, SuiteError::Invalid { .. }) && e.to_string().contains("idle durations"), "{e}");
+    let e = parse(&one_step(r#"{"workload": "cpu.fft", "load": "0s"}"#)).unwrap_err();
+    assert!(matches!(&e, SuiteError::Invalid { .. }) && e.to_string().contains("load must be greater"), "{e}");
+    let e = parse(&one_step(r#"{"workload": "cpu.fft", "idle": [5]}"#)).unwrap_err();
+    assert!(matches!(&e, SuiteError::Parse { .. }) && e.to_string().contains("expected a string"), "{e}");
+    let e = parse(&one_step(r#"{"workload": "cpu.fft", "idle": ["soon"]}"#)).unwrap_err();
+    assert!(e.to_string().contains("soon"), "{e}");
+    let e = parse(&one_step(r#"{"workload": "cpu.fft", "transition": true}"#)).unwrap_err();
+    assert!(matches!(&e, SuiteError::Parse { msg, .. } if msg.contains("transition")), "{e}");
+    // Engine limits come from engine validation.
+    let d = parse(&one_step(r#"{"workload": "cpu.fft", "load": "5ms"}"#)).expect("parse");
+    let checks = d.validate(&engine());
+    assert!(matches!(&checks[0], StepCheck::Invalid(m) if m.contains("load_schedule")), "{checks:?}");
+}

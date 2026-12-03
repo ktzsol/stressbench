@@ -80,6 +80,7 @@ struct Rec<'a> {
     cores: Vec<u32>,
     dwell_ms: Option<u64>,
     affinity: Vec<LogicalProcessor>,
+    load_schedule: Option<engine::LoadSchedule>,
 }
 
 impl<'a> Rec<'a> {
@@ -94,6 +95,7 @@ impl<'a> Rec<'a> {
             cores: Vec::new(),
             dwell_ms: None,
             affinity: Vec::new(),
+            load_schedule: None,
         }
     }
 }
@@ -102,6 +104,7 @@ fn record(store: &mut Store, r: Rec) -> i64 {
     let mut spec = RunSpec::new(r.workload, Mode::Bench);
     spec.pinning = r.pinning;
     spec.cores = r.cores.clone();
+    spec.load_schedule = r.load_schedule.clone();
     if let Some(d) = r.dwell_ms {
         spec.cycle_dwell = std::time::Duration::from_millis(d);
     }
@@ -542,4 +545,55 @@ fn intel_channels_feed_the_core_map_without_stretch() {
     assert!((c0.vid.as_ref().unwrap().mean - 1.2).abs() < 1e-9);
     assert!(c0.req_clock.is_none() && c0.stretch_pct.is_none() && c0.power.is_none());
     assert!(!m.has_req_clock);
+}
+
+#[test]
+fn scheduled_run_has_no_stretch() {
+    let events = || {
+        let mut ev = ticks(2000, &chans_both());
+        ev.extend(its(0, 1000, lp(0)));
+        ev.extend(its(1050, 2000, lp(2)));
+        ev
+    };
+    let mut store = Store::open_in_memory().unwrap();
+    let plain = rec_map(&mut store, Rec::new(events()));
+    assert!((plain.cores[1].stretch_pct.unwrap() - 4.0).abs() < 1e-9);
+    let mut r = Rec::new(events());
+    r.load_schedule = Some(engine::LoadSchedule::default());
+    let m = rec_map(&mut store, r);
+    assert!(m.cores.iter().all(|c| c.stretch_pct.is_none()));
+    // Everything else is unchanged.
+    assert_eq!(m.cores[1].active_clock.as_ref().unwrap().samples, 9);
+    assert!((m.cores[1].vid.as_ref().unwrap().mean - 1.35).abs() < 1e-9);
+    assert_eq!(m.cores[0].verdict(), CoreVerdict::Clean);
+    assert_eq!(m.cores[1].verdict(), CoreVerdict::Clean);
+}
+
+#[test]
+fn scheduled_run_with_idles_drops_trailing_idle_ticks() {
+    // Telemetry every 500 ms; the core is loaded for 250 ms then idle for 200 ms. Idle gaps between one core's
+    // iterations are bridged (they count as covered), but the last load ends at 1600 so the tick at 2000 is not covered.
+    let ticks_500 = || {
+        let mut ev = ticks(2000, &chans_both());
+        ev.retain(|e| matches!(e, RunEvent::Telemetry { t_ns, .. } if t_ns % (500 * MS) == 0));
+        ev
+    };
+    let mut plain_ev = ticks_500();
+    plain_ev.extend(its(0, 2000, lp(0)));
+    let mut sched_ev = ticks_500();
+    for start in [0, 450, 900, 1350] {
+        sched_ev.extend(its(start, start + 250, lp(0)));
+    }
+    let mut store = Store::open_in_memory().unwrap();
+    let plain = rec_map(&mut store, Rec::new(plain_ev));
+    let mut r = Rec::new(sched_ev);
+    r.load_schedule = Some(engine::LoadSchedule::default());
+    let m = rec_map(&mut store, r);
+    let n_plain = plain.cores[0].active_clock.as_ref().unwrap().samples;
+    assert_eq!(n_plain, 4);
+    let c0 = &m.cores[0];
+    assert_eq!(c0.active_clock.as_ref().unwrap().samples, 3);
+    assert_eq!(c0.vid.as_ref().unwrap().samples, 3);
+    assert_eq!(c0.power.as_ref().unwrap().samples, 3);
+    assert!(c0.stretch_pct.is_none());
 }

@@ -85,7 +85,8 @@ configuration, built from:
 - the pinning policy and the selected cores,
 - the resolved workload parameters (every parameter and its effective value),
 - the page kind that was actually obtained, for workloads that request `auto` pages,
-- whether a hypervisor was present when the run started, and
+- whether a hypervisor was present when the run started,
+- the load transition schedule, if any (see [Load transitions](#load-transitions)), and
 - for `gpu.*` workloads, the identity of the stressed GPU (name and PCI address, or the API and index when there is no
   PCI address). The `device` parameter itself is ignored; two runs on the same GPU match even if one used automatic
   selection and the other an explicit index.
@@ -94,7 +95,7 @@ The duration, seed, label and repeat count are not part of the configuration. Te
 are not either: those are what you change between labels.
 
 If the configurations differ, `compare` refuses and lists which runs differ and in what (`mode`, `threads`,
-`pinning`, `cores`, `params`, `effective page kind`, `hypervisor`, `stressed GPU`). Pass `--allow-mixed` to compare
+`pinning`, `cores`, `params`, `effective page kind`, `hypervisor`, `stressed GPU`, `load schedule`). Pass `--allow-mixed` to compare
 anyway. The CLI prints a `warning:` line with the differences, and differences in the table may come from the
 configuration instead of the change you made. A `gpu.*` run whose GPU could not be identified counts as a different
 GPU from an identified one, so comparing the two needs `--allow-mixed`.
@@ -141,6 +142,43 @@ The verdicts are:
 The line under the table names the peak and the first regression, or says that none was detected. Notes list runs
 without a reference clock and the reason (for example "unpinned or recorded before LP tracking"). Flags and defaults
 are in [cli.md](cli.md). The GUI Compare view uses the same analysis.
+
+## Load transitions
+
+With `--transitions` (or `--load` or `--idle`; suite steps use `transitions`, `load` and `idle`) a run alternates load and
+idle. All workers run back-to-back iterations for the load window. Then all of them go idle together for the next
+length in the idle list, and they all start again at the same moment. The idle list is cycled, so by default the load
+steps follow idles of 2 ms, 20 ms, 200 ms and 2 s in turn. An undervolt or Curve Optimizer fault often shows at the load
+step after an idle, and the depth of the idle matters.
+
+The idle starts when the last worker has finished its iteration, so each idle is at least the listed length. The idle
+is an engine sleep between iterations. It is not busy time, so ops/s is the throughput of the load phases. The stall
+limit does not see the idle either.
+
+During an idle the engine sleeps in steps of at most 250 ms, so a stop request is noticed within 250 ms.
+
+The reference clock of the regression analysis is the active clock (C0 frequency), so idle time does not lower it.
+
+The core map uses only telemetry ticks a core was busy for at least 90% of. Idles between a core's own iterations count as
+busy, but ticks that fall in a trailing idle are dropped, so a scheduled run can have fewer per-core clock, voltage and
+power samples. The idles inside a core's run are counted, though: per-core power is averaged over the whole tick, idle
+included, and voltage, like the requested clock, is a point sample that may be taken mid-idle. Ticks that lie wholly
+inside an idle count too. So the per-core clock, voltage and power of a scheduled run mix load and idle ticks and are
+not load-phase values.
+
+The live ops/s readout averages over wall-clock time, idle included, so on a scheduled run it reads below the summary
+figure.
+
+The first iteration after each idle carries an `idle_before` metric: the idle that worker measured, in ms. A verify
+failure or workload error in a load window that follows an idle ends with `(load window after N ms idle)`.
+
+Telemetry does not resolve transients. The default interval is 500 ms and the minimum 50 ms, each value is averaged
+over a tick, and the sampler briefly wakes every core at each tick. So the test catches faults (verify, WHEA, crash)
+at the transitions. It does not plot them. A longer telemetry interval disturbs idle cores less.
+
+The schedule is part of the configuration key for `compare`, `regress` and `track`: runs with and without it, or with
+different schedules, are not the same configuration. The core map shows no clock stretch for a scheduled run, because
+the requested clock is a point sample that is often taken in the middle of an idle.
 
 ## PCIe link health
 

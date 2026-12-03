@@ -1,20 +1,21 @@
 //! Engine, run handle and the coordinator/worker/sampler threads.
 use crate::abort::{self, AbortInfo, Watch};
 use crate::{
-    EngineError, IterationRecord, Pinning, Registry, RepeatSummary, RunEvent, RunSpec, RunStatus, RunSummary,
+    EngineError, IDLE_BEFORE_METRIC, IterationRecord, LoadSchedule, Pinning, Registry, RepeatSummary, RunEvent, RunSpec,
+    RunStatus, RunSummary,
 };
 use crossbeam_channel::{Receiver, RecvTimeoutError, Sender, unbounded};
 use serde_json::Value;
 use std::any::Any;
 use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
-use std::sync::{Arc, Mutex, RwLock};
+use std::sync::{Arc, Condvar, Mutex, MutexGuard, PoisonError, RwLock};
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
 use telemetry::{ChannelDesc, TelemetryProvider};
 use telemetry::hwerr::HwErrorSource;
 use workload_api::{
-    CancelToken, ErrorKind, Mode, VerifyLevel, VerifyOutcome, WlError, Workload, WorkloadClass, WorkloadFactory,
+    CancelToken, ErrorKind, Metric, Mode, VerifyLevel, VerifyOutcome, WlError, Workload, WorkloadClass, WorkloadFactory,
     WorkerCtx,
 };
 
@@ -277,6 +278,17 @@ impl Engine {
                 return Err(EngineError::InvalidSpec("cycle_dwell must be >= 100 ms".into()));
             }
         }
+        if let Some(ls) = &spec.load_schedule {
+            if !(10..=600_000).contains(&ls.load_ms) {
+                return Err(EngineError::InvalidSpec("load_schedule load must be 10 ms..10 min".into()));
+            }
+            if !(1..=16).contains(&ls.idle_ms.len()) {
+                return Err(EngineError::InvalidSpec("load_schedule idle list must have 1..16 entries".into()));
+            }
+            if ls.idle_ms.iter().any(|ms| !(1..=600_000).contains(ms)) {
+                return Err(EngineError::InvalidSpec("load_schedule idle must be 1 ms..10 min".into()));
+            }
+        }
         abort::validate_static(&spec.abort)?;
         Ok((factory, descriptor, resolved))
     }
@@ -445,6 +457,111 @@ struct Totals {
     busy_ns: u64,
 }
 
+/// Shared idle gate of one repeat: all workers idle together once the load window is over.
+struct LoadGate {
+    sched: LoadSchedule,
+    m: Mutex<GateState>,
+    cv: Condvar,
+}
+
+struct GateState {
+    /// Workers still in this repeat (starts at the thread count).
+    live: u32,
+    /// Workers waiting for the current idle.
+    parked: u32,
+    /// Cycle index; the idle length is `idle_ms[k % len]`.
+    k: u64,
+    /// Bumped at each release decision (called epoch; `gen` is reserved).
+    epoch: u64,
+    /// End of the current load window; None until `start`.
+    load_end: Option<Instant>,
+    /// When the current idle ends (valid once `epoch` was bumped).
+    release_at: Instant,
+}
+
+/// Longest single wait on the gate, so stop and deadline are noticed promptly.
+const GATE_SLICE: Duration = Duration::from_millis(10);
+
+/// Longest single sleep inside an idle, so a stop is noticed within this time; idles up to this length are one
+/// uninterrupted sleep.
+const IDLE_SLICE: Duration = Duration::from_millis(250);
+
+impl LoadGate {
+    fn new(sched: LoadSchedule, live: u32) -> Self {
+        let st = GateState { live, parked: 0, k: 0, epoch: 0, load_end: None, release_at: Instant::now() };
+        Self { sched, m: Mutex::new(st), cv: Condvar::new() }
+    }
+
+    fn lock(&self) -> MutexGuard<'_, GateState> {
+        self.m.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
+    /// Coordinator: called right before the start gate opens; the first load window ends at `now + load`.
+    fn start(&self, now: Instant) {
+        self.lock().load_end = Some(now + Duration::from_millis(self.sched.load_ms));
+    }
+
+    /// Snapshot of the end of the current load window (None = not started yet).
+    fn load_end(&self) -> Option<Instant> {
+        self.lock().load_end
+    }
+
+    /// The release decision: every live worker is parked, so the idle starts now.
+    fn release(&self, s: &mut GateState) {
+        let idle = self.sched.idle_ms[(s.k % self.sched.idle_ms.len() as u64) as usize];
+        s.release_at = Instant::now() + Duration::from_millis(idle);
+        s.k += 1;
+        s.load_end = Some(s.release_at + Duration::from_millis(self.sched.load_ms));
+        s.parked = 0;
+        s.epoch += 1;
+        self.cv.notify_all();
+    }
+
+    /// Worker: park for the current idle. Returns the time the idle ends once every live worker has parked (the last
+    /// one to park starts the idle clock), or None when `give_up()` became true while waiting.
+    fn park(&self, give_up: impl Fn() -> bool) -> Option<Instant> {
+        let mut s = self.lock();
+        let my_epoch = s.epoch;
+        s.parked += 1;
+        if s.parked >= s.live {
+            self.release(&mut s);
+            return Some(s.release_at);
+        }
+        loop {
+            s = self.cv.wait_timeout(s, GATE_SLICE).unwrap_or_else(PoisonError::into_inner).0;
+            // Epoch first: a release already counted this worker and reset `parked`.
+            if s.epoch != my_epoch {
+                return Some(s.release_at);
+            }
+            if give_up() {
+                s.parked -= 1;
+                return None;
+            }
+        }
+    }
+
+    /// Worker leaving the repeat (any exit path): the remaining parked workers are released when they were only
+    /// waiting for this one.
+    fn leave(&self) {
+        let mut s = self.lock();
+        s.live = s.live.saturating_sub(1);
+        if s.parked > 0 && s.parked >= s.live {
+            self.release(&mut s);
+        }
+    }
+}
+
+/// Leaves the load gate when dropped, whatever path the worker takes out.
+struct GateSeat(Option<Arc<LoadGate>>);
+
+impl Drop for GateSeat {
+    fn drop(&mut self) {
+        if let Some(g) = &self.0 {
+            g.leave();
+        }
+    }
+}
+
 struct WorkerArgs {
     st: Arc<RunState>,
     spec: Arc<RunSpec>,
@@ -455,6 +572,8 @@ struct WorkerArgs {
     threads: u32,
     ready_tx: Sender<()>,
     go_rx: Receiver<()>,
+    /// Idle gate of this repeat; None for continuous load.
+    gate: Option<Arc<LoadGate>>,
 }
 
 fn guarded_teardown(a: &WorkerArgs, w: &mut dyn Workload, lp: Option<platform::LogicalProcessor>) {
@@ -464,11 +583,26 @@ fn guarded_teardown(a: &WorkerArgs, w: &mut dyn Workload, lp: Option<platform::L
     }
 }
 
-/// Run verify; returns false when verify panicked (the worker must stop).
-fn do_verify(a: &WorkerArgs, ctx: &WorkerCtx, w: &mut dyn Workload, last_index: u64, lp: Option<platform::LogicalProcessor>, t: &mut Totals) -> bool {
+/// Suffix naming the idle that preceded the current load window; empty when there was none.
+fn idle_suffix(idle_ms: Option<f64>) -> String {
+    idle_ms.map_or_else(String::new, |ms| format!(" (load window after {ms:.0} ms idle)"))
+}
+
+/// Run verify; returns false when verify panicked (the worker must stop). `idle_ms` is the idle that preceded the
+/// current load window, noted in the failure detail.
+fn do_verify(
+    a: &WorkerArgs,
+    ctx: &WorkerCtx,
+    w: &mut dyn Workload,
+    last_index: u64,
+    lp: Option<platform::LogicalProcessor>,
+    t: &mut Totals,
+    idle_ms: Option<f64>,
+) -> bool {
     match catch_unwind(AssertUnwindSafe(|| w.verify(ctx, VerifyLevel::Full))) {
         Ok(VerifyOutcome::Pass) => true,
-        Ok(VerifyOutcome::Fail { errors, detail }) => {
+        Ok(VerifyOutcome::Fail { errors, mut detail }) => {
+            detail.push_str(&idle_suffix(idle_ms));
             t.errors += errors;
             a.st.send(RunEvent::VerifyFailed {
                 repeat: a.repeat,
@@ -538,6 +672,8 @@ fn worker_main(a: WorkerArgs) -> Totals {
     // Always reach the start gate, whatever happened above.
     let _ = a.ready_tx.send(());
     let _ = a.go_rx.recv();
+    // Leaves the idle gate on every exit path below (also the early return and unwinding).
+    let _seat = GateSeat(a.gate.clone());
     let mut slot: usize = 0;
     let mut slot_start = Instant::now();
 
@@ -546,24 +682,52 @@ fn worker_main(a: WorkerArgs) -> Totals {
     };
     let mut t = Totals::default();
     let deadline = if a.spec.duration.is_zero() { None } else { Instant::now().checked_add(a.spec.duration) };
+    let deadline_passed = || deadline.is_some_and(|d| Instant::now() >= d);
     let mut index: u64 = 0;
     let mut since_verify: u64 = 0;
     let mut broke = false;
     let watch_busy = a.spec.abort.stall.is_some();
+    // Idle (ms) before the first iteration of the load window, until it has been reported.
+    let mut idle_before: Option<f64> = None;
+    // Idle (ms) of the current load window, for failure details.
+    let mut idle_note: Option<f64> = None;
     loop {
         if a.st.should_stop() {
             break;
         }
-        if deadline.is_some_and(|d| Instant::now() >= d) {
+        if deadline_passed() {
             break;
         }
         if a.spec.max_iterations.is_some_and(|m| index >= m) {
             break;
         }
+        if let Some(gate) = &a.gate
+            && gate.load_end().is_some_and(|e| Instant::now() >= e)
+        {
+            // Not busy time: outside `busy_since` and `t0`, so the stall watchdog does not see the idle.
+            let parked_at = Instant::now();
+            match gate.park(|| a.st.should_stop() || deadline_passed()) {
+                None => continue, // the checks above end the loop
+                Some(release_at) => {
+                    let until = deadline.map_or(release_at, |d| release_at.min(d));
+                    while !a.st.should_stop() {
+                        let left = until.saturating_duration_since(Instant::now());
+                        if left.is_zero() {
+                            break;
+                        }
+                        thread::sleep(left.min(IDLE_SLICE));
+                    }
+                    let ms = parked_at.elapsed().as_secs_f64() * 1e3;
+                    idle_before = Some(ms);
+                    idle_note = Some(ms);
+                    continue;
+                }
+            }
+        }
         if a.st.cycle.len() > 1 && slot_start.elapsed() >= a.spec.cycle_dwell {
             if since_verify > 0 {
                 since_verify = 0;
-                if !do_verify(&a, &ctx, &mut *w, index - 1, cur_lp, &mut t) {
+                if !do_verify(&a, &ctx, &mut *w, index - 1, cur_lp, &mut t, idle_note) {
                     broke = true;
                     break;
                 }
@@ -593,17 +757,22 @@ fn worker_main(a: WorkerArgs) -> Totals {
         let dt = u64::try_from(t0.elapsed().as_nanos()).unwrap_or(u64::MAX);
         match r {
             Err(p) => {
-                let e = WlError::new(ErrorKind::Internal, format!("worker panicked: {}", panic_msg(&*p)));
+                let msg = format!("worker panicked: {}{}", panic_msg(&*p), idle_suffix(idle_note));
+                let e = WlError::new(ErrorKind::Internal, msg);
                 a.st.workload_error(a.repeat, a.worker, cur_lp, e, a.spec.stop_on_error);
                 broke = true;
                 break;
             }
-            Ok(Err(e)) => {
+            Ok(Err(mut e)) => {
+                e.message.push_str(&idle_suffix(idle_note));
                 a.st.workload_error(a.repeat, a.worker, cur_lp, e, a.spec.stop_on_error);
                 broke = true;
                 break;
             }
-            Ok(Ok(res)) => {
+            Ok(Ok(mut res)) => {
+                if let Some(ms) = idle_before.take() {
+                    res.extra.push(Metric { name: IDLE_BEFORE_METRIC.into(), unit: "ms".into(), value: ms });
+                }
                 t.iterations += 1;
                 t.ops = t.ops.saturating_add(res.ops);
                 t.bytes = t.bytes.saturating_add(res.bytes);
@@ -623,7 +792,7 @@ fn worker_main(a: WorkerArgs) -> Totals {
                 since_verify += 1;
                 if index.is_multiple_of(u64::from(a.spec.verify_every)) {
                     since_verify = 0;
-                    if !do_verify(&a, &ctx, &mut *w, index - 1, cur_lp, &mut t) {
+                    if !do_verify(&a, &ctx, &mut *w, index - 1, cur_lp, &mut t, idle_note) {
                         broke = true;
                         break;
                     }
@@ -632,7 +801,7 @@ fn worker_main(a: WorkerArgs) -> Totals {
         }
     }
     if since_verify > 0 && !broke {
-        do_verify(&a, &ctx, &mut *w, index.saturating_sub(1), cur_lp, &mut t);
+        do_verify(&a, &ctx, &mut *w, index.saturating_sub(1), cur_lp, &mut t, idle_note);
     }
     guarded_teardown(&a, &mut *w, cur_lp);
     t
@@ -870,6 +1039,7 @@ fn run_repeats(st: &Arc<RunState>, spec: &Arc<RunSpec>, factory: &Arc<dyn Worklo
         let (go_tx, go_rx) = unbounded::<()>();
         let mut handles: Vec<(u32, JoinHandle<Totals>)> = Vec::new();
         let (done_tx, done_rx) = unbounded::<u32>();
+        let gate = spec.load_schedule.clone().map(|s| Arc::new(LoadGate::new(s, threads)));
         for i in 0..threads {
             let args = WorkerArgs {
                 st: st.clone(),
@@ -881,6 +1051,7 @@ fn run_repeats(st: &Arc<RunState>, spec: &Arc<RunSpec>, factory: &Arc<dyn Worklo
                 threads,
                 ready_tx: ready_tx.clone(),
                 go_rx: go_rx.clone(),
+                gate: gate.clone(),
             };
             let guard = spec.abort.stall.map(|_| DoneGuard(done_tx.clone(), i));
             let run = move || {
@@ -902,6 +1073,9 @@ fn run_repeats(st: &Arc<RunState>, spec: &Arc<RunSpec>, factory: &Arc<dyn Worklo
             if ready_rx.recv().is_err() {
                 break;
             }
+        }
+        if let Some(g) = &gate {
+            g.start(Instant::now());
         }
         drop(go_tx); // releases every worker waiting on the gate
         let rep_start = Instant::now();
@@ -1596,5 +1770,115 @@ mod abort_tests {
         assert_eq!(v["stall"], 1500);
         assert_eq!(serde_json::from_value::<AbortLimits>(v).unwrap(), l);
         assert_eq!(serde_json::from_value::<AbortLimits>(json!({})).unwrap(), AbortLimits::default());
+    }
+}
+
+#[cfg(test)]
+mod gate_tests {
+    use super::*;
+    use std::sync::atomic::AtomicBool;
+
+    fn gate(live: u32) -> Arc<LoadGate> {
+        Arc::new(LoadGate::new(LoadSchedule { load_ms: 100, idle_ms: vec![7, 9] }, live))
+    }
+
+    fn never() -> bool {
+        false
+    }
+
+    #[test]
+    fn start_sets_load_end() {
+        let g = gate(1);
+        assert!(g.load_end().is_none());
+        let now = Instant::now();
+        g.start(now);
+        assert_eq!(g.load_end(), Some(now + Duration::from_millis(100)));
+    }
+
+    #[test]
+    fn all_parked_workers_get_one_release() {
+        let g = gate(3);
+        g.start(Instant::now());
+        let hs: Vec<_> = (0..3)
+            .map(|_| {
+                let g = g.clone();
+                thread::spawn(move || g.park(never))
+            })
+            .collect();
+        let rel: Vec<Instant> = hs.into_iter().map(|h| h.join().unwrap().expect("released")).collect();
+        assert!(rel.iter().all(|r| *r == rel[0]));
+        let s = g.lock();
+        assert_eq!(s.k, 1);
+        assert_eq!(s.parked, 0);
+        assert_eq!(s.epoch, 1);
+        assert_eq!(s.release_at, rel[0]);
+        assert_eq!(s.load_end, Some(rel[0] + Duration::from_millis(100)));
+        drop(s);
+        // The second cycle uses the next idle length.
+        let before = Instant::now();
+        let hs: Vec<_> = (0..3)
+            .map(|_| {
+                let g = g.clone();
+                thread::spawn(move || g.park(never))
+            })
+            .collect();
+        let rel2: Vec<Instant> = hs.into_iter().map(|h| h.join().unwrap().expect("released")).collect();
+        assert!(rel2.iter().all(|r| *r == rel2[0]));
+        assert!(rel2[0] >= before + Duration::from_millis(9));
+        assert_eq!(g.lock().k, 2);
+    }
+
+    #[test]
+    fn leaver_releases_the_parked() {
+        let g = gate(3);
+        g.start(Instant::now());
+        let hs: Vec<_> = (0..2)
+            .map(|_| {
+                let g = g.clone();
+                thread::spawn(move || g.park(never))
+            })
+            .collect();
+        thread::sleep(Duration::from_millis(50));
+        g.leave();
+        for h in hs {
+            assert!(h.join().unwrap().is_some());
+        }
+        assert_eq!(g.lock().parked, 0);
+    }
+
+    #[test]
+    fn give_up_does_not_block_the_others() {
+        // Four live workers: the quitter, two parkers and one that never parks (left by the test at the end).
+        let g = gate(4);
+        g.start(Instant::now());
+        let flag = Arc::new(AtomicBool::new(false));
+        let quitter = {
+            let (g, flag) = (g.clone(), flag.clone());
+            thread::spawn(move || {
+                let r = g.park(|| flag.load(Ordering::SeqCst));
+                g.leave();
+                r
+            })
+        };
+        let others: Vec<_> = (0..2)
+            .map(|_| {
+                let g = g.clone();
+                thread::spawn(move || g.park(never))
+            })
+            .collect();
+        thread::sleep(Duration::from_millis(50));
+        flag.store(true, Ordering::SeqCst);
+        assert!(quitter.join().unwrap().is_none());
+        g.leave();
+        for h in others {
+            assert!(h.join().unwrap().is_some());
+        }
+        assert_eq!(g.lock().parked, 0);
+    }
+
+    #[test]
+    fn verify_detail_suffix() {
+        assert_eq!(idle_suffix(None), "");
+        assert_eq!(idle_suffix(Some(20.4)), " (load window after 20 ms idle)");
     }
 }

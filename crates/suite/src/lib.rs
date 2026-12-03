@@ -148,6 +148,30 @@ mod opt_hdur {
     }
 }
 
+/// Serde helper: `Vec<Duration>` as a list of humantime strings.
+mod vec_hdur {
+    use serde::ser::SerializeSeq;
+    use serde::{Deserialize, Deserializer, Serializer};
+    use std::time::Duration;
+
+    pub fn serialize<S: Serializer>(v: &[Duration], s: S) -> Result<S::Ok, S::Error> {
+        let mut seq = s.serialize_seq(Some(v.len()))?;
+        for d in v {
+            seq.serialize_element(&humantime::format_duration(*d).to_string())?;
+        }
+        seq.end()
+    }
+
+    pub fn deserialize<'de, D: Deserializer<'de>>(d: D) -> Result<Vec<Duration>, D::Error> {
+        Vec::<String>::deserialize(d)?
+            .iter()
+            .map(|v| {
+                humantime::parse_duration(v).map_err(|e| serde::de::Error::custom(format!("invalid duration '{v}': {e}")))
+            })
+            .collect()
+    }
+}
+
 /// One suite file. JSON; unknown fields are rejected.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -206,6 +230,15 @@ pub struct StepDef {
     /// Time per core for `core_cycle` pinning.
     #[serde(default, skip_serializing_if = "Option::is_none", with = "opt_hdur")]
     pub dwell: Option<Duration>,
+    /// Idle↔load transition schedule with the default load window and idle lengths. `load` and `idle` also enable it.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub transitions: bool,
+    /// Load window per cycle of the transition schedule (default 250 ms).
+    #[serde(default, skip_serializing_if = "Option::is_none", with = "opt_hdur")]
+    pub load: Option<Duration>,
+    /// Idle lengths cycled after each load window (default 2 ms, 20 ms, 200 ms, 2 s), humantime strings.
+    #[serde(default, skip_serializing_if = "Vec::is_empty", with = "vec_hdur")]
+    pub idle: Vec<Duration>,
     /// Verify after every Nth iteration.
     #[serde(default = "one")]
     pub verify_every: u32,
@@ -225,6 +258,13 @@ pub struct StepDef {
     /// always count.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub optional: bool,
+}
+
+impl StepDef {
+    /// Whether the step asks for an idle↔load schedule.
+    fn schedule_enabled(&self) -> bool {
+        self.transitions || self.load.is_some() || !self.idle.is_empty()
+    }
 }
 
 /// Abort limits as written in a suite file; each field that is set overrides the same field of the suite level.
@@ -556,6 +596,14 @@ impl SuiteDef {
             if s.dwell.is_some_and(|d| d.is_zero()) {
                 return Err(invalid(format!("{at}: dwell must be greater than 0")));
             }
+            if s.schedule_enabled() {
+                if s.load.is_some_and(|d| d.is_zero()) {
+                    return Err(invalid(format!("{at}: load must be greater than 0")));
+                }
+                if s.idle.iter().any(|d| d.is_zero()) {
+                    return Err(invalid(format!("{at}: idle durations must be greater than 0")));
+                }
+            }
             if s.telemetry_interval.is_some_and(|d| d.is_zero()) {
                 return Err(invalid(format!("{at}: telemetry_interval must be greater than 0")));
             }
@@ -658,6 +706,9 @@ impl SuiteDef {
         spec.cores = step.cores.clone();
         if let Some(d) = step.dwell {
             spec.cycle_dwell = d;
+        }
+        if step.schedule_enabled() {
+            spec.load_schedule = Some(engine::LoadSchedule::from_parts(step.load, &step.idle));
         }
         spec.label = label_override.map(String::from).or_else(|| self.label.clone());
         spec.abort = self.effective_abort(i);
