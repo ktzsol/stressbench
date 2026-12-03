@@ -84,10 +84,12 @@ struct Detail {
     hw: Option<String>,
     failure: Option<String>,
     warnings: Vec<String>,
-    /// Per-core quality map of a pinned `cpu.*` run.
+    /// Per-core quality map of a pinned `cpu.*` run, or of the CPU role's workers of a pinned sys.* run.
     core_map: Option<store::CoreMap>,
-    /// Why there is no map (cpu runs only).
+    /// Why there is no map (cpu runs and sys runs with a CPU role only).
     core_hint: Option<String>,
+    /// Scope note shown above the map of a sys.* run (the map covers the CPU role's workers only).
+    core_note: Option<String>,
     params: String,
     spec: String,
     system: String,
@@ -151,7 +153,14 @@ fn load_detail(db: &Path, id: i64) -> Result<Detail, store::StoreError> {
             }
             drift = store::drift::drift_summary(&dr, s.repeats.len());
             if let Some(v) = &role_tp {
-                for d in store::drift::role_drifts(&s, v, &params) {
+                // Load the role clocks only when a confirmed drop of a cpu./gpu. role has to be classified.
+                let mut ds = store::drift::role_drifts(&s, v, None, &params);
+                if store::drift::role_needs_points(&ds)
+                    && let Ok(Some(p)) = store.role_points(id)
+                {
+                    ds = store::drift::role_drifts(&s, v, Some(&p), &params);
+                }
+                for d in ds {
                     if let Some(w) = store::drift::role_drift_warning(&d) {
                         warnings.push(w);
                     }
@@ -186,15 +195,25 @@ fn load_detail(db: &Path, id: i64) -> Result<Detail, store::StoreError> {
             warnings.push(w);
         }
     }
-    let (mut core_map, mut core_hint) = (None, None);
-    if r.workload_id.starts_with("cpu.") {
+    let (mut core_map, mut core_hint, mut core_note) = (None, None, None);
+    let cpu_role = store::roles_of_json(d.devices_json.as_deref()).is_some_and(|rs| rs.iter().any(|x| x.role == "cpu"));
+    if r.workload_id.starts_with("cpu.") || cpu_role {
         match store.core_map(id) {
-            Ok(Some(m)) => core_map = Some(m),
+            Ok(Some(m)) => {
+                core_map = Some(m);
+                if cpu_role {
+                    core_note = Some(
+                        "Core map: CPU role workers only; cores used only by the memory and GPU roles show no iterations.".into(),
+                    );
+                }
+            }
             Ok(None) => {
                 let pinning = serde_json::from_str::<serde_json::Value>(&d.spec_json)
                     .ok()
                     .and_then(|v| v.get("pinning").and_then(|p| p.as_str().map(str::to_string)));
-                core_hint = Some(if pinning.as_deref() == Some("none") {
+                core_hint = Some(if pinning.as_deref() == Some("none") && cpu_role {
+                    "Per-core quality map: pin the run to cores (Pinning: physical first or cores) to get one.".into()
+                } else if pinning.as_deref() == Some("none") {
                     "Per-core quality map: pin the run to cores (Pinning: cores or core cycle) to get one.".into()
                 } else {
                     "Per-core quality map: no per-core data stored for this run.".into()
@@ -216,6 +235,7 @@ fn load_detail(db: &Path, id: i64) -> Result<Detail, store::StoreError> {
         warnings,
         core_map,
         core_hint,
+        core_note,
         params: pretty(&d.resolved_params_json),
         spec: pretty(&d.spec_json),
         system: d.system_json.as_deref().map(pretty).unwrap_or_else(|| "(not recorded)".to_string()),
@@ -586,6 +606,9 @@ impl HistoryView {
             ui.colored_label(theme::warn(ui), w);
         }
         if let Some(m) = &d.core_map {
+            if let Some(n) = &d.core_note {
+                ui.weak(n);
+            }
             egui::CollapsingHeader::new("Per-core quality")
                 .id_salt(("history-detail", "Per-core quality"))
                 .default_open(true)

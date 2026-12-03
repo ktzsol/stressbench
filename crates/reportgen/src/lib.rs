@@ -61,12 +61,14 @@ pub struct RunReport {
     pub summary: Option<engine::RunSummary>,
     /// Per-repeat clock points (None if they could not be loaded).
     pub points: Option<store::RunPoints>,
-    /// Per-core quality map (None for unpinned or non-cpu runs, or when it could not be loaded).
+    /// Per-core quality map (None for unpinned runs, runs without cpu.* workers, or when it could not be loaded).
     pub core_map: Option<store::CoreMap>,
     /// PCIe link health of the stressed GPU / NVMe drives (None for other workloads or when unavailable).
     pub link: Option<store::LinkHealth>,
     /// Per-role throughput of a composite (sys.*) run; None otherwise or on error.
     pub roles: Option<Vec<store::RoleThroughput>>,
+    /// Per-role clock points of a composite run (cpu./gpu. roles); None otherwise or on error.
+    pub role_points: Option<Vec<store::RolePoints>>,
 }
 
 /// Loads a run. `get_run` and the summary are fatal on error; the repeat points are optional.
@@ -77,7 +79,8 @@ pub fn gather_run(store: &store::Store, id: RunId) -> Result<RunReport, store::S
     let core_map = store.core_map(id).ok().flatten();
     let link = store.link_health(id).ok().flatten();
     let roles = store.role_throughput(id).ok().flatten();
-    Ok(RunReport { detail, summary, points, core_map, link, roles })
+    let role_points = store.role_points(id).ok().flatten();
+    Ok(RunReport { detail, summary, points, core_map, link, roles, role_points })
 }
 
 /// Header + rows of the per-role table of a composite run, shared with the GUI: one row per role with its own unit,
@@ -169,6 +172,7 @@ pub fn gather_suite(store: &store::Store, id: i64, with_runs: bool) -> Result<Su
                 core_map: None,
                 link: None,
                 roles: None,
+                role_points: None,
             }),
             None => None,
         };

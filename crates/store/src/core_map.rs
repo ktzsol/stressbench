@@ -1,4 +1,5 @@
 //! Per-core quality map of one pinned `cpu.*` run, computed on read from the stored iterations, telemetry and events.
+use crate::devices::roles_of_json;
 use crate::{RunDetail, RunId, ScanIter, Store, StoreError, TelemetryRow};
 use engine::RunEvent;
 use serde::{Deserialize, Serialize};
@@ -246,10 +247,10 @@ fn first_cycle_core(affinity_json: Option<&str>, lp_core: &HashMap<(u16, u8), u3
 }
 
 impl Store {
-    /// Per-core quality map of a stored pinned `cpu.*` run. `Ok(None)` when the run is not a `cpu.*` workload, has no
-    /// system topology, or no iteration carries an LP that maps to a topology core (unpinned run). Interrupted
-    /// `core_cycle` runs are excluded from that last case: they always get a map (possibly with no tested core and
-    /// only a suspect first core).
+    /// Per-core quality map of a stored pinned `cpu.*` run, or of the CPU role's workers of a pinned `sys.*` run.
+    /// `Ok(None)` when the run is neither (a sys run needs a `cpu.*` CPU role), has no system topology, or no
+    /// iteration carries an LP that maps to a topology core (unpinned run). Interrupted `core_cycle` runs are excluded
+    /// from that last case: they always get a map (possibly with no tested core and only a suspect first core).
     ///
     /// Served from `runs.derived_json` when a finished run stored it; otherwise scanned live.
     pub fn core_map(&self, id: RunId) -> Result<Option<CoreMap>, StoreError> {
@@ -267,7 +268,7 @@ impl Store {
     // Changing this output? Bump DERIVED_VERSION (lib.rs).
     pub(crate) fn scan_core_map(&self, id: RunId) -> Result<Option<CoreMap>, StoreError> {
         let detail = self.get_run(id)?;
-        Ok(self.scan_derived(id, &detail, None, true)?.1)
+        Ok(self.scan_derived(id, &detail, None, true)?.core_map)
     }
 }
 
@@ -280,6 +281,8 @@ type LpKey = Option<(i64, i64)>;
 /// `finish` (events, suspects).
 pub(crate) struct CoreMapScan {
     id: RunId,
+    /// Workers whose iterations feed the map: None = all (`cpu.*`); a sys run's CPU role's range.
+    workers: Option<std::ops::Range<i64>>,
     workload_id: String,
     affinity_json: Option<String>,
     sys: engine::SystemInfo,
@@ -301,11 +304,19 @@ pub(crate) struct CoreMapScan {
 }
 
 impl CoreMapScan {
-    /// `Ok(None)` when the run has no core map (not `cpu.*`, no topology, unpinned).
+    /// `Ok(None)` when the run has no core map (not `cpu.*` or a sys run with a CPU role, no topology, unpinned).
     pub(crate) fn new(id: RunId, detail: &RunDetail) -> Result<Option<Self>, StoreError> {
-        if !detail.row.workload_id.starts_with("cpu.") {
+        let workers = if detail.row.workload_id.starts_with("cpu.") {
+            None
+        } else if detail.row.workload_id.starts_with("sys.") {
+            let roles = roles_of_json(detail.devices_json.as_deref());
+            match roles.iter().flatten().find(|r| r.role == "cpu" && r.workload.starts_with("cpu.")) {
+                Some(r) => Some(i64::from(r.first_worker)..i64::from(r.first_worker) + i64::from(r.workers)),
+                None => return Ok(None),
+            }
+        } else {
             return Ok(None);
-        }
+        };
         let Some(sys) = parse_system(detail.system_json.as_deref())? else { return Ok(None) };
         let spec: serde_json::Value = serde_json::from_str(&detail.spec_json).unwrap_or_default();
         let pinning = spec["pinning"].as_str().map(str::to_owned);
@@ -344,6 +355,7 @@ impl CoreMapScan {
         drop(topo);
         Ok(Some(Self {
             id,
+            workers,
             workload_id: detail.row.workload_id.clone(),
             affinity_json: detail.affinity_json.clone(),
             sys,
@@ -385,6 +397,9 @@ impl CoreMapScan {
 
     /// Iteration pass row.
     pub(crate) fn on_iteration(&mut self, it: &ScanIter) {
+        if self.workers.as_ref().is_some_and(|w| !w.contains(&it.worker)) {
+            return;
+        }
         let end = it.t_start_ns.saturating_add(it.duration_ns.max(0));
         let lp_key = it.lp_group.zip(it.lp_number);
         let span_start = match self.prev {
@@ -432,6 +447,7 @@ impl CoreMapScan {
     pub(crate) fn finish(self, store: &Store) -> Result<Option<CoreMap>, StoreError> {
         let Self {
             id,
+            workers,
             workload_id,
             affinity_json,
             sys,
@@ -495,6 +511,10 @@ impl CoreMapScan {
                 continue;
             };
             match (ev.kind.as_str(), parsed) {
+                // A worker outside the CPU role (memory / GPU role) belongs to no core of the map.
+                ("verify_failed", RunEvent::VerifyFailed { worker, lp, .. })
+                | ("workload_error", RunEvent::WorkloadError { worker, lp, .. })
+                    if lp.is_some() && workers.as_ref().is_some_and(|w| !w.contains(&i64::from(worker))) => {}
                 ("verify_failed", RunEvent::VerifyFailed { errors, lp, .. }) => match core_of(lp) {
                     Some(i) => {
                         cores[i].verify_errors += errors;

@@ -120,6 +120,8 @@ reference clock, throughput per MHz, the change in throughput and in clock again
   memory clock for `gpu.vram`, the graphics clock for the other `gpu.*` workloads. A core-clock throttle that slows
   `gpu.vram` is not seen by its memory-clock reference, so check the graphics clock and limit flags in the run's
   telemetry before trusting a `gpu.vram` same-clock verdict.
+  For a `sys.*` run the run total has no reference clock; within-run drift uses the CPU role's effective clock
+  (pinned runs) and the GPU role's NVML clock (see the sys section of the workloads reference).
 - **Clock held.** The clock counts as held when it is at most `--clock-tol-pct` percent below the peak's clock
   (default 1).
 
@@ -165,6 +167,8 @@ topology core: iterations, busy time, ops/s, verify errors, workload errors, har
 and requested clock, clock stretch, VID and power. The run report ("Per-core quality" section, HTML and Markdown) shows
 the same table. In the GUI, the History run detail has a "Per-core quality" section: a grid of cores grouped by L3,
 coloured by verdict, with the row's values on hover. The map is computed from the stored run when asked for; unpinned runs and non-CPU workloads have none.
+A pinned `sys.*` run with a CPU role has a map of the CPU role's workers only; cores used only by the memory and GPU
+roles show no iterations.
 It is meant for Curve Optimizer and per-core overclock tuning. Use `--pin core-cycle` with a dwell of several telemetry
 intervals so each core covers enough intervals to be measured.
 

@@ -29,7 +29,7 @@ pub use crash::{
 pub use suites::{NewSuite, SuiteId, SuiteRow};
 pub use link_health::{LinkCaps, LinkHealth, LinkSubject, LinkThroughput, LinkVerdict};
 pub use devices::{RoleInfo, StressedGpu, is_gpu_workload, roles_of, roles_of_json, stressed_gpu, stressed_gpu_json};
-pub use roles::{RoleRepeat, RoleThroughput};
+pub use roles::{RolePoints, RoleRepeat, RoleThroughput};
 pub use longitudinal::{DEFAULT_TRACK_LABEL, HardwareKey, Series, SeriesRun, TrackReport, TrackRequest};
 pub use regression::*;
 mod schema;
@@ -672,9 +672,9 @@ pub struct RunCounts {
 }
 
 /// Version of the algorithms behind `runs.derived_json`. Bump it whenever repeat_points' clock extraction or
-/// core_map or the per-role throughput changes its output: stored results with another version are then ignored, and
-/// the reader rescans.
-pub(crate) const DERIVED_VERSION: u32 = 2;
+/// core_map or the per-role throughput or per-role clocks change their output: stored results with another version
+/// are then ignored, and the reader rescans.
+pub(crate) const DERIVED_VERSION: u32 = 3;
 
 /// Analysis results computed once when a run finishes. If this struct (or `RepeatClock`, `ClockStats`, `CoreMap`
 /// and their parts) gains f64 fields, extend `derived_is_finite`.
@@ -688,6 +688,19 @@ pub(crate) struct Derived {
     /// Per-role throughput of a composite run; None = the run has no roles.
     #[serde(default)]
     pub roles: Option<Vec<RoleThroughput>>,
+    /// Per-role clocks of a composite run; None = the run has no roles.
+    #[serde(default)]
+    pub role_clocks: Option<Vec<RoleClocks>>,
+}
+
+/// Per-repeat reference clock of one clock-applicable role (cpu.* / gpu.* sub-workload) of a composite run.
+/// If this gains f64 fields, extend `derived_is_finite`.
+#[derive(Serialize, Deserialize)]
+pub(crate) struct RoleClocks {
+    /// RoleInfo.role ("cpu" | "gpu").
+    pub role: String,
+    /// One entry per `summary.repeats` element, in summary order.
+    pub repeat_clocks: Vec<RepeatClock>,
 }
 
 /// Clock of one repeat. If this gains f64 fields, extend `derived_is_finite`.
@@ -707,10 +720,12 @@ pub(crate) fn parse_derived(json: Option<&str>) -> Option<Derived> {
 /// If `Derived`, `RepeatClock` or any type below them gains f64 fields, this function must be extended.
 pub(crate) fn derived_is_finite(d: &Derived) -> bool {
     let stats_ok = |s: &Option<ChannelStats>| s.as_ref().is_none_or(|s| s.mean.is_finite() && s.min.is_finite() && s.max.is_finite());
-    let clocks_ok = d.repeat_clocks.iter().all(|c| match &c.clock {
+    let clock_ok = |c: &RepeatClock| match &c.clock {
         Ok(k) => k.mean_mhz.is_finite() && k.min_mhz.is_finite() && k.max_mhz.is_finite(),
         Err(_) => true,
-    });
+    };
+    let clocks_ok = d.repeat_clocks.iter().all(clock_ok)
+        && d.role_clocks.as_ref().is_none_or(|rs| rs.iter().all(|r| r.repeat_clocks.iter().all(clock_ok)));
     let map_ok = d.core_map.as_ref().is_none_or(|m| {
         m.cores.iter().all(|q| {
             q.ops_per_sec.is_none_or(f64::is_finite)
@@ -888,12 +903,13 @@ impl Recorder<'_> {
     fn persist_derived(&mut self, run_id: RunId) -> Result<(), StoreError> {
         let detail = self.store.get_run(run_id)?;
         let summary = self.store.summary(run_id)?;
-        let (repeat_clocks, core_map) = self.store.scan_derived(run_id, &detail, summary.as_ref(), true)?;
+        let DerivedScan { repeat_clocks, core_map, role_clocks } =
+            self.store.scan_derived(run_id, &detail, summary.as_ref(), true)?;
         let roles = match &summary {
             Some(s) => self.store.scan_role_throughput(run_id, &detail, s)?,
             None => None,
         };
-        let d = Derived { v: DERIVED_VERSION, repeat_clocks, core_map, roles };
+        let d = Derived { v: DERIVED_VERSION, repeat_clocks, core_map, roles, role_clocks };
         if !derived_is_finite(&d) {
             return Ok(());
         }
@@ -1038,7 +1054,13 @@ mod tests {
             repeat: 0,
             clock: Ok(ClockStats { mean_mhz, min_mhz: 1.0, max_mhz: 2.0, samples: 3 }),
         };
-        let derived = |c: RepeatClock| Derived { v: DERIVED_VERSION, repeat_clocks: vec![c], core_map: None, roles: None };
+        let derived = |c: RepeatClock| Derived {
+            v: DERIVED_VERSION,
+            repeat_clocks: vec![c],
+            core_map: None,
+            roles: None,
+            role_clocks: None,
+        };
         assert!(derived_is_finite(&derived(clock(1.5))));
         assert!(!derived_is_finite(&derived(clock(f64::NAN))));
         assert!(!derived_is_finite(&derived(clock(f64::INFINITY))));

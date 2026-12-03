@@ -357,7 +357,7 @@ pub(crate) fn run_body(r: &RunReport, system: bool) -> Vec<Block> {
                 b.push(Block::Para(line));
             }
             if let Some(roles) = r.roles.as_ref().filter(|rs| !rs.is_empty()) {
-                for d in store::drift::role_drifts(s, roles, &analysis::drift::DriftParams::default()) {
+                for d in store::drift::role_drifts(s, roles, r.role_points.as_deref(), &analysis::drift::DriftParams::default()) {
                     if let Some(w) = store::drift::role_drift_warning(&d) {
                         b.push(Block::Warn(w));
                     }
@@ -381,6 +381,11 @@ pub(crate) fn run_body(r: &RunReport, system: bool) -> Vec<Block> {
         }
     }
     if let Some(m) = &r.core_map {
+        if r.roles.as_ref().is_some_and(|rs| rs.iter().any(|x| x.role == "cpu")) {
+            b.push(Block::Para(
+                "Core map: CPU role workers only; cores used only by the memory and GPU roles show no iterations.".into(),
+            ));
+        }
         b.extend(core_quality_blocks(m));
     }
     b

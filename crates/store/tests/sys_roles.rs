@@ -257,9 +257,9 @@ fn role_throughput_is_persisted_and_equals_scan() {
     let persisted = db.store.role_throughput(id).unwrap().expect("roles");
     assert_expected_roles(&persisted);
 
-    // The stored derived_json holds v == 2 and the role split.
+    // The stored derived_json holds v == 3 and the role split.
     let d: Value = serde_json::from_str(&db.derived(id).expect("derived_json")).unwrap();
-    assert_eq!(d["v"], json!(2));
+    assert_eq!(d["v"], json!(3));
     assert_eq!(d["roles"].as_array().expect("roles array").len(), 2);
 
     // A fresh scan equals the persisted value.
@@ -273,7 +273,7 @@ fn role_throughput_is_persisted_and_equals_scan() {
 
     // A valid persisted value is served as stored (not rescanned).
     let mut tampered: Value = serde_json::from_str(
-        &serde_json::to_string(&json!({"v": 2, "repeat_clocks": [], "core_map": null, "roles": persisted})).unwrap(),
+        &serde_json::to_string(&json!({"v": 3, "repeat_clocks": [], "core_map": null, "roles": persisted})).unwrap(),
     )
     .unwrap();
     tampered["roles"][0]["repeats"][0]["ops_per_sec"] = json!(12345.0);
@@ -429,4 +429,309 @@ fn compare_uses_memory_role_page_kind() {
     record_as(&mut store, "sys.combined", "a", top_params(json!({}), -1), mem_pages_events(Some(1.0)), &[10.0]);
     record_as(&mut store, "sys.combined", "b", top_params(json!({}), -1), mem_pages_events(None), &[11.0]);
     assert!(store.compare(&by_labels()).expect("wildcard").mixed.is_none());
+}
+
+// ---- f. per-role clocks, role_points, sys core map (M10c2b2) ----
+
+const MS: u64 = 1_000_000;
+
+/// Core 0 = LPs 0,1; core 1 = LPs 2,3; core 2 = LPs 4,5.
+fn topo() -> engine::SystemInfo {
+    let core = |id: u32, a: u8| json!({"id": id, "lps": [{"group": 0, "number": a}, {"group": 0, "number": a + 1}]});
+    serde_json::from_value(json!({"topology": {"cores": [core(0, 0), core(1, 2), core(2, 4)]}})).expect("system")
+}
+
+fn lp(n: u8) -> Option<engine::LogicalProcessor> {
+    Some(engine::LogicalProcessor { group: 0, number: n })
+}
+
+/// 10 ms iterations of one worker from `from_ms` to `to_ms`.
+fn its(repeat: u32, worker: u32, from_ms: u64, to_ms: u64, lp: Option<engine::LogicalProcessor>) -> Vec<RunEvent> {
+    (from_ms..to_ms)
+        .step_by(10)
+        .map(|t| {
+            RunEvent::Iteration(IterationRecord {
+                repeat,
+                worker,
+                index: t / 10,
+                t_start_ns: t * MS,
+                duration_ns: 10 * MS,
+                ops: 1,
+                bytes: 0,
+                extra: Vec::new(),
+                lp,
+            })
+        })
+        .collect()
+}
+
+/// Telemetry every 100 ms from 0 to `to_ms` inclusive with the given constant channel values.
+fn ticks(to_ms: u64, chans: &[(&str, f64)]) -> Vec<RunEvent> {
+    (0..=to_ms / 100)
+        .map(|k| RunEvent::Telemetry {
+            t_ns: k * 100 * MS,
+            readings: chans.iter().map(|(c, v)| telemetry::Reading { channel: (*c).into(), value: *v }).collect(),
+        })
+        .collect()
+}
+
+fn record_pinned(
+    store: &mut Store,
+    system: engine::SystemInfo,
+    pinning: engine::Pinning,
+    events: Vec<RunEvent>,
+    ops_per_sec: &[f64],
+) -> i64 {
+    let mut spec = RunSpec::new("sys.combined", Mode::Bench);
+    spec.label = Some("a".into());
+    spec.pinning = pinning;
+    let mut rec = store.recorder();
+    let id = rec
+        .record(&RunEvent::Started {
+            run_id: uuid::Uuid::new_v4(),
+            started_at: chrono::Utc::now(),
+            spec,
+            descriptor: descriptor("sys.combined"),
+            resolved_params: json!({}),
+            threads: 3,
+            channels: Vec::new(),
+            system,
+            affinity: Vec::new(),
+            cycle: Vec::new(),
+        })
+        .expect("started")
+        .expect("id");
+    for ev in &events {
+        rec.record(ev).expect("event");
+    }
+    rec.record(&finished(ops_per_sec)).expect("finished");
+    rec.finish().expect("finish");
+    id
+}
+
+/// mem worker 0 on core 0, cpu workers 1..=n on cores 1..=n; two pinned 700 ms repeats; no clock telemetry yet.
+fn pinned_sys_events(cpu_workers: u64) -> Vec<RunEvent> {
+    let mut ev = vec![info_event(
+        vec![
+            role("mem", "mem.stream", 0, 1, "B", json!({})),
+            role("cpu", "cpu.fp64", 1, cpu_workers, "ops", json!({})),
+        ],
+        Value::Null,
+    )];
+    for (repeat, from) in [(0u32, 100u64), (1, 1100)] {
+        ev.extend(its(repeat, 0, from, from + 700, lp(0)));
+        for w in 1..=cpu_workers {
+            ev.extend(its(repeat, w as u32, from, from + 700, lp(2 * w as u8)));
+        }
+    }
+    ev
+}
+
+fn ok_mean(c: &Result<store::ClockStats, NoClockReason>) -> f64 {
+    c.as_ref().expect("clock").mean_mhz
+}
+
+#[test]
+fn cpu_role_clock_uses_cpu_workers_only() {
+    let mut db = Db::new();
+    let mut ev = ticks(2000, &[("amd.core0_active_clock", 2000.0), ("amd.core1_active_clock", 4000.0)]);
+    ev.extend(pinned_sys_events(1));
+    let id = record_pinned(&mut db.store, topo(), engine::Pinning::PhysicalFirst, ev, &[10.0, 11.0]);
+    let rp = db.store.role_points(id).unwrap().expect("role points");
+    assert_eq!(rp.len(), 1, "{rp:?}");
+    assert_eq!((rp[0].role.as_str(), rp[0].workload.as_str()), ("cpu", "cpu.fp64"));
+    assert_eq!(rp[0].points.run_id, id);
+    assert_eq!(rp[0].points.repeats.len(), 2);
+    for r in &rp[0].points.repeats {
+        assert_eq!(ok_mean(&r.clock), 4000.0);
+        assert!(r.ops_per_mhz.is_some_and(|v| v > 0.0));
+    }
+}
+
+fn gpu_run_with_clock_events() -> Vec<RunEvent> {
+    let tele = telemetry::TelemetryDevice {
+        provider: "nvml".into(),
+        channel_prefix: "nvml.gpu0_".into(),
+        name: "RTX".into(),
+        pci_bus_id: Some("00000000:01:00.0".into()),
+        ..Default::default()
+    };
+    let info = json!({"kind": "gpu", "name": "RTX", "vulkan_index": 0, "pci_bus_id": "00000000:01:00.0", "luid": null});
+    let mut ev = vec![
+        RunEvent::TelemetryDevices { t_ns: 0, devices: vec![tele] },
+        info_event(
+            vec![
+                role("gpu", "gpu.fp32", 0, 1, "op", json!({"device": 0})),
+                role("cpu", "cpu.fp64", 1, 1, "ops", json!({})),
+            ],
+            info,
+        ),
+    ];
+    ev.extend(ticks(2000, &[("nvml.gpu0_graphics_clock", 1800.0)]));
+    for (repeat, from) in [(0u32, 100u64), (1, 1100)] {
+        ev.extend(its(repeat, 0, from, from + 700, None));
+        ev.extend(its(repeat, 1, from, from + 700, None));
+    }
+    ev
+}
+
+#[test]
+fn gpu_role_clock_without_pinning() {
+    let mut store = Store::open_in_memory().unwrap();
+    let id = record_pinned(&mut store, engine::SystemInfo::default(), engine::Pinning::None, gpu_run_with_clock_events(), &[1.0, 2.0]);
+    let rp = store.role_points(id).unwrap().expect("role points");
+    assert_eq!(rp.len(), 2);
+    let (gpu, cpu) = (&rp[0], &rp[1]);
+    assert_eq!((gpu.role.as_str(), cpu.role.as_str()), ("gpu", "cpu"));
+    for r in &gpu.points.repeats {
+        assert_eq!(ok_mean(&r.clock), 1800.0);
+    }
+    for r in &cpu.points.repeats {
+        assert_eq!(r.clock.as_ref().err(), Some(&NoClockReason::Unpinned));
+        assert!(r.ops_per_mhz.is_none());
+    }
+}
+
+#[test]
+fn role_clocks_persisted_match_scan() {
+    let mut db = Db::new();
+    let id = record_pinned(&mut db.store, engine::SystemInfo::default(), engine::Pinning::None, gpu_run_with_clock_events(), &[1.0, 2.0]);
+    let persisted = db.store.role_points(id).unwrap().expect("persisted");
+    let d: Value = serde_json::from_str(&db.derived(id).expect("derived_json")).unwrap();
+    assert_eq!(d["v"], json!(3));
+    assert_eq!(d["role_clocks"].as_array().expect("role_clocks").len(), 2);
+
+    db.set_derived(id, None);
+    assert_eq!(db.store.role_points(id).unwrap().expect("scanned"), persisted);
+
+    // A valid v3 value is served as stored.
+    let ok = |m: f64| json!({"Ok": {"mean_mhz": m, "min_mhz": m, "max_mhz": m, "samples": 5}});
+    let clocks = |m: f64| json!([{"repeat": 0, "clock": ok(m)}, {"repeat": 1, "clock": ok(m)}]);
+    let mut v3 = json!({
+        "v": 3, "repeat_clocks": [], "core_map": null, "roles": null,
+        "role_clocks": [{"role": "gpu", "repeat_clocks": clocks(1.0)}, {"role": "cpu", "repeat_clocks": clocks(2.0)}]
+    });
+    db.set_derived(id, Some(&v3.to_string()));
+    let served = db.store.role_points(id).unwrap().expect("served");
+    assert_eq!(ok_mean(&served[0].points.repeats[0].clock), 1.0);
+    assert_eq!(ok_mean(&served[1].points.repeats[1].clock), 2.0);
+
+    // An incomplete role entry is rescanned.
+    v3["role_clocks"][1]["repeat_clocks"] = json!([]);
+    db.set_derived(id, Some(&v3.to_string()));
+    assert_eq!(db.store.role_points(id).unwrap().expect("incomplete"), persisted);
+
+    // A v2 value (even with role_clocks) is ignored.
+    v3["v"] = json!(2);
+    v3["role_clocks"][1]["repeat_clocks"] = clocks(2.0);
+    db.set_derived(id, Some(&v3.to_string()));
+    assert_eq!(db.store.role_points(id).unwrap().expect("v2"), persisted);
+}
+
+#[test]
+fn role_points_none_without_roles_or_repeats() {
+    let mut store = Store::open_in_memory().unwrap();
+    let plain = record_as(&mut store, "cpu.mock", "p", json!({}), vec![iter(0, 0, 0, 1, 1000, None)], &[1.0]);
+    assert!(store.role_points(plain).unwrap().is_none());
+    let bare = record_as(&mut store, "sys.combined", "b", json!({}), vec![iter(0, 0, 0, 1, 1000, None)], &[1.0]);
+    assert!(store.role_points(bare).unwrap().is_none());
+    // A sys run with only a memory role: roles, no clock-applicable role -> Some(empty).
+    let ev = vec![info_event(vec![role("mem", "mem.stream", 0, 1, "B", json!({}))], Value::Null), iter(0, 0, 0, 1, 1000, None)];
+    let mem = record_as(&mut store, "sys.combined", "m", json!({}), ev, &[1.0]);
+    assert_eq!(store.role_points(mem).unwrap(), Some(Vec::new()));
+}
+
+fn vf(worker: u32, lp: Option<engine::LogicalProcessor>) -> RunEvent {
+    RunEvent::VerifyFailed { repeat: 0, worker, index: 1, t_ns: 400 * MS, errors: 3, detail: "bad".into(), lp }
+}
+
+#[test]
+fn sys_core_map_cpu_role_only() {
+    let mut db = Db::new();
+    let mut ev = ticks(2000, &[("amd.core1_active_clock", 4000.0)]);
+    ev.extend(pinned_sys_events(2));
+    ev.push(vf(0, lp(0)));
+    ev.push(vf(1, lp(2)));
+    let id = record_pinned(&mut db.store, topo(), engine::Pinning::PhysicalFirst, ev, &[10.0, 11.0]);
+    let m = db.store.core_map(id).unwrap().expect("core map");
+    assert_eq!(m.workload_id, "sys.combined");
+    let core = |n: u32| m.cores.iter().find(|c| c.core == n).expect("core");
+    assert_eq!((core(0).iterations, core(0).verify_failures, core(0).verify_errors), (0, 0, 0));
+    assert!(core(1).iterations > 0 && core(2).iterations > 0);
+    assert_eq!((core(1).verify_failures, core(1).verify_errors), (1, 3));
+    assert_eq!(m.unattributed.verify_errors, 0);
+
+    // The summary-less scan path equals the persisted map.
+    let persisted = serde_json::to_value(&m).unwrap();
+    db.set_derived(id, None);
+    let scanned = db.store.core_map(id).unwrap().expect("scanned core map");
+    assert_eq!(serde_json::to_value(&scanned).unwrap(), persisted);
+}
+
+#[test]
+fn sys_without_cpu_role_or_pinning_has_no_core_map() {
+    let mut store = Store::open_in_memory().unwrap();
+    // A role named cpu whose sub-workload is not cpu.* (and no other cpu role), pinned.
+    let mut ev = vec![info_event(
+        vec![role("mem", "mem.stream", 0, 1, "B", json!({})), role("cpu", "mem.other", 1, 1, "B", json!({}))],
+        Value::Null,
+    )];
+    ev.extend(its(0, 0, 100, 800, lp(0)));
+    ev.extend(its(0, 1, 100, 800, lp(2)));
+    let id = record_pinned(&mut store, topo(), engine::Pinning::PhysicalFirst, ev, &[1.0]);
+    assert!(store.core_map(id).unwrap().is_none());
+
+    // A cpu role but unpinned.
+    let mut ev = pinned_sys_events(1);
+    for e in &mut ev {
+        if let RunEvent::Iteration(r) = e {
+            r.lp = None;
+        }
+    }
+    let id = record_pinned(&mut store, topo(), engine::Pinning::None, ev, &[1.0, 2.0]);
+    assert!(store.core_map(id).unwrap().is_none());
+}
+
+#[test]
+fn sys_repeat_points_stay_mixed() {
+    let mut db = Db::new();
+    let id = record_pinned(&mut db.store, engine::SystemInfo::default(), engine::Pinning::None, gpu_run_with_clock_events(), &[1.0, 2.0]);
+    for _ in 0..2 {
+        let p = db.store.repeat_points(id).unwrap();
+        assert_eq!(p.repeats.len(), 2);
+        assert!(p.repeats.iter().all(|r| r.clock == Err(NoClockReason::MixedWorkload)));
+        db.set_derived(id, None);
+    }
+}
+
+#[test]
+fn unpinned_cpu_role_drop_text() {
+    use analysis::drift::DriftParams;
+    use store::drift::{role_drift_warning, role_drifts, role_needs_points};
+    let heat = [100.0, 97.0, 96.0, 95.7, 95.6];
+    let mut ev = vec![info_event(
+        vec![
+            role("mem", "mem.stream", 0, 1, "B", json!({})),
+            role("cpu", "cpu.fp64", 1, 1, "ops", json!({})),
+        ],
+        Value::Null,
+    )];
+    for (r, ops) in heat.iter().enumerate() {
+        let r = r as u32;
+        ev.push(iter(r, 0, 0, 100, 1_000_000_000, None));
+        ev.push(iter(r, 1, 0, (*ops) as u64 * 10, 1_000_000_000, None));
+    }
+    let mut store = Store::open_in_memory().unwrap();
+    let id = record_as(&mut store, "sys.combined", "a", json!({}), ev, &[200.0; 5]);
+    let summary = store.summary(id).unwrap().expect("summary");
+    let tp = store.role_throughput(id).unwrap().expect("roles");
+    let ds = role_drifts(&summary, &tp, None, &DriftParams::default());
+    assert!(role_needs_points(&ds));
+    let w = role_drift_warning(&ds[1]).expect("warning");
+    assert!(w.ends_with("(clock not checked)"), "{w}");
+    let rp = store.role_points(id).unwrap().expect("role points");
+    let ds = role_drifts(&summary, &tp, Some(&rp), &DriftParams::default());
+    let w = role_drift_warning(&ds[1]).expect("warning");
+    assert!(w.contains("clock not available: run ") && w.contains("(unpinned"), "{w}");
+    assert!(role_drift_warning(&ds[0]).is_none());
 }

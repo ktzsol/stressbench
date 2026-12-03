@@ -2,7 +2,7 @@
 //! iterations with the engine's formula and persisted in `derived_json` when the run finishes.
 
 use crate::devices::roles_of_json;
-use crate::{RunDetail, RunId, Store, StoreError};
+use crate::{NoClockReason, RepeatPoint, RunDetail, RunId, RunPoints, Store, StoreError};
 use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
 
@@ -41,6 +41,21 @@ impl RoleThroughput {
     pub fn ops_per_sec(&self) -> Vec<f64> {
         self.repeats.iter().map(|r| r.ops_per_sec).collect()
     }
+}
+
+/// Per-repeat ops/s and reference clock of one clock-applicable role (cpu.* / gpu.* sub-workload) of a composite run.
+#[derive(Debug, Clone, PartialEq)]
+pub struct RolePoints {
+    /// "cpu" | "gpu".
+    pub role: String,
+    /// Sub-workload id.
+    pub workload: String,
+    /// run_id/label of the run; repeats carry the ROLE's ops_per_sec, the role clock and role ops/MHz.
+    pub points: RunPoints,
+}
+
+fn clock_applicable(workload: &str) -> bool {
+    workload.starts_with("cpu.") || workload.starts_with("gpu.")
 }
 
 impl Store {
@@ -115,6 +130,67 @@ impl Store {
                     workers: role.workers,
                     ops_unit: role.ops_unit.clone(),
                     repeats,
+                }
+            })
+            .collect();
+        Ok(Some(out))
+    }
+
+    /// Per-repeat throughput and reference clock of the clock-applicable roles (cpu.* / gpu.* sub-workloads) of a
+    /// composite run, in roles order (may be empty). Ok(None) when the run has no roles, no summary or no summary
+    /// repeats. Clocks are served from derived_json when it holds a valid entry per applicable role, else scanned.
+    pub fn role_points(&self, id: RunId) -> Result<Option<Vec<RolePoints>>, StoreError> {
+        let detail = self.get_run(id)?;
+        if roles_of_json(detail.devices_json.as_deref()).is_none() {
+            return Ok(None);
+        }
+        let Some(summary) = self.summary(id)? else { return Ok(None) };
+        if summary.repeats.is_empty() {
+            return Ok(None);
+        }
+        let Some(tp) = self.role_throughput(id)? else { return Ok(None) };
+        let applicable: Vec<&RoleThroughput> = tp.iter().filter(|t| clock_applicable(&t.workload)).collect();
+        let persisted = crate::parse_derived(detail.derived_json.as_deref()).and_then(|d| d.role_clocks).filter(|rc| {
+            // Exactly one entry per applicable role, each with exactly one clock per summary repeat.
+            applicable.iter().all(|t| {
+                let mut entries = rc.iter().filter(|c| c.role == t.role);
+                entries.next().is_some_and(|c| {
+                    entries.next().is_none()
+                        && c.repeat_clocks.len() == summary.repeats.len()
+                        && summary
+                            .repeats
+                            .iter()
+                            .all(|rs| c.repeat_clocks.iter().filter(|k| k.repeat == rs.repeat).count() == 1)
+                })
+            })
+        });
+        let role_clocks = match persisted {
+            Some(rc) => rc,
+            None => self.scan_derived(id, &detail, Some(&summary), false)?.role_clocks.unwrap_or_default(),
+        };
+        let out = applicable
+            .into_iter()
+            .map(|t| {
+                let clocks = role_clocks.iter().find(|c| c.role == t.role);
+                let mut repeats: Vec<RepeatPoint> = t
+                    .repeats
+                    .iter()
+                    .map(|rr| {
+                        let clock = clocks
+                            .and_then(|c| c.repeat_clocks.iter().find(|k| k.repeat == rr.repeat))
+                            .map_or(Err(NoClockReason::NoIterations), |k| k.clock);
+                        let ops_per_mhz = match &clock {
+                            Ok(c) if c.mean_mhz > 0.0 => Some(rr.ops_per_sec / c.mean_mhz),
+                            _ => None,
+                        };
+                        RepeatPoint { repeat: rr.repeat, ops_per_sec: rr.ops_per_sec, clock, ops_per_mhz }
+                    })
+                    .collect();
+                repeats.sort_by_key(|p| p.repeat);
+                RolePoints {
+                    role: t.role.clone(),
+                    workload: t.workload.clone(),
+                    points: RunPoints { run_id: id, label: detail.row.label.clone(), repeats },
                 }
             })
             .collect();

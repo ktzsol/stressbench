@@ -381,9 +381,13 @@ Failure modes:
 
 Limitations:
 
-- There is no reference clock for `sys.*` runs: the clock MHz and ops-per-MHz columns are omitted and the core map is
-  not applied. Drift is reported per role from throughput only (History and the run report; the live view shows the
-  run total only), and a drop of the mixed total points to the per-role lines; the memory role has no reference clock.
+- The run total of a `sys.*` run has no reference clock: the clock MHz and ops-per-MHz columns are omitted, and a drop
+  of the mixed total points to the per-role drift lines (History and the run report; the live view shows the run
+  total only). Per-role drift classifies a drop with the CPU role's effective clock (pinned runs only: it is the active
+  clock of the cores the CPU role's workers ran on) and the GPU role's NVML clock; the memory role has no reference
+  clock. A pinned `sys.*` run with a CPU role gets a per-core quality map of the CPU role's workers; cores used only
+  by the other roles show no iterations. When CPU-role workers share SMT siblings with another role's workers, the per-core
+  clock and power telemetry reflects both roles.
 - Compare and regression use the run total of all roles, so a change in one role is diluted by the others. The
   configuration key uses each role's resolved sub-parameters (an omitted sub-parameter equals its default set
   explicitly), the stressed GPU's identity (`gpu_device` itself is not compared) and the memory role's effective page

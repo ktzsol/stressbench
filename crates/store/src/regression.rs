@@ -10,7 +10,8 @@
 use crate::compare::{CompareError, CompareNote, CompareRequest, Loaded};
 use crate::core_map::{CoreMap, CoreMapScan};
 use crate::{
-    RepeatClock, RunDetail, RunId, ScanIter, Store, StoreError, TelemetryRow, is_gpu_workload, stressed_gpu_json,
+    RepeatClock, RoleClocks, RunDetail, RunId, ScanIter, Store, StoreError, TelemetryRow, is_gpu_workload, roles_of_json,
+    stressed_gpu_json,
 };
 use analysis::{ConfigSeries, ConfigVerdict, Progression, RegressionKind, RegressionParams, Verdict, analyze_progression};
 use serde::{Deserialize, Serialize};
@@ -380,12 +381,13 @@ struct RepeatClockScan {
 }
 
 impl RepeatClockScan {
-    fn new(detail: &RunDetail) -> Result<Self, StoreError> {
+    /// `workload_id` = the run's workload, or the sub-workload id of one role of a composite run.
+    fn new(detail: &RunDetail, workload_id: &str) -> Result<Self, StoreError> {
         let lp_core = crate::core_map::lp_core_map(crate::core_map::parse_system(detail.system_json.as_deref())?.as_ref());
-        let gpu = is_gpu_workload(&detail.row.workload_id);
+        let gpu = is_gpu_workload(workload_id);
         let gpu_ch: Result<String, NoClockReason> = stressed_gpu_json(detail.devices_json.as_deref())
             .and_then(|g| g.telemetry_prefix)
-            .map(|p| format!("{p}{}", gpu_clock_suffix(&detail.row.workload_id)))
+            .map(|p| format!("{p}{}", gpu_clock_suffix(workload_id)))
             .ok_or(NoClockReason::GpuUnmapped);
         Ok(Self { lp_core, gpu, gpu_ch, ticks: Vec::new(), clocks: CoreClocks::default(), gpu_clock: BTreeMap::new() })
     }
@@ -609,6 +611,23 @@ impl NoClockReason {
     }
 }
 
+/// MixedWorkload for every repeat of `summary`.
+fn mixed_clocks_of(summary: &engine::RunSummary) -> Vec<RepeatClock> {
+    summary
+        .repeats
+        .iter()
+        .map(|rs| RepeatClock { repeat: rs.repeat, clock: Err(NoClockReason::MixedWorkload) })
+        .collect()
+}
+
+/// Output of one `scan_derived` pass.
+pub(crate) struct DerivedScan {
+    pub repeat_clocks: Vec<RepeatClock>,
+    pub core_map: Option<CoreMap>,
+    /// Some for a composite run with summary repeats and roles (possibly empty: no cpu./gpu. role); else None.
+    pub role_clocks: Option<Vec<RoleClocks>>,
+}
+
 impl Store {
     /// Per-repeat ops/s and reference clock of one run (empty for an unfinished run).
     pub fn repeat_points(&self, id: RunId) -> Result<RunPoints, StoreError> {
@@ -641,6 +660,8 @@ impl Store {
     }
 
     /// Reference clock of every repeat of `summary`, in summary order, by scanning telemetry and iterations.
+    /// A composite (sys.*) run answers MixedWorkload for every repeat without a scan: its per-role clocks live in
+    /// [`RoleClocks`].
     // Changing this output? Bump DERIVED_VERSION (lib.rs).
     pub(crate) fn scan_repeat_clocks(
         &self,
@@ -651,11 +672,15 @@ impl Store {
         if summary.repeats.is_empty() {
             return Ok(Vec::new());
         }
-        Ok(self.scan_derived(id, detail, Some(summary), false)?.0)
+        if detail.row.workload_id.starts_with("sys.") {
+            return Ok(mixed_clocks_of(summary));
+        }
+        Ok(self.scan_derived(id, detail, Some(summary), false)?.repeat_clocks)
     }
 
-    /// One telemetry pass and one iteration pass feeding both derived analyses. `summary` = Some(s) with non-empty
-    /// `s.repeats` enables the repeat clocks (else the Vec is empty); `want_core_map` = false skips the core map.
+    /// One telemetry pass and one iteration pass feeding the derived analyses. `summary` = Some(s) with non-empty
+    /// `s.repeats` enables the repeat clocks (else the Vec is empty) and, for a composite run with roles, the per-role
+    /// clocks; `want_core_map` = false skips the core map.
     // Changing this output? Bump DERIVED_VERSION (lib.rs).
     pub(crate) fn scan_derived(
         &self,
@@ -663,27 +688,38 @@ impl Store {
         detail: &RunDetail,
         summary: Option<&engine::RunSummary>,
         want_core_map: bool,
-    ) -> Result<(Vec<RepeatClock>, Option<CoreMap>), StoreError> {
-        // A composite run has no meaningful reference clock: every repeat gets MixedWorkload and no scan is built.
+    ) -> Result<DerivedScan, StoreError> {
+        // A composite run has no meaningful run-total reference clock: every repeat gets MixedWorkload and no
+        // total scan is built. Its clock-applicable roles (cpu.* / gpu.* sub-workloads) get their own scans.
         let mixed = detail.row.workload_id.starts_with("sys.");
         let mixed_clocks: Vec<RepeatClock> = match summary {
-            Some(s) if mixed => s
-                .repeats
-                .iter()
-                .map(|rs| RepeatClock { repeat: rs.repeat, clock: Err(NoClockReason::MixedWorkload) })
-                .collect(),
+            Some(s) if mixed => mixed_clocks_of(s),
             _ => Vec::new(),
         };
+        let with_repeats = summary.is_some_and(|s| !s.repeats.is_empty());
         let mut rc = match summary {
-            Some(s) if !s.repeats.is_empty() && !mixed => Some(RepeatClockScan::new(detail)?),
+            Some(s) if !s.repeats.is_empty() && !mixed => Some(RepeatClockScan::new(detail, &detail.row.workload_id)?),
             _ => None,
         };
+        let roles = if mixed && with_repeats { roles_of_json(detail.devices_json.as_deref()) } else { None };
+        let mut role_scans: Vec<(String, std::ops::Range<i64>, RepeatClockScan)> = Vec::new();
+        for r in roles.iter().flatten().filter(|r| r.workload.starts_with("cpu.") || r.workload.starts_with("gpu.")) {
+            let first = i64::from(r.first_worker);
+            role_scans.push((r.role.clone(), first..first + i64::from(r.workers), RepeatClockScan::new(detail, &r.workload)?));
+        }
         let mut cm = if want_core_map { CoreMapScan::new(id, detail)? } else { None };
-        if rc.is_none() && cm.is_none() {
-            return Ok((mixed_clocks, None));
+        if rc.is_none() && cm.is_none() && role_scans.is_empty() {
+            return Ok(DerivedScan {
+                repeat_clocks: mixed_clocks,
+                core_map: None,
+                role_clocks: roles.map(|_| Vec::new()),
+            });
         }
         self.for_each_telemetry::<StoreError>(id, |r| {
             if let Some(s) = rc.as_mut() {
+                s.on_telemetry(&r);
+            }
+            for (_, _, s) in &mut role_scans {
                 s.on_telemetry(&r);
             }
             if let Some(c) = cm.as_mut() {
@@ -695,34 +731,50 @@ impl Store {
             c.begin_iterations();
         }
         let mut acc = rc.as_ref().map(|s| s.acc());
+        let mut role_accs: Vec<RepeatClockAcc> = role_scans.iter().map(|(_, _, s)| s.acc()).collect();
         self.for_each_iteration_scan::<StoreError>(id, |it| {
+            let end = it.t_start_ns.saturating_add(it.duration_ns.max(0));
             if let (Some(s), Some(a)) = (rc.as_ref(), acc.as_mut()) {
-                let end = it.t_start_ns.saturating_add(it.duration_ns.max(0));
                 a.push(it.repeat, it.t_start_ns, end, s.lp_of(it));
+            }
+            for (i, (_, workers, s)) in role_scans.iter().enumerate() {
+                if workers.contains(&it.worker) {
+                    role_accs[i].push(it.repeat, it.t_start_ns, end, s.lp_of(it));
+                }
             }
             if let Some(c) = cm.as_mut() {
                 c.on_iteration(it);
             }
             Ok(())
         })?;
+        let clocks_of = |mut clock_of: HashMap<i64, Result<ClockStats, NoClockReason>>, s: &engine::RunSummary| {
+            s.repeats
+                .iter()
+                .map(|rs| RepeatClock {
+                    repeat: rs.repeat,
+                    clock: clock_of.remove(&i64::from(rs.repeat)).unwrap_or(Err(NoClockReason::NoIterations)),
+                })
+                .collect::<Vec<_>>()
+        };
         let repeat_clocks = match (acc, summary) {
-            (Some(a), Some(s)) => {
-                let mut clock_of = a.finish();
-                s.repeats
-                    .iter()
-                    .map(|rs| RepeatClock {
-                        repeat: rs.repeat,
-                        clock: clock_of.remove(&i64::from(rs.repeat)).unwrap_or(Err(NoClockReason::NoIterations)),
-                    })
-                    .collect()
-            }
+            (Some(a), Some(s)) => clocks_of(a.finish(), s),
             _ => mixed_clocks,
+        };
+        let role_clocks = match (roles, summary) {
+            (Some(_), Some(s)) => Some(
+                role_scans
+                    .iter()
+                    .zip(role_accs)
+                    .map(|((role, _, _), a)| RoleClocks { role: role.clone(), repeat_clocks: clocks_of(a.finish(), s) })
+                    .collect(),
+            ),
+            _ => None,
         };
         let core_map = match cm {
             Some(c) => c.finish(self)?,
             None => None,
         };
-        Ok((repeat_clocks, core_map))
+        Ok(DerivedScan { repeat_clocks, core_map, role_clocks })
     }
 
     /// Selects runs like [`Store::compare`] (`req.baseline` is ignored) and loads their per-repeat points.
