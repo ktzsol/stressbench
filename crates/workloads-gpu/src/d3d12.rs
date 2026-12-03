@@ -188,6 +188,8 @@ pub(crate) struct Dx {
     event: Event,
     ts_heap: ID3D12QueryHeap,
     ts_readback: Buffer,
+    /// Per-frame GPU ns of the last `run` / `run_gfx` that asked for them (see `GpuBackend::frame_ns`).
+    frame_ns: Vec<f64>,
     /// None = timestamps unavailable.
     ts_freq: Option<u64>,
     zero_chunk: Buffer,
@@ -427,7 +429,8 @@ impl Rec {
         }
     }
 
-    /// Records one Pass. `ts` = (query heap, index of the query written before the first and after the last Dispatch).
+    /// Records one Pass. `ts` = query heap: timestamp slot 0 is written before the first Dispatch and slot 1 after the
+    /// last one, or, when `p.frame_times`, slot d + 1 after every Dispatch d (and no slot-1 write after the loop).
     fn pass(&mut self, p: &Pass<'_, Dx>, ts: Option<&ID3D12QueryHeap>) {
         let k = p.kernel;
         for (i, b) in p.buffers.iter().enumerate() {
@@ -475,9 +478,14 @@ impl Rec {
             }
             // SAFETY: the list is recording with a compute root signature and PSO bound; groups_x was validated.
             unsafe { self.list.Dispatch(p.groups_x, 1, 1) };
+            if let (Some(h), true) = (ts, p.frame_times) {
+                // SAFETY: valid query heap with MAX_TIMED_FRAMES + 1 timestamp slots; d < dispatches <=
+                // MAX_TIMED_FRAMES (run's check_frame_times), so slot d + 1 is in range.
+                unsafe { self.list.EndQuery(h, D3D12_QUERY_TYPE_TIMESTAMP, d + 1) };
+            }
         }
-        if let Some(h) = ts {
-            // SAFETY: valid query heap with 2 timestamp slots.
+        if let (Some(h), false) = (ts, p.frame_times) {
+            // SAFETY: valid query heap with MAX_TIMED_FRAMES + 1 (>= 2) timestamp slots.
             unsafe { self.list.EndQuery(h, D3D12_QUERY_TYPE_TIMESTAMP, 1) };
         }
     }
@@ -639,6 +647,7 @@ impl Dx {
         if job.readback.kind != BufKind::Device || job.readback.bytes < u64::from(w) * u64::from(h) * 4 {
             return Err(internal("gfx readback must be a Device buffer of at least width*height*4 bytes"));
         }
+        backend::check_frame_times(p.frame_times, p.frames)?;
         if let Some(c) = &job.check {
             self.validate_pass(c)?;
         }
@@ -846,14 +855,18 @@ impl Dx {
         }
     }
 
-    /// GPU nanoseconds between the two resolved timestamps of the finished submit.
-    fn read_timestamps(&mut self) -> Result<Option<f64>, WlError> {
+    /// GPU nanoseconds between the first and the `n`-th resolved timestamp of the finished submit. With `per_frame` the
+    /// `n` consecutive deltas also go to `frame_ns`, unless a timestamp went backwards.
+    fn read_timestamps(&mut self, n: u32, per_frame: bool) -> Result<Option<f64>, WlError> {
         let Some(freq) = self.ts_freq else { return Ok(None) };
-        let mut ts = [0u64; 2];
-        let range = D3D12_RANGE { Begin: 0, End: 16 };
+        let n = n as usize;
+        let mut ts = vec![0u64; n + 1];
+        let bytes = (n + 1) * 8;
+        let range = D3D12_RANGE { Begin: 0, End: bytes };
         let mut p: *mut c_void = std::ptr::null_mut();
-        // SAFETY: the readback buffer is 16 bytes and the finished submit resolved two u64s into it; the mapping is
-        // read inside [0, 16) and unmapped with an empty written range.
+        // SAFETY: the readback buffer is (MAX_TIMED_FRAMES + 1) * 8 bytes with n <= MAX_TIMED_FRAMES, and the finished
+        // submit resolved n + 1 u64s into it; the mapping is read inside [0, (n + 1) * 8) into `ts`, which holds
+        // exactly that many bytes, and unmapped with an empty written range.
         unsafe {
             self.ts_readback.res.Map(0, Some(&range as *const D3D12_RANGE), Some(&mut p as *mut *mut c_void)).map_err(|e| {
                 let e = hr_err("Map(timestamps)", &e);
@@ -862,13 +875,16 @@ impl Dx {
             if p.is_null() {
                 return Err(internal("Map(timestamps) returned null"));
             }
-            std::ptr::copy_nonoverlapping(p.cast::<u8>(), ts.as_mut_ptr().cast::<u8>(), 16);
+            std::ptr::copy_nonoverlapping(p.cast::<u8>(), ts.as_mut_ptr().cast::<u8>(), bytes);
             self.ts_readback.res.Unmap(0, Some(&D3D12_RANGE { Begin: 0, End: 0 } as *const D3D12_RANGE));
         }
-        if ts[1] < ts[0] {
+        if ts[n] < ts[0] {
             return Ok(None);
         }
-        Ok(Some((ts[1] - ts[0]) as f64 * 1e9 / freq as f64))
+        if per_frame && ts.windows(2).all(|w| w[1] >= w[0]) {
+            self.frame_ns = ts.windows(2).map(|w| (w[1] - w[0]) as f64 * 1e9 / freq as f64).collect();
+        }
+        Ok(Some((ts[n] - ts[0]) as f64 * 1e9 / freq as f64))
     }
 }
 
@@ -982,12 +998,16 @@ impl GpuBackend for Dx {
             unsafe { CreateEventW(None, false, false, PCWSTR::null()) }
                 .map_err(|e| WlError::new(ErrorKind::Resource, format!("CreateEventW: {e}")))?,
         );
-        let qh = D3D12_QUERY_HEAP_DESC { Type: D3D12_QUERY_HEAP_TYPE_TIMESTAMP, Count: 2, NodeMask: 0 };
+        let qh = D3D12_QUERY_HEAP_DESC {
+            Type: D3D12_QUERY_HEAP_TYPE_TIMESTAMP,
+            Count: backend::MAX_TIMED_FRAMES + 1,
+            NodeMask: 0,
+        };
         let mut ts_heap: Option<ID3D12QueryHeap> = None;
         // SAFETY: valid device; `qh` and the out pointer live across the call.
         unsafe { device5.CreateQueryHeap(&qh, &mut ts_heap) }.map_err(|e| hr_err("CreateQueryHeap", &e))?;
         let ts_heap = ts_heap.ok_or_else(|| internal("CreateQueryHeap returned no heap"))?;
-        let ts_readback = create_buffer(&device5, 16, BufKind::Readback)?;
+        let ts_readback = create_buffer(&device5, u64::from(backend::MAX_TIMED_FRAMES + 1) * 8, BufKind::Readback)?;
         // SAFETY: valid queue.
         let ts_freq = unsafe { queue.GetTimestampFrequency() }.ok().filter(|&f| f > 0);
 
@@ -1041,6 +1061,7 @@ impl GpuBackend for Dx {
             event,
             ts_heap,
             ts_readback,
+            frame_ns: Vec::new(),
             ts_freq,
             zero_chunk,
             ident,
@@ -1529,8 +1550,10 @@ impl GpuBackend for Dx {
     }
 
     fn run(&mut self, job: &Job<'_, Dx>, timeout: Duration) -> Result<Option<f64>, WlError> {
+        self.frame_ns.clear();
         self.check()?;
         self.validate_pass(&job.stress)?;
+        backend::check_frame_times(job.stress.frame_times, job.stress.dispatches)?;
         if let Some(c) = &job.check {
             self.validate_pass(c)?;
             if std::ptr::eq(c.kernel, job.stress.kernel) {
@@ -1540,6 +1563,9 @@ impl GpuBackend for Dx {
         Self::validate_transfers(job.zero, job.copies_in)?;
         Self::validate_transfers(&[], job.copies_out)?;
 
+        // One timestamp after every dispatch (slots 1..=n) instead of a single one after the pass (slot 1).
+        let per_frame = self.ts_freq.is_some() && job.stress.frame_times;
+        let n = if per_frame { job.stress.dispatches } else { 1 };
         let mut rec = self.begin()?;
         rec.zero(job.zero);
         if !job.zero.is_empty() && !job.copies_in.is_empty() {
@@ -1554,17 +1580,26 @@ impl GpuBackend for Dx {
         }
         rec.copies(job.copies_out);
         if ts.is_some() {
-            // SAFETY: the heap has the two timestamps written above; the readback buffer is 16 bytes in COPY_DEST.
+            // SAFETY: the heap has timestamp slots 0..=n written above (n <= MAX_TIMED_FRAMES, validated); the readback
+            // buffer is (MAX_TIMED_FRAMES + 1) * 8 bytes in COPY_DEST.
             unsafe {
-                rec.list.ResolveQueryData(&self.ts_heap, D3D12_QUERY_TYPE_TIMESTAMP, 0, 2, &self.ts_readback.res, 0);
+                rec.list.ResolveQueryData(
+                    &self.ts_heap,
+                    D3D12_QUERY_TYPE_TIMESTAMP,
+                    0,
+                    n + 1,
+                    &self.ts_readback.res,
+                    0,
+                );
             }
         }
         drop(rec);
         self.submit_wait(timeout)?;
-        self.read_timestamps()
+        self.read_timestamps(n, per_frame)
     }
 
     fn run_gfx(&mut self, job: &GfxJob<'_, Dx>, timeout: Duration) -> Result<Option<f64>, WlError> {
+        self.frame_ns.clear();
         self.check()?;
         self.validate_gfx(job)?;
         let p = &job.stress;
@@ -1580,12 +1615,17 @@ impl GpuBackend for Dx {
         let viewport = D3D12_VIEWPORT { TopLeftX: 0.0, TopLeftY: 0.0, Width: w as f32, Height: h as f32, MinDepth: 0.0, MaxDepth: 1.0 };
         let scissor = RECT { left: 0, top: 0, right: w as i32, bottom: h as i32 };
         let use_ts = self.ts_freq.is_some();
+        // One timestamp after every frame (slots 1..=n) instead of a single one after the last frame (slot 1).
+        let per_frame = use_ts && p.frame_times;
+        let n = if per_frame { p.frames } else { 1 };
         // SAFETY: the list is recording; the pipeline, root signature and both images belong to this device and
         // outlive the submit (the caller holds them and `submit_wait` completes before returning). validate_gfx
         // checked that image extents match the pipeline and that push.len() == push_bytes (<= 128, so <= 32 words);
         // the images were transitioned to RENDER_TARGET / DEPTH_WRITE (flushed above); the UINT RTV (cpu[1]) matches
         // the pipeline's RTV format and the depth DSV its DSV format; the root layout is one root-constants
-        // parameter. Clears go through the UNORM view of the same resource in the same state.
+        // parameter. Clears go through the UNORM view of the same resource in the same state. The query heap has
+        // MAX_TIMED_FRAMES + 1 slots and validate_gfx bounded `frames` by MAX_TIMED_FRAMES when `frame_times`, so slots
+        // 0..=n (n = frames when per_frame, else 1) are in range.
         unsafe {
             let l = &rec.list;
             l.SetPipelineState(&p.kernel.pso);
@@ -1605,8 +1645,11 @@ impl GpuBackend for Dx {
                 }
                 l.ClearDepthStencilView(depth.cpu[0], D3D12_CLEAR_FLAG_DEPTH, 1.0, 0, None);
                 l.DrawInstanced(p.vertex_count, p.instance_count, 0, 0);
+                if per_frame {
+                    l.EndQuery(&self.ts_heap, D3D12_QUERY_TYPE_TIMESTAMP, k + 1);
+                }
             }
-            if use_ts {
+            if use_ts && !per_frame {
                 l.EndQuery(&self.ts_heap, D3D12_QUERY_TYPE_TIMESTAMP, 1);
             }
         }
@@ -1635,14 +1678,22 @@ impl GpuBackend for Dx {
         }
         rec.copies(job.copies_out);
         if use_ts {
-            // SAFETY: the heap has the two timestamps written above; the readback buffer is 16 bytes in COPY_DEST.
+            // SAFETY: the heap has timestamp slots 0..=n written above (n <= MAX_TIMED_FRAMES, validated); the readback
+            // buffer is (MAX_TIMED_FRAMES + 1) * 8 bytes in COPY_DEST.
             unsafe {
-                rec.list.ResolveQueryData(&self.ts_heap, D3D12_QUERY_TYPE_TIMESTAMP, 0, 2, &self.ts_readback.res, 0);
+                rec.list.ResolveQueryData(
+                    &self.ts_heap,
+                    D3D12_QUERY_TYPE_TIMESTAMP,
+                    0,
+                    n + 1,
+                    &self.ts_readback.res,
+                    0,
+                );
             }
         }
         drop(rec);
         self.submit_wait(timeout)?;
-        self.read_timestamps()
+        self.read_timestamps(n, per_frame)
     }
 
     fn transfer(&mut self, zero: &[&Buffer], copies: &[BufCopy<'_, Dx>], timeout: Duration) -> Result<(), WlError> {
@@ -1660,6 +1711,10 @@ impl GpuBackend for Dx {
         rec.copies(copies);
         drop(rec);
         self.submit_wait(timeout)
+    }
+
+    fn frame_ns(&self) -> &[f64] {
+        &self.frame_ns
     }
 }
 
@@ -1735,7 +1790,16 @@ mod tests {
     ) -> GfxJob<'a, Dx> {
         GfxJob {
             zero: &[],
-            stress: GfxPass { kernel: k, color, depth, push, vertex_count: 6 * 8 * 8, instance_count: 1, frames },
+            stress: GfxPass {
+                kernel: k,
+                color,
+                depth,
+                push,
+                vertex_count: 6 * 8 * 8,
+                instance_count: 1,
+                frames,
+                frame_times: false,
+            },
             readback,
             check: None,
             copies_out: &[],

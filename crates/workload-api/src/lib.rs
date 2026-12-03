@@ -1,6 +1,8 @@
 //! Workload contract shared by the engine and all workload crates.
 #![forbid(unsafe_code)]
 
+pub mod frametime;
+
 use serde::{Deserialize, Serialize};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};

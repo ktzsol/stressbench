@@ -4,7 +4,7 @@
 //! every object created from it whatever the drop order. `Gpu::drop` waits for the device to go idle first; callers that
 //! own a `Gpu` next to its buffers/kernels should declare the `Gpu` field first so it drops (and idles) first.
 use ash::{Device, Entry, Instance, vk};
-use crate::backend::{self, Caps, GpuAccel, GpuBackend, GpuBuffer, Shader};
+use crate::backend::{self, Caps, GpuAccel, GpuBackend, GpuBuffer, Shader, check_frame_times};
 use std::io::Cursor;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -279,6 +279,8 @@ pub(crate) struct Gpu {
     /// VK_KHR_acceleration_structure entry points; `Some` only for `QueueNeed::RayQuery`.
     accel: Option<ash::khr::acceleration_structure::Device>,
     timestamps: bool,
+    /// Per-frame GPU ns of the last `run` / `run_gfx` that asked for them (see `GpuBackend::frame_ns`).
+    frame_ns: Vec<f64>,
     poisoned: Option<WlError>,
     /// True between a successful vkQueueSubmit and a successful fence wait.
     in_flight: bool,
@@ -634,6 +636,7 @@ impl Gpu {
             need,
             accel,
             timestamps,
+            frame_ns: Vec::new(),
             poisoned: None,
             in_flight: false,
         };
@@ -655,7 +658,9 @@ impl Gpu {
         gpu.fence = unsafe { d.create_fence(&vk::FenceCreateInfo::default(), None) }
             .map_err(|e| vk_err("vkCreateFence", e))?;
         if gpu.timestamps {
-            let qinfo = vk::QueryPoolCreateInfo::default().query_type(vk::QueryType::TIMESTAMP).query_count(2);
+            let qinfo = vk::QueryPoolCreateInfo::default()
+                .query_type(vk::QueryType::TIMESTAMP)
+                .query_count(backend::MAX_TIMED_FRAMES + 1);
             // SAFETY: as above.
             gpu.query =
                 unsafe { d.create_query_pool(&qinfo, None) }.map_err(|e| vk_err("vkCreateQueryPool", e))?;
@@ -1482,8 +1487,10 @@ impl Gpu {
 
     /// Records and submits one command buffer; returns GPU nanoseconds of the stress pass only, if timestamps work.
     pub(crate) fn run(&mut self, job: &Job<'_>, timeout: Duration) -> Result<Option<f64>, WlError> {
+        self.frame_ns.clear();
         self.check()?;
         self.validate_pass(&job.stress)?;
+        check_frame_times(job.stress.frame_times, job.stress.dispatches)?;
         if let Some(c) = &job.check {
             self.validate_pass(c)?;
             if std::ptr::eq(c.kernel, job.stress.kernel) {
@@ -1497,6 +1504,9 @@ impl Gpu {
         let d = &ctx.device;
         let cmd = self.cmd;
         let use_ts = self.timestamps;
+        // One timestamp after every dispatch (slots 1..=n) instead of a single one after the pass (slot 1).
+        let per_frame = use_ts && job.stress.frame_times;
+        let n = if per_frame { job.stress.dispatches } else { 1 };
         let cs = vk::PipelineStageFlags::COMPUTE_SHADER;
         let tr = vk::PipelineStageFlags::TRANSFER;
         let (sw, sr) = (vk::AccessFlags::SHADER_WRITE, vk::AccessFlags::SHADER_READ);
@@ -1523,10 +1533,13 @@ impl Gpu {
         // SAFETY: `cmd` is recording; the buffers, kernels and query pool belong to this device and outlive the
         // submit (the caller holds them and the fence wait below completes before returning). This meets the
         // contracts of the record helpers: the passes and transfers were validated above (validate_pass /
-        // validate_transfers) and each pass's pipeline is bound by record_bind before record_dispatches.
+        // validate_transfers) and each pass's pipeline is bound by record_bind before record_dispatches. When
+        // `use_ts` the query pool has MAX_TIMED_FRAMES + 1 slots and `n + 1` of them are reset here; `n` is 1 or the
+        // stress pass's dispatch count, which check_frame_times bounded by MAX_TIMED_FRAMES, so every timestamp slot
+        // written below (0..=n) is in range and was reset in this command buffer.
         let end = unsafe {
             if use_ts {
-                d.cmd_reset_query_pool(cmd, self.query, 0, 2);
+                d.cmd_reset_query_pool(cmd, self.query, 0, n + 1);
             }
             record_fills(d, cmd, job.zero);
             if !job.zero.is_empty() && !job.copies_in.is_empty() {
@@ -1540,14 +1553,14 @@ impl Gpu {
             if use_ts {
                 d.cmd_write_timestamp(cmd, cs, self.query, 0);
             }
-            record_dispatches(d, cmd, &job.stress);
-            if use_ts {
+            record_dispatches(d, cmd, &job.stress, per_frame.then_some(self.query));
+            if use_ts && !per_frame {
                 d.cmd_write_timestamp(cmd, vk::PipelineStageFlags::BOTTOM_OF_PIPE, self.query, 1);
             }
             if let Some(c) = &job.check {
                 cmd_barrier(d, cmd, cs, cs, sw, sr | sw);
                 record_bind(d, cmd, c);
-                record_dispatches(d, cmd, c);
+                record_dispatches(d, cmd, c, None);
             }
             if !job.copies_out.is_empty() {
                 cmd_barrier(d, cmd, cs, tr, sw, trd);
@@ -1557,19 +1570,23 @@ impl Gpu {
             d.end_command_buffer(cmd)
         };
         end.map_err(|e| vk_err("vkEndCommandBuffer", e))?;
-        self.submit_and_time(timeout)
+        self.submit_and_time(timeout, n, per_frame)
     }
 
-    /// Submits the ended command buffer, waits, and returns the GPU ns between timestamps 0 and 1 (if timestamps work).
-    fn submit_and_time(&mut self, timeout: Duration) -> Result<Option<f64>, WlError> {
+    /// Submits the ended command buffer, waits, and returns the GPU ns between timestamps 0 and `n` (if timestamps
+    /// work). With `per_frame` the `n` consecutive deltas also go to `frame_ns`, unless they do not add up to the total
+    /// (a timestamp went backwards).
+    fn submit_and_time(&mut self, timeout: Duration, n: u32, per_frame: bool) -> Result<Option<f64>, WlError> {
         self.submit_wait(timeout)?;
         if !self.timestamps {
             return Ok(None);
         }
         let ctx = self.ctx.clone();
         let d = &ctx.device;
-        let mut ts = [0u64; 2];
-        // SAFETY: the query pool has two timestamp queries that the finished submit wrote.
+        let n = n as usize;
+        let mut ts = vec![0u64; n + 1];
+        // SAFETY: the query pool has MAX_TIMED_FRAMES + 1 slots and `n + 1 <= MAX_TIMED_FRAMES + 1` of them (0..=n)
+        // were reset and written by the finished submit (run / run_gfx recorded slot 0 and one slot per timed span).
         unsafe {
             d.get_query_pool_results(
                 self.query,
@@ -1584,8 +1601,15 @@ impl Gpu {
         })?;
         let bits = self.info.timestamp_valid_bits;
         let mask = if bits >= 64 { u64::MAX } else { (1u64 << bits) - 1 };
-        let delta = ts[1].wrapping_sub(ts[0]) & mask;
-        Ok(Some(delta as f64 * f64::from(self.info.timestamp_period_ns)))
+        let period = f64::from(self.info.timestamp_period_ns);
+        let delta = ts[n].wrapping_sub(ts[0]) & mask;
+        if per_frame {
+            let deltas: Vec<u64> = ts.windows(2).map(|w| w[1].wrapping_sub(w[0]) & mask).collect();
+            if deltas.iter().map(|&x| u128::from(x)).sum::<u128>() == u128::from(delta) {
+                self.frame_ns = deltas.iter().map(|&x| x as f64 * period).collect();
+            }
+        }
+        Ok(Some(delta as f64 * period))
     }
 
     /// Pass-level validation of a graphics job; never poisons.
@@ -1613,6 +1637,7 @@ impl Gpu {
         if job.readback.kind != BufKind::Device || job.readback.bytes < u64::from(w) * u64::from(h) * 4 {
             return Err(internal("gfx readback must be a Device buffer of at least width*height*4 bytes"));
         }
+        check_frame_times(p.frame_times, p.frames)?;
         if let Some(c) = &job.check {
             self.validate_pass(c)?;
         }
@@ -1624,6 +1649,7 @@ impl Gpu {
     /// Records and submits one graphics job; returns GPU nanoseconds of the rendered frames only (timestamps), like
     /// `run`. Frame k of the stress pass gets `k` as push-constant word 0.
     pub(crate) fn run_gfx(&mut self, job: &GfxJob<'_>, timeout: Duration) -> Result<Option<f64>, WlError> {
+        self.frame_ns.clear();
         self.check()?;
         self.validate_gfx(job)?;
 
@@ -1636,6 +1662,9 @@ impl Gpu {
         let (sw, sr) = (vk::AccessFlags::SHADER_WRITE, vk::AccessFlags::SHADER_READ);
         let (tw, trd) = (vk::AccessFlags::TRANSFER_WRITE, vk::AccessFlags::TRANSFER_READ);
         let p = &job.stress;
+        // One timestamp after every frame (slots 1..=n) instead of a single one after the last frame (slot 1).
+        let per_frame = use_ts && p.frame_times;
+        let n = if per_frame { p.frames } else { 1 };
         let (w, h) = (p.kernel.w, p.kernel.h);
         let area = vk::Rect2D { offset: vk::Offset2D { x: 0, y: 0 }, extent: vk::Extent2D { width: w, height: h } };
 
@@ -1662,10 +1691,12 @@ impl Gpu {
         // transfers via validate_pass / validate_transfers), the images are transitioned to the layouts the rendering
         // and copy commands use, the graphics pipeline is bound before any draw, and the check pass's pipeline is
         // bound by record_bind before record_dispatches. The pipeline's dynamic rendering formats match the images
-        // (R8G8B8A8_UNORM color, D32_SFLOAT depth).
+        // (R8G8B8A8_UNORM color, D32_SFLOAT depth). When `use_ts` the query pool has MAX_TIMED_FRAMES + 1 slots and
+        // `n + 1` of them are reset here; `n` is 1 or the frame count, which validate_gfx bounded by MAX_TIMED_FRAMES,
+        // so every timestamp slot written below (0..=n) is in range and was reset in this command buffer.
         let end = unsafe {
             if use_ts {
-                d.cmd_reset_query_pool(cmd, self.query, 0, 2);
+                d.cmd_reset_query_pool(cmd, self.query, 0, n + 1);
             }
             record_fills(d, cmd, job.zero);
             if !job.zero.is_empty() {
@@ -1724,6 +1755,9 @@ impl Gpu {
                 d.cmd_begin_rendering(cmd, &ri);
                 d.cmd_draw(cmd, p.vertex_count, p.instance_count, 0, 0);
                 d.cmd_end_rendering(cmd);
+                if per_frame {
+                    d.cmd_write_timestamp(cmd, vk::PipelineStageFlags::BOTTOM_OF_PIPE, self.query, k + 1);
+                }
                 if k + 1 < p.frames {
                     cmd_barrier(
                         d,
@@ -1738,7 +1772,7 @@ impl Gpu {
                     );
                 }
             }
-            if use_ts {
+            if use_ts && !per_frame {
                 d.cmd_write_timestamp(cmd, vk::PipelineStageFlags::BOTTOM_OF_PIPE, self.query, 1);
             }
             cmd_image_barrier(
@@ -1766,7 +1800,7 @@ impl Gpu {
             if let Some(c) = &job.check {
                 cmd_barrier(d, cmd, tr, cs, tw, sr);
                 record_bind(d, cmd, c);
-                record_dispatches(d, cmd, c);
+                record_dispatches(d, cmd, c, None);
             }
             if !job.copies_out.is_empty() {
                 if job.check.is_some() {
@@ -1780,7 +1814,7 @@ impl Gpu {
             d.end_command_buffer(cmd)
         };
         end.map_err(|e| vk_err("vkEndCommandBuffer", e))?;
-        self.submit_and_time(timeout)
+        self.submit_and_time(timeout, n, per_frame)
     }
 
     /// Copy/zero-only submit (no dispatch, no timestamps): zero fills, then copies, then a TRANSFER->HOST barrier.
@@ -2017,15 +2051,22 @@ unsafe fn record_bind(d: &Device, cmd: vk::CommandBuffer, p: &Pass<'_>) {
     }
 }
 
-/// Records the dispatches of a pass with a compute barrier between consecutive ones.
+/// Records the dispatches of a pass with a compute barrier between consecutive ones. With `ts`, a BOTTOM_OF_PIPE
+/// timestamp is written to slot `i + 1` right after dispatch `i` (before the barrier).
 ///
 /// # Safety
-/// `cmd` must be a command buffer of `d` in the recording state with this pass's pipeline bound (`record_bind`).
-unsafe fn record_dispatches(d: &Device, cmd: vk::CommandBuffer, p: &Pass<'_>) {
+/// `cmd` must be a command buffer of `d` in the recording state with this pass's pipeline bound (`record_bind`). When
+/// `ts` is `Some`, the pool must belong to `d` and have >= `p.dispatches + 1` slots, reset in this command buffer.
+unsafe fn record_dispatches(d: &Device, cmd: vk::CommandBuffer, p: &Pass<'_>, ts: Option<vk::QueryPool>) {
     let cs = vk::PipelineStageFlags::COMPUTE_SHADER;
     for i in 0..p.dispatches {
         // SAFETY: per the contract `cmd` is recording with this pass's pipeline bound.
         unsafe { d.cmd_dispatch(cmd, p.groups_x, 1, 1) };
+        if let Some(pool) = ts {
+            // SAFETY: same contract: `cmd` is recording, `pool` has >= dispatches + 1 slots reset in this buffer and
+            // slot i + 1 <= dispatches.
+            unsafe { d.cmd_write_timestamp(cmd, vk::PipelineStageFlags::BOTTOM_OF_PIPE, pool, i + 1) };
+        }
         if i + 1 < p.dispatches {
             // SAFETY: same contract: `cmd` is a recording command buffer of `d`.
             unsafe {
@@ -2128,6 +2169,10 @@ impl GpuBackend for Gpu {
 
     fn transfer(&mut self, zero: &[&Buffer], copies: &[BufCopy<'_>], timeout: Duration) -> Result<(), WlError> {
         Gpu::transfer(self, zero, copies, timeout)
+    }
+
+    fn frame_ns(&self) -> &[f64] {
+        &self.frame_ns
     }
 }
 

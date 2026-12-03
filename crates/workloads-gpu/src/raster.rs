@@ -6,7 +6,7 @@
 //! memory, and only the small error report is read back.
 use crate::chain::{MAX_SUBMIT_MS, param_i64, param_u64};
 use crate::check::{EqCheck, describe_report};
-use crate::backend::{BufCopy, BufKind, GfxJob, GfxPass, GpuBackend, ImageKind, QueueNeed, Shader};
+use crate::backend::{BufCopy, BufKind, GfxJob, GfxPass, GpuBackend, ImageKind, MAX_TIMED_FRAMES, QueueNeed, Shader};
 use crate::vk;
 use serde_json::{Value, json};
 use std::time::{Duration, Instant};
@@ -248,6 +248,7 @@ impl<B: GpuBackend> Prepared<B> {
             vertex_count: self.vertex_count,
             instance_count: instances,
             frames,
+            frame_times: matches!(mode, Mode::Check) && frames <= MAX_TIMED_FRAMES,
         };
         match mode {
             Mode::Calibrate => {
@@ -446,6 +447,7 @@ impl<B: GpuBackend> Workload for Raster<B> {
         }
         extra.push(Metric { name: "frames".into(), unit: "count".into(), value: f64::from(p.frames) });
         extra.push(Metric { name: "triangles".into(), unit: "count".into(), value: triangles });
+        extra.extend(workload_api::frametime::encode(p.gpu.frame_ns()));
         Ok(IterationResult { ops, bytes: 0, extra })
     }
 
@@ -524,6 +526,22 @@ mod tests {
         let b = push_block(&p, 0xDEAD_BEEF);
         let word = |i: usize| u32::from_le_bytes([b[i * 4], b[i * 4 + 1], b[i * 4 + 2], b[i * 4 + 3]]);
         assert_eq!([word(0), word(1), word(2), word(3), word(4), word(5), word(6), word(7)], [0, 7, 5, 3, 640, 360, 0xDEAD_BEEF, 0]);
+    }
+
+    #[test]
+    fn max_frames_fits_timed_frames() {
+        assert!(MAX_FRAMES as u32 <= MAX_TIMED_FRAMES);
+    }
+
+    #[test]
+    #[ignore = "needs a Vulkan GPU"]
+    fn live_frame_times_histogram() {
+        let c = ctx();
+        let mut w = Raster::<vk::Gpu> { state: None };
+        w.prepare(&c, &json!({ "width": 640, "height": 360, "target_ms": 20 })).expect("prepare");
+        let r = w.run_iteration(&c).expect("iteration");
+        crate::backend::assert_frame_hist("vulkan", "gpu.raster", &r.extra);
+        w.teardown();
     }
 
     #[test]
@@ -684,6 +702,17 @@ mod tests {
             let (frames, ops, ms) = run_size(RasterD3d12Factory.descriptor().default_params);
             let ms = ms.expect("timestamps");
             println!("gpu.raster.d3d12 defaults: {frames} frames/submit, {:.3} Gpix/s ({ms:.1} ms)", ops as f64 / (ms * 1e6));
+        }
+
+        #[test]
+        #[ignore = "needs a D3D12 GPU"]
+        fn live_frame_times_histogram() {
+            let c = ctx();
+            let mut w = Raster::<Dx> { state: None };
+            w.prepare(&c, &json!({ "width": 640, "height": 360, "target_ms": 20 })).expect("prepare");
+            let r = w.run_iteration(&c).expect("iteration");
+            crate::backend::assert_frame_hist("d3d12", "gpu.raster.d3d12", &r.extra);
+            w.teardown();
         }
 
         #[test]

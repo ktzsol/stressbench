@@ -189,7 +189,7 @@ fn fill(
     let job = Job {
         zero: &[],
         copies_in: &[],
-        stress: Pass { kernel, buffers: &bufs, push: &push, groups_x, dispatches: 1 },
+        stress: Pass { kernel, buffers: &bufs, push: &push, groups_x, dispatches: 1, frame_times: false },
         check: None,
         copies_out: &[],
     };
@@ -244,6 +244,7 @@ impl Prepared {
             push: &push,
             groups_x: self.lanes / LOCAL_SIZE,
             dispatches,
+            frame_times: false,
         };
         match mode {
             Mode::Calibrate => {

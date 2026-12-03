@@ -230,6 +230,11 @@ window. The color logic op is XOR, so the final image accumulates every fragment
 golden held in GPU memory by a check pass after every iteration and only a small error report is read back. GPU
 workloads always run one worker.
 
+Each iteration also records the GPU time of every frame as a frame-time histogram (metrics `ft_min_ms`,
+`ft_max_ms`, `ft_first_ms`, `ft_hist_<i>`; log buckets, 8 per octave from 1 µs) when the GPU supports
+timestamps; frames are rendered offscreen back to back, so this is GPU render time per frame, not display frame
+pacing.
+
 Throughput unit: `pixel`.
 
 | Parameter | Type | Default | Allowed values | Description |
@@ -249,6 +254,11 @@ depth testing and a Blinn-Phong pixel shader with extra procedural ALU work, ren
 window. The XOR logic op runs on an R8G8B8A8_UINT render target. The color logic op is XOR, so the final image
 accumulates every fragment of every frame; it is compared with a golden held in GPU memory by a check pass after every
 iteration and only a small error report is read back. GPU workloads always run one worker.
+
+Each iteration also records the GPU time of every frame as a frame-time histogram (metrics `ft_min_ms`,
+`ft_max_ms`, `ft_first_ms`, `ft_hist_<i>`; log buckets, 8 per octave from 1 µs) when the GPU supports
+timestamps; frames are rendered offscreen back to back, so this is GPU render time per frame, not display frame
+pacing.
 
 Throughput unit: `pixel`.
 
@@ -270,6 +280,11 @@ dependent rays per pixel per frame; every hit is folded into a per-pixel hash. T
 compared with a golden held in GPU memory by a check pass and only a small error report is read back. Throughput is
 reported in rays. GPU workloads always run one worker.
 
+Each iteration also records the GPU time of every frame as a frame-time histogram (metrics `ft_min_ms`,
+`ft_max_ms`, `ft_first_ms`, `ft_hist_<i>`; log buckets, 8 per octave from 1 µs) when the GPU supports
+timestamps; frames are rendered offscreen back to back, so this is GPU render time per frame, not display frame
+pacing.
+
 Throughput unit: `ray`.
 
 | Parameter | Type | Default | Allowed values | Description |
@@ -289,6 +304,11 @@ instanced, procedurally generated tori is traced with an orthographic camera, on
 dependent rays per pixel per frame; every hit is folded into a per-pixel hash. The result of each iteration is
 compared with a golden held in GPU memory by a check pass and only a small error report is read back. Throughput is
 reported in rays. GPU workloads always run one worker.
+
+Each iteration also records the GPU time of every frame as a frame-time histogram (metrics `ft_min_ms`,
+`ft_max_ms`, `ft_first_ms`, `ft_hist_<i>`; log buckets, 8 per octave from 1 µs) when the GPU supports
+timestamps; frames are rendered offscreen back to back, so this is GPU render time per frame, not display frame
+pacing.
 
 Throughput unit: `ray`.
 

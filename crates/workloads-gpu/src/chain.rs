@@ -214,6 +214,7 @@ impl Prepared {
                 push: &push,
                 groups_x: self.elements / self.kind.elements_per_group,
                 dispatches,
+                frame_times: false,
             },
             check: None,
             copies_out: if copy_out { &out } else { &[] },

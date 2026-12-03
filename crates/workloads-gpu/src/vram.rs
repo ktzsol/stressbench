@@ -399,7 +399,14 @@ impl Prepared {
         let job = Job {
             zero: &zero,
             copies_in: &[],
-            stress: Pass { kernel: &self.kernel, buffers: &bufs, push: &push, groups_x, dispatches: 1 },
+            stress: Pass {
+                kernel: &self.kernel,
+                buffers: &bufs,
+                push: &push,
+                groups_x,
+                dispatches: 1,
+                frame_times: false,
+            },
             check: None,
             copies_out: &outs,
         };

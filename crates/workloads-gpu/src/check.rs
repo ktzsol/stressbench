@@ -177,7 +177,14 @@ impl<B: GpuBackend> EqCheck<B> {
     /// groups_x*256 each index is visited by exactly one thread, which is what makes parse_report's distinct-index
     /// check meaningful.
     pub(crate) fn pass<'a>(&'a self, b: &'a EqBindings<'a, B>) -> Pass<'a, B> {
-        Pass { kernel: &self.kernel, buffers: &b.0, push: &self.push, groups_x: self.groups_x, dispatches: 1 }
+        Pass {
+            kernel: &self.kernel,
+            buffers: &b.0,
+            push: &self.push,
+            groups_x: self.groups_x,
+            dispatches: 1,
+            frame_times: false,
+        }
     }
 
     /// Buffer the caller must put in Job.zero (every submit that runs this check).
@@ -326,7 +333,14 @@ mod tests {
             let job = Job {
                 zero: &zero,
                 copies_in: &[],
-                stress: Pass { kernel: &s.kernel, buffers: &stress_bufs, push: &s.push, groups_x: 1, dispatches: 1 },
+                stress: Pass {
+                    kernel: &s.kernel,
+                    buffers: &stress_bufs,
+                    push: &s.push,
+                    groups_x: 1,
+                    dispatches: 1,
+                    frame_times: false,
+                },
                 check: Some(eq.pass(&bufs)),
                 copies_out: &outs,
             };
@@ -462,7 +476,14 @@ mod tests {
         let wb = [&work];
         let ci = [BufCopy { src: &init, dst: &work }];
         let co = [BufCopy { src: &work, dst: &out }];
-        let mk_pass = || Pass { kernel: &fp, buffers: &wb, push: &push, groups_x: elements / 1024, dispatches: 1 };
+        let mk_pass = || Pass {
+            kernel: &fp,
+            buffers: &wb,
+            push: &push,
+            groups_x: elements / 1024,
+            dispatches: 1,
+            frame_times: false,
+        };
         let job = Job { zero: &[], copies_in: &ci, stress: mk_pass(), check: None, copies_out: &co };
         gpu.run(&job, T).unwrap();
         let mut golden_words = vec![0u32; elements as usize];
@@ -516,7 +537,14 @@ mod tests {
         // Wrong buffer count for the eq kernel (2 instead of 3).
         {
             let two = [&a, &b];
-            let bad = Pass { kernel: &eq.kernel, buffers: &two, push: &eq.push, groups_x: eq.groups_x, dispatches: 1 };
+            let bad = Pass {
+                kernel: &eq.kernel,
+                buffers: &two,
+                push: &eq.push,
+                groups_x: eq.groups_x,
+                dispatches: 1,
+                frame_times: false,
+            };
             let job = Job {
                 zero: &[],
                 copies_in: &[],

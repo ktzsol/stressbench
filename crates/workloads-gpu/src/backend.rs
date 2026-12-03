@@ -4,6 +4,21 @@ use std::sync::Arc;
 use std::time::Duration;
 use workload_api::{ErrorKind, WlError};
 
+/// Most frames (dispatches) one timed pass may time individually; the timestamp pool/heap has this + 1 slots.
+/// raster/rt MAX_FRAMES (4096) must not exceed it.
+pub(crate) const MAX_TIMED_FRAMES: u32 = 4096;
+
+/// Rejects a stress pass that asks for per-frame timestamps on more than MAX_TIMED_FRAMES frames. Never poisons.
+pub(crate) fn check_frame_times(frame_times: bool, frames: u32) -> Result<(), WlError> {
+    if frame_times && frames > MAX_TIMED_FRAMES {
+        return Err(WlError::new(
+            ErrorKind::Internal,
+            format!("frame_times supports at most {MAX_TIMED_FRAMES} frames per submit"),
+        ));
+    }
+    Ok(())
+}
+
 /// What the opened device must offer.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub(crate) enum QueueNeed {
@@ -133,6 +148,9 @@ pub(crate) struct Pass<'a, B: GpuBackend> {
     pub push: &'a [u8],
     pub groups_x: u32,
     pub dispatches: u32,
+    /// Write a GPU timestamp after every dispatch so `GpuBackend::frame_ns` returns one time per dispatch (stress pass
+    /// only; dispatches <= MAX_TIMED_FRAMES).
+    pub frame_times: bool,
 }
 
 /// One submit: zero fills, copies in, a timed stress pass, an optional untimed check pass, copies out.
@@ -158,6 +176,9 @@ pub(crate) struct GfxPass<'a, B: GpuBackend> {
     pub vertex_count: u32,
     pub instance_count: u32,
     pub frames: u32,
+    /// Write a GPU timestamp after every frame so `GpuBackend::frame_ns` returns one time per frame (frames <=
+    /// MAX_TIMED_FRAMES).
+    pub frame_times: bool,
 }
 
 /// One graphics submit: zero fills, the timed frames, the final color frame copied into a buffer, an optional untimed
@@ -212,6 +233,55 @@ pub(crate) trait GpuBackend: Sized + Send + 'static {
     fn run_gfx(&mut self, job: &GfxJob<'_, Self>, timeout: Duration) -> Result<Option<f64>, WlError>;
     fn transfer(&mut self, zero: &[&Self::Buffer], copies: &[BufCopy<'_, Self>], timeout: Duration)
     -> Result<(), WlError>;
+    /// GPU ns of each dispatch / frame of the last `run` / `run_gfx` whose stress pass set `frame_times`, in order;
+    /// empty when the last run did not ask for them, timestamps are unavailable, or the timestamps were not
+    /// monotonic. Cleared at the start of every `run` / `run_gfx`.
+    fn frame_ns(&self) -> &[f64];
+}
+
+/// Live-test helper (M10f1): checks one iteration's metrics carry a sane frame-time histogram and prints the numbers.
+/// Needs the "gpu_ms" and "frames" metrics next to the `ft_*` ones, and a batch of at least 4 frames.
+#[cfg(test)]
+pub(crate) fn assert_frame_hist(backend: &str, scene: &str, extra: &[workload_api::Metric]) {
+    use workload_api::frametime::{self, FIRST_METRIC};
+    let metric = |n: &str| extra.iter().find(|m| m.name == n).map(|m| m.value);
+    let frames = metric("frames").expect("frames metric");
+    let gpu_ms = metric("gpu_ms").expect("gpu_ms metric (timestamps)");
+    assert!(frames >= 4.0, "{backend} {scene}: only {frames} frames per batch");
+    let h = frametime::decode(extra).expect("frame-time histogram");
+    assert_eq!(h.frames as f64, frames, "{backend} {scene}: histogram frames vs frames metric");
+    assert!(0.0 < h.min_ms && h.min_ms <= h.max_ms, "{backend} {scene}: min {} max {}", h.min_ms, h.max_ms);
+    let mean = gpu_ms / frames;
+    assert!(h.min_ms >= 0.25 * mean, "{backend} {scene}: min {} ms < 0.25 * mean {mean} ms", h.min_ms);
+    let first = metric(FIRST_METRIC).expect("ft_first_ms");
+    // Median bucket (cumulative count crossing half the frames), over all frames and over frames 1.. only.
+    let median = |buckets: &std::collections::BTreeMap<u32, u64>| {
+        let total: u64 = buckets.values().sum();
+        let mut cum = 0;
+        for (&i, &n) in buckets {
+            cum += n;
+            if cum * 2 >= total {
+                let (lo, hi) = frametime::bucket_bounds_ns(i);
+                return (lo / 1e6, hi / 1e6);
+            }
+        }
+        panic!("empty histogram");
+    };
+    let (lo, hi) = median(&h.buckets);
+    assert!(lo >= mean / 2.0 && hi <= mean * 2.0, "{backend} {scene}: median bucket [{lo}, {hi}) ms vs mean {mean} ms");
+    let mut rest = h.buckets.clone();
+    for &i in h.first.keys() {
+        if let Some(n) = rest.get_mut(&i) {
+            *n -= 1;
+        }
+    }
+    rest.retain(|_, n| *n > 0);
+    let (rlo, rhi) = median(&rest);
+    println!(
+        "FRAMETIMES {backend} {scene}: frames {frames} min {:.4} mean {mean:.4} max {:.4} first {first:.4} ms; \
+         median(1..) bucket [{rlo:.4}, {rhi:.4}) ms; median(all) bucket [{lo:.4}, {hi:.4}) ms",
+        h.min_ms, h.max_ms
+    );
 }
 
 #[cfg(test)]

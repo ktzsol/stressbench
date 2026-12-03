@@ -8,7 +8,7 @@
 use crate::chain::{MAX_SUBMIT_MS, param_i64, param_u64, xorshift64star};
 use crate::check::{EqCheck, describe_report};
 use crate::backend::{
-    AccelInstance, Bind, BufCopy, BufKind, GpuAccel, GpuBackend, Job, Mesh, Pass, QueueNeed, Shader,
+    AccelInstance, Bind, BufCopy, BufKind, GpuAccel, GpuBackend, Job, MAX_TIMED_FRAMES, Mesh, Pass, QueueNeed, Shader,
 };
 use crate::vk;
 use serde_json::{Value, json};
@@ -313,7 +313,14 @@ impl<B: GpuBackend> Prepared<B> {
         let threads = groups_x * GROUP as u32;
         let push = push_block(&self.params, threads, self.ext_x, self.ext_y, stride, flags);
         let bufs = [&self.out, &self.stats];
-        let stress = Pass { kernel: &self.kernel, buffers: &bufs, push: &push, groups_x, dispatches: frames };
+        let stress = Pass {
+            kernel: &self.kernel,
+            buffers: &bufs,
+            push: &push,
+            groups_x,
+            dispatches: frames,
+            frame_times: matches!(mode, Mode::Check) && frames <= MAX_TIMED_FRAMES,
+        };
         match mode {
             Mode::Calibrate => {
                 let job = Job { zero: &bufs, copies_in: &[], stress, check: None, copies_out: &[] };
@@ -544,6 +551,7 @@ impl<B: GpuBackend> Workload for Rt<B> {
         extra.push(Metric { name: "frames".into(), unit: "count".into(), value: f64::from(p.frames) });
         extra.push(Metric { name: "triangles".into(), unit: "count".into(), value: p.triangles as f64 });
         extra.push(Metric { name: "hit_pct".into(), unit: "%".into(), value: p.hit_pct });
+        extra.extend(workload_api::frametime::encode(p.gpu.frame_ns()));
         Ok(IterationResult { ops, bytes: 0, extra })
     }
 
@@ -579,6 +587,11 @@ mod tests {
     #[test]
     fn trace_dxil_is_signed_container() {
         crate::backend::check_dxil(TRACE.dxil).unwrap();
+    }
+
+    #[test]
+    fn max_frames_fits_timed_frames() {
+        assert!(MAX_FRAMES as u32 <= MAX_TIMED_FRAMES);
     }
 
     #[test]
@@ -780,6 +793,18 @@ mod tests {
 
     #[test]
     #[ignore = "needs a Vulkan GPU"]
+    fn live_frame_times_histogram() {
+        let c = ctx();
+        let mut w = Rt::<vk::Gpu> { state: None };
+        w.prepare(&c, &json!({ "width": 1280, "height": 720, "objects": 16, "detail": 16, "target_ms": 20 }))
+            .expect("prepare");
+        let r = w.run_iteration(&c).expect("iteration");
+        crate::backend::assert_frame_hist("vulkan", "gpu.rt", &r.extra);
+        w.teardown();
+    }
+
+    #[test]
+    #[ignore = "needs a Vulkan GPU"]
     fn runs_and_verifies_small() {
         let c = ctx();
         let mut w = Rt::<vk::Gpu> { state: None };
@@ -935,6 +960,18 @@ mod tests {
             println!("d3d12 default prepare {prep:?}: frames/submit {frames}, hit_pct {pct:.1}%, triangles {tris}, groups_x {groups}");
             assert!((5.0..=95.0).contains(&pct), "hit_pct {pct}%");
             run3_and_verify(&mut w, &c);
+            w.teardown();
+        }
+
+        #[test]
+        #[ignore = "needs a D3D12 GPU"]
+        fn live_frame_times_histogram() {
+            let c = ctx();
+            let mut w = Rt::<Dx> { state: None };
+            w.prepare(&c, &json!({ "width": 1280, "height": 720, "objects": 16, "detail": 16, "target_ms": 20 }))
+                .expect("prepare");
+            let r = w.run_iteration(&c).expect("iteration");
+            crate::backend::assert_frame_hist("d3d12", "gpu.rt.d3d12", &r.extra);
             w.teardown();
         }
 
