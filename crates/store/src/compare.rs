@@ -55,6 +55,46 @@ pub fn group_cells(r: &CompareReport, i: usize) -> Vec<String> {
     ]
 }
 
+/// Thermal table header (10 columns).
+pub const THERMAL_COLUMNS: [&str; 10] =
+    ["label", "run", "subject", "baseline", "steady", "rise", "to steady", "°C/W", "vs baseline", "cooldown"];
+
+/// Footnote under the thermal table.
+pub const THERMAL_COMPARE_NOTE: &str = "Thermal: °C/W needs an idle baseline (--idle-before). Compare runs that \
+    started from the same idle state, fan profile and room temperature.";
+
+/// Cells of thermal row `i` in [`THERMAL_COLUMNS`] order.
+pub fn thermal_cells(r: &CompareReport, i: usize) -> Vec<String> {
+    use crate::thermal::{dur, temp};
+    use analysis::thermal::BaselineKind;
+    let row = &r.thermal[i];
+    let f = &row.subject.fit;
+    let dash = || "-".to_string();
+    let baseline = match f.baseline_kind {
+        BaselineKind::Idle => format!("{} idle", temp(f.baseline_temp_c)),
+        BaselineKind::LoadStart => format!("{} load start", temp(f.baseline_temp_c)),
+    };
+    let mut steady = temp(f.steady_temp_c);
+    if let Some(p) = f.steady_power_w {
+        steady.push_str(&format!(", {p:.0} W"));
+    }
+    if !f.steady {
+        steady.push_str(" (not steady)");
+    }
+    vec![
+        r.groups[row.group].group.label.as_deref().unwrap_or("(unlabelled)").to_string(),
+        row.run_id.to_string(),
+        row.subject.label.clone(),
+        baseline,
+        steady,
+        format!("{:+.1} °C", f.rise_c),
+        f.time_to_steady_s.map(dur).unwrap_or_else(dash),
+        f.c_per_w.map(|c| format!("{c:.3}")).unwrap_or_else(dash),
+        row.vs_baseline_pct.map(|p| format!("{p:+.1} %")).unwrap_or_else(dash),
+        row.subject.cooldown_text().unwrap_or_else(dash),
+    ]
+}
+
 /// What to compare.
 #[derive(Debug, Clone, Default)]
 pub struct CompareRequest {
@@ -116,6 +156,21 @@ pub struct GroupReport {
     pub vs_baseline: Option<Welch>,
 }
 
+/// Thermal fit of one compared run and subject.
+#[derive(Debug, Clone)]
+pub struct ThermalRow {
+    /// Index into `CompareReport::groups`.
+    pub group: usize,
+    /// The run.
+    pub run_id: RunId,
+    /// The fit.
+    pub subject: crate::ThermalSubject,
+    /// Percent change of this row's °C/W vs the mean °C/W of the baseline group's rows of the same subject label
+    /// (steady rows only); None for rows of the baseline group, rows without c_per_w or a steady fit, or when the
+    /// baseline group has no steady c_per_w for that subject.
+    pub vs_baseline_pct: Option<f64>,
+}
+
 /// Result of grouping and testing the selected runs.
 #[derive(Debug, Clone)]
 pub struct CompareReport {
@@ -129,6 +184,8 @@ pub struct CompareReport {
     pub notes: Vec<CompareNote>,
     /// Some(description) only when `allow_mixed` was set and the configurations differ.
     pub mixed: Option<String>,
+    /// Thermal fits of the compared runs (empty when no run has one).
+    pub thermal: Vec<ThermalRow>,
 }
 
 /// Error of [`Store::compare`]; `notes` are the drop notes gathered before the failure (may be empty).
@@ -598,7 +655,46 @@ impl Store {
         if let Ok(Some(c)) = self.link_change(&ids) {
             notes.push(CompareNote::LinkChanged(c));
         }
-        Ok(CompareReport { workload_id, baseline, groups, notes, mixed })
+        let thermal = self.thermal_rows(&groups, baseline);
+        Ok(CompareReport { workload_id, baseline, groups, notes, mixed, thermal })
+    }
+
+    /// Soak-run thermal fits of the groups' runs with the delta of each steady °C/W vs the baseline group.
+    fn thermal_rows(&self, groups: &[GroupReport], baseline: usize) -> Vec<ThermalRow> {
+        use analysis::thermal::BaselineKind;
+        let mut rows = Vec::new();
+        for (gi, g) in groups.iter().enumerate() {
+            for &id in &g.group.run_ids {
+                let Ok(Some(subjects)) = self.thermal(id) else { continue };
+                for subject in subjects {
+                    if subject.fit.baseline_kind == BaselineKind::Idle || subject.fit.cooldown.is_some() {
+                        rows.push(ThermalRow { group: gi, run_id: id, subject, vs_baseline_pct: None });
+                    }
+                }
+            }
+        }
+        let base_of = |label: &str| {
+            let v: Vec<f64> = rows
+                .iter()
+                .filter(|r| r.group == baseline && r.subject.label == label && r.subject.fit.steady)
+                .filter_map(|r| r.subject.fit.c_per_w)
+                .collect();
+            (!v.is_empty()).then(|| v.iter().sum::<f64>() / v.len() as f64)
+        };
+        let pcts: Vec<Option<f64>> = rows
+            .iter()
+            .map(|r| {
+                if r.group == baseline || !r.subject.fit.steady {
+                    return None;
+                }
+                let c = r.subject.fit.c_per_w?;
+                base_of(&r.subject.label).filter(|b| *b > 0.0).map(|b| (c / b - 1.0) * 100.0)
+            })
+            .collect();
+        for (r, p) in rows.iter_mut().zip(pcts) {
+            r.vs_baseline_pct = p;
+        }
+        rows
     }
 }
 
@@ -661,7 +757,7 @@ mod tests {
     fn group_cells_format() {
         let rows = vec![row(1, Some("x"), &[100.0, 101.0, 99.0]), row(2, Some("y"), &[110.0, 111.0, 109.0]), row(3, None, &[5.0])];
         let (workload_id, baseline, groups, notes) = build_report(&rows, &[], None).unwrap();
-        let r = CompareReport { workload_id, baseline, groups, notes, mixed: None };
+        let r = CompareReport { workload_id, baseline, groups, notes, mixed: None, thermal: Vec::new() };
         let c0 = group_cells(&r, 0);
         assert_eq!(c0.len(), GROUP_COLUMNS.len());
         assert_eq!(&c0[..4], ["x", "1", "3", "1"]);
@@ -672,6 +768,59 @@ mod tests {
         assert!(c1[9].starts_with('+') && c1[9].ends_with(" *"), "{c1:?}");
         let c2 = group_cells(&r, 2);
         assert_eq!((c2[0].as_str(), c2[5].as_str(), c2[6].as_str(), c2[9].as_str()), ("(unlabelled)", "-", "-", "n<2"));
+    }
+
+    #[test]
+    fn thermal_cells_format() {
+        use analysis::thermal::{BaselineKind, CooldownFit, ThermalFit};
+        let rows = vec![row(1, Some("x"), &[100.0]), row(2, Some("y"), &[110.0])];
+        let (workload_id, baseline, groups, notes) = build_report(&rows, &[], None).unwrap();
+        let fit = ThermalFit {
+            baseline_kind: BaselineKind::Idle,
+            baseline_temp_c: 40.0,
+            baseline_power_w: Some(20.0),
+            load_s: 600.0,
+            peak_temp_c: 81.0,
+            steady_window_s: 120.0,
+            steady_temp_c: 80.0,
+            steady_power_w: Some(120.0),
+            rise_c: 40.0,
+            slope_c_per_min: Some(0.0),
+            steady: true,
+            time_to_steady_s: Some(200.0),
+            c_per_w: Some(0.4),
+            cooldown: Some(CooldownFit { window_s: 120.0, end_temp_c: 41.0, recovered_s: Some(45.0) }),
+        };
+        let subject = |fit: ThermalFit| crate::ThermalSubject {
+            label: "CPU package".into(),
+            temp_channel: "t".into(),
+            power_channel: Some("p".into()),
+            fit,
+        };
+        let mut plain = fit.clone();
+        plain.baseline_kind = BaselineKind::LoadStart;
+        plain.steady = false;
+        plain.steady_power_w = None;
+        plain.time_to_steady_s = None;
+        plain.c_per_w = None;
+        plain.cooldown = None;
+        let thermal = vec![
+            ThermalRow { group: 1, run_id: 2, subject: subject(fit), vs_baseline_pct: Some(12.5) },
+            ThermalRow { group: 0, run_id: 1, subject: subject(plain), vs_baseline_pct: None },
+        ];
+        let r = CompareReport { workload_id, baseline, groups, notes, mixed: None, thermal };
+        let c = thermal_cells(&r, 0);
+        assert_eq!(c.len(), THERMAL_COLUMNS.len());
+        assert_eq!(
+            c,
+            ["y", "2", "CPU package", "40.0 °C idle", "80.0 °C, 120 W", "+40.0 °C", "3m20s", "0.400", "+12.5 %",
+             "back within 2 °C of idle after 45 s"]
+        );
+        let c = thermal_cells(&r, 1);
+        assert_eq!(
+            c,
+            ["x", "1", "CPU package", "40.0 °C load start", "80.0 °C (not steady)", "+40.0 °C", "-", "-", "-", "-"]
+        );
     }
 
     #[test]

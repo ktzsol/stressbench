@@ -4,7 +4,7 @@ use crate::doc::{Bar, Block};
 use crate::run::footer;
 use crate::Meta;
 use store::RegressionReport;
-use store::compare::{CAVEAT, CompareReport, GROUP_COLUMNS, group_cells};
+use store::compare::{CAVEAT, CompareReport, GROUP_COLUMNS, THERMAL_COLUMNS, THERMAL_COMPARE_NOTE, group_cells, thermal_cells};
 
 fn regression_blocks(reg: Result<&RegressionReport, &str>) -> Vec<Block> {
     let heading = Block::Heading("Peak before regression (clock-normalised)".into());
@@ -70,6 +70,15 @@ pub(crate) fn compare_blocks(
         .collect();
     b.push(Block::Bars { title: "Mean ops/s (95% CI)".into(), unit: "ops/s".into(), items });
     b.push(Block::Para(CAVEAT.to_string()));
+    if !c.thermal.is_empty() {
+        b.push(Block::Heading("Thermal".into()));
+        b.push(Block::Table {
+            head: THERMAL_COLUMNS.iter().map(|h| (*h).to_string()).collect(),
+            rows: (0..c.thermal.len()).map(|i| thermal_cells(c, i)).collect(),
+            numeric_from: 3,
+        });
+        b.push(Block::Para(THERMAL_COMPARE_NOTE.to_string()));
+    }
     if let Some(reg) = reg {
         b.extend(regression_blocks(reg));
     }

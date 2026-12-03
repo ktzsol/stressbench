@@ -311,7 +311,7 @@ mod tests {
                 group: g,
             })
             .collect();
-        CompareReport { workload_id: "w/x".into(), baseline: 0, groups, notes: Vec::new(), mixed }
+        CompareReport { workload_id: "w/x".into(), baseline: 0, groups, notes: Vec::new(), mixed, thermal: Vec::new() }
     }
 
     fn point(repeat: u32, ops: f64, mhz: Option<f64>) -> store::RepeatPoint {
@@ -363,6 +363,42 @@ mod tests {
         assert!(html.contains("base&lt;x&gt;") && !html.contains("base<x>"));
         assert!(!html.contains("clock-normalised"));
         assert!(html.contains("<svg"));
+    }
+
+    #[test]
+    fn compare_thermal_section_only_with_rows() {
+        use analysis::thermal::{BaselineKind, ThermalFit};
+        let mut c = compare_report(None);
+        for fmt in [Format::Markdown, Format::Html] {
+            assert!(!render_compare(&c, None, fmt, &meta()).contains("Thermal"));
+        }
+        let fit = ThermalFit {
+            baseline_kind: BaselineKind::Idle,
+            baseline_temp_c: 40.0,
+            baseline_power_w: Some(20.0),
+            load_s: 600.0,
+            peak_temp_c: 81.0,
+            steady_window_s: 120.0,
+            steady_temp_c: 80.0,
+            steady_power_w: Some(120.0),
+            rise_c: 40.0,
+            slope_c_per_min: Some(0.0),
+            steady: true,
+            time_to_steady_s: Some(200.0),
+            c_per_w: Some(0.4),
+            cooldown: None,
+        };
+        let subject = store::ThermalSubject {
+            label: "CPU package".into(),
+            temp_channel: "t".into(),
+            power_channel: None,
+            fit,
+        };
+        c.thermal.push(store::compare::ThermalRow { group: 1, run_id: 2, subject, vs_baseline_pct: Some(12.5) });
+        for fmt in [Format::Markdown, Format::Html] {
+            let out = render_compare(&c, None, fmt, &meta());
+            assert!(out.contains("Thermal") && out.contains("°C/W") && out.contains("CPU package"), "{out}");
+        }
     }
 
     #[test]

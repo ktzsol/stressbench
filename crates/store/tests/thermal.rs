@@ -266,3 +266,71 @@ fn soak_stopped_during_idle_has_no_thermal() {
     db.set_derived(id, None);
     assert_eq!(db.store.thermal(id).unwrap(), None);
 }
+
+/// Soak events with the load settling towards `steady_c`, `load_s` seconds of load and a cooldown back to 40 °C.
+fn soak_events_at(steady_c: f64, load_s: u64) -> Vec<RunEvent> {
+    let end = 60 + load_s;
+    let mut ev = vec![phase(0, SoakPhase::IdleBaseline)];
+    ev.extend((0..60).map(|t| tick(t, 40.0, 20.0)));
+    ev.push(phase(60, SoakPhase::Load));
+    ev.push(RunEvent::RepeatStarted { repeat: 0, t_ns: 60 * S });
+    ev.extend((60..end).map(|t| tick(t, steady_c - (steady_c - 40.0) * (-((t - 60) as f64) / 60.0).exp(), 120.0)));
+    ev.push(phase(end, SoakPhase::Cooldown));
+    ev.extend((end..end + 120).map(|t| tick(t, 40.0 + (steady_c - 40.0) * (-((t - end) as f64) / 15.0).exp(), 20.0)));
+    ev
+}
+
+fn started_labeled(label: &str, soak: bool) -> RunEvent {
+    let RunEvent::Started { run_id, started_at, mut spec, descriptor, resolved_params, threads, channels, system, affinity, cycle } =
+        started("cpu.mock", cpu_channels(), soak)
+    else {
+        unreachable!()
+    };
+    spec.label = Some(label.into());
+    RunEvent::Started { run_id, started_at, spec, descriptor, resolved_params, threads, channels, system, affinity, cycle }
+}
+
+fn compare_labels(db: &Db, labels: &[&str]) -> store::compare::CompareReport {
+    let req = store::compare::CompareRequest {
+        labels: labels.iter().map(|l| l.to_string()).collect(),
+        workload_id: Some("cpu.mock".into()),
+        ..Default::default()
+    };
+    db.store.compare(&req).unwrap_or_else(|e| panic!("{:?}", e.error))
+}
+
+#[test]
+fn compare_thermal_rows_with_delta_vs_baseline() {
+    let mut db = Db::new();
+    db.record(started_labeled("a", true), soak_events_at(70.0, 600), 780);
+    db.record(started_labeled("b", true), soak_events_at(80.0, 600), 780);
+    let r = compare_labels(&db, &["a", "b"]);
+    assert_eq!(r.thermal.len(), 2, "{:?}", r.thermal);
+    assert_eq!((r.thermal[0].group, r.thermal[1].group), (0, 1));
+    assert!(r.thermal.iter().all(|t| t.subject.label == "CPU package"));
+    assert!(r.thermal[0].vs_baseline_pct.is_none());
+    let pct = r.thermal[1].vs_baseline_pct.expect("delta");
+    assert!((pct - 33.3).abs() < 1.0, "{pct}");
+}
+
+#[test]
+fn compare_plain_runs_have_no_thermal_rows() {
+    let mut db = Db::new();
+    let a = db.record(started_labeled("a", false), plain_events(), 305);
+    let b = db.record(started_labeled("b", false), plain_events(), 305);
+    for id in [a, b] {
+        assert!(db.store.thermal(id).unwrap().is_some_and(|t| !t.is_empty()), "plain run has a LoadStart fit");
+    }
+    assert!(compare_labels(&db, &["a", "b"]).thermal.is_empty());
+}
+
+#[test]
+fn compare_not_steady_row_has_no_delta() {
+    let mut db = Db::new();
+    db.record(started_labeled("a", true), soak_events_at(70.0, 600), 780);
+    db.record(started_labeled("b", true), soak_events_at(80.0, 90), 270);
+    let r = compare_labels(&db, &["a", "b"]);
+    let b = r.thermal.iter().find(|t| t.group == 1).expect("row for b");
+    assert!(!b.subject.fit.steady, "{:?}", b.subject.fit);
+    assert!(b.vs_baseline_pct.is_none());
+}

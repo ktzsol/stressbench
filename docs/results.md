@@ -258,6 +258,26 @@ Caveats: temperatures and power are the sensors' readings, not wall power; AMD T
 temperature shown elsewhere (suite reports, `max_temperature`) is unchanged: it covers the whole run, including the idle and
 cooldown phases.
 
+### Comparing thermal results
+
+`compare`, `report compare` and the GUI Compare view show one thermal row per compared run and subject (baseline and
+steady temperature, rise, time to steady, °C/W, cooldown) under the comparison table. Only runs recorded with a soak (an
+idle baseline or a cooldown) get a row. `vs baseline` is the change of °C/W against the mean °C/W of the baseline group's
+steady runs for the same subject; only runs with an idle baseline have a °C/W, and a run that did not reach steady state
+is marked `(not steady)`, gets no `vs baseline` and is left out of the baseline mean. Compare runs that started from the
+same idle state, fan profile and room temperature.
+
+Every `thermal-soak` run carries the label `thermal-soak` and the suite stores two workloads, so give each setup its own
+label and pick the workload:
+
+```
+stressbench suite run thermal-soak --label paste-a
+stressbench suite run thermal-soak --label paste-b
+stressbench compare --workload cpu.fft --label paste-a --label paste-b
+```
+
+In the GUI set the suite Label in the Run setup, then compare those labels in the Compare view.
+
 ## PCIe link health
 
 For a run of a `gpu.*` or NVMe `storage.*` workload, or a `sys.*` run with a GPU role, Stressbench judges the PCIe link of the stressed device. Nothing is stored for it: the verdict is recomputed whenever you view the run, so older runs show it too wherever the data was recorded. It appears in the `run` summary, the run report and the GUI History detail.
@@ -384,7 +404,8 @@ stressbench report suite 3 --format md --out suite-3.md
 
 `report run <id>` writes a report of one stored run: the run, the system, the configuration and parameters, and the
 throughput. `report compare` writes the comparison table and a clock-normalised regression section (leave that out with
-`--no-regress`); it takes the same selection flags as `compare` and the regression thresholds of `regress`.
+`--no-regress`); it takes the same selection flags as `compare` and the regression thresholds of `regress`. When a
+compared run has thermal results, the comparison report also contains a Thermal table.
 `report suite <id>` writes one report for a stored suite: a header, a step table and the run section of each step
 (`--summary-only` keeps only the header and the table).
 

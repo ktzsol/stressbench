@@ -5,7 +5,8 @@ use eframe::egui;
 use egui_plot::{GridMark, HLine, Line, Plot, PlotPoints, Points};
 use std::path::{Path, PathBuf};
 use store::compare::{
-    BASELINE_NOT_FOUND, CompareNote, CompareReport, CompareRequest, GroupReport, MULTIPLE_WORKLOADS,
+    BASELINE_NOT_FOUND, CompareNote, CompareReport, CompareRequest, GroupReport, MULTIPLE_WORKLOADS, THERMAL_COLUMNS,
+    THERMAL_COMPARE_NOTE, thermal_cells,
 };
 use store::{RegressionInput, RegressionReport, Store, StoreError};
 
@@ -355,6 +356,22 @@ fn report_ui(ui: &mut egui::Ui, r: &CompareReport) {
     });
     chart(ui, r);
     ui.weak(CAVEAT);
+    if !r.thermal.is_empty() {
+        ui.strong("Thermal");
+        egui::Grid::new("compare-thermal").striped(true).show(ui, |ui| {
+            for h in THERMAL_COLUMNS {
+                ui.strong(h);
+            }
+            ui.end_row();
+            for i in 0..r.thermal.len() {
+                for cell in thermal_cells(r, i) {
+                    ui.label(cell);
+                }
+                ui.end_row();
+            }
+        });
+        ui.weak(THERMAL_COMPARE_NOTE);
+    }
 }
 
 fn chart(ui: &mut egui::Ui, r: &CompareReport) {

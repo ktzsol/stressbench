@@ -191,6 +191,9 @@ stressbench compare --workload cpu.fft --label A --label B --baseline A
 `compare --json` includes a `notes` array of strings (as `regress --json` does). When the compared GPU or NVMe runs saw
 different PCIe links under load, one of the notes says so; `regress` and `track` add the same note.
 
+When a compared run has thermal results (a soak run), `compare` prints a thermal table under the comparison table, one row
+per run and subject with the °C/W change against the baseline group; `--json` adds a `thermal` key with the same rows.
+
 ## regress
 
 Find the peak before a throughput regression across labelled configurations, normalised by reference clock. The order
@@ -291,7 +294,7 @@ stressbench report suite 3 --format md --out -
 ### report compare
 
 Comparison plus a clock-normalised regression report. It takes the selection and analysis options of `compare` and
-`regress`.
+`regress`. The report includes the Thermal table when a compared run has thermal results.
 
 | Flag | Value | Default | Meaning |
 |---|---|---|---|

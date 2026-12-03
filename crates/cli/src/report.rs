@@ -8,7 +8,10 @@ use std::borrow::Cow;
 use std::fmt::Display;
 use std::io::{self, BufWriter, Write};
 use std::path::PathBuf;
-use store::compare::{CAVEAT, CompareNote, CompareReport, CompareRequest, GROUP_COLUMNS, group_cells};
+use store::compare::{
+    CAVEAT, CompareNote, CompareReport, CompareRequest, GROUP_COLUMNS, THERMAL_COLUMNS, THERMAL_COMPARE_NOTE, group_cells,
+    thermal_cells,
+};
 use store::{RegressionReport, RunDetail, RunRow, Store, StoreError};
 // the regression helpers live in the `store` crate's glob-exported module; alias them for readability
 use store as regression;
@@ -153,6 +156,20 @@ fn render_text(r: &CompareReport) -> String {
     }
     s.push_str(CAVEAT);
     s.push('\n');
+    if !r.thermal.is_empty() {
+        let mut table: Vec<Vec<String>> = vec![THERMAL_COLUMNS.iter().map(|h| h.to_string()).collect()];
+        table.extend((0..r.thermal.len()).map(|i| thermal_cells(r, i)));
+        let widths: Vec<usize> =
+            (0..THERMAL_COLUMNS.len()).map(|c| table.iter().map(|row| row[c].chars().count()).max().unwrap_or(0)).collect();
+        s.push_str("\nthermal:\n");
+        for row in &table {
+            let cells: Vec<String> = row.iter().zip(&widths).map(|(c, w)| format!("{c:<w$}")).collect();
+            s.push_str(cells.join("  ").trim_end());
+            s.push('\n');
+        }
+        s.push_str(THERMAL_COMPARE_NOTE);
+        s.push('\n');
+    }
     s
 }
 
@@ -172,13 +189,31 @@ fn render_json(r: &CompareReport) -> Value {
             })
         })
         .collect();
-    json!({
+    let mut out = json!({
         "workload_id": r.workload_id,
         "baseline": r.groups[r.baseline].group.label,
         "mixed_configs": r.mixed.is_some(),
         "groups": groups,
         "notes": r.notes.iter().map(ToString::to_string).collect::<Vec<_>>(),
-    })
+    });
+    if !r.thermal.is_empty() {
+        out["thermal"] = r
+            .thermal
+            .iter()
+            .map(|t| {
+                json!({
+                    "label": r.groups[t.group].group.label,
+                    "run_id": t.run_id,
+                    "subject": t.subject.label,
+                    "temp_channel": t.subject.temp_channel,
+                    "power_channel": t.subject.power_channel,
+                    "fit": serde_json::to_value(&t.subject.fit).unwrap_or(Value::Null),
+                    "vs_baseline_pct": t.vs_baseline_pct,
+                })
+            })
+            .collect();
+    }
+    out
 }
 
 /// Prints one note the way M2a did.
@@ -966,7 +1001,7 @@ mod tests {
                 group: g,
             })
             .collect();
-        CompareReport { workload_id: "w".into(), baseline: 0, groups, notes: Vec::new(), mixed: None }
+        CompareReport { workload_id: "w".into(), baseline: 0, groups, notes: Vec::new(), mixed: None, thermal: Vec::new() }
     }
 
     fn rows_stats(s: &[f64]) -> SampleStats {
@@ -1000,6 +1035,45 @@ mod tests {
         let text = render_text(&r);
         assert!(text.contains("n<2"));
         assert!(!text.contains("±0.0%"));
+    }
+
+    #[test]
+    fn render_thermal_section_only_with_rows() {
+        use analysis::thermal::{BaselineKind, ThermalFit};
+        let mut r = report(&[(1, "x", &[100.0]), (2, "y", &[200.0])]);
+        assert!(!render_text(&r).contains("thermal:") && render_json(&r).get("thermal").is_none());
+        let fit = ThermalFit {
+            baseline_kind: BaselineKind::Idle,
+            baseline_temp_c: 40.0,
+            baseline_power_w: Some(20.0),
+            load_s: 600.0,
+            peak_temp_c: 81.0,
+            steady_window_s: 120.0,
+            steady_temp_c: 80.0,
+            steady_power_w: Some(120.0),
+            rise_c: 40.0,
+            slope_c_per_min: Some(0.0),
+            steady: true,
+            time_to_steady_s: Some(200.0),
+            c_per_w: Some(0.4),
+            cooldown: None,
+        };
+        let subject = store::ThermalSubject {
+            label: "CPU package".into(),
+            temp_channel: "t".into(),
+            power_channel: Some("p".into()),
+            fit,
+        };
+        r.thermal.push(store::compare::ThermalRow { group: 1, run_id: 2, subject, vs_baseline_pct: Some(12.5) });
+        let text = render_text(&r);
+        let header = text.lines().find(|l| l.starts_with("label") && l.contains("°C/W")).expect("header");
+        assert!(!header.ends_with(' '));
+        assert!(text.contains("\nthermal:\n") && text.contains("CPU package") && text.contains("+12.5 %"));
+        let j = render_json(&r);
+        assert_eq!(j["thermal"][0]["label"], json!("y"));
+        assert_eq!(j["thermal"][0]["run_id"], json!(2));
+        assert_eq!(j["thermal"][0]["vs_baseline_pct"], json!(12.5));
+        assert_eq!(j["thermal"][0]["fit"]["c_per_w"], json!(0.4));
     }
 
     fn descriptor() -> Descriptor {

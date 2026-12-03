@@ -32,7 +32,7 @@ pub struct ThermalSubject {
 }
 
 /// Seconds as "45 s" (under two minutes) or "3m05s".
-fn dur(s: f64) -> String {
+pub(crate) fn dur(s: f64) -> String {
     if s < 120.0 {
         format!("{s:.0} s")
     } else {
@@ -41,7 +41,7 @@ fn dur(s: f64) -> String {
     }
 }
 
-fn temp(c: f64) -> String {
+pub(crate) fn temp(c: f64) -> String {
     format!("{c:.1} °C")
 }
 
@@ -67,7 +67,7 @@ impl ThermalSubject {
     }
 
     /// "back within 2 °C of idle after 45 s" or "ended at 41.2 °C after 2m00s"; None without a cooldown.
-    fn cooldown_text(&self) -> Option<String> {
+    pub(crate) fn cooldown_text(&self) -> Option<String> {
         let c = self.fit.cooldown.as_ref()?;
         Some(match c.recovered_s {
             Some(r) => {
