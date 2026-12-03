@@ -248,15 +248,18 @@ detected.
 stressbench report run 12
 stressbench report run 12 --format md --out run-12.md
 stressbench report compare --label A --label B
+stressbench report suite 3 --format md --out suite-3.md
 ```
 
 `report run <id>` writes a report of one stored run: the run, the system, the configuration and parameters, and the
 throughput. `report compare` writes the comparison table and a clock-normalised regression section (leave that out with
 `--no-regress`); it takes the same selection flags as `compare` and the regression thresholds of `regress`.
+`report suite <id>` writes one report for a stored suite: a header, a step table and the run section of each step
+(`--summary-only` keeps only the header and the table).
 
 - `--format html` (default) writes one self-contained HTML file. `--format md` writes Markdown.
 - Without `--out`, the report goes to a new file in `%LOCALAPPDATA%\Stressbench\reports` and its path is printed.
-  File names are `run-<id>-<time>` and `compare-<workload>-<time>`. `--out -` writes to standard output.
+  File names are `run-<id>-<time>`, `suite-<id>-<time>` and `compare-<workload>-<time>`. `--out -` writes to standard output.
 - In the GUI, the History detail panel and the Compare view have **Export HTML** and **Export Markdown** buttons that
   write into the same reports folder.
 

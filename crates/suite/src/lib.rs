@@ -368,6 +368,32 @@ pub fn rollup(outcomes: &[StepOutcome]) -> engine::RunStatus {
     }
 }
 
+/// Stable snake_case text of a run/suite status ("completed", "completed_with_errors", "cancelled", "failed",
+/// "aborted").
+pub fn status_text(s: engine::RunStatus) -> &'static str {
+    match s {
+        engine::RunStatus::Completed => "completed",
+        engine::RunStatus::CompletedWithErrors => "completed_with_errors",
+        engine::RunStatus::Cancelled => "cancelled",
+        engine::RunStatus::Failed => "failed",
+        engine::RunStatus::Aborted => "aborted",
+    }
+}
+
+/// Text of a step outcome ("completed", ..., "skipped: <why>", "not_run", "start_failed: <why>").
+pub fn outcome_text(o: &StepOutcome) -> String {
+    match o {
+        StepOutcome::Completed => "completed".to_string(),
+        StepOutcome::CompletedWithErrors => "completed_with_errors".to_string(),
+        StepOutcome::Failed => "failed".to_string(),
+        StepOutcome::Aborted => "aborted".to_string(),
+        StepOutcome::Cancelled => "cancelled".to_string(),
+        StepOutcome::Skipped(m) => format!("skipped: {m}"),
+        StepOutcome::NotRun => "not_run".to_string(),
+        StepOutcome::StartFailed(m) => format!("start_failed: {m}"),
+    }
+}
+
 /// One step of a suite run.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct StepRecord {
@@ -699,4 +725,26 @@ pub fn load_all(dir: Option<&Path>) -> (Vec<Loaded>, Vec<String>) {
 /// Look a suite up by name among the [`load_all`] results.
 pub fn find(name: &str, dir: Option<&Path>) -> Result<Loaded, SuiteError> {
     load_all(dir).0.into_iter().find(|l| l.def.name == name).ok_or_else(|| SuiteError::NotFound(name.to_string()))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn status_text_is_snake_case() {
+        assert_eq!(status_text(engine::RunStatus::Completed), "completed");
+        assert_eq!(status_text(engine::RunStatus::CompletedWithErrors), "completed_with_errors");
+        assert_eq!(status_text(engine::RunStatus::Cancelled), "cancelled");
+        assert_eq!(status_text(engine::RunStatus::Failed), "failed");
+        assert_eq!(status_text(engine::RunStatus::Aborted), "aborted");
+    }
+
+    #[test]
+    fn outcome_text_spot_checks() {
+        assert_eq!(outcome_text(&StepOutcome::Completed), "completed");
+        assert_eq!(outcome_text(&StepOutcome::Skipped("x".into())), "skipped: x");
+        assert_eq!(outcome_text(&StepOutcome::NotRun), "not_run");
+        assert_eq!(outcome_text(&StepOutcome::StartFailed("boom".into())), "start_failed: boom");
+    }
 }

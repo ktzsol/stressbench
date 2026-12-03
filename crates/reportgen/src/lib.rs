@@ -1,9 +1,10 @@
-//! Human-readable report export (Markdown and self-contained HTML) for a run and for a comparison.
+//! Human-readable report export (Markdown and self-contained HTML) for a run, a comparison and a suite.
 #![forbid(unsafe_code)]
 
 mod compare;
 mod doc;
 mod run;
+mod suite_doc;
 
 use std::io::{self, Write};
 use std::path::{Path, PathBuf};
@@ -76,6 +77,102 @@ pub fn gather_run(store: &store::Store, id: RunId) -> Result<RunReport, store::S
     Ok(RunReport { detail, summary, points, core_map, link })
 }
 
+/// Everything a suite report shows.
+#[derive(Debug, Clone)]
+pub struct SuiteReport {
+    /// Stored suite row.
+    pub suite: store::SuiteRow,
+    /// Parsed definition_json; None if it no longer parses.
+    pub def: Option<suite::SuiteDef>,
+    /// Parsed summary_json; None for an interrupted/unfinished suite or unparsable JSON.
+    pub summary: Option<suite::SuiteSummary>,
+    /// One entry per step 1..=N, N = max(planned_steps, highest stored suite_step, highest summary step).
+    pub steps: Vec<SuiteStepReport>,
+    /// Gathered with full run data (per-step run sections and the System section are rendered only when true).
+    pub with_runs: bool,
+}
+
+/// One step of a suite report.
+#[derive(Debug, Clone)]
+pub struct SuiteStepReport {
+    /// 1-based step number.
+    pub step: u32,
+    /// Step name, else its workload id.
+    pub title: String,
+    /// Workload id (definition step, else the run row, else the summary record, else "?").
+    pub workload: String,
+    /// Resolved outcome; None only when it comes from the run row status (no summary record and no classification
+    /// possible).
+    pub outcome: Option<suite::StepOutcome>,
+    /// Display text: `suite::outcome_text(outcome)` when Some, else the run row status / "unfinished".
+    pub outcome_text: String,
+    /// The stored run of this step, if any. Full (`gather_run`) when gathered with runs, else light (detail and
+    /// summary only).
+    pub run: Option<RunReport>,
+    /// Hottest temperature of that run.
+    pub max_temp: Option<store::MaxTemp>,
+}
+
+/// Loads a suite and its steps. Only a missing suite or a failing store read is fatal; an unreadable definition or
+/// summary leaves `def` / `summary` None. `with_runs` loads each step run fully (`gather_run`) for the run sections.
+pub fn gather_suite(store: &store::Store, id: i64, with_runs: bool) -> Result<SuiteReport, store::StoreError> {
+    let suite = store.get_suite(id)?;
+    let def = suite::SuiteDef::from_json(&suite.definition_json, &format!("<suite {id}>")).ok();
+    let summary = suite.summary_json.as_deref().and_then(|j| serde_json::from_str::<suite::SuiteSummary>(j).ok());
+    let runs = store.suite_runs(id)?;
+    let n = [
+        suite.planned_steps,
+        runs.iter().map(|(s, _)| *s).max().unwrap_or(0),
+        summary.as_ref().and_then(|s| s.steps.iter().map(|r| r.step).max()).unwrap_or(0),
+    ]
+    .into_iter()
+    .max()
+    .unwrap_or(0);
+    let mut steps = Vec::new();
+    for k in 1..=n {
+        let rec = summary.as_ref().and_then(|s| s.steps.iter().find(|r| r.step == k));
+        let def_step = def.as_ref().and_then(|d| d.steps.get(k as usize - 1));
+        // The run the summary names, else the newest stored run of this step (a retried step keeps the newest).
+        let row = rec
+            .and_then(|r| r.run_id)
+            .and_then(|rid| runs.iter().find(|(_, row)| row.id == rid))
+            .or_else(|| runs.iter().rev().find(|(s, _)| *s == k))
+            .map(|(_, row)| row);
+        let run = match row {
+            Some(row) if with_runs => Some(gather_run(store, row.id)?),
+            Some(row) => Some(RunReport {
+                detail: store.get_run(row.id)?,
+                summary: store.summary(row.id)?,
+                points: None,
+                core_map: None,
+                link: None,
+            }),
+            None => None,
+        };
+        let max_temp = row.and_then(|row| store.max_temperature(row.id).ok().flatten());
+        let workload = def_step
+            .map(|d| d.workload.clone())
+            .or_else(|| row.map(|r| r.workload_id.clone()))
+            .or_else(|| rec.map(|r| r.workload.clone()))
+            .unwrap_or_else(|| "?".to_string());
+        let title = def_step.and_then(|d| d.name.clone()).filter(|n| !n.trim().is_empty()).unwrap_or_else(|| workload.clone());
+        let run_summary = run.as_ref().and_then(|r| r.summary.as_ref());
+        let (outcome, outcome_text) = if let Some(rec) = rec {
+            (Some(rec.outcome.clone()), suite::outcome_text(&rec.outcome))
+        } else if let (Some(ds), Some(rs)) = (def_step, run_summary) {
+            let o = suite::classify(ds, rs);
+            let t = suite::outcome_text(&o);
+            (Some(o), t)
+        } else if let Some(row) = row {
+            (None, row.status.clone().unwrap_or_else(|| "unfinished".to_string()))
+        } else {
+            (Some(suite::StepOutcome::NotRun), suite::outcome_text(&suite::StepOutcome::NotRun))
+        };
+        steps.push(SuiteStepReport { step: k, title, workload, outcome, outcome_text, run, max_temp });
+    }
+    Ok(SuiteReport { suite, def, summary, steps, with_runs })
+}
+
 fn render(title: &str, blocks: &[doc::Block], fmt: Format) -> String {
     match fmt {
         Format::Markdown => doc::to_markdown(blocks),
@@ -86,6 +183,12 @@ fn render(title: &str, blocks: &[doc::Block], fmt: Format) -> String {
 /// Renders a single-run report.
 pub fn render_run(r: &RunReport, fmt: Format, meta: &Meta) -> String {
     let (title, blocks) = run::run_blocks(r, meta);
+    render(&title, &blocks, fmt)
+}
+
+/// Renders a suite report.
+pub fn render_suite(r: &SuiteReport, fmt: Format, meta: &Meta) -> String {
+    let (title, blocks) = suite_doc::suite_blocks(r, meta);
     render(&title, &blocks, fmt)
 }
 
@@ -112,6 +215,11 @@ pub fn default_reports_dir() -> PathBuf {
 /// File stem of a run report: `run-<id>-<file_ts>`.
 pub fn run_stem(id: RunId, meta: &Meta) -> String {
     format!("run-{id}-{}", meta.file_ts)
+}
+
+/// File stem of a suite report: `suite-<id>-<file_ts>`.
+pub fn suite_stem(id: i64, meta: &Meta) -> String {
+    format!("suite-{id}-{}", meta.file_ts)
 }
 
 /// File stem of a comparison report: `compare-<workload>-<file_ts>`, the workload id sanitised for file names.
@@ -587,9 +695,230 @@ mod tests {
         }
     }
 
+    const SUITE_JSON: &str = r#"{"name":"burn","description":"Burn <in>","steps":[
+        {"workload":"t.x","name":"warm up","duration":"1s"},
+        {"workload":"t.x","optional":true,"duration":"1s"},
+        {"workload":"t.x","duration":"1s"}]}"#;
+
+    /// Exactly what `run_suite` stores: the validated definition re-serialised.
+    fn suite_def_json(json: &str) -> String {
+        suite::SuiteDef::from_json(json, "t").expect("definition parses").to_json()
+    }
+
+    fn begin_suite(store: &mut store::Store, json: &str, planned: u32) -> i64 {
+        store
+            .begin_suite(&store::NewSuite {
+                uuid: uuid::Uuid::new_v4().to_string(),
+                name: "burn".into(),
+                label: Some("lab".into()),
+                definition_json: suite_def_json(json),
+                planned_steps: planned,
+            })
+            .unwrap()
+    }
+
+    fn run_summary(status: RunStatus, failure: Option<workload_api::WlError>, iterations: u64) -> RunSummary {
+        RunSummary {
+            status,
+            wall_ns: 20,
+            iterations,
+            errors: 0,
+            repeats: if iterations > 0 { vec![repeat(0, 100.0), repeat(1, 110.0)] } else { Vec::new() },
+            failure,
+            hw_errors: 0,
+            hw_memory_errors: 0,
+            hw_sources: Vec::new(),
+            abort: None,
+            abandoned_workers: 0,
+        }
+    }
+
+    fn step_system() -> engine::SystemInfo {
+        let mut sys = engine::SystemInfo::default();
+        sys.cpu.brand = "Suite CPU".into();
+        sys
+    }
+
+    /// A step run of suite `suite_id`; `temp` adds a temperature and a (hotter) clock channel.
+    fn record_step(
+        store: &mut store::Store,
+        suite_id: i64,
+        step: u32,
+        summary: RunSummary,
+        temp: Option<f64>,
+    ) -> RunId {
+        let mut ev = started("step", step_system());
+        let channels = serde_json::from_value(serde_json::json!([
+            {"id": "cpu.temp", "name": "CPU temp", "unit": "C", "kind": "temperature_c"},
+            {"id": "cpu.clock", "name": "Clock", "unit": "MHz", "kind": "clock_mhz"}
+        ]))
+        .unwrap();
+        if let (RunEvent::Started { channels: c, .. }, Some(_)) = (&mut ev, temp) {
+            *c = channels;
+        }
+        let mut rec = store.recorder_for_suite(suite_id, step);
+        let id = rec.record(&ev).unwrap().unwrap();
+        if let Some(t) = temp {
+            let readings = serde_json::from_value(serde_json::json!([
+                {"channel": "cpu.temp", "value": t},
+                {"channel": "cpu.clock", "value": 5000.0}
+            ]))
+            .unwrap();
+            rec.record(&RunEvent::Telemetry { t_ns: 1, readings }).unwrap();
+        }
+        rec.record(&RunEvent::Finished(summary)).unwrap();
+        rec.finish().unwrap();
+        id
+    }
+
+    fn unsupported_run() -> RunSummary {
+        let failure = workload_api::WlError::new(workload_api::ErrorKind::Unsupported, "no gpu");
+        run_summary(RunStatus::Failed, Some(failure), 0)
+    }
+
+    fn finish_suite(store: &mut store::Store, id: i64, records: Vec<suite::StepRecord>) {
+        let outcomes: Vec<suite::StepOutcome> = records.iter().map(|r| r.outcome.clone()).collect();
+        let summary = suite::SuiteSummary { status: suite::rollup(&outcomes), steps: records, wall_s: 12.34 };
+        assert!(store.finish_suite(id, summary.status, &serde_json::to_string(&summary).unwrap()).unwrap());
+    }
+
+    fn step_record(step: u32, run_id: Option<RunId>, outcome: suite::StepOutcome) -> suite::StepRecord {
+        suite::StepRecord { step, workload: "t.x".into(), run_id, outcome }
+    }
+
+    #[test]
+    fn suite_report_finished_suite_with_skipped_and_unreached_steps() {
+        let mut store = store::Store::open_in_memory().unwrap();
+        let id = begin_suite(&mut store, SUITE_JSON, 3);
+        let r1 = record_step(&mut store, id, 1, run_summary(RunStatus::Completed, None, 2), Some(71.5));
+        let r2 = record_step(&mut store, id, 2, unsupported_run(), None);
+        finish_suite(
+            &mut store,
+            id,
+            vec![
+                step_record(1, Some(r1), suite::StepOutcome::Completed),
+                step_record(2, Some(r2), suite::StepOutcome::Skipped("no gpu".into())),
+                step_record(3, None, suite::StepOutcome::NotRun),
+            ],
+        );
+        let r = gather_suite(&store, id, true).unwrap();
+        assert!(r.def.is_some() && r.summary.is_some() && r.with_runs);
+        assert_eq!(r.steps.len(), 3);
+        assert_eq!(r.steps[0].title, "warm up");
+        assert_eq!(r.steps[1].title, "t.x");
+        assert_eq!(r.steps[2].outcome, Some(suite::StepOutcome::NotRun));
+        assert_eq!(r.steps[0].max_temp.as_ref().map(|t| t.value), Some(71.5));
+        let md = render_suite(&r, Format::Markdown, &meta());
+        assert!(md.starts_with("# Stressbench suite #1 — burn"), "{md}");
+        assert!(!md.contains("Suite definition could not be read"), "{md}");
+        assert!(md.contains("Burn <in>") && md.contains("| Label | lab |"), "{md}");
+        assert!(md.contains("| Status | completed |") && md.contains("12.3 s"), "{md}");
+        assert!(md.contains("3 planned · 1 run · 1 skipped · 1 not run"), "{md}");
+        assert!(md.contains("skipped: no gpu") && md.contains("not_run"), "{md}");
+        assert!(md.contains(&format!("#{r1}")) && md.contains(&format!("#{r2}")), "{md}");
+        assert!(md.contains("71.5 °C (CPU temp)") && md.contains("1.0500e2"), "{md}");
+        assert!(md.contains("Step 1 · Run"), "{md}");
+        assert!(md.contains(&format!("## Step 1 — warm up (run #{r1})")), "{md}");
+        assert_eq!(md.matches("\n## System\n").count(), 1, "{md}");
+        assert!(md.contains("Suite CPU"), "{md}");
+        assert!(!md.contains("Step 2 —") && !md.contains("Step 3 —"), "{md}");
+        assert!(md.contains("Generated by Stressbench 9.9.9"));
+        // Summary only: header and table, no run sections and no System section.
+        let light = gather_suite(&store, id, false).unwrap();
+        let md = render_suite(&light, Format::Markdown, &meta());
+        assert!(!md.contains("Step 1 ·") && !md.contains("Step 1 —") && !md.contains("## System"), "{md}");
+        assert!(md.contains("skipped: no gpu") && md.contains("71.5 °C (CPU temp)"), "{md}");
+        assert!(light.steps[0].run.as_ref().is_some_and(|r| r.points.is_none() && r.summary.is_some()));
+    }
+
+    #[test]
+    fn suite_report_html_is_one_document_with_a_section_per_step() {
+        let mut store = store::Store::open_in_memory().unwrap();
+        let id = begin_suite(&mut store, SUITE_JSON, 2);
+        let r1 = record_step(&mut store, id, 1, run_summary(RunStatus::Completed, None, 2), None);
+        let r2 = record_step(&mut store, id, 2, run_summary(RunStatus::Completed, None, 2), None);
+        finish_suite(
+            &mut store,
+            id,
+            vec![
+                step_record(1, Some(r1), suite::StepOutcome::Completed),
+                step_record(2, Some(r2), suite::StepOutcome::Completed),
+            ],
+        );
+        let html = render_suite(&gather_suite(&store, id, true).unwrap(), Format::Html, &meta());
+        assert!(html.starts_with("<!doctype html>"));
+        assert_eq!(html.matches("<html").count(), 1);
+        assert!(html.contains("Step 1 —") && html.contains("Step 2 —"), "{html}");
+        assert!(html.contains("Burn &lt;in&gt;") && !html.contains("Burn <in>"));
+    }
+
+    #[test]
+    fn suite_report_unfinished_suite_shows_unreached_steps_as_not_run() {
+        let mut store = store::Store::open_in_memory().unwrap();
+        let id = begin_suite(&mut store, SUITE_JSON, 3);
+        record_step(&mut store, id, 1, run_summary(RunStatus::Completed, None, 2), None);
+        let r = gather_suite(&store, id, true).unwrap();
+        assert!(r.summary.is_none());
+        assert_eq!(r.steps.len(), 3);
+        assert_eq!(r.steps[0].outcome, Some(suite::StepOutcome::Completed));
+        assert_eq!(r.steps[1].outcome, Some(suite::StepOutcome::NotRun));
+        assert_eq!(r.steps[2].outcome_text, "not_run");
+        let md = render_suite(&r, Format::Markdown, &meta());
+        assert!(md.contains("| Status | unfinished |"), "{md}");
+        assert!(md.contains("3 planned · 1 run · 2 not run"), "{md}");
+        assert!(!md.contains("| Finished |"), "{md}");
+        let light = render_suite(&gather_suite(&store, id, false).unwrap(), Format::Markdown, &meta());
+        assert!(!light.contains("Wall time"), "{light}");
+    }
+
+    #[test]
+    fn suite_report_without_summary_classifies_an_optional_step_skipped_at_start() {
+        let mut store = store::Store::open_in_memory().unwrap();
+        let id = begin_suite(&mut store, SUITE_JSON, 3);
+        record_step(&mut store, id, 1, run_summary(RunStatus::Completed, None, 2), None);
+        record_step(&mut store, id, 2, unsupported_run(), None);
+        let r = gather_suite(&store, id, true).unwrap();
+        assert!(r.steps[1].outcome_text.starts_with("skipped"), "{:?}", r.steps[1].outcome_text);
+        let md = render_suite(&r, Format::Markdown, &meta());
+        assert!(md.contains("3 planned · 1 run · 1 skipped · 1 not run"), "{md}");
+        assert!(!md.contains("Step 2 —"), "{md}");
+    }
+
+    #[test]
+    fn suite_report_interrupted_suite_and_unreadable_definition() {
+        let mut store = store::Store::open_in_memory().unwrap();
+        let id = begin_suite(&mut store, SUITE_JSON, 3);
+        record_step(&mut store, id, 1, run_summary(RunStatus::Completed, None, 2), None);
+        let mut r = gather_suite(&store, id, false).unwrap();
+        r.suite.crash = Some(
+            serde_json::from_str(r#"{"cause":"process_exit","detected_at":"2026-01-01T00:00:00Z"}"#).unwrap(),
+        );
+        let md = render_suite(&r, Format::Markdown, &meta());
+        assert!(md.contains("Suite interrupted: process ended without finishing the run — planned 3, got 1 step(s)"), "{md}");
+        assert!(md.contains("| Status | interrupted |"), "{md}");
+        // A definition that no longer parses: names come from the runs, with a warning.
+        let bad = store
+            .begin_suite(&store::NewSuite {
+                uuid: uuid::Uuid::new_v4().to_string(),
+                name: "old".into(),
+                label: None,
+                definition_json: "{\"name\":\"old\"}".into(),
+                planned_steps: 1,
+            })
+            .unwrap();
+        record_step(&mut store, bad, 1, run_summary(RunStatus::Completed, None, 2), None);
+        let r = gather_suite(&store, bad, true).unwrap();
+        assert!(r.def.is_none());
+        assert_eq!(r.steps[0].title, "t.x");
+        let md = render_suite(&r, Format::Markdown, &meta());
+        assert!(md.contains("Suite definition could not be read; step names are taken from the runs."), "{md}");
+        assert!(matches!(gather_suite(&store, 99, true), Err(store::StoreError::SuiteNotFound(99))));
+    }
+
     #[test]
     fn stems_and_formats() {
         assert_eq!(run_stem(7, &meta()), "run-7-20260102-030405");
+        assert_eq!(suite_stem(3, &meta()), "suite-3-20260102-030405");
         assert_eq!(compare_stem("a/b:c.d-e_f g", &meta()), "compare-a_b_c.d-e_f_g-20260102-030405");
         assert_eq!((Format::Markdown.extension(), Format::Html.extension()), ("md", "html"));
         assert!(default_reports_dir().ends_with("reports"));

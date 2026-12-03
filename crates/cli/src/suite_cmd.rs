@@ -318,29 +318,6 @@ pub(crate) fn drive_steps(
     }
 }
 
-fn status_text(s: engine::RunStatus) -> &'static str {
-    match s {
-        engine::RunStatus::Completed => "completed",
-        engine::RunStatus::CompletedWithErrors => "completed_with_errors",
-        engine::RunStatus::Cancelled => "cancelled",
-        engine::RunStatus::Failed => "failed",
-        engine::RunStatus::Aborted => "aborted",
-    }
-}
-
-fn outcome_text(o: &StepOutcome) -> String {
-    match o {
-        StepOutcome::Completed => "completed".to_string(),
-        StepOutcome::CompletedWithErrors => "completed_with_errors".to_string(),
-        StepOutcome::Failed => "failed".to_string(),
-        StepOutcome::Aborted => "aborted".to_string(),
-        StepOutcome::Cancelled => "cancelled".to_string(),
-        StepOutcome::Skipped(m) => format!("skipped: {m}"),
-        StepOutcome::NotRun => "not_run".to_string(),
-        StepOutcome::StartFailed(m) => format!("start_failed: {m}"),
-    }
-}
-
 fn mode_text(m: workload_api::Mode) -> &'static str {
     match m {
         workload_api::Mode::Stress => "stress",
@@ -354,7 +331,7 @@ pub(crate) fn render_summary(def: &SuiteDef, s: &SuiteSummary, suite_id: Option<
     let mut lines = vec![format!(
         "suite {}: {} in {wall}{}",
         def.name,
-        status_text(s.status),
+        suite::status_text(s.status),
         suite_id.map_or(String::new(), |id| format!(" (suite id {id})"))
     )];
     for r in &s.steps {
@@ -363,7 +340,7 @@ pub(crate) fn render_summary(def: &SuiteDef, s: &SuiteSummary, suite_id: Option<
             .get((r.step as usize).wrapping_sub(1))
             .map_or(r.workload.as_str(), |d| d.name.as_deref().unwrap_or(&d.workload));
         let run = r.run_id.map_or(String::new(), |id| format!("  run {id}"));
-        lines.push(format!("  {:>3}  {:<24} {}{run}", r.step, title, outcome_text(&r.outcome)));
+        lines.push(format!("  {:>3}  {:<24} {}{run}", r.step, title, suite::outcome_text(&r.outcome)));
     }
     lines.join("\n")
 }

@@ -160,9 +160,11 @@ fn list_suites_newest_first_and_limited() {
 }
 
 #[test]
-fn get_suite_missing_is_not_found() {
+fn get_suite_missing_is_suite_not_found() {
     let store = Store::open_in_memory().unwrap();
-    assert!(matches!(store.get_suite(999), Err(StoreError::NotFound(999))));
+    let err = store.get_suite(999).unwrap_err();
+    assert!(matches!(err, StoreError::SuiteNotFound(999)));
+    assert_eq!(err.to_string(), "suite 999 not found");
 }
 
 const B: ProcessIdentity = ProcessIdentity { pid: 12, created: 12 };

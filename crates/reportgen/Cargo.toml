@@ -9,6 +9,7 @@ rust-version.workspace = true
 store.workspace = true
 analysis.workspace = true
 engine.workspace = true
+suite.workspace = true
 serde_json.workspace = true
 chrono.workspace = true
 

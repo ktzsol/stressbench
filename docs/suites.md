@@ -126,6 +126,24 @@ Result. The summary lists every step with its outcome and run id. The exit code 
 with the codes of `stressbench run`: 0 completed, 2 completed with errors, 3 failed, 130 cancelled, 4 aborted. A
 failed pre-flight or bad arguments exit with 1.
 
+## Suite report
+
+`stressbench report suite <suite id>` writes one HTML or Markdown report for a stored suite (`suite run` prints the
+suite id; `--format`, `--out` and the default file location are the same as for `report run`). It contains:
+
+- A header: label, description, status, start and finish time, wall time, how many steps were planned, run, skipped and
+  not run, and the suite uuid.
+- A step table with one row per step: step number, name, workload, outcome, run id, mean ops/s, verify errors, hardware
+  errors and the hottest temperature reading of the run.
+- One System section (the machine is the same for every step), then for each step that ran the full run section of
+  that step (configuration, parameters, throughput, per-core quality and so on), under headings that start with
+  `Step <n>`. `--summary-only` leaves the System section and the run sections out.
+
+A suite that was interrupted shows a warning with "planned N, got M" steps; steps that were never reached show
+`not_run`. An optional step that was skipped at its start shows as `skipped: <reason>` in the table and has no run
+section of its own. Known limit: in an interrupted suite, an optional step that was skipped at pre-flight has no stored
+run, so it shows `not_run`.
+
 ## Built-in suites
 
 | Suite            | Steps | About  | Content |

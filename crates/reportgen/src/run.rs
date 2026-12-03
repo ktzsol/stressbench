@@ -204,10 +204,26 @@ pub(crate) fn system_rows(sys: &Value) -> Vec<(String, String)> {
     rows
 }
 
+/// The System rows of a stored run (empty when system_json is missing or yields nothing).
+pub(crate) fn system_rows_of(d: &store::RunDetail) -> Vec<(String, String)> {
+    let sys = d.system_json.as_deref().and_then(|j| serde_json::from_str::<Value>(j).ok());
+    sys.as_ref().map(system_rows).unwrap_or_default()
+}
+
 pub(crate) fn run_blocks(r: &RunReport, meta: &Meta) -> (String, Vec<Block>) {
     let row = &r.detail.row;
     let title = format!("Stressbench run #{} — {}", row.id, row.workload_id);
-    let mut b = vec![Block::Title(title.clone()), Block::Heading("Run".into())];
+    let mut b = vec![Block::Title(title.clone())];
+    b.extend(run_body(r, true));
+    b.push(footer(meta));
+    (title, b)
+}
+
+/// Everything of a run report between the title and the footer. `system` false omits the "System" section (a suite
+/// report shows it once for all steps).
+pub(crate) fn run_body(r: &RunReport, system: bool) -> Vec<Block> {
+    let row = &r.detail.row;
+    let mut b = vec![Block::Heading("Run".into())];
     let mut kv = vec![
         ("Label".to_string(), store::label_text(&row.label).to_string()),
         ("Mode".to_string(), row.mode.clone()),
@@ -251,13 +267,14 @@ pub(crate) fn run_blocks(r: &RunReport, meta: &Meta) -> (String, Vec<Block>) {
         )));
     }
 
-    b.push(Block::Heading("System".into()));
-    let sys = r.detail.system_json.as_deref().and_then(|j| serde_json::from_str::<Value>(j).ok());
-    let rows = sys.as_ref().map(system_rows).unwrap_or_default();
-    if rows.is_empty() {
-        b.push(Block::Para("System information was not recorded for this run.".into()));
-    } else {
-        b.push(Block::KeyValues(rows));
+    if system {
+        b.push(Block::Heading("System".into()));
+        let rows = system_rows_of(&r.detail);
+        if rows.is_empty() {
+            b.push(Block::Para("System information was not recorded for this run.".into()));
+        } else {
+            b.push(Block::KeyValues(rows));
+        }
     }
 
     b.push(Block::Heading("Configuration".into()));
@@ -343,8 +360,7 @@ pub(crate) fn run_blocks(r: &RunReport, meta: &Meta) -> (String, Vec<Block>) {
     if let Some(m) = &r.core_map {
         b.extend(core_quality_blocks(m));
     }
-    b.push(footer(meta));
-    (title, b)
+    b
 }
 
 /// "Per-core quality" section: one table row per topology core plus the notes under it.

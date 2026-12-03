@@ -107,13 +107,13 @@ impl Store {
         self.recorder_with(Some((suite, step)))
     }
 
-    /// One suite; `StoreError::NotFound(id)` if absent.
+    /// One suite; `StoreError::SuiteNotFound(id)` if absent.
     pub fn get_suite(&self, id: SuiteId) -> Result<SuiteRow, StoreError> {
         use rusqlite::OptionalExtension;
         self.conn
             .query_row(&format!("SELECT {SUITE_COLS} FROM suites WHERE id = ?1"), params![id], row_to_suite)
             .optional()?
-            .ok_or(StoreError::NotFound(id))
+            .ok_or(StoreError::SuiteNotFound(id))
     }
 
     /// Most recent first (ORDER BY id DESC LIMIT ?).
@@ -144,5 +144,20 @@ impl Store {
             out.push(r?);
         }
         Ok(out)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn get_suite_missing_is_suite_not_found() {
+        let store = Store::open_in_memory().unwrap();
+        let err = store.get_suite(999).unwrap_err();
+        assert!(matches!(err, StoreError::SuiteNotFound(999)));
+        assert_eq!(err.to_string(), "suite 999 not found");
+        // A missing run keeps its own wording.
+        assert_eq!(store.summary(999).unwrap_err().to_string(), "run 999 not found");
     }
 }

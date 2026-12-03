@@ -2295,6 +2295,7 @@ dependencies = [
  "engine",
  "serde_json",
  "store",
+ "suite",
  "uuid",
  "workload-api",
 ]

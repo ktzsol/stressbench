@@ -13,6 +13,8 @@ pub mod devices;
 pub mod drift;
 pub mod link_health;
 mod longitudinal;
+mod max_temp;
+pub use max_temp::MaxTemp;
 mod regression;
 mod suites;
 pub use bundle::{
@@ -72,6 +74,9 @@ pub enum StoreError {
     /// Run not found.
     #[error("run {0} not found")]
     NotFound(i64),
+    /// Suite not found.
+    #[error("suite {0} not found")]
+    SuiteNotFound(i64),
     /// Events arrived in an invalid order.
     #[error("protocol: {0}")]
     Protocol(String),

@@ -242,7 +242,7 @@ stressbench export 1 2 3 --format csv --out runs.csv
 
 ## report
 
-Write an HTML or Markdown report. It has two subcommands. See [results.md](results.md).
+Write an HTML or Markdown report. It has three subcommands. See [results.md](results.md).
 
 ### report run
 
@@ -256,6 +256,22 @@ Report for one stored run.
 
 ```
 stressbench report run 12 --format md --out -
+```
+
+### report suite
+
+Report for one stored suite: a header, a per-step table and, for each step that ran, the run section of that step. The
+suite id is printed by `suite run`. See [suites.md](suites.md#suite-report).
+
+| Flag | Value | Default | Meaning |
+|---|---|---|---|
+| `<SUITE_ID>` | suite id | | Required. |
+| `--summary-only` | | off | Header and step table only: no per-step run sections and no System section. |
+| `--format` | `md`, `html` | `html` | Report format. `html` is self-contained. |
+| `--out` | path or `-` | a new file in `%LOCALAPPDATA%\Stressbench\reports` | Output file (`-` = stdout). The path is printed. |
+
+```
+stressbench report suite 3 --format md --out -
 ```
 
 ### report compare
