@@ -100,6 +100,7 @@ Threads and affinity:
 | `--idle` | comma-separated durations | `2ms,20ms,200ms,2s` | Idle lengths cycled after each load window, 1 to 16 entries of 1 ms to 10 min. Implies `--transitions`. |
 | `--idle-before` | duration | none | Idle baseline before the load, with telemetry and hardware-error recording but no workers. Enables the soak phases. See [results.md](results.md#soak-phases). |
 | `--cooldown` | duration | none | Cooldown after the last repeat, recorded the same way. Enables the soak phases. |
+| `--ambient` | °C | none | Room temperature you measured. Thermal results add the steady temperature over it; °C/W and `track` do not use it. |
 
 The soak phases (each 1 ms to 1 h) add wall time to the run and are recorded as `soak_phase` events. Abort limits watch the baseline and
 the load only; a limit cannot trip during the cooldown. The cooldown is skipped when the load stops early (Ctrl+C, an abort, a failure, or

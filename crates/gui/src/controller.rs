@@ -506,13 +506,15 @@ impl RunController {
     /// Runs `def` unattended on a driver thread with the semantics of `stressbench suite run`: pre-flight of every
     /// step, steps in order (each a stored run linked to the suite when `opts.store_path` is set), the suite's stop
     /// rules, `stop`/`shutdown` = cancel the current step and end the suite. `label` overrides the label of every
-    /// run; `overlay` is merged over each step's abort limits like the CLI `--abort-*` flags. Returns `Err` (nothing
-    /// stored, no suite row) when a run or suite is active, a step is invalid, an abort limit of a runnable step
-    /// cannot be resolved or an explicitly chosen source fails.
+    /// run; `ambient_c` is the room temperature recorded in every run's spec; `overlay` is merged over each step's
+    /// abort limits like the CLI `--abort-*` flags. Returns `Err` (nothing stored, no suite row) when a run or suite
+    /// is active, a step is invalid, an abort limit of a runnable step cannot be resolved or an explicitly chosen
+    /// source fails.
     pub fn start_suite(
         &mut self,
         def: suite::SuiteDef,
         label: Option<String>,
+        ambient_c: Option<f64>,
         overlay: Option<suite::AbortDef>,
         opts: &RunOptions,
     ) -> Result<(), String> {
@@ -609,6 +611,7 @@ impl RunController {
             checks,
             limits,
             label,
+            ambient_c,
             opts: opts.clone(),
             pre_ids,
             pre_hw,

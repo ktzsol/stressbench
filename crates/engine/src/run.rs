@@ -297,6 +297,11 @@ impl Engine {
                 return Err(EngineError::InvalidSpec("soak phases must be at most 1 h".into()));
             }
         }
+        if let Some(a) = spec.ambient_c
+            && !crate::ambient_ok(a)
+        {
+            return Err(EngineError::InvalidSpec("ambient temperature must be -30..60 °C".into()));
+        }
         abort::validate_static(&spec.abort)?;
         Ok((factory, descriptor, resolved))
     }
@@ -1593,6 +1598,24 @@ mod abort_tests {
             Err(EngineError::InvalidSpec(m)) => m,
             Err(other) => panic!("wrong error: {other}"),
             Ok(_) => panic!("expected InvalidSpec"),
+        }
+    }
+
+    #[test]
+    fn ambient_range_is_validated() {
+        let with = |a: f64| {
+            let mut s = spec(AbortLimits::default());
+            s.ambient_c = Some(a);
+            s
+        };
+        let (e, _) = eng(K::Spin);
+        for ok in [22.5, -5.0, -30.0, 60.0] {
+            assert!(e.check(&with(ok)).is_ok(), "{ok} should be accepted");
+        }
+        assert!(e.check(&spec(AbortLimits::default())).is_ok());
+        for bad in [61.0, -31.0, f64::NAN, f64::INFINITY] {
+            let m = invalid(with(bad), vec![], vec![]);
+            assert!(m.contains("ambient"), "{bad}: {m}");
         }
     }
 

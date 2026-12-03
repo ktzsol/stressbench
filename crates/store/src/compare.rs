@@ -55,9 +55,20 @@ pub fn group_cells(r: &CompareReport, i: usize) -> Vec<String> {
     ]
 }
 
-/// Thermal table header (10 columns).
-pub const THERMAL_COLUMNS: [&str; 10] =
-    ["label", "run", "subject", "baseline", "steady", "rise", "to steady", "°C/W", "vs baseline", "cooldown"];
+/// Thermal table header (11 columns).
+pub const THERMAL_COLUMNS: [&str; 11] = [
+    "label",
+    "run",
+    "subject",
+    "baseline",
+    "steady",
+    "rise",
+    "over ambient",
+    "to steady",
+    "°C/W",
+    "vs baseline",
+    "cooldown",
+];
 
 /// Footnote under the thermal table.
 pub const THERMAL_COMPARE_NOTE: &str = "Thermal: °C/W needs an idle baseline (--idle-before). Compare runs that \
@@ -88,6 +99,7 @@ pub fn thermal_cells(r: &CompareReport, i: usize) -> Vec<String> {
         baseline,
         steady,
         format!("{:+.1} °C", f.rise_c),
+        f.over_ambient_c.map(|d| format!("{d:+.1} °C")).unwrap_or_else(dash),
         f.time_to_steady_s.map(dur).unwrap_or_else(dash),
         f.c_per_w.map(|c| format!("{c:.3}")).unwrap_or_else(dash),
         row.vs_baseline_pct.map(|p| format!("{p:+.1} %")).unwrap_or_else(dash),
@@ -790,6 +802,8 @@ mod tests {
             time_to_steady_s: Some(200.0),
             c_per_w: Some(0.4),
             cooldown: Some(CooldownFit { window_s: 120.0, end_temp_c: 41.0, recovered_s: Some(45.0) }),
+            ambient_c: Some(22.0),
+            over_ambient_c: Some(58.0),
         };
         let subject = |fit: ThermalFit| crate::ThermalSubject {
             label: "CPU package".into(),
@@ -804,6 +818,8 @@ mod tests {
         plain.time_to_steady_s = None;
         plain.c_per_w = None;
         plain.cooldown = None;
+        plain.ambient_c = None;
+        plain.over_ambient_c = None;
         let thermal = vec![
             ThermalRow { group: 1, run_id: 2, subject: subject(fit), vs_baseline_pct: Some(12.5) },
             ThermalRow { group: 0, run_id: 1, subject: subject(plain), vs_baseline_pct: None },
@@ -813,13 +829,14 @@ mod tests {
         assert_eq!(c.len(), THERMAL_COLUMNS.len());
         assert_eq!(
             c,
-            ["y", "2", "CPU package", "40.0 °C idle", "80.0 °C, 120 W", "+40.0 °C", "3m20s", "0.400", "+12.5 %",
-             "back within 2 °C of idle after 45 s"]
+            ["y", "2", "CPU package", "40.0 °C idle", "80.0 °C, 120 W", "+40.0 °C", "+58.0 °C", "3m20s", "0.400",
+             "+12.5 %", "back within 2 °C of idle after 45 s"]
         );
+        // Without an entered room temperature the "over ambient" cell is a dash.
         let c = thermal_cells(&r, 1);
         assert_eq!(
             c,
-            ["x", "1", "CPU package", "40.0 °C load start", "80.0 °C (not steady)", "+40.0 °C", "-", "-", "-", "-"]
+            ["x", "1", "CPU package", "40.0 °C load start", "80.0 °C (not steady)", "+40.0 °C", "-", "-", "-", "-", "-"]
         );
     }
 

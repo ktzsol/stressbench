@@ -63,6 +63,9 @@ pub struct SuiteRunArgs {
     /// Configuration label for every run of the suite (overrides the suite's own label).
     #[arg(long)]
     label: Option<String>,
+    /// Room temperature in °C (optional; thermal results also show the steady temperature over it).
+    #[arg(long, value_name = "°C", allow_negative_numbers = true, value_parser = crate::parse_ambient)]
+    ambient: Option<f64>,
     /// Do not store the suite or its runs.
     #[arg(long)]
     no_store: bool,
@@ -389,6 +392,7 @@ pub(crate) fn run_suite(a: SuiteRunArgs, db: &Path, slot: &CancelSlot) -> Result
             let step = &def.steps[i];
             let k = u32::try_from(i + 1).unwrap_or(u32::MAX);
             let mut spec = def.run_spec(i, a.label.as_deref());
+            spec.ambient_c = a.ambient;
             spec.abort = limits[i].clone().expect("checked Ok");
             eprintln!(
                 "\n== step {k}/{n}: {} ({}, {}) ==",
@@ -888,7 +892,9 @@ mod tests {
         let (file, db) = (temp_path("json"), temp_path("db"));
         std::fs::write(&file, RUN_SUITE).expect("write suite");
         let file_s = file.to_str().expect("utf8");
-        let a = parse_run(&["--file", file_s, "--telemetry", "none", "--hw-errors", "none", "--label", "t"]);
+        let a = parse_run(&[
+            "--file", file_s, "--telemetry", "none", "--hw-errors", "none", "--label", "t", "--ambient", "21.5",
+        ]);
         let res = run_suite(a, &db, &CancelSlot::default());
         let _ = std::fs::remove_file(&file);
         assert_eq!(res, Ok(0));
@@ -908,8 +914,22 @@ mod tests {
         assert_eq!(outcomes[..2], [StepOutcome::Completed, StepOutcome::Completed]);
         assert!(matches!(outcomes[2], StepOutcome::Skipped(_)), "{outcomes:?}");
         assert_eq!(summary.steps[0].run_id, Some(runs[0].1.id));
+        // --ambient reaches every step's stored spec.
+        for (_, run) in &runs {
+            let spec = store.get_run(run.id).expect("run").spec_json;
+            assert!(spec.contains("\"ambient_c\":21.5"), "{spec}");
+        }
         drop(store);
         remove_db(&db);
+    }
+
+    #[test]
+    fn suite_run_ambient_flag_parses() {
+        assert_eq!(parse_run(&["X"]).ambient, None);
+        assert_eq!(parse_run(&["X", "--ambient", "-5"]).ambient, Some(-5.0));
+        assert_eq!(parse_run(&["X", "--ambient", "22.5"]).ambient, Some(22.5));
+        let bad = <crate::Cli as clap::Parser>::try_parse_from(["stressbench", "suite", "run", "X", "--ambient", "61"]);
+        assert!(bad.is_err());
     }
 
     #[test]

@@ -194,7 +194,8 @@ first repeat and a cooldown after the last. Telemetry and hardware-error polling
 keeps counting, but no worker exists, so no iterations are recorded. Each phase is 1 ms to 1 h.
 
 In the GUI, tick **Soak phases** in the run setup and set the idle baseline and cooldown in seconds; the built-in
-`thermal-soak` suite sets both for each step.
+`thermal-soak` suite sets both for each step. The optional **Room temperature** field (under Label, for single runs and
+suites) records the room temperature you measured; see the thermal analysis below.
 
 The start of each phase is stored as a `soak_phase` event (`idle_baseline`, `load`, `cooldown`) with its time since run start
 and the planned length. It is not an error and counts as nothing. The thermal analysis (below) uses these markers to split a run's
@@ -248,21 +249,24 @@ cooldown. A soak run stopped during the idle baseline has no load and no analysi
   steady temperature to the end of the load. Only given for a steady run.
 - **Thermal resistance (°C/W):** rise divided by the power rise (steady power minus idle power). Needs the idle baseline and a
   power rise of at least 5 W.
+- **Over ambient:** steady temperature minus the room temperature you entered with `--ambient` or the GUI **Room
+  temperature** field. Shown only when entered. A warning is added when the idle baseline is more than 1 °C below the entered
+  room temperature, which usually means a wrong entry. °C/W stays relative to the idle baseline and does not use it.
 - **Cooldown:** the temperature at the end of the cooldown and, with the idle baseline, the time until it was back within
   2 °C of the idle temperature; otherwise the summary shows the temperature the cooldown ended at.
 
 It appears in the run report (a `Thermal` section), the GUI History detail and the CLI summary of a stored run (`--no-store`
 runs print nothing, there is nothing to read).
 
-Caveats: temperatures and power are the sensors' readings, not wall power; AMD Tctl may include a vendor offset; °C/W needs an idle baseline (`--idle-before`) and a power rise of at least 5 W. The maximum
+Caveats: temperatures and power are the sensors' readings, not wall power; AMD Tctl may include a vendor offset; °C/W needs an idle baseline (`--idle-before`) and a power rise of at least 5 W; over ambient uses the room temperature you entered, not a sensor reading. The maximum
 temperature shown elsewhere (suite reports, `max_temperature`) is unchanged: it covers the whole run, including the idle and
 cooldown phases.
 
 ### Comparing thermal results
 
 `compare`, `report compare` and the GUI Compare view show one thermal row per compared run and subject (baseline and
-steady temperature, rise, time to steady, °C/W, cooldown) under the comparison table. Only runs recorded with a soak (an
-idle baseline or a cooldown) get a row. `vs baseline` is the change of °C/W against the mean °C/W of the baseline group's
+steady temperature, rise, over ambient (when a room temperature was entered), time to steady, °C/W, cooldown) under
+the comparison table. Only runs recorded with a soak (an idle baseline or a cooldown) get a row. `vs baseline` is the change of °C/W against the mean °C/W of the baseline group's
 steady runs for the same subject; only runs with an idle baseline have a °C/W, and a run that did not reach steady state
 is marked `(not steady)`, gets no `vs baseline` and is left out of the baseline mean. Compare runs that started from the
 same idle state, fan profile and room temperature.

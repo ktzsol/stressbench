@@ -271,6 +271,9 @@ struct RunArgs {
     /// Idle after the load with telemetry recording, a humantime duration; enables the soak phases.
     #[arg(long, value_parser = humantime::parse_duration)]
     cooldown: Option<Duration>,
+    /// Room temperature in °C (optional; thermal results also show the steady temperature over it).
+    #[arg(long, value_name = "°C", allow_negative_numbers = true, value_parser = parse_ambient)]
+    ambient: Option<f64>,
     /// Do not store the run.
     #[arg(long)]
     no_store: bool,
@@ -278,6 +281,15 @@ struct RunArgs {
     src: SourceArgs,
     #[command(flatten)]
     abort: AbortArgs,
+}
+
+/// `--ambient` value: a finite room temperature within the range the engine accepts.
+pub(crate) fn parse_ambient(s: &str) -> Result<f64, String> {
+    s.trim()
+        .parse::<f64>()
+        .ok()
+        .filter(|c| engine::ambient_ok(*c))
+        .ok_or_else(|| "room temperature must be a number from -30 to 60 °C".to_string())
 }
 
 /// The soak phases the run flags ask for; either `--idle-before` or `--cooldown` enables them.
@@ -1381,6 +1393,7 @@ fn cmd_run(a: RunArgs, db: &std::path::Path) -> Result<u8, String> {
     spec.cycle_dwell = a.dwell;
     spec.load_schedule = load_schedule_of(&a);
     spec.soak = soak_of(&a);
+    spec.ambient_c = a.ambient;
     spec.abort = a.abort.limits()?;
 
     let threads = resolve_threads(a.threads);
@@ -1983,7 +1996,7 @@ impl Live {
 mod tests {
     use super::{
         Cli, Cmd, LoadSchedule, PcieRow, build_rows, describe_json, exit_code, list_row, load_schedule_of,
-        nvme_health_lines, parse_channel_limit, pcie_row_lines, soak_of, spd_port_note, take_hint_with,
+        nvme_health_lines, parse_ambient, parse_channel_limit, pcie_row_lines, soak_of, spd_port_note, take_hint_with,
     };
     use clap::{CommandFactory, Parser};
     use std::sync::atomic::AtomicBool;
@@ -2096,6 +2109,33 @@ mod tests {
         );
         // --idle (transition idle lengths) is a different flag and does not enable the soak.
         assert_eq!(of(&["--idle", "5ms"]), None);
+    }
+
+    #[test]
+    fn ambient_flag_parses_into_the_run_args() {
+        let of = |flags: &[&str]| {
+            let mut v = vec!["stressbench", "run", "X"];
+            v.extend_from_slice(flags);
+            match Cli::try_parse_from(v).map(|c| c.cmd) {
+                Ok(Cmd::Run(r)) => Ok(r.ambient),
+                Ok(_) => panic!("not run"),
+                Err(e) => Err(e),
+            }
+        };
+        assert_eq!(of(&[]).unwrap(), None);
+        assert_eq!(of(&["--ambient", "22.5"]).unwrap(), Some(22.5));
+        assert_eq!(of(&["--ambient", "-5"]).unwrap(), Some(-5.0));
+        assert_eq!(of(&["--ambient=-5"]).unwrap(), Some(-5.0));
+        assert!(of(&["--ambient", "61"]).is_err());
+    }
+
+    #[test]
+    fn ambient_parser_accepts_the_range_only() {
+        assert_eq!(parse_ambient("22.5"), Ok(22.5));
+        assert_eq!(parse_ambient("-5"), Ok(-5.0));
+        for bad in ["61", "-31", "NaN", "inf", "x", ""] {
+            assert!(parse_ambient(bad).is_err(), "{bad}");
+        }
     }
 
     #[test]

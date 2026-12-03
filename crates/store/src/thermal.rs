@@ -9,7 +9,8 @@ use std::collections::HashSet;
 
 /// Caveat shown under the report section.
 pub const THERMAL_NOTE: &str = "Temperatures and power are the sensors' readings, not wall power. AMD Tctl may \
-    include a vendor offset. °C/W needs an idle baseline (--idle-before) and a power rise of at least 5 W.";
+    include a vendor offset. °C/W needs an idle baseline (--idle-before) and a power rise of at least 5 W. Over \
+    ambient uses the room temperature you entered (--ambient).";
 
 /// CPU package (temperature, power) channel pairs, first present wins.
 const CPU_PAIRS: [(&str, &str); 3] = [
@@ -101,6 +102,9 @@ impl ThermalSubject {
         if let (Some(c), Some(p)) = (f.c_per_w, f.steady_power_w) {
             s.push_str(&format!("; {c:.3} °C/W at {p:.0} W"));
         }
+        if let (Some(d), Some(a)) = (f.over_ambient_c, f.ambient_c) {
+            s.push_str(&format!("; {d:+.1} °C over ambient {}", temp(a)));
+        }
         if let Some(c) = self.cooldown_text() {
             s.push_str(&format!("; cooldown {c}"));
         }
@@ -133,31 +137,53 @@ impl ThermalSubject {
             (Some(_), true) => format!("steady{slope}"),
             (Some(_), false) => format!("NOT steady{slope}"),
         };
-        vec![
+        let mut rows = vec![
             kv("Sensor", sensor),
             kv("Baseline", baseline),
             kv("Steady", steady),
             kv("Rise", format!("{:+.1} °C", f.rise_c)),
+        ];
+        if let (Some(d), Some(a)) = (f.over_ambient_c, f.ambient_c) {
+            rows.push(kv("Over ambient", format!("{d:+.1} °C (room {}, entered)", temp(a))));
+        }
+        rows.extend([
             kv("Peak", temp(f.peak_temp_c)),
             kv("Steadiness", steadiness),
             kv("Time to steady", f.time_to_steady_s.map_or_else(|| "-".to_string(), dur)),
             kv("Thermal resistance", f.c_per_w.map_or_else(|| "-".to_string(), |c| format!("{c:.3} °C/W"))),
             kv("Cooldown", self.cooldown_text().unwrap_or_else(|| "-".to_string())),
-        ]
+        ]);
+        rows
     }
 
     /// Some(text) iff the temperature was still changing at the end of a load long enough to settle (short runs are
     /// expected to still be heating: no warning, the summary line still says "NOT steady").
+    ///
+    /// Also warns when an Idle baseline is more than 1 °C below the room temperature the user entered (the entry or the
+    /// sensor is off). Both warnings, when they apply, are joined with a space.
     pub fn warning(&self) -> Option<String> {
         let f = &self.fit;
-        let slope = f.slope_c_per_min?;
-        (!f.steady && f.load_s >= ThermalParams::default().steady_min_s).then(|| {
+        let long_unsteady = !f.steady && f.load_s >= ThermalParams::default().steady_min_s;
+        let steadiness = f.slope_c_per_min.filter(|_| long_unsteady).map(|slope| {
             format!(
                 "{}: temperature still changing at the end of the load ({slope:+.2} °C/min); run longer for a \
                  steady-state reading.",
                 self.label
             )
-        })
+        });
+        let ambient = match f.ambient_c {
+            Some(a) if f.baseline_kind == BaselineKind::Idle && f.baseline_temp_c < a - 1.0 => Some(format!(
+                "{}: idle baseline {} is below the entered room temperature {}; check the entry.",
+                self.label,
+                temp(f.baseline_temp_c),
+                temp(a)
+            )),
+            _ => None,
+        };
+        match (steadiness, ambient) {
+            (Some(s), Some(a)) => Some(format!("{s} {a}")),
+            (s, a) => s.or(a),
+        }
     }
 }
 
@@ -256,6 +282,10 @@ impl Store {
             Ok(out)
         };
         let params_default = ThermalParams::default();
+        // The room temperature the user entered; read from the raw JSON so an unparsable spec never fails the scan.
+        let ambient_c = serde_json::from_str::<serde_json::Value>(&detail.spec_json)
+            .ok()
+            .and_then(|v| v.get("ambient_c").and_then(serde_json::Value::as_f64));
         let mut out = Vec::new();
         for (label, temp_channel, power_channel) in subjects {
             let temps = samples(&temp_channel)?;
@@ -263,7 +293,7 @@ impl Store {
                 Some(p) => samples(p)?,
                 None => Vec::new(),
             };
-            if let Some(fit) = analyze(&temps, &power, &windows, &params_default) {
+            if let Some(fit) = analyze(&temps, &power, &windows, &params_default).map(|f| f.with_ambient(ambient_c)) {
                 out.push(ThermalSubject { label, temp_channel, power_channel, fit });
             }
         }
@@ -292,6 +322,8 @@ mod tests {
             time_to_steady_s: Some(245.0),
             c_per_w: Some(0.4),
             cooldown: Some(CooldownFit { window_s: 120.0, end_temp_c: 40.5, recovered_s: Some(45.0) }),
+            ambient_c: None,
+            over_ambient_c: None,
         }
     }
 
@@ -360,6 +392,34 @@ mod tests {
         assert_eq!(get("Steadiness"), "unknown");
         assert_eq!(get("Thermal resistance"), "-");
         assert_eq!(get("Cooldown"), "-");
+    }
+
+    #[test]
+    fn ambient_rows_summary_and_combined_warning() {
+        let plain = subject(fit());
+        assert!(!plain.summary_line().contains("ambient"));
+        assert_eq!(plain.key_values().len(), 9);
+        let mut f = fit().with_ambient(Some(22.0));
+        let s = subject(f.clone());
+        assert!(s.summary_line().contains("0.400 °C/W at 120 W; +58.0 °C over ambient 22.0 °C; cooldown"), "{}", s.summary_line());
+        let kv = s.key_values();
+        assert_eq!(kv.len(), 10);
+        assert_eq!(kv[4], ("Over ambient".to_string(), "+58.0 °C (room 22.0 °C, entered)".to_string()));
+        assert_eq!(kv[3].0, "Rise");
+        assert_eq!(s.warning(), None);
+        // An idle baseline more than 1 °C below the entered room temperature is suspicious; both warnings are joined.
+        f = fit().with_ambient(Some(45.0));
+        let w = subject(f.clone()).warning().expect("ambient warning");
+        assert_eq!(w, "CPU package: idle baseline 40.0 °C is below the entered room temperature 45.0 °C; check the entry.");
+        f.steady = false;
+        f.slope_c_per_min = Some(1.25);
+        f.load_s = 300.0;
+        let both = subject(f.clone()).warning().expect("both");
+        assert!(both.starts_with("CPU package: temperature still changing") && both.ends_with("check the entry."), "{both}");
+        assert!(both.contains("steady-state reading. CPU package: idle baseline"), "{both}");
+        // A load-start baseline says nothing about the room.
+        f.baseline_kind = BaselineKind::LoadStart;
+        assert!(!subject(f).warning().expect("steadiness only").contains("room temperature"));
     }
 
     #[test]

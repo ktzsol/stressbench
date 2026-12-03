@@ -70,8 +70,14 @@ fn plain_events() -> Vec<RunEvent> {
 }
 
 fn started(workload_id: &str, channels: Vec<ChannelDesc>, soak: bool) -> RunEvent {
+    started_with(workload_id, channels, soak, None)
+}
+
+/// Like [`started`], with the room temperature the user entered (`ambient_c`).
+fn started_with(workload_id: &str, channels: Vec<ChannelDesc>, soak: bool, ambient_c: Option<f64>) -> RunEvent {
     let mut spec = RunSpec::new(workload_id, Mode::Bench);
     spec.label = Some("th".into());
+    spec.ambient_c = ambient_c;
     if soak {
         spec.soak = Some(Soak { idle_before_ms: 60_000, cooldown_ms: 120_000 });
     }
@@ -281,8 +287,12 @@ fn soak_events_at(steady_c: f64, load_s: u64) -> Vec<RunEvent> {
 }
 
 fn started_labeled(label: &str, soak: bool) -> RunEvent {
+    started_labeled_ambient(label, soak, None)
+}
+
+fn started_labeled_ambient(label: &str, soak: bool, ambient_c: Option<f64>) -> RunEvent {
     let RunEvent::Started { run_id, started_at, mut spec, descriptor, resolved_params, threads, channels, system, affinity, cycle } =
-        started("cpu.mock", cpu_channels(), soak)
+        started_with("cpu.mock", cpu_channels(), soak, ambient_c)
     else {
         unreachable!()
     };
@@ -333,4 +343,66 @@ fn compare_not_steady_row_has_no_delta() {
     let b = r.thermal.iter().find(|t| t.group == 1).expect("row for b");
     assert!(!b.subject.fit.steady, "{:?}", b.subject.fit);
     assert!(b.vs_baseline_pct.is_none());
+}
+
+fn soak_with_ambient(db: &mut Db, ambient_c: Option<f64>) -> i64 {
+    db.record(started_with("cpu.mock", cpu_channels(), true, ambient_c), soak_events(), 780)
+}
+
+#[test]
+fn thermal_ambient_adds_over_ambient_and_survives_persistence() {
+    let mut db = Db::new();
+    let id = soak_with_ambient(&mut db, Some(22.0));
+    let ts = db.store.thermal(id).unwrap().expect("thermal");
+    let f = &ts[0].fit;
+    assert_eq!(f.ambient_c, Some(22.0));
+    assert!(f.over_ambient_c.is_some_and(|d| (d - (f.steady_temp_c - 22.0)).abs() < 1e-9), "{f:?}");
+    assert!(ts[0].summary_line().contains("over ambient 22.0 °C"), "{}", ts[0].summary_line());
+    assert!(ts[0].key_values().iter().any(|(k, v)| k == "Over ambient" && v.ends_with("(room 22.0 °C, entered)")));
+    assert_eq!(ts[0].warning(), None);
+
+    // The v6 payload written at finish carries the new keys; a fresh scan gives the same subjects.
+    let d = db.derived_value(id);
+    assert_eq!(d["v"], json!(6));
+    assert_eq!(d["thermal"][0]["fit"]["ambient_c"], json!(22.0));
+    assert!(d["thermal"][0]["fit"]["over_ambient_c"].is_number());
+    db.set_derived(id, None);
+    assert_eq!(db.store.thermal(id).unwrap().expect("scanned"), ts);
+}
+
+#[test]
+fn thermal_without_ambient_has_no_over_ambient() {
+    let mut db = Db::new();
+    let id = soak_with_ambient(&mut db, None);
+    let ts = db.store.thermal(id).unwrap().expect("thermal");
+    assert!(ts[0].fit.ambient_c.is_none() && ts[0].fit.over_ambient_c.is_none(), "{:?}", ts[0].fit);
+    assert!(!ts[0].summary_line().contains("over ambient"));
+    assert!(ts[0].key_values().iter().all(|(k, _)| k != "Over ambient"));
+    let d = db.derived_value(id);
+    assert!(d["thermal"][0]["fit"].get("ambient_c").is_none() && d["thermal"][0]["fit"].get("over_ambient_c").is_none());
+}
+
+#[test]
+fn thermal_ambient_above_the_idle_baseline_warns() {
+    let mut db = Db::new();
+    // Idle baseline is 40 °C: a 45 °C room is implausible, 41 °C is within the 1 °C tolerance.
+    let warns = soak_with_ambient(&mut db, Some(45.0));
+    let w = db.store.thermal(warns).unwrap().expect("thermal")[0].warning().expect("warning");
+    assert!(w.contains("below the entered room temperature"), "{w}");
+    assert!(w.contains("40.0 °C") && w.contains("45.0 °C"), "{w}");
+    let quiet = soak_with_ambient(&mut db, Some(41.0));
+    assert_eq!(db.store.thermal(quiet).unwrap().expect("thermal")[0].warning(), None);
+}
+
+#[test]
+fn compare_ambient_does_not_split_groups() {
+    let mut db = Db::new();
+    db.record(started_labeled_ambient("a", true, Some(20.0)), soak_events_at(70.0, 600), 780);
+    db.record(started_labeled_ambient("a", true, Some(28.0)), soak_events_at(70.0, 600), 780);
+    let r = compare_labels(&db, &["a"]);
+    assert_eq!(r.groups.len(), 1, "{:?}", r.groups);
+    assert!(r.mixed.is_none(), "{:?}", r.mixed);
+    assert!(r.thermal.len() == 2 && r.thermal.iter().all(|t| t.group == 0), "{:?}", r.thermal);
+    let amb: Vec<Option<f64>> = r.thermal.iter().map(|t| t.subject.fit.ambient_c).collect();
+    assert!(amb.contains(&Some(20.0)) && amb.contains(&Some(28.0)), "{amb:?}");
 }

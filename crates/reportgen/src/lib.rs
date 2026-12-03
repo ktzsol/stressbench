@@ -408,6 +408,8 @@ mod tests {
             time_to_steady_s: Some(200.0),
             c_per_w: Some(0.4),
             cooldown: None,
+            ambient_c: None,
+            over_ambient_c: None,
         };
         let subject = store::ThermalSubject {
             label: "CPU package".into(),

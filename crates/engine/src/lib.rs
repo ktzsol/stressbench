@@ -149,6 +149,20 @@ pub struct RunSpec {
     /// Idle baseline / cooldown around the load; `None` = neither.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub soak: Option<Soak>,
+    /// Room temperature entered by the user, °C (thermal analysis reports the steady temperature over it); None = not
+    /// entered.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub ambient_c: Option<f64>,
+}
+
+/// Lowest accepted room temperature, °C.
+pub const AMBIENT_MIN_C: f64 = -30.0;
+/// Highest accepted room temperature, °C.
+pub const AMBIENT_MAX_C: f64 = 60.0;
+
+/// True iff `c` is finite and within `AMBIENT_MIN_C..=AMBIENT_MAX_C`.
+pub fn ambient_ok(c: f64) -> bool {
+    c.is_finite() && (AMBIENT_MIN_C..=AMBIENT_MAX_C).contains(&c)
 }
 
 /// Soak phases around the load: an idle baseline before the first repeat and a cooldown after the last.
@@ -249,6 +263,7 @@ impl RunSpec {
             abort: AbortLimits::default(),
             load_schedule: None,
             soak: None,
+            ambient_c: None,
         }
     }
 }

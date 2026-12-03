@@ -132,6 +132,8 @@ pub(crate) struct Driver {
     pub limits: Vec<Option<AbortLimits>>,
     /// Label override for every run of the suite.
     pub label: Option<String>,
+    /// Room temperature entered by the user, recorded in every run's spec.
+    pub ambient_c: Option<f64>,
     pub opts: RunOptions,
     /// Telemetry channel ids and hardware-error presence seen by the pre-flight.
     pub pre_ids: Vec<String>,
@@ -215,6 +217,7 @@ pub(crate) fn drive(d: &Driver, st: &mut DriverState) {
 fn run_step(d: &Driver, st: &mut DriverState, k: u32, i: usize) -> StepRun {
     let step = &d.def.steps[i];
     let mut spec = d.def.run_spec(i, d.label.as_deref());
+    spec.ambient_c = d.ambient_c;
     if let Some(l) = &d.limits[i] {
         spec.abort = l.clone();
     }

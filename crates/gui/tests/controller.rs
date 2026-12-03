@@ -281,7 +281,7 @@ fn suite_runs_and_stores_steps() {
     let path = temp_db();
     let mut ctrl = RunController::new(default_registry().unwrap());
     let def = suite_def(&[cpu_step(1), cpu_step(1)]);
-    ctrl.start_suite(def, None, None, &store_opts(Some(&path))).unwrap();
+    ctrl.start_suite(def, None, None, None, &store_opts(Some(&path))).unwrap();
     assert!(ctrl.is_running() && ctrl.is_suite_running());
     wait_idle(&mut ctrl, Duration::from_secs(60));
     assert!(!ctrl.is_suite_running());
@@ -304,11 +304,32 @@ fn suite_runs_and_stores_steps() {
 }
 
 #[test]
+fn suite_ambient_reaches_every_stored_run_spec() {
+    let path = temp_db();
+    let mut ctrl = RunController::new(default_registry().unwrap());
+    let def = suite_def(&[cpu_step(1), cpu_step(1)]);
+    ctrl.start_suite(def, None, Some(21.5), None, &store_opts(Some(&path))).unwrap();
+    wait_idle(&mut ctrl, Duration::from_secs(60));
+    assert_eq!(suite_summary(&ctrl).status, RunStatus::Completed);
+    let id = lock_suite(&ctrl.suite_progress().unwrap()).suite_id.expect("stored suite id");
+    drop(ctrl);
+    let s = store::Store::open(&path).unwrap();
+    let runs = s.suite_runs(id).unwrap();
+    assert_eq!(runs.len(), 2);
+    for (_, run) in &runs {
+        let spec = s.get_run(run.id).unwrap().spec_json;
+        assert!(spec.contains("\"ambient_c\":21.5"), "{spec}");
+    }
+    drop(s);
+    remove_db(&path);
+}
+
+#[test]
 fn suite_cancel_stops_after_current_step() {
     let path = temp_db();
     let mut ctrl = RunController::new(default_registry().unwrap());
     let def = suite_def(&[cpu_step(30), cpu_step(30)]);
-    ctrl.start_suite(def, None, None, &store_opts(Some(&path))).unwrap();
+    ctrl.start_suite(def, None, None, None, &store_opts(Some(&path))).unwrap();
     let t0 = Instant::now();
     loop {
         assert!(t0.elapsed() < Duration::from_secs(20), "step 1 did not start");
@@ -340,7 +361,7 @@ fn suite_optional_missing_workload_is_skipped() {
     let mut ctrl = RunController::new(default_registry().unwrap());
     let missing = r#"{"workload": "gpu.nonexistent", "optional": true, "duration": "1s"}"#.to_string();
     let def = suite_def(&[cpu_step(1), missing, cpu_step(1)]);
-    ctrl.start_suite(def, Some("lbl".into()), None, &store_opts(None)).unwrap();
+    ctrl.start_suite(def, Some("lbl".into()), None, None, &store_opts(None)).unwrap();
     wait_idle(&mut ctrl, Duration::from_secs(60));
     let sum = suite_summary(&ctrl);
     assert_eq!(sum.status, RunStatus::Completed);
@@ -361,7 +382,7 @@ fn suite_invalid_preflight_errs_and_stores_nothing() {
     let mut ctrl = RunController::new(default_registry().unwrap());
     let bad = r#"{"workload": "cpu.int-mix", "pin": "cores", "cores": [100000], "duration": "1s"}"#.to_string();
     let def = suite_def(&[bad, cpu_step(1)]);
-    let err = ctrl.start_suite(def, None, None, &store_opts(Some(&path))).unwrap_err();
+    let err = ctrl.start_suite(def, None, None, None, &store_opts(Some(&path))).unwrap_err();
     assert!(err.contains("step 1"), "{err}");
     assert!(!ctrl.is_running() && !ctrl.is_suite_running());
     assert!(ctrl.suite_progress().is_none());
@@ -377,11 +398,11 @@ fn suite_overlay_is_strict() {
     let mut ctrl = RunController::new(default_registry().unwrap());
     let opts = RunOptions { telemetry: TelemetryChoice::None, hw_errors: HwErrorsChoice::None, ..RunOptions::default() };
     let temp = suite::AbortDef { temp_c: Some(90.0), ..Default::default() };
-    let err = ctrl.start_suite(suite_def(&[cpu_step(1)]), None, Some(temp), &opts).unwrap_err();
+    let err = ctrl.start_suite(suite_def(&[cpu_step(1)]), None, None, Some(temp), &opts).unwrap_err();
     assert!(err.contains("step 1"), "{err}");
     assert!(!ctrl.is_running());
     let stall = suite::AbortDef { stall: Some(Duration::from_secs(30)), ..Default::default() };
-    ctrl.start_suite(suite_def(&[cpu_step(1)]), None, Some(stall), &opts).unwrap();
+    ctrl.start_suite(suite_def(&[cpu_step(1)]), None, None, Some(stall), &opts).unwrap();
     wait_idle(&mut ctrl, Duration::from_secs(60));
     assert_eq!(suite_summary(&ctrl).status, RunStatus::Completed);
 }
@@ -389,15 +410,15 @@ fn suite_overlay_is_strict() {
 #[test]
 fn suite_and_run_exclude_each_other() {
     let mut ctrl = RunController::new(default_registry().unwrap());
-    ctrl.start_suite(suite_def(&[cpu_step(30)]), None, None, &store_opts(None)).unwrap();
+    ctrl.start_suite(suite_def(&[cpu_step(30)]), None, None, None, &store_opts(None)).unwrap();
     let err = ctrl.start_with(spec(Mode::Stress, 1, None), &RunOptions::default()).unwrap_err();
     assert_eq!(err, "a run is already active");
-    assert!(ctrl.start_suite(suite_def(&[cpu_step(1)]), None, None, &store_opts(None)).is_err());
+    assert!(ctrl.start_suite(suite_def(&[cpu_step(1)]), None, None, None, &store_opts(None)).is_err());
     ctrl.shutdown();
     assert!(!ctrl.is_running());
 
     ctrl.start(spec(Mode::Stress, 30, None)).unwrap();
-    assert!(ctrl.start_suite(suite_def(&[cpu_step(1)]), None, None, &store_opts(None)).is_err());
+    assert!(ctrl.start_suite(suite_def(&[cpu_step(1)]), None, None, None, &store_opts(None)).is_err());
     ctrl.shutdown();
     assert!(!ctrl.is_running());
 }
@@ -406,7 +427,7 @@ fn suite_and_run_exclude_each_other() {
 fn suite_shutdown_finishes_the_stored_suite() {
     let path = temp_db();
     let mut ctrl = RunController::new(default_registry().unwrap());
-    ctrl.start_suite(suite_def(&[cpu_step(30), cpu_step(30)]), None, None, &store_opts(Some(&path))).unwrap();
+    ctrl.start_suite(suite_def(&[cpu_step(30), cpu_step(30)]), None, None, None, &store_opts(Some(&path))).unwrap();
     std::thread::sleep(Duration::from_millis(300));
     let t0 = Instant::now();
     ctrl.shutdown();

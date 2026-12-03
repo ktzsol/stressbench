@@ -104,6 +104,30 @@ pub struct ThermalFit {
     pub c_per_w: Option<f64>,
     /// Cooldown recovery; None without a cooldown window or sample.
     pub cooldown: Option<CooldownFit>,
+    /// Room temperature the user entered for the run, °C.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub ambient_c: Option<f64>,
+    /// steady_temp_c - ambient_c.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub over_ambient_c: Option<f64>,
+}
+
+impl ThermalFit {
+    /// Sets `ambient_c` / `over_ambient_c` from the entered room temperature (both None when `ambient_c` is None or not
+    /// finite).
+    pub fn with_ambient(mut self, ambient_c: Option<f64>) -> Self {
+        match ambient_c.filter(|a| a.is_finite()) {
+            Some(a) => {
+                self.ambient_c = Some(a);
+                self.over_ambient_c = Some(self.steady_temp_c - a).filter(|d| d.is_finite());
+            }
+            None => {
+                self.ambient_c = None;
+                self.over_ambient_c = None;
+            }
+        }
+        self
+    }
 }
 
 fn secs(a: i64, b: i64) -> f64 {
@@ -248,6 +272,8 @@ pub fn analyze(temp: &[(i64, f64)], power: &[(i64, f64)], w: &ThermalWindows, p:
         time_to_steady_s,
         c_per_w,
         cooldown,
+        ambient_c: None,
+        over_ambient_c: None,
     })
 }
 
@@ -298,6 +324,21 @@ mod tests {
         assert!(near(c.window_s, 120.0, 1e-9));
         assert!(c.recovered_s.is_some_and(|r| (30.0..=60.0).contains(&r)), "{c:?}");
         assert!(c.end_temp_c < 41.0, "{c:?}");
+    }
+
+    #[test]
+    fn ambient_is_applied_by_with_ambient_only() {
+        let (temp, power, w) = soak_series();
+        let f = analyze(&temp, &power, &w, &ThermalParams::default()).expect("fit");
+        assert!(f.ambient_c.is_none() && f.over_ambient_c.is_none(), "{f:?}");
+        let steady = f.steady_temp_c;
+        let g = f.clone().with_ambient(Some(22.0));
+        assert_eq!(g.ambient_c, Some(22.0));
+        assert!(near(g.over_ambient_c.expect("over"), steady - 22.0, 1e-9), "{g:?}");
+        for bad in [None, Some(f64::NAN), Some(f64::INFINITY)] {
+            let h = g.clone().with_ambient(bad);
+            assert!(h.ambient_c.is_none() && h.over_ambient_c.is_none(), "{h:?}");
+        }
     }
 
     #[test]

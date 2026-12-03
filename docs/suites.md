@@ -7,7 +7,7 @@ built-in presets and the commands to list, show, validate and run suites (`suite
 stressbench suite list [--json]
 stressbench suite show <name> | --file <path>
 stressbench suite validate <name> | --file <path> [--plugin <dll>]
-stressbench suite run <name> | --file <path> [--label L] [--no-store] [--plugin <dll>]
+stressbench suite run <name> | --file <path> [--label L] [--ambient C] [--no-store] [--plugin <dll>]
     [--telemetry auto|pawnio|nvml|synthetic|none] [--pawnio-modules DIR] [--no-telemetry]
     [--hw-errors auto|whea|mca|none]
     [--abort-temp C] [--abort-power W] [--abort-channel ID=MAX] [--abort-hw-errors N] [--abort-stall D]
@@ -120,6 +120,10 @@ the problems are listed, nothing runs and nothing is stored (exit code 1).
 
 Abort flags. The `--abort-*` flags (same meaning as for `stressbench run`; an unset `--abort-sustain` leaves the suite's
 value) are applied over the suite's and the steps' limits, for every step.
+
+Room temperature. `--ambient C` records the room temperature you measured (-30 to 60 °C) in every run of the suite; thermal
+results then add the steady temperature over it. It is not a suite key: it belongs to the session, not the suite. °C/W and
+`track` do not use it.
 
 Steps. The steps run in order. Each is a normal stored run (unless `--no-store`) linked to the suite and carrying the
 `--label` (or the suite's `label`). The telemetry and hardware error sources are opened again for every step after

@@ -118,6 +118,10 @@ pub struct GuiApp {
     soak: bool,
     idle_before_secs: u64,
     cooldown_secs: u64,
+    /// Room temperature ticked (never persisted, like the label).
+    ambient_on: bool,
+    /// Room temperature, °C (never persisted).
+    ambient_c: f64,
     telemetry: TelemetryChoice,
     hw_errors: HwErrorsChoice,
     abort: settings::AbortSettings,
@@ -295,6 +299,8 @@ impl GuiApp {
             soak: false,
             idle_before_secs: 120,
             cooldown_secs: 300,
+            ambient_on: false,
+            ambient_c: 22.0,
             telemetry: TelemetryChoice::Auto,
             hw_errors: HwErrorsChoice::Auto,
             abort: settings::AbortSettings::default(),
@@ -540,6 +546,7 @@ impl GuiApp {
         spec.abort = self.abort.to_limits();
         let label = self.label.trim();
         spec.label = (!label.is_empty()).then(|| label.to_string());
+        spec.ambient_c = self.ambient_on.then_some(self.ambient_c);
         if matches!(self.pinning, Pinning::Cores | Pinning::CoreCycle) {
             spec.cores = selected_core_ids(&self.core_ids, &self.core_sel);
             if spec.cores.is_empty() {
@@ -716,7 +723,8 @@ impl GuiApp {
                         self.suite_export_result = None;
                         self.suite_export = None;
                         let overlay = self.suite_abort.to_overlay();
-                        self.last_error = self.ctrl.start_suite(def, label, overlay, &opts).err();
+                        let ambient_c = self.ambient_on.then_some(self.ambient_c);
+                        self.last_error = self.ctrl.start_suite(def, label, ambient_c, overlay, &opts).err();
                     }
                     if ui.add_enabled(running, egui::Button::new("Stop")).clicked() {
                         self.ctrl.stop();
@@ -882,6 +890,23 @@ impl GuiApp {
     }
 
     /// Suite mode of the setup form: suite picker, step list with pre-checks, label and the shared sources.
+    /// Optional room temperature entered by the user (single runs and suites): thermal results also show the steady
+    /// temperature over it.
+    fn ambient_row(&mut self, ui: &mut egui::Ui) {
+        ui.horizontal(|ui| {
+            ui.checkbox(&mut self.ambient_on, "Room temperature")
+                .on_hover_text("Optional, entered by you: thermal results also show the steady temperature over it.");
+            if self.ambient_on {
+                ui.add(
+                    egui::DragValue::new(&mut self.ambient_c)
+                        .range(engine::AMBIENT_MIN_C..=engine::AMBIENT_MAX_C)
+                        .speed(0.1)
+                        .suffix(" °C"),
+                );
+            }
+        });
+    }
+
     fn suite_form(&mut self, ui: &mut egui::Ui) {
         self.ensure_suite_checks();
         let names: Vec<(String, String)> = self
@@ -959,6 +984,7 @@ impl GuiApp {
                 "Config label (e.g. 'PBO +200, CO -20'); replaces the label of the suite and its runs",
             );
         });
+        self.ambient_row(ui);
         ui.separator();
         self.sources_section(ui);
         ui.checkbox(&mut self.store_enabled, "Save run to history")
@@ -1083,6 +1109,7 @@ impl GuiApp {
                 "Config label (e.g. 'PBO +200, CO -20'); History and Compare group runs by it",
             );
         });
+        self.ambient_row(ui);
         ui.horizontal(|ui| {
             ui.label("Duration");
             ui.add(
@@ -1832,6 +1859,19 @@ mod tests {
         a.ctrl.shutdown();
     }
 
+    #[test]
+    fn ambient_reaches_the_spec_and_is_not_persisted() {
+        let mut a = app();
+        assert_eq!(a.build_spec().unwrap().ambient_c, None);
+        a.ambient_c = 18.5;
+        assert_eq!(a.build_spec().unwrap().ambient_c, None, "unticked");
+        a.ambient_on = true;
+        assert_eq!(a.build_spec().unwrap().ambient_c, Some(18.5));
+        let snap = serde_json::to_string(&a.settings_snapshot()).unwrap();
+        assert!(!snap.contains("ambient"), "{snap}");
+        a.ctrl.shutdown();
+    }
+
     fn desc(template: &Descriptor, id: &str, name: &str) -> Descriptor {
         let mut d = template.clone();
         d.id = id.into();
@@ -1934,7 +1974,7 @@ mod tests {
         let text = r#"{"name": "hdr", "description": "d", "steps": [
             {"workload": "cpu.int-mix", "mode": "stress", "duration": "1s", "threads": 1}]}"#;
         let def = suite::SuiteDef::from_json(text, "test").unwrap();
-        a.ctrl.start_suite(def, None, None, &a.run_options()).unwrap();
+        a.ctrl.start_suite(def, None, None, None, &a.run_options()).unwrap();
         let ctx = egui::Context::default();
         let input = egui::RawInput {
             screen_rect: Some(egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(960.0, 600.0))),

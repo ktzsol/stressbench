@@ -764,6 +764,8 @@ pub(crate) fn derived_is_finite(d: &Derived) -> bool {
             && opt(f.slope_c_per_min)
             && opt(f.time_to_steady_s)
             && opt(f.c_per_w)
+            && opt(f.ambient_c)
+            && opt(f.over_ambient_c)
             && f.cooldown.as_ref().is_none_or(|c| {
                 c.window_s.is_finite() && c.end_temp_c.is_finite() && c.recovered_s.is_none_or(f64::is_finite)
             })
