@@ -43,7 +43,7 @@ const FULL: &str = r#"{
 fn builtins_parse_and_validate_ok() {
     let all = suite::builtin();
     let names: Vec<&str> = all.iter().map(|d| d.name.as_str()).collect();
-    assert_eq!(names, ["quick-check", "overnight-soak", "baseline", "transition-check"]);
+    assert_eq!(names, ["quick-check", "overnight-soak", "baseline", "transition-check", "thermal-soak"]);
     let e = engine();
     for d in &all {
         let checks = d.validate(&e);
@@ -191,9 +191,9 @@ fn load_all_with_user_dir() {
     w("c-broken.json", "{ not json");
     w("d-readme.txt", "ignored");
     let (loaded, notices) = suite::load_all(Some(&dir));
-    assert_eq!(loaded.len(), 5, "{notices:?}");
-    assert_eq!(loaded[4].def.name, "mine");
-    assert!(matches!(&loaded[4].source, Source::File(p) if p.ends_with("a-mine.json")));
+    assert_eq!(loaded.len(), 6, "{notices:?}");
+    assert_eq!(loaded[5].def.name, "mine");
+    assert!(matches!(&loaded[5].source, Source::File(p) if p.ends_with("a-mine.json")));
     assert_eq!(notices.len(), 2, "{notices:?}");
     assert!(notices.iter().any(|n| n.contains("b-clash.json") && n.contains("already defined")));
     assert!(notices.iter().any(|n| n.contains("c-broken.json")));
@@ -202,7 +202,7 @@ fn load_all_with_user_dir() {
     assert!(suite::load_file(&dir.join("c-broken.json")).is_err());
     let _ = std::fs::remove_dir_all(&dir);
     let (none, n) = suite::load_all(Some(&dir));
-    assert_eq!((none.len(), n.len()), (4, 0));
+    assert_eq!((none.len(), n.len()), (5, 0));
 }
 
 use engine::{AbortLimits, ChannelLimit, RunStatus, RunSummary, UnsatisfiedLimit as U};
@@ -489,4 +489,19 @@ fn estimate_adds_the_soak_phases_once_per_step() {
     assert_eq!(d.estimated(), (Duration::from_secs(30 + 7 * 60), false));
     let d = parse(&one_step(r#"{"workload": "cpu.fft", "mode": "bench", "duration": "10s", "repeats": 3}"#)).expect("parse");
     assert_eq!(d.estimated(), (Duration::from_secs(30), false));
+}
+
+#[test]
+fn thermal_soak_preset_sets_soak_and_label() {
+    let d = suite::builtin().into_iter().find(|d| d.name == "thermal-soak").expect("thermal-soak");
+    assert_eq!(d.steps.len(), 2);
+    for i in 0..2 {
+        let spec = d.run_spec(i, None);
+        assert_eq!(spec.soak, Some(engine::Soak { idle_before_ms: 120_000, cooldown_ms: 300_000 }));
+        assert_eq!(spec.duration, Duration::from_secs(30 * 60));
+        assert_eq!(spec.label.as_deref(), Some("thermal-soak"));
+    }
+    assert!(!d.steps[0].optional);
+    assert!(d.steps[1].optional);
+    assert_eq!(d.estimated(), (Duration::from_secs(74 * 60), false));
 }

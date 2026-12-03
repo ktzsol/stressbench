@@ -86,6 +86,10 @@ pub struct GuiSettings {
     pub load_ms: u64,
     /// Idle lengths cycled after each load window, milliseconds.
     pub idle_ms: Vec<u64>,
+    /// Soak idle baseline before the load, seconds (0..=3600).
+    pub idle_before_secs: u64,
+    /// Soak cooldown after the load, seconds (0..=3600).
+    pub cooldown_secs: u64,
 }
 
 /// Parses a comma-separated list of idle lengths in milliseconds ("2, 20, 200, 2000"); 1 to 16 entries of
@@ -228,6 +232,8 @@ impl Default for GuiSettings {
             suite_name: None,
             load_ms: engine::LoadSchedule::DEFAULT_LOAD_MS,
             idle_ms: engine::LoadSchedule::DEFAULT_IDLE_MS.to_vec(),
+            idle_before_secs: 120,
+            cooldown_secs: 300,
         }
     }
 }
@@ -256,6 +262,8 @@ impl GuiSettings {
         if self.idle_ms.is_empty() {
             self.idle_ms = engine::LoadSchedule::DEFAULT_IDLE_MS.to_vec();
         }
+        self.idle_before_secs = self.idle_before_secs.min(3600);
+        self.cooldown_secs = self.cooldown_secs.min(3600);
         self
     }
 }
@@ -340,6 +348,20 @@ mod tests {
         assert_eq!((s.load_ms, s.idle_ms), (10, vec![7]));
         let s = GuiSettings { idle_ms: vec![0], ..GuiSettings::default() }.sanitized(8);
         assert_eq!(s.idle_ms, vec![2, 20, 200, 2000]);
+    }
+
+    #[test]
+    fn soak_values_default_round_trip_and_clamp() {
+        let s: GuiSettings = serde_json::from_str("{}").unwrap();
+        assert_eq!((s.idle_before_secs, s.cooldown_secs), (120, 300));
+        let dir = temp_dir();
+        let path = dir.join("gui-settings.json");
+        let s = GuiSettings { idle_before_secs: 45, cooldown_secs: 0, ..GuiSettings::default() };
+        save(&path, &s).unwrap();
+        assert_eq!(load(&path).unwrap(), Some(s));
+        let _ = std::fs::remove_dir_all(&dir);
+        let s = GuiSettings { idle_before_secs: 99_999, cooldown_secs: 99_999, ..GuiSettings::default() }.sanitized(8);
+        assert_eq!((s.idle_before_secs, s.cooldown_secs), (3600, 3600));
     }
 
     #[test]

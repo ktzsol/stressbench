@@ -1,6 +1,6 @@
 # Suites
 
-A suite is a named sequence of workload steps stored as a JSON file. This release defines the file format, three
+A suite is a named sequence of workload steps stored as a JSON file. This release defines the file format, five
 built-in presets and the commands to list, show, validate and run suites (`suite run`, see "Running a suite").
 
 ```
@@ -173,6 +173,7 @@ run, so it shows `not_run`.
 | `overnight-soak`   | 5     | 8 h    | `cpu.fft` 2 h; `mem.pattern` 2 h; `cpu.int-mix` 1 h; `gpu.fp32` 1 h (optional); `cpu.fft` core cycle 2 h at 60 s per core. |
 | `baseline`         | 6     | 6 min  | Bench, 3 repeats of 20 s each, label `baseline`, continues after a failure: `cpu.fft`, `cpu.integer-hash`, `mem.bandwidth`, `mem.latency`, `gpu.fp32` (optional), `gpu.vram` (optional). |
 | `transition-check` | 2     | 13 min | Idle↔load schedule (default load 250 ms, idles 2 ms, 20 ms, 200 ms, 2 s): `cpu.fft` all threads 5 min; `cpu.integer-hash` core cycle, 8 min at 30 s per core. |
+| `thermal-soak`     | 2     | 74 min | Label `thermal-soak`; each step 2 min idle baseline, 30 min load, 5 min cooldown: `cpu.fft`; `gpu.fp32` (optional). |
 
 The 4 minute core cycle of `quick-check` at 15 s per core covers 16 cores. For a CPU with more cores, copy the preset
 into a user suite and raise that step's `duration`.

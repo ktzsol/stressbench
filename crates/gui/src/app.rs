@@ -114,6 +114,10 @@ pub struct GuiApp {
     /// Editable idle list text; `idle_ms` is the last valid parse of it.
     idle_text: String,
     idle_ms: Vec<u64>,
+    /// Soak phases ticked (never persisted).
+    soak: bool,
+    idle_before_secs: u64,
+    cooldown_secs: u64,
     telemetry: TelemetryChoice,
     hw_errors: HwErrorsChoice,
     abort: settings::AbortSettings,
@@ -288,6 +292,9 @@ impl GuiApp {
             load_ms: engine::LoadSchedule::DEFAULT_LOAD_MS,
             idle_text: settings::idle_ms_text(&engine::LoadSchedule::DEFAULT_IDLE_MS),
             idle_ms: engine::LoadSchedule::DEFAULT_IDLE_MS.to_vec(),
+            soak: false,
+            idle_before_secs: 120,
+            cooldown_secs: 300,
             telemetry: TelemetryChoice::Auto,
             hw_errors: HwErrorsChoice::Auto,
             abort: settings::AbortSettings::default(),
@@ -352,6 +359,8 @@ impl GuiApp {
         self.load_ms = s.load_ms;
         self.idle_text = settings::idle_ms_text(&s.idle_ms);
         self.idle_ms = s.idle_ms.clone();
+        self.idle_before_secs = s.idle_before_secs;
+        self.cooldown_secs = s.cooldown_secs;
         self.telemetry = s.telemetry;
         self.hw_errors = s.hw_errors;
         self.abort = s.abort.clone();
@@ -406,6 +415,8 @@ impl GuiApp {
             cycle_dwell_secs: self.cycle_dwell_secs,
             load_ms: self.load_ms,
             idle_ms: self.idle_ms.clone(),
+            idle_before_secs: self.idle_before_secs,
+            cooldown_secs: self.cooldown_secs,
             telemetry: self.telemetry,
             hw_errors: self.hw_errors,
             abort: self.abort.clone(),
@@ -543,6 +554,15 @@ impl GuiApp {
             let idle = settings::parse_idle_ms(&self.idle_text).ok()?;
             spec.load_schedule = Some(engine::LoadSchedule { load_ms: self.load_ms, idle_ms: idle });
         }
+        if self.soak {
+            if self.idle_before_secs == 0 && self.cooldown_secs == 0 {
+                return None;
+            }
+            spec.soak = Some(engine::Soak {
+                idle_before_ms: self.idle_before_secs.min(3600) * 1000,
+                cooldown_ms: self.cooldown_secs.min(3600) * 1000,
+            });
+        }
         Some(spec)
     }
 
@@ -615,6 +635,7 @@ impl GuiApp {
             self.threads = 2;
             self.pinning = Pinning::None;
             self.transitions = false;
+            self.soak = false;
             self.abort = settings::AbortSettings::default();
             if let Some(f) = self.forms.get_mut(&sm.opts.workload_id) {
                 f.reset();
@@ -723,9 +744,10 @@ impl GuiApp {
                 ui.colored_label(theme::error(ui), "select at least one core");
             }
             let idle_ok = !self.transitions || settings::parse_idle_ms(&self.idle_text).is_ok();
+            let soak_ok = !self.soak || self.idle_before_secs + self.cooldown_secs > 0;
             ui.horizontal(|ui| {
                 if ui
-                    .add_enabled(!running && valid && !no_cores && idle_ok, egui::Button::new("Start"))
+                    .add_enabled(!running && valid && !no_cores && idle_ok && soak_ok, egui::Button::new("Start"))
                     .clicked()
                     && let Some(spec) = self.build_spec()
                 {
@@ -1166,6 +1188,26 @@ impl GuiApp {
                 ui.colored_label(theme::error(ui), e);
             }
             Err(_) => {}
+        }
+        ui.checkbox(&mut self.soak, "Soak phases").on_hover_text(concat!(
+            "Idle baseline before the load and a cooldown after it, with telemetry running. ",
+            "°C/W needs the idle baseline; the cooldown measures recovery."
+        ));
+        if self.soak {
+            ui.horizontal(|ui| {
+                ui.label("Idle before");
+                ui.add(egui::DragValue::new(&mut self.idle_before_secs).range(0..=3600).suffix(" s"));
+                ui.label("Cooldown");
+                ui.add(egui::DragValue::new(&mut self.cooldown_secs).range(0..=3600).suffix(" s"));
+            });
+            if self.idle_before_secs == 0 && self.cooldown_secs == 0 {
+                ui.colored_label(theme::error(ui), "set an idle baseline or a cooldown");
+            } else if self.idle_before_secs == 0 {
+                ui.weak("Without an idle baseline there is no °C/W.");
+            }
+            if !self.store_enabled {
+                ui.weak("The thermal analysis is only computed for saved runs.");
+            }
         }
         ui.separator();
         self.sources_section(ui);
@@ -1769,6 +1811,24 @@ mod tests {
         assert!(a.build_spec().is_none());
         let snap = a.settings_snapshot();
         assert_eq!((snap.load_ms, snap.idle_ms), (300, vec![5, 50]));
+        a.ctrl.shutdown();
+    }
+
+    #[test]
+    fn soak_reaches_the_spec_and_the_tick_is_not_persisted() {
+        let mut d = app();
+        assert!(d.build_spec().unwrap().soak.is_none());
+        d.ctrl.shutdown();
+        let path = std::env::temp_dir().join(format!("sb-gui-settings-{}.json", uuid::Uuid::new_v4()));
+        let gs = GuiSettings { idle_before_secs: 60, cooldown_secs: 0, ..Default::default() };
+        let mut a = app().with_settings(gs, path);
+        assert!(a.build_spec().unwrap().soak.is_none());
+        a.soak = true;
+        assert_eq!(a.build_spec().unwrap().soak, Some(engine::Soak { idle_before_ms: 60_000, cooldown_ms: 0 }));
+        let snap = a.settings_snapshot();
+        assert_eq!((snap.idle_before_secs, snap.cooldown_secs), (60, 0));
+        a.idle_before_secs = 0;
+        assert!(a.build_spec().is_none());
         a.ctrl.shutdown();
     }
 

@@ -193,6 +193,9 @@ With `--idle-before` and `--cooldown` (suite steps use `idle_before` and `cooldo
 first repeat and a cooldown after the last. Telemetry and hardware-error polling run through both phases and the run clock
 keeps counting, but no worker exists, so no iterations are recorded. Each phase is 1 ms to 1 h.
 
+In the GUI, tick **Soak phases** in the run setup and set the idle baseline and cooldown in seconds; the built-in
+`thermal-soak` suite sets both for each step.
+
 The start of each phase is stored as a `soak_phase` event (`idle_baseline`, `load`, `cooldown`) with its time since run start
 and the planned length. It is not an error and counts as nothing. The thermal analysis (below) uses these markers to split a run's
 telemetry into baseline, load and cooldown.

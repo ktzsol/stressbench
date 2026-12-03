@@ -1,0 +1,12 @@
+{
+  "name": "thermal-soak",
+  "description": "About 74 minutes: idle baseline, 30 min load and cooldown, CPU then GPU, for time to steady temperature and °C/W.",
+  "label": "thermal-soak",
+  "on_failure": "stop",
+  "abort": { "stall": "5m" },
+  "steps": [
+    { "name": "CPU FFT thermal soak", "workload": "cpu.fft", "duration": "30m", "idle_before": "2m", "cooldown": "5m" },
+    { "name": "GPU FP32 thermal soak", "workload": "gpu.fp32", "duration": "30m", "idle_before": "2m", "cooldown": "5m",
+      "optional": true }
+  ]
+}
