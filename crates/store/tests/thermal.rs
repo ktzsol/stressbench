@@ -175,7 +175,7 @@ fn soak_run_has_idle_baseline_resistance_and_cooldown() {
 
     // Persisted at the current version and equal to a fresh scan.
     let d = db.derived_value(id);
-    assert_eq!(d["v"], json!(5));
+    assert_eq!(d["v"], json!(6));
     assert!(d.get("thermal").is_some());
     db.set_derived(id, None);
     assert!(db.derived(id).is_none());

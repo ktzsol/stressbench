@@ -71,6 +71,10 @@ pub struct RunReport {
     pub role_points: Option<Vec<store::RolePoints>>,
     /// Thermal analysis of the stressed CPU package / GPU; None when there is no subject or on error.
     pub thermal: Option<Vec<store::ThermalSubject>>,
+    /// Frame-time analysis of an M6 scene run; None when there is none or on error.
+    pub frame_times: Option<store::FrameTimes>,
+    /// True iff the frame-time read returned Ok(None) for a finished M6 scene run (prints "not available").
+    pub frame_times_unavailable: bool,
 }
 
 /// Loads a run. `get_run` and the summary are fatal on error; the repeat points are optional.
@@ -83,7 +87,22 @@ pub fn gather_run(store: &store::Store, id: RunId) -> Result<RunReport, store::S
     let roles = store.role_throughput(id).ok().flatten();
     let role_points = store.role_points(id).ok().flatten();
     let thermal = store.thermal(id).ok().flatten();
-    Ok(RunReport { detail, summary, points, core_map, link, roles, role_points, thermal })
+    let ft = store.frame_times(id);
+    let frame_times = ft.as_ref().ok().cloned().flatten();
+    let frame_times_unavailable =
+        matches!(ft, Ok(None)) && summary.is_some() && store::is_scene_workload(&detail.row.workload_id);
+    Ok(RunReport {
+        detail,
+        summary,
+        points,
+        core_map,
+        link,
+        roles,
+        role_points,
+        thermal,
+        frame_times,
+        frame_times_unavailable,
+    })
 }
 
 /// Header + rows of the per-role table of a composite run, shared with the GUI: one row per role with its own unit,
@@ -177,6 +196,8 @@ pub fn gather_suite(store: &store::Store, id: i64, with_runs: bool) -> Result<Su
                 roles: None,
                 role_points: None,
                 thermal: None,
+                frame_times: None,
+                frame_times_unavailable: false,
             }),
             None => None,
         };

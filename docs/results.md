@@ -278,6 +278,31 @@ stressbench compare --workload cpu.fft --label paste-a --label paste-b
 
 In the GUI set the suite Label in the Run setup, then compare those labels in the Compare view.
 
+## Frame-time analysis
+
+Runs of `gpu.raster`, `gpu.rt` and their `.d3d12` variants, and `sys.*` runs whose GPU role is one of them, record the GPU
+time of every frame inside each batch (per-frame GPU timestamps). The analysis is the offscreen GPU render time of those
+frames: it is not display pacing or presentation, so it says nothing about vsync, swap chain or compositor behaviour.
+
+Stressbench combines the frames of all batches of a run and reports:
+
+- median, p95 and p99 frame time (nearest rank; the frames are kept in log buckets, so percentiles are accurate to about
+  ±4.5%),
+- the average frame rate (`avg`) and the 1% low: the frame rate of the mean of the slowest 1% of frames,
+- stutter frames: frames slower than 2× the median, counted to bucket precision,
+- the first frame of each batch is left out of all of this: it follows the gap between two batch submissions and
+  differs from the rest (slower in most scenes, faster on Vulkan ray query). Its median is shown with the result, and
+  the report adds an "including first frames" row.
+
+When the fastest 1% of frames is under half the median, the per-frame timestamps of that backend are skewed (Vulkan ray
+query at very small frame times shows this) and the analysis says `not resolvable` instead of printing percentiles; the
+throughput of the batch stays valid. A run with no per-frame data (batches longer than 4096 frames, a device without
+timestamp support, or a run recorded before frame timing existed) shows `not available`.
+
+The line appears in the CLI summary of a stored run, as a "Frame times" section of `report run` and in the GUI History
+detail. It is computed when the run ends and stored with the other derived results; older runs are analysed when you
+view them.
+
 ## PCIe link health
 
 For a run of a `gpu.*` or NVMe `storage.*` workload, or a `sys.*` run with a GPU role, Stressbench judges the PCIe link of the stressed device. Nothing is stored for it: the verdict is recomputed whenever you view the run, so older runs show it too wherever the data was recorded. It appears in the `run` summary, the run report and the GUI History detail.
@@ -403,9 +428,10 @@ stressbench report suite 3 --format md --out suite-3.md
 ```
 
 `report run <id>` writes a report of one stored run: the run, the system, the configuration and parameters, and the
-throughput. `report compare` writes the comparison table and a clock-normalised regression section (leave that out with
-`--no-regress`); it takes the same selection flags as `compare` and the regression thresholds of `regress`. When a
-compared run has thermal results, the comparison report also contains a Thermal table.
+throughput; for `gpu.raster` / `gpu.rt` scene runs it also has a Frame times section. `report compare` writes the
+comparison table and a clock-normalised regression section (leave that out with `--no-regress`); it takes the same
+selection flags as `compare` and the regression thresholds of `regress`. When a compared run
+has thermal results, the comparison report also contains a Thermal table.
 `report suite <id>` writes one report for a stored suite: a header, a step table and the run section of each step
 (`--summary-only` keeps only the header and the table).
 

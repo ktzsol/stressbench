@@ -1572,7 +1572,13 @@ fn print_run_end(ui: &Live, summary: &RunSummary, stored_id: Option<i64>, worklo
     };
     // Thermal analysis of the stored run; --no-store runs have nothing to read.
     let thermal = st.as_ref().and_then(|(id, s)| s.thermal(*id).ok().flatten());
-    ui.print_summary(summary, stored_id, workload_id, points.as_ref(), thermal.as_deref());
+    // Frame-time analysis of an M6 scene run; an open failure or a read error prints nothing.
+    let frame_times: Option<String> = st.as_ref().and_then(|(id, s)| match s.frame_times(*id) {
+        Ok(Some(f)) => Some(f.summary_line()),
+        Ok(None) if store::is_scene_workload(workload_id) => Some(store::FRAME_TIMES_UNAVAILABLE.to_string()),
+        _ => None,
+    });
+    ui.print_summary(summary, stored_id, workload_id, points.as_ref(), thermal.as_deref(), frame_times.as_deref());
 }
 
 #[derive(Default)]
@@ -1888,6 +1894,7 @@ impl Live {
         workload_id: &str,
         points: Option<&store::RunPoints>,
         thermal: Option<&[store::ThermalSubject]>,
+        frame_times: Option<&str>,
     ) {
         println!("status: {:?}", s.status);
         println!("wall: {:.2}s  iterations: {}  errors: {}", s.wall_ns as f64 / 1e9, s.iterations, s.errors);
@@ -1925,6 +1932,9 @@ impl Live {
             if let Some(w) = t.warning() {
                 println!("warning: {w}");
             }
+        }
+        if let Some(l) = frame_times {
+            println!("{l}");
         }
         if !s.hw_sources.is_empty() {
             let mem = if s.hw_memory_errors > 0 { format!(" ({} memory)", s.hw_memory_errors) } else { String::new() };

@@ -11,6 +11,8 @@ pub use core_map::{
 mod crash;
 pub mod devices;
 pub mod drift;
+mod frametime;
+pub use frametime::{FRAME_TIMES_NOTE, FRAME_TIMES_UNAVAILABLE, FrameTimes, is_scene_workload, runs_scene};
 pub mod link_health;
 mod longitudinal;
 mod max_temp;
@@ -674,9 +676,9 @@ pub struct RunCounts {
 }
 
 /// Version of the algorithms behind `runs.derived_json`. Bump it whenever repeat_points' clock extraction or
-/// core_map or the per-role throughput or per-role clocks or the thermal analysis change their output: stored results
-/// with another version are then ignored, and the reader rescans.
-pub(crate) const DERIVED_VERSION: u32 = 5;
+/// core_map or the per-role throughput or per-role clocks or the thermal analysis or the frame-time analysis change
+/// their output: stored results with another version are then ignored, and the reader rescans.
+pub(crate) const DERIVED_VERSION: u32 = 6;
 
 /// Analysis results computed once when a run finishes. If this struct (or `RepeatClock`, `ClockStats`, `CoreMap`,
 /// `ThermalFit` and their parts) gains f64 fields, extend `derived_is_finite`.
@@ -696,6 +698,9 @@ pub(crate) struct Derived {
     /// Thermal subjects; None = no subject (at v5 this means "computed, nothing to show").
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub thermal: Option<Vec<ThermalSubject>>,
+    /// Frame-time analysis; None = no histogram (at v6 this means "computed, nothing to show").
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub frame_times: Option<FrameTimes>,
 }
 
 /// Per-repeat reference clock of one clock-applicable role (cpu.* / gpu.* sub-workload) of a composite run.
@@ -764,7 +769,17 @@ pub(crate) fn derived_is_finite(d: &Derived) -> bool {
             })
     };
     let thermal_ok = d.thermal.as_ref().is_none_or(|ts| ts.iter().all(|t| fit_ok(&t.fit)));
-    clocks_ok && map_ok && roles_ok && thermal_ok
+    let stats_finite = |s: &analysis::frametime::FrameTimeStats| {
+        [s.min_ms, s.max_ms, s.mean_ms, s.p1_ms, s.p50_ms, s.p95_ms, s.p99_ms, s.avg_fps, s.low_1pct_fps, s.stutter_threshold_ms]
+            .iter()
+            .all(|v| v.is_finite())
+    };
+    let frame_times_ok = d.frame_times.as_ref().is_none_or(|f| {
+        stats_finite(&f.stats)
+            && f.with_first.as_ref().is_none_or(stats_finite)
+            && f.first_median_ms.is_none_or(f64::is_finite)
+    });
+    clocks_ok && map_ok && roles_ok && thermal_ok && frame_times_ok
 }
 
 const FLUSH_ROWS: usize = 500;
@@ -944,7 +959,8 @@ impl Recorder<'_> {
             Some(s) => self.store.scan_thermal(run_id, &detail, s)?,
             None => None,
         };
-        let d = Derived { v: DERIVED_VERSION, repeat_clocks, core_map, roles, role_clocks, thermal };
+        let frame_times = self.store.scan_frame_times(run_id, &detail)?;
+        let d = Derived { v: DERIVED_VERSION, repeat_clocks, core_map, roles, role_clocks, thermal, frame_times };
         if !derived_is_finite(&d) {
             return Ok(());
         }
@@ -1096,6 +1112,7 @@ mod tests {
             roles: None,
             role_clocks: None,
             thermal: None,
+            frame_times: None,
         };
         assert!(derived_is_finite(&derived(clock(1.5))));
         assert!(!derived_is_finite(&derived(clock(f64::NAN))));

@@ -6,6 +6,7 @@ use serde::Serialize;
 pub mod drift;
 pub mod longitudinal;
 mod progression;
+pub mod frametime;
 pub mod thermal;
 pub use progression::*;
 

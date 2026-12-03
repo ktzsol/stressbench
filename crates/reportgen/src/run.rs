@@ -410,6 +410,14 @@ pub(crate) fn run_body(r: &RunReport, system: bool) -> Vec<Block> {
             b.push(Block::Warn(w));
         }
     }
+    if let Some(f) = &r.frame_times {
+        b.push(Block::Heading("Frame times".into()));
+        b.push(Block::KeyValues(f.key_values()));
+        b.push(Block::Para(store::FRAME_TIMES_NOTE.into()));
+    } else if r.frame_times_unavailable {
+        b.push(Block::Heading("Frame times".into()));
+        b.push(Block::Para(store::FRAME_TIMES_UNAVAILABLE.into()));
+    }
     if let Some(m) = &r.core_map {
         if r.roles.as_ref().is_some_and(|rs| rs.iter().any(|x| x.role == "cpu")) {
             b.push(Block::Para(
@@ -633,6 +641,8 @@ mod tests {
             roles: None,
             role_points: None,
             thermal: Some(vec![subject]),
+            frame_times: None,
+            frame_times_unavailable: false,
         };
         let md = crate::render_run(&r, crate::Format::Markdown, &crate::Meta::now());
         assert!(md.contains("## Thermal"), "{md}");
@@ -642,6 +652,75 @@ mod tests {
         r.thermal = None;
         let md = crate::render_run(&r, crate::Format::Markdown, &crate::Meta::now());
         assert!(!md.contains("## Thermal"), "{md}");
+    }
+
+    #[test]
+    fn frame_times_section_is_rendered() {
+        use analysis::frametime::FrameTimeStats;
+        let stats = FrameTimeStats {
+            frames: 177,
+            min_ms: 0.3,
+            max_ms: 0.4,
+            mean_ms: 0.32,
+            p1_ms: 0.3,
+            p50_ms: 0.32,
+            p95_ms: 0.33,
+            p99_ms: 0.35,
+            avg_fps: 3125.0,
+            low_1pct_fps: 2800.0,
+            stutter_threshold_ms: 0.64,
+            stutter_frames: 0,
+            resolvable: true,
+        };
+        let ft = store::FrameTimes { iterations: 3, stats, first_excluded: 3, first_median_ms: Some(0.4), with_first: None };
+        let row = store::RunRow {
+            id: 1,
+            uuid: "u".into(),
+            workload_id: "cpu.mock".into(),
+            mode: "bench".into(),
+            label: None,
+            started_at: "2026-01-01T00:00:00Z".into(),
+            status: Some("completed".into()),
+            ops_per_sec_mean: None,
+            repeat_ops_per_sec: Vec::new(),
+            errors: None,
+        };
+        let detail = store::RunDetail {
+            row,
+            spec_json: SPEC.into(),
+            resolved_params_json: "{}".into(),
+            summary_json: None,
+            system_json: None,
+            affinity_json: None,
+            channels_json: "[]".into(),
+            devices_json: None,
+            crash: None,
+            derived_json: None,
+        };
+        let mut r = RunReport {
+            detail,
+            summary: None,
+            points: None,
+            core_map: None,
+            link: None,
+            roles: None,
+            role_points: None,
+            thermal: None,
+            frame_times: Some(ft),
+            frame_times_unavailable: false,
+        };
+        let md = crate::render_run(&r, crate::Format::Markdown, &crate::Meta::now());
+        assert!(md.contains("## Frame times"), "{md}");
+        assert!(md.contains("1% low"), "{md}");
+        assert!(md.contains(store::FRAME_TIMES_NOTE), "{md}");
+        // A non-scene run without an analysis has no section.
+        r.frame_times = None;
+        let md = crate::render_run(&r, crate::Format::Markdown, &crate::Meta::now());
+        assert!(!md.contains("Frame times"), "{md}");
+        // A finished scene run without a histogram says so.
+        r.frame_times_unavailable = true;
+        let md = crate::render_run(&r, crate::Format::Markdown, &crate::Meta::now());
+        assert!(md.contains("## Frame times") && md.contains(store::FRAME_TIMES_UNAVAILABLE), "{md}");
     }
 
     #[test]

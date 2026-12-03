@@ -80,6 +80,8 @@ struct Detail {
     link: Vec<String>,
     /// Thermal analysis summary lines (one per subject); a still-heating warning, if any, is in `warnings`.
     thermal: Vec<String>,
+    /// Frame-time line of an M6 scene run (or the "not available" line).
+    frame_times: Option<String>,
     repeats: Vec<RepeatSummary>,
     /// Per-role table (header, rows) of a composite (sys.*) run, each role in its own unit.
     roles: Option<(Vec<String>, Vec<Vec<String>>)>,
@@ -107,6 +109,7 @@ fn load_detail(db: &Path, id: i64) -> Result<Detail, store::StoreError> {
     let store = Store::open(db)?;
     let d = store.get_run(id)?;
     let summary = store.summary(id)?;
+    let has_summary = summary.is_some();
     let r = &d.row;
     let header = format!(
         "Run {} · {} · {} · {} · {}",
@@ -208,6 +211,17 @@ fn load_detail(db: &Path, id: i64) -> Result<Detail, store::StoreError> {
         Ok(None) => {}
         Err(e) => warnings.push(format!("Thermal analysis unavailable: {e}")),
     }
+    let frame_times = match store.frame_times(id) {
+        Ok(Some(f)) => Some(f.summary_line()),
+        Ok(None) if has_summary && store::is_scene_workload(&r.workload_id) => {
+            Some(store::FRAME_TIMES_UNAVAILABLE.into())
+        }
+        Ok(None) => None,
+        Err(e) => {
+            warnings.push(format!("Frame-time analysis unavailable: {e}"));
+            None
+        }
+    };
     let (mut core_map, mut core_hint, mut core_note) = (None, None, None);
     let cpu_role = store::roles_of_json(d.devices_json.as_deref()).is_some_and(|rs| rs.iter().any(|x| x.role == "cpu"));
     if r.workload_id.starts_with("cpu.") || cpu_role {
@@ -242,6 +256,7 @@ fn load_detail(db: &Path, id: i64) -> Result<Detail, store::StoreError> {
         role_drift,
         link,
         thermal,
+        frame_times,
         repeats,
         roles,
         hw,
@@ -580,6 +595,9 @@ impl HistoryView {
             ui.weak(l);
         }
         for l in &d.thermal {
+            ui.weak(l);
+        }
+        if let Some(l) = &d.frame_times {
             ui.weak(l);
         }
         if !d.repeats.is_empty() {
