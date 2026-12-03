@@ -14,5 +14,6 @@ pub mod live;
 pub mod regression_view;
 pub mod ring;
 pub mod settings;
+pub mod suite_run;
 pub mod theme;
 pub mod track_view;

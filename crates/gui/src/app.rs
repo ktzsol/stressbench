@@ -3,10 +3,12 @@ use crate::compare_view::CompareView;
 use crate::controller::{
     HwErrorsChoice, RunController, RunOptions, TelemetryChoice, default_db_path, lock_live,
 };
+use crate::export;
 use crate::form::{FieldKind, FieldValue, FormState};
 use crate::history::{HistoryAction, HistoryView};
 use crate::live::{LiveRun, LiveStatus, StoreStatus};
-use crate::settings::{self, GuiSettings, WindowChoice};
+use crate::settings::{self, GuiSettings, RunKind, WindowChoice};
+use crate::suite_run::{SuiteProgress, lock_suite};
 use crate::theme::{self, ThemeChoice};
 use crate::track_view::{self, TrackView};
 use eframe::egui;
@@ -135,6 +137,100 @@ pub struct GuiApp {
     plugin_notices: Vec<String>,
     plugin_labels: BTreeMap<String, String>,
     form_errors: HashMap<String, String>,
+    run_kind: RunKind,
+    suites: Vec<suite::Loaded>,
+    suite_notices: Vec<String>,
+    selected_suite: usize,
+    /// Static checks of the selected suite, keyed by its index; cleared on Reload.
+    suite_checks: Option<(usize, Vec<suite::StepCheck>)>,
+    suite_export: Option<std::thread::JoinHandle<Result<std::path::PathBuf, String>>>,
+    suite_export_result: Option<Result<std::path::PathBuf, String>>,
+}
+
+/// Text of a duration: "1 h 05 min", "12 min 30 s", "45 s".
+fn fmt_secs(secs: u64) -> String {
+    let (h, m, s) = (secs / 3600, secs % 3600 / 60, secs % 60);
+    if h > 0 {
+        format!("{h} h {m:02} min")
+    } else if m > 0 && s > 0 {
+        format!("{m} min {s} s")
+    } else if m > 0 {
+        format!("{m} min")
+    } else {
+        format!("{s} s")
+    }
+}
+
+/// Duration column of the suite step grid: the duration and/or the iteration bound.
+fn step_bound_text(step: &suite::StepDef) -> String {
+    let mut parts = Vec::new();
+    if !step.duration.is_zero() {
+        parts.push(fmt_secs(step.duration.as_secs()));
+    }
+    if let Some(n) = step.iterations {
+        parts.push(format!("{n} iterations"));
+    }
+    if parts.is_empty() { "-".to_string() } else { parts.join(" or ") }
+}
+
+/// Suite report written to the default reports folder (runs on the export thread).
+fn export_suite(db: &std::path::Path, id: i64, fmt: reportgen::Format) -> Result<std::path::PathBuf, String> {
+    store::Store::open(db)
+        .and_then(|s| reportgen::gather_suite(&s, id, true))
+        .map_err(|e| format!("suite {id}: {e}"))
+        .and_then(|r| {
+            let meta = reportgen::Meta::now();
+            let content = reportgen::render_suite(&r, fmt, &meta);
+            export::write(&reportgen::suite_stem(id, &meta), fmt, &content)
+        })
+}
+
+/// The suite header of the Run tab: title line, per-step grid, notes. Returns the clicked export format (only offered
+/// once a stored suite has ended). Reads `p` only; the caller holds the lock for the duration of the call.
+fn suite_header(ui: &mut egui::Ui, p: &SuiteProgress, export_enabled: bool) -> Option<reportgen::Format> {
+    let finished = p.summary.is_some() || p.error.is_some();
+    if let Some(s) = &p.summary {
+        let wall = fmt_secs(s.wall_s.max(0.0).round() as u64);
+        let stored = p.suite_id.map_or_else(|| "not saved".to_string(), |id| format!("(suite id {id})"));
+        ui.heading(format!("Suite {}: {} in {wall} {stored}", p.name, suite::status_text(s.status)));
+    } else if let Some((k, title)) = &p.current {
+        ui.heading(format!("Suite {} \u{2014} step {k}/{}: {title}", p.name, p.planned));
+    } else if p.error.is_some() {
+        ui.heading(format!("Suite {}", p.name));
+    } else {
+        ui.heading(format!("Suite {} \u{2014} {}/{} steps done", p.name, p.steps.len(), p.planned));
+    }
+    if let Some(e) = &p.error {
+        ui.colored_label(theme::error(ui), e);
+    }
+    egui::Grid::new("suite-progress-steps").striped(true).show(ui, |ui| {
+        for k in 1..=p.planned {
+            let i = (k - 1) as usize;
+            ui.label(k.to_string());
+            ui.label(p.titles.get(i).map_or("", String::as_str));
+            let rec = p.steps.iter().find(|r| r.step == k);
+            match (rec, &p.current, p.checks.get(i)) {
+                (Some(r), _, _) => {
+                    ui.label(suite::outcome_text(&r.outcome));
+                }
+                (None, Some((c, _)), _) if *c == k => {
+                    ui.label("running\u{2026}");
+                }
+                (None, _, Some(suite::StepCheck::Skipped(m))) => {
+                    ui.label(egui::RichText::new(format!("skipped: {m}")).weak());
+                }
+                _ => {
+                    ui.label("");
+                }
+            }
+            ui.label(rec.and_then(|r| r.run_id).map_or_else(String::new, |id| format!("run #{id}")));
+            ui.end_row();
+        }
+    });
+    for n in &p.notes {
+        ui.add(egui::Label::new(egui::RichText::new(n).weak()).wrap());
+    }
+    if finished && p.suite_id.is_some() { export::buttons(ui, export_enabled) } else { None }
 }
 
 impl GuiApp {
@@ -165,6 +261,7 @@ impl GuiApp {
             .map(|c| (c.id, c.lps.len()))
             .unzip();
         let default_module_dir = resolve_module_dir(None).display().to_string();
+        let (suites, suite_notices) = suite::load_all(suite::user_dir().as_deref());
         Self {
             ctrl,
             descriptors,
@@ -215,6 +312,13 @@ impl GuiApp {
             plugin_notices: Vec::new(),
             plugin_labels: BTreeMap::new(),
             form_errors,
+            run_kind: RunKind::Workload,
+            suites,
+            suite_notices,
+            selected_suite: 0,
+            suite_checks: None,
+            suite_export: None,
+            suite_export_result: None,
         }
     }
 
@@ -241,6 +345,12 @@ impl GuiApp {
         self.window = s.window;
         self.theme = s.theme;
         self.track_reminder_days = s.track_reminder_days;
+        self.run_kind = s.run_kind;
+        self.selected_suite = s
+            .suite_name
+            .as_ref()
+            .and_then(|n| self.suites.iter().position(|l| &l.def.name == n))
+            .unwrap_or(0);
         self.settings_path = Some(path);
         self.saved = Some(self.settings_snapshot());
         self
@@ -289,6 +399,50 @@ impl GuiApp {
             store_enabled: self.store_enabled,
             window: self.window,
             track_reminder_days: self.track_reminder_days,
+            run_kind: self.run_kind,
+            suite_name: self.suites.get(self.selected_suite).map(|l| l.def.name.clone()),
+        }
+    }
+
+    /// Rescans the suite folder; the selection stays on the same suite name (else the first).
+    fn reload_suites(&mut self) {
+        let name = self.suites.get(self.selected_suite).map(|l| l.def.name.clone());
+        let (suites, notices) = suite::load_all(suite::user_dir().as_deref());
+        self.selected_suite = name.and_then(|n| suites.iter().position(|l| l.def.name == n)).unwrap_or(0);
+        self.suites = suites;
+        self.suite_notices = notices;
+        self.suite_checks = None;
+    }
+
+    /// Fills the check cache for the selected suite when it is missing or belongs to another index.
+    fn ensure_suite_checks(&mut self) {
+        if self.suite_checks.as_ref().is_some_and(|(i, _)| *i == self.selected_suite) {
+            return;
+        }
+        self.suite_checks = self
+            .suites
+            .get(self.selected_suite)
+            .map(|l| (self.selected_suite, self.ctrl.validate_suite(&l.def)));
+    }
+
+    /// Whether Start is allowed in Suite mode: nothing running, a suite selected, none of its steps invalid.
+    fn suite_start_enabled(&self) -> bool {
+        !self.ctrl.is_running()
+            && self.suites.get(self.selected_suite).is_some()
+            && self.suite_checks.as_ref().is_some_and(|(i, c)| {
+                *i == self.selected_suite && !c.iter().any(|c| matches!(c, suite::StepCheck::Invalid(_)))
+            })
+    }
+
+    /// Writes the suite report on its own thread; `logic` reaps it.
+    fn start_suite_export(&mut self, id: i64, fmt: reportgen::Format) {
+        if self.suite_export.is_some() {
+            return;
+        }
+        let db = self.db_path.clone();
+        match std::thread::Builder::new().name("gui-suite-export".into()).spawn(move || export_suite(&db, id, fmt)) {
+            Ok(h) => self.suite_export = Some(h),
+            Err(e) => self.suite_export_result = Some(Err(format!("cannot start the export: {e}"))),
         }
     }
 
@@ -327,6 +481,7 @@ impl GuiApp {
     }
 
     fn start_run(&mut self, spec: RunSpec, opts: RunOptions) {
+        self.suite_export_result = None;
         self.last_error = self.ctrl.start_with(spec, &opts).err();
     }
 
@@ -375,13 +530,29 @@ impl GuiApp {
                 self.setup_panel(ui);
             });
         egui::CentralPanel::default().show(ui, |ui| {
-            let Some(live) = self.ctrl.live() else {
+            let progress = self.ctrl.suite_progress();
+            let live = self.ctrl.live();
+            if progress.is_none() && live.is_none() {
                 ui.label("Configure a run and press Start.");
                 return;
-            };
-            let guard = lock_live(&live);
+            }
             egui::ScrollArea::vertical().show(ui, |ui| {
-                dashboard(ui, &guard, &mut self.window, &mut self.scratch);
+                if let Some(p) = &progress {
+                    let click = suite_header(ui, &lock_suite(p), self.suite_export.is_none());
+                    let id = lock_suite(p).suite_id;
+                    if let (Some(fmt), Some(id)) = (click, id) {
+                        self.start_suite_export(id, fmt);
+                    }
+                    if self.suite_export.is_some() {
+                        ui.weak("Exporting suite report\u{2026}");
+                    }
+                    export::result_ui(ui, &self.suite_export_result);
+                    ui.separator();
+                }
+                if let Some(live) = &live {
+                    let guard = lock_live(live);
+                    dashboard(ui, &guard, &mut self.window, &mut self.scratch);
+                }
             });
         });
     }
@@ -487,6 +658,27 @@ impl GuiApp {
                 self.setup_form(ui);
             });
             ui.separator();
+            if self.run_kind == RunKind::Suite {
+                self.ensure_suite_checks();
+                ui.horizontal(|ui| {
+                    if ui.add_enabled(self.suite_start_enabled(), egui::Button::new("Start")).clicked()
+                        && let Some(def) = self.suites.get(self.selected_suite).map(|l| l.def.clone())
+                    {
+                        let label = self.label.trim();
+                        let label = (!label.is_empty()).then(|| label.to_string());
+                        let opts = self.run_options();
+                        self.suite_export_result = None;
+                        self.last_error = self.ctrl.start_suite(def, label, None, &opts).err();
+                    }
+                    if ui.add_enabled(running, egui::Button::new("Stop")).clicked() {
+                        self.ctrl.stop();
+                    }
+                });
+                if let Some(e) = &self.last_error {
+                    ui.colored_label(theme::error(ui), e);
+                }
+                return;
+            }
             let params = self
                 .descriptors
                 .get(self.selected)
@@ -634,7 +826,174 @@ impl GuiApp {
         }
     }
 
+    /// Suite mode of the setup form: suite picker, step list with pre-checks, label and the shared sources.
+    fn suite_form(&mut self, ui: &mut egui::Ui) {
+        self.ensure_suite_checks();
+        let names: Vec<(String, String)> = self
+            .suites
+            .iter()
+            .map(|l| {
+                let src = match &l.source {
+                    suite::Source::Builtin => "built-in".to_string(),
+                    suite::Source::File(p) => p.display().to_string(),
+                };
+                (l.def.name.clone(), src)
+            })
+            .collect();
+        ui.horizontal(|ui| {
+            ui.label("Suite");
+            let shown = names.get(self.selected_suite).map_or("(none)", |n| n.0.as_str());
+            egui::ComboBox::from_id_salt("suite-pick").selected_text(shown).show_ui(ui, |ui| {
+                for (i, (n, src)) in names.iter().enumerate() {
+                    ui.selectable_value(&mut self.selected_suite, i, n.as_str()).on_hover_text(src.as_str());
+                }
+            });
+            if ui.button("Reload").on_hover_text("Rescan the user suite folder").clicked() {
+                self.reload_suites();
+            }
+        });
+        for n in &self.suite_notices {
+            ui.add(egui::Label::new(egui::RichText::new(n).color(theme::warn(ui))).wrap());
+        }
+        let Some(def) = self.suites.get(self.selected_suite).map(|l| l.def.clone()) else {
+            ui.label("No suites available.");
+            return;
+        };
+        ui.add(egui::Label::new(egui::RichText::new(&def.description).weak()).wrap());
+        let (est, lower_bound) = def.estimated();
+        let prefix = if lower_bound { "at least " } else { "" };
+        ui.label(format!("Estimated: {prefix}{}", fmt_secs(est.as_secs())));
+        let checks = self
+            .suite_checks
+            .as_ref()
+            .filter(|(i, _)| *i == self.selected_suite)
+            .map(|(_, c)| c.as_slice())
+            .unwrap_or_default();
+        egui::Grid::new("suite-steps").striped(true).show(ui, |ui| {
+            for h in ["#", "Name", "Workload", "Mode", "Duration", "", "Check"] {
+                ui.strong(h);
+            }
+            ui.end_row();
+            for (i, s) in def.steps.iter().enumerate() {
+                ui.label((i + 1).to_string());
+                ui.label(s.name.as_deref().unwrap_or(""));
+                ui.label(s.workload.as_str());
+                ui.label(match s.mode {
+                    Mode::Stress => "stress",
+                    Mode::Bench => "bench",
+                });
+                ui.label(step_bound_text(s));
+                ui.label(if s.optional { "optional" } else { "" });
+                match checks.get(i) {
+                    Some(suite::StepCheck::Skipped(m)) => {
+                        ui.colored_label(theme::warn(ui), format!("skipped: {m}"));
+                    }
+                    Some(suite::StepCheck::Invalid(m)) => {
+                        ui.colored_label(theme::error(ui), format!("invalid: {m}"));
+                    }
+                    _ => {
+                        ui.label("");
+                    }
+                }
+                ui.end_row();
+            }
+        });
+        ui.horizontal(|ui| {
+            ui.label("Label");
+            ui.text_edit_singleline(&mut self.label).on_hover_text(
+                "Config label (e.g. 'PBO +200, CO -20'); replaces the label of the suite and its runs",
+            );
+        });
+        ui.separator();
+        self.sources_section(ui);
+        ui.checkbox(&mut self.store_enabled, "Save run to history")
+            .on_hover_text(self.db_path.display().to_string());
+        ui.add(
+            egui::Label::new(
+                egui::RichText::new(
+                    "Abort limits come from the suite definition; the abort settings of a single run do not apply.",
+                )
+                .weak(),
+            )
+            .wrap(),
+        );
+    }
+
+    /// Telemetry, hardware-error and PawnIO module settings shared by both run kinds.
+    fn sources_section(&mut self, ui: &mut egui::Ui) {
+        ui.heading("Sources");
+        ui.horizontal(|ui| {
+            ui.label("Telemetry");
+            egui::ComboBox::from_id_salt("telemetry")
+                .selected_text(match self.telemetry {
+                    TelemetryChoice::Auto => "Auto (PawnIO + NVML, else none)",
+                    TelemetryChoice::Pawnio => "PawnIO",
+                    TelemetryChoice::Nvml => "NVIDIA (NVML)",
+                    TelemetryChoice::Synthetic => "Synthetic (fake data)",
+                    TelemetryChoice::None => "None",
+                })
+                .show_ui(ui, |ui| {
+                    ui.selectable_value(&mut self.telemetry, TelemetryChoice::Auto, "Auto (PawnIO + NVML, else none)");
+                    ui.selectable_value(&mut self.telemetry, TelemetryChoice::Pawnio, "PawnIO");
+                    ui.selectable_value(&mut self.telemetry, TelemetryChoice::Nvml, "NVIDIA (NVML)");
+                    ui.selectable_value(&mut self.telemetry, TelemetryChoice::Synthetic, "Synthetic (fake data)");
+                    ui.selectable_value(&mut self.telemetry, TelemetryChoice::None, "None");
+                })
+                .response
+                .on_hover_text(
+                    concat!(
+                        "Clock, temperature and power sampling\n",
+                        "Auto: PawnIO (AMD or Intel CPU) and NVML (NVIDIA GPU), each if available\n",
+                        "NVIDIA: GPU clocks, power, temperature, utilisation and clock-limit reasons via NVML\n",
+                        "Synthetic: fake data for testing the GUI",
+                    ),
+                );
+        });
+        ui.horizontal(|ui| {
+            ui.label("Hardware errors");
+            egui::ComboBox::from_id_salt("hw-errors")
+                .selected_text(match self.hw_errors {
+                    HwErrorsChoice::Auto => "Auto (WHEA + MCA)",
+                    HwErrorsChoice::Whea => "WHEA",
+                    HwErrorsChoice::Mca => "MCA",
+                    HwErrorsChoice::None => "None",
+                })
+                .show_ui(ui, |ui| {
+                    ui.selectable_value(&mut self.hw_errors, HwErrorsChoice::Auto, "Auto (WHEA + MCA)");
+                    ui.selectable_value(&mut self.hw_errors, HwErrorsChoice::Whea, "WHEA");
+                    ui.selectable_value(&mut self.hw_errors, HwErrorsChoice::Mca, "MCA");
+                    ui.selectable_value(&mut self.hw_errors, HwErrorsChoice::None, "None");
+                })
+                .response
+                .on_hover_text(
+                    concat!(
+                        "WHEA: Windows hardware error events\n",
+                        "MCA: machine-check bank polling (needs PawnIO)\n",
+                        "Auto: both",
+                    ),
+                );
+        });
+        if matches!(self.telemetry, TelemetryChoice::Auto | TelemetryChoice::Pawnio)
+            || matches!(self.hw_errors, HwErrorsChoice::Auto | HwErrorsChoice::Mca)
+        {
+            ui.label("PawnIO modules");
+            let hover = format!("folder containing AMDFamily17.bin / IntelMSR.bin\n{}", self.module_dir);
+            ui.add(egui::TextEdit::singleline(&mut self.module_dir).desired_width(f32::INFINITY))
+                .on_hover_text(hover);
+        }
+    }
+
     fn setup_form(&mut self, ui: &mut egui::Ui) {
+        ui.horizontal(|ui| {
+            ui.label("Run");
+            ui.radio_value(&mut self.run_kind, RunKind::Workload, "Workload");
+            ui.radio_value(&mut self.run_kind, RunKind::Suite, "Suite");
+        });
+        ui.separator();
+        if self.run_kind == RunKind::Suite {
+            self.suite_form(ui);
+            return;
+        }
         let Some(cur) = self.descriptors.get(self.selected).cloned() else {
             ui.label("No workloads registered.");
             return;
@@ -746,66 +1105,7 @@ impl GuiApp {
             self.core_picker(ui);
         }
         ui.separator();
-        ui.heading("Sources");
-        ui.horizontal(|ui| {
-            ui.label("Telemetry");
-            egui::ComboBox::from_id_salt("telemetry")
-                .selected_text(match self.telemetry {
-                    TelemetryChoice::Auto => "Auto (PawnIO + NVML, else none)",
-                    TelemetryChoice::Pawnio => "PawnIO",
-                    TelemetryChoice::Nvml => "NVIDIA (NVML)",
-                    TelemetryChoice::Synthetic => "Synthetic (fake data)",
-                    TelemetryChoice::None => "None",
-                })
-                .show_ui(ui, |ui| {
-                    ui.selectable_value(&mut self.telemetry, TelemetryChoice::Auto, "Auto (PawnIO + NVML, else none)");
-                    ui.selectable_value(&mut self.telemetry, TelemetryChoice::Pawnio, "PawnIO");
-                    ui.selectable_value(&mut self.telemetry, TelemetryChoice::Nvml, "NVIDIA (NVML)");
-                    ui.selectable_value(&mut self.telemetry, TelemetryChoice::Synthetic, "Synthetic (fake data)");
-                    ui.selectable_value(&mut self.telemetry, TelemetryChoice::None, "None");
-                })
-                .response
-                .on_hover_text(
-                    concat!(
-                        "Clock, temperature and power sampling\n",
-                        "Auto: PawnIO (AMD or Intel CPU) and NVML (NVIDIA GPU), each if available\n",
-                        "NVIDIA: GPU clocks, power, temperature, utilisation and clock-limit reasons via NVML\n",
-                        "Synthetic: fake data for testing the GUI",
-                    ),
-                );
-        });
-        ui.horizontal(|ui| {
-            ui.label("Hardware errors");
-            egui::ComboBox::from_id_salt("hw-errors")
-                .selected_text(match self.hw_errors {
-                    HwErrorsChoice::Auto => "Auto (WHEA + MCA)",
-                    HwErrorsChoice::Whea => "WHEA",
-                    HwErrorsChoice::Mca => "MCA",
-                    HwErrorsChoice::None => "None",
-                })
-                .show_ui(ui, |ui| {
-                    ui.selectable_value(&mut self.hw_errors, HwErrorsChoice::Auto, "Auto (WHEA + MCA)");
-                    ui.selectable_value(&mut self.hw_errors, HwErrorsChoice::Whea, "WHEA");
-                    ui.selectable_value(&mut self.hw_errors, HwErrorsChoice::Mca, "MCA");
-                    ui.selectable_value(&mut self.hw_errors, HwErrorsChoice::None, "None");
-                })
-                .response
-                .on_hover_text(
-                    concat!(
-                        "WHEA: Windows hardware error events\n",
-                        "MCA: machine-check bank polling (needs PawnIO)\n",
-                        "Auto: both",
-                    ),
-                );
-        });
-        if matches!(self.telemetry, TelemetryChoice::Auto | TelemetryChoice::Pawnio)
-            || matches!(self.hw_errors, HwErrorsChoice::Auto | HwErrorsChoice::Mca)
-        {
-            ui.label("PawnIO modules");
-            let hover = format!("folder containing AMDFamily17.bin / IntelMSR.bin\n{}", self.module_dir);
-            ui.add(egui::TextEdit::singleline(&mut self.module_dir).desired_width(f32::INFINITY))
-                .on_hover_text(hover);
-        }
+        self.sources_section(ui);
         self.abort_section(ui);
         ui.checkbox(&mut self.store_enabled, "Save run to history")
             .on_hover_text(self.db_path.display().to_string());
@@ -1144,6 +1444,15 @@ impl eframe::App for GuiApp {
             self.refresh_reminder();
         }
         self.was_running = running;
+        if self.suite_export.as_ref().is_some_and(std::thread::JoinHandle::is_finished)
+            && let Some(h) = self.suite_export.take()
+        {
+            self.suite_export_result =
+                Some(h.join().unwrap_or_else(|_| Err("the report export thread panicked".to_string())));
+        }
+        if self.suite_export.is_some() {
+            ctx.request_repaint_after(Duration::from_millis(100));
+        }
         self.history.set_import_blocked(running);
         self.smoke_step(ctx);
     }
@@ -1254,7 +1563,7 @@ impl eframe::App for GuiApp {
 mod tests {
     use super::{GuiApp, SETTINGS_ERROR_CHARS, chart_groups, cycle_shortfall, ellipsize, selected_core_ids};
     use crate::controller::{RunController, default_registry};
-    use crate::settings::GuiSettings;
+    use crate::settings::{GuiSettings, RunKind};
     use eframe::egui;
     use std::borrow::Cow;
     use std::collections::BTreeMap;
@@ -1428,6 +1737,66 @@ mod tests {
         let mut a = app().with_settings_error("boom".into());
         assert_eq!(a.settings_error.as_deref(), Some("boom"));
         a.ctrl.shutdown();
+    }
+
+    fn bad_suite() -> suite::Loaded {
+        let text = r#"{"name": "bad", "description": "d",
+            "steps": [{"workload": "no.such.workload", "mode": "stress", "duration": "1s"}]}"#;
+        suite::Loaded {
+            def: suite::SuiteDef::from_json(text, "test").unwrap(),
+            source: suite::Source::Builtin,
+        }
+    }
+
+    #[test]
+    fn suite_mode_renders_and_start_is_blocked_by_invalid_checks() {
+        let mut a = app();
+        a.run_kind = RunKind::Suite;
+        render(&mut a, egui::vec2(960.0, 600.0));
+        assert!(matches!(&a.suite_checks, Some((0, c)) if c.len() == a.suites[0].def.steps.len()));
+        assert!(a.suite_start_enabled());
+        a.suites.push(bad_suite());
+        a.selected_suite = a.suites.len() - 1;
+        render(&mut a, egui::vec2(960.0, 600.0));
+        let (i, checks) = a.suite_checks.clone().unwrap();
+        assert_eq!(i, a.selected_suite);
+        assert!(matches!(checks[0], suite::StepCheck::Invalid(_)), "{checks:?}");
+        assert!(!a.suite_start_enabled());
+        // A stale cache of another suite never enables Start.
+        a.suite_checks = Some((0, vec![suite::StepCheck::Ok]));
+        assert!(!a.suite_start_enabled());
+        a.ctrl.shutdown();
+    }
+
+    #[test]
+    fn settings_restore_run_kind_and_suite_by_name() {
+        let path = std::env::temp_dir().join(format!("sb-gui-settings-{}.json", uuid::Uuid::new_v4()));
+        let preset = suite::builtin()[1].name.clone();
+        let gs = GuiSettings {
+            run_kind: RunKind::Suite,
+            suite_name: Some(preset.clone()),
+            ..GuiSettings::default()
+        };
+        let mut a = app().with_settings(gs, path.clone());
+        assert_eq!(a.run_kind, RunKind::Suite);
+        assert_eq!(a.selected_suite, 1);
+        let snap = a.settings_snapshot();
+        assert_eq!(snap.run_kind, RunKind::Suite);
+        assert_eq!(snap.suite_name.as_deref(), Some(preset.as_str()));
+        a.ctrl.shutdown();
+        let gs = GuiSettings { suite_name: Some("no-such-suite".into()), ..GuiSettings::default() };
+        let mut b = app().with_settings(gs, path);
+        assert_eq!(b.selected_suite, 0);
+        assert_eq!(b.run_kind, RunKind::Workload);
+        b.ctrl.shutdown();
+    }
+
+    #[test]
+    fn duration_text() {
+        assert_eq!(super::fmt_secs(45), "45 s");
+        assert_eq!(super::fmt_secs(750), "12 min 30 s");
+        assert_eq!(super::fmt_secs(720), "12 min");
+        assert_eq!(super::fmt_secs(3900), "1 h 05 min");
     }
 
     #[test]

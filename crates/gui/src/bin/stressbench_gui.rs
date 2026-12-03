@@ -34,6 +34,7 @@ fn main() {
         let _ = std::thread::Builder::new().name("interrupted-sweep".into()).spawn(move || {
             if let Ok(mut s) = store::Store::open(&db_path) {
                 let _ = s.reconcile_interrupted(&store::OsProbe);
+                let _ = s.reconcile_interrupted_suites(&store::OsProbe);
                 let _ = s.fill_post_mortem(&store::OsProbe, 20);
             }
         });

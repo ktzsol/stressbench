@@ -25,10 +25,10 @@ serde.workspace = true
 serde_json.workspace = true
 jsonschema.workspace = true
 chrono.workspace = true
+suite.workspace = true
+uuid.workspace = true
 [build-dependencies]
 embed-manifest.workspace = true
-[dev-dependencies]
-uuid.workspace = true
 [[bin]]
 name = "chart-soak"
 path = "src/bin/chart_soak.rs"

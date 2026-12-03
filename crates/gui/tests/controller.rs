@@ -1,6 +1,7 @@
 use engine::{Pinning, RunSpec, RunStatus};
 use gui::controller::{HwErrorsChoice, RunController, RunOptions, TelemetryChoice, default_registry, lock_live};
 use gui::live::{LiveStatus, StoreStatus};
+use gui::suite_run::lock_suite;
 use std::time::{Duration, Instant};
 use workload_api::Mode;
 
@@ -230,4 +231,178 @@ fn pinning_cores_and_core_cycle_run() {
     wait_idle(&mut ctrl, Duration::from_secs(30));
     let _ = status_of(&ctrl);
     assert!(log_lines(&ctrl).iter().any(|l| l.starts_with("core cycle: 2 cores")));
+}
+
+// ---- suites ----
+
+fn temp_db() -> std::path::PathBuf {
+    std::env::temp_dir().join(format!("sb-gui-suite-{}.db", uuid::Uuid::new_v4()))
+}
+
+fn remove_db(path: &std::path::Path) {
+    for ext in ["", "-wal", "-shm"] {
+        let mut p = path.to_path_buf().into_os_string();
+        p.push(ext);
+        let _ = std::fs::remove_file(p);
+    }
+}
+
+fn store_opts(path: Option<&std::path::Path>) -> RunOptions {
+    RunOptions {
+        telemetry: TelemetryChoice::Synthetic,
+        hw_errors: HwErrorsChoice::None,
+        store_path: path.map(std::path::Path::to_path_buf),
+        module_dir: None,
+    }
+}
+
+/// A suite of `cpu.int-mix` stress steps of `secs` seconds each, plus raw JSON fragments for extra steps.
+fn suite_def(steps: &[String]) -> suite::SuiteDef {
+    let text = format!(r#"{{"name": "gui-test", "description": "t", "steps": [{}]}}"#, steps.join(","));
+    suite::SuiteDef::from_json(&text, "test").expect("suite json")
+}
+
+fn cpu_step(secs: u32) -> String {
+    format!(
+        r#"{{"workload": "cpu.int-mix", "mode": "stress", "duration": "{secs}s", "threads": 2,
+            "params": {{"steps": 100000}}, "telemetry_interval": "100ms"}}"#
+    )
+}
+
+fn suite_summary(ctrl: &RunController) -> suite::SuiteSummary {
+    let p = ctrl.suite_progress().expect("suite progress");
+    let g = lock_suite(&p);
+    assert!(g.error.is_none(), "{:?}", g.error);
+    g.summary.clone().expect("suite summary")
+}
+
+#[test]
+fn suite_runs_and_stores_steps() {
+    let path = temp_db();
+    let mut ctrl = RunController::new(default_registry().unwrap());
+    let def = suite_def(&[cpu_step(1), cpu_step(1)]);
+    ctrl.start_suite(def, None, None, &store_opts(Some(&path))).unwrap();
+    assert!(ctrl.is_running() && ctrl.is_suite_running());
+    wait_idle(&mut ctrl, Duration::from_secs(60));
+    assert!(!ctrl.is_suite_running());
+    let sum = suite_summary(&ctrl);
+    assert_eq!(sum.status, RunStatus::Completed);
+    assert_eq!(sum.steps.len(), 2);
+    assert!(sum.steps.iter().all(|r| r.run_id.is_some() && r.outcome == suite::StepOutcome::Completed));
+    let id = lock_suite(&ctrl.suite_progress().unwrap()).suite_id.expect("stored suite id");
+    // The last step's live state stays reachable after the suite ended.
+    assert!(matches!(status_of(&ctrl).status, RunStatus::Completed));
+    drop(ctrl);
+    let s = store::Store::open(&path).unwrap();
+    let row = s.get_suite(id).unwrap();
+    assert_eq!(row.status.as_deref(), Some("completed"));
+    assert_eq!(s.suite_runs(id).unwrap().len(), 2);
+    let stored: suite::SuiteSummary = serde_json::from_str(row.summary_json.as_deref().unwrap()).unwrap();
+    assert_eq!(stored.steps.len(), 2);
+    drop(s);
+    remove_db(&path);
+}
+
+#[test]
+fn suite_cancel_stops_after_current_step() {
+    let path = temp_db();
+    let mut ctrl = RunController::new(default_registry().unwrap());
+    let def = suite_def(&[cpu_step(30), cpu_step(30)]);
+    ctrl.start_suite(def, None, None, &store_opts(Some(&path))).unwrap();
+    let t0 = Instant::now();
+    loop {
+        assert!(t0.elapsed() < Duration::from_secs(20), "step 1 did not start");
+        let p = ctrl.suite_progress().unwrap();
+        let running_step_1 = lock_suite(&p).current.as_ref().is_some_and(|(k, _)| *k == 1);
+        let live_running = lock_suite(&p).live.as_ref().is_some_and(|l| matches!(lock_live(l).status, LiveStatus::Running));
+        if running_step_1 && live_running {
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    ctrl.stop();
+    wait_idle(&mut ctrl, Duration::from_secs(30));
+    let sum = suite_summary(&ctrl);
+    assert_eq!(sum.status, RunStatus::Cancelled);
+    assert_eq!(sum.steps[0].outcome, suite::StepOutcome::Cancelled);
+    assert!(sum.steps[0].run_id.is_some());
+    assert_eq!(sum.steps[1].outcome, suite::StepOutcome::NotRun);
+    let id = lock_suite(&ctrl.suite_progress().unwrap()).suite_id.unwrap();
+    drop(ctrl);
+    let s = store::Store::open(&path).unwrap();
+    assert_eq!(s.get_suite(id).unwrap().status.as_deref(), Some("cancelled"));
+    drop(s);
+    remove_db(&path);
+}
+
+#[test]
+fn suite_optional_missing_workload_is_skipped() {
+    let mut ctrl = RunController::new(default_registry().unwrap());
+    let missing = r#"{"workload": "gpu.nonexistent", "optional": true, "duration": "1s"}"#.to_string();
+    let def = suite_def(&[cpu_step(1), missing, cpu_step(1)]);
+    ctrl.start_suite(def, Some("lbl".into()), None, &store_opts(None)).unwrap();
+    wait_idle(&mut ctrl, Duration::from_secs(60));
+    let sum = suite_summary(&ctrl);
+    assert_eq!(sum.status, RunStatus::Completed);
+    assert!(matches!(sum.steps[1].outcome, suite::StepOutcome::Skipped(_)), "{:?}", sum.steps);
+    assert_eq!(sum.steps[2].outcome, suite::StepOutcome::Completed);
+    assert_eq!(sum.steps[0].run_id, None);
+    let p = ctrl.suite_progress().unwrap();
+    let g = lock_suite(&p);
+    assert_eq!(g.suite_id, None);
+    assert_eq!(g.steps.len(), 3);
+    assert_eq!(g.planned, 3);
+    assert_eq!(g.titles, ["cpu.int-mix", "gpu.nonexistent", "cpu.int-mix"]);
+}
+
+#[test]
+fn suite_invalid_preflight_errs_and_stores_nothing() {
+    let path = temp_db();
+    let mut ctrl = RunController::new(default_registry().unwrap());
+    let bad = r#"{"workload": "cpu.int-mix", "pin": "cores", "cores": [100000], "duration": "1s"}"#.to_string();
+    let def = suite_def(&[bad, cpu_step(1)]);
+    let err = ctrl.start_suite(def, None, None, &store_opts(Some(&path))).unwrap_err();
+    assert!(err.contains("step 1"), "{err}");
+    assert!(!ctrl.is_running() && !ctrl.is_suite_running());
+    assert!(ctrl.suite_progress().is_none());
+    // Nothing was stored: the database was not even opened, or holds no suite.
+    if path.exists() {
+        assert!(store::Store::open(&path).unwrap().list_suites(10).unwrap().is_empty());
+    }
+    remove_db(&path);
+}
+
+#[test]
+fn suite_and_run_exclude_each_other() {
+    let mut ctrl = RunController::new(default_registry().unwrap());
+    ctrl.start_suite(suite_def(&[cpu_step(30)]), None, None, &store_opts(None)).unwrap();
+    let err = ctrl.start_with(spec(Mode::Stress, 1, None), &RunOptions::default()).unwrap_err();
+    assert_eq!(err, "a run is already active");
+    assert!(ctrl.start_suite(suite_def(&[cpu_step(1)]), None, None, &store_opts(None)).is_err());
+    ctrl.shutdown();
+    assert!(!ctrl.is_running());
+
+    ctrl.start(spec(Mode::Stress, 30, None)).unwrap();
+    assert!(ctrl.start_suite(suite_def(&[cpu_step(1)]), None, None, &store_opts(None)).is_err());
+    ctrl.shutdown();
+    assert!(!ctrl.is_running());
+}
+
+#[test]
+fn suite_shutdown_finishes_the_stored_suite() {
+    let path = temp_db();
+    let mut ctrl = RunController::new(default_registry().unwrap());
+    ctrl.start_suite(suite_def(&[cpu_step(30), cpu_step(30)]), None, None, &store_opts(Some(&path))).unwrap();
+    std::thread::sleep(Duration::from_millis(300));
+    let t0 = Instant::now();
+    ctrl.shutdown();
+    assert!(t0.elapsed() < Duration::from_secs(20), "shutdown took {:?}", t0.elapsed());
+    assert!(!ctrl.is_running());
+    let p = ctrl.suite_progress().expect("last suite kept");
+    let id = lock_suite(&p).suite_id.expect("stored");
+    drop(ctrl);
+    let s = store::Store::open(&path).unwrap();
+    assert_eq!(s.get_suite(id).unwrap().status.as_deref(), Some("cancelled"));
+    drop(s);
+    remove_db(&path);
 }

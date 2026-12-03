@@ -126,6 +126,16 @@ Result. The summary lists every step with its outcome and run id. The exit code 
 with the codes of `stressbench run`: 0 completed, 2 completed with errors, 3 failed, 130 cancelled, 4 aborted. A
 failed pre-flight or bad arguments exit with 1.
 
+### In the GUI
+
+The Run tab can run a suite too: switch "Run" to "Suite" and pick a built-in or user suite (Reload rescans the user
+suite folder). The step list shows each step with its pre-check (an optional step whose workload is missing shows
+"skipped", an invalid step blocks Start). Start runs the same pre-flight as `suite run`. Only the suite's own abort
+limits apply; the abort settings of a single run are ignored. The telemetry, hardware error and "Save run to history"
+settings are the ones of the Run tab. While the suite runs, the header shows "step k/N" and the list shows every step's
+outcome and run id. Stop cancels the current step and ends the suite (the remaining steps are `not_run`). When the
+suite has ended, Export HTML / Export Markdown writes the suite report, the same as `report suite`.
+
 ## Suite report
 
 `stressbench report suite <suite id>` writes one HTML or Markdown report for a stored suite (`suite run` prints the

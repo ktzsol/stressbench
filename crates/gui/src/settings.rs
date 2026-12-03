@@ -30,6 +30,17 @@ impl WindowChoice {
     }
 }
 
+/// What the Run tab starts: a single workload run or a suite.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum RunKind {
+    /// One workload run (the setup form).
+    #[default]
+    Workload,
+    /// A suite of steps run unattended.
+    Suite,
+}
+
 /// Settings persisted between launches. `label` is deliberately not stored: it names the hardware
 /// configuration and a stale one would silently mis-file runs.
 #[derive(Debug, Clone, PartialEq, serde::Serialize, serde::Deserialize)]
@@ -65,6 +76,10 @@ pub struct GuiSettings {
     pub abort: AbortSettings,
     /// Days after which the newest baseline series of a workload counts as overdue (Track tab and nav reminder); 0 = off.
     pub track_reminder_days: f64,
+    /// Run tab mode: single workload or suite.
+    pub run_kind: RunKind,
+    /// Name of the selected suite (restored by name; a missing one selects the first).
+    pub suite_name: Option<String>,
 }
 
 /// User-set abort limits as edited in the setup form. Per-channel limits are CLI-only.
@@ -157,6 +172,8 @@ impl Default for GuiSettings {
             window: WindowChoice::Min1,
             abort: AbortSettings::default(),
             track_reminder_days: 7.0,
+            run_kind: RunKind::Workload,
+            suite_name: None,
         }
     }
 }

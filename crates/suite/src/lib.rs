@@ -418,6 +418,96 @@ pub struct SuiteSummary {
     pub wall_s: f64,
 }
 
+/// Result of running one step.
+#[derive(Debug, Clone, PartialEq)]
+pub struct StepRun {
+    /// How the step ended.
+    pub outcome: StepOutcome,
+    /// Store run id, when the step was started and recorded.
+    pub run_id: Option<i64>,
+}
+
+/// Sequencing only (no engine, no store): pushes exactly one record per step into `out`, in order. `run_step(i)` runs
+/// step `i` (0-based); it is called only for steps that are not skipped, not cancelled and not after a stop.
+pub fn drive_steps(
+    def: &SuiteDef,
+    checks: &[StepCheck],
+    cancelled: &dyn Fn() -> bool,
+    out: &mut Vec<StepRecord>,
+    mut run_step: impl FnMut(usize) -> StepRun,
+) {
+    let mut stop = false;
+    for (i, step) in def.steps.iter().enumerate() {
+        let mut push = |run_id: Option<i64>, outcome: StepOutcome| {
+            out.push(StepRecord {
+                step: u32::try_from(i + 1).unwrap_or(u32::MAX),
+                workload: step.workload.clone(),
+                run_id,
+                outcome,
+            });
+        };
+        if stop {
+            push(None, StepOutcome::NotRun);
+            continue;
+        }
+        match checks.get(i) {
+            Some(StepCheck::Skipped(m)) => {
+                push(None, StepOutcome::Skipped(m.clone()));
+                continue;
+            }
+            Some(StepCheck::Invalid(m)) => {
+                // Not reachable after the pre-flight; never run an invalid step.
+                let outcome = StepOutcome::StartFailed(m.clone());
+                stop = !def.continue_after(&outcome);
+                push(None, outcome);
+                continue;
+            }
+            _ => {}
+        }
+        if cancelled() {
+            push(None, StepOutcome::Cancelled);
+            stop = true;
+            continue;
+        }
+        let r = run_step(i);
+        stop = !def.continue_after(&r.outcome);
+        push(r.run_id, r.outcome);
+    }
+}
+
+/// Why the sources of a step differ from the pre-flight ones (None when they match). Channel ids are only compared
+/// when `compare_channels` (synthetic telemetry ids depend on the thread count).
+pub fn source_diff(
+    pre_ids: &[String],
+    pre_hw: bool,
+    ids: &[String],
+    hw: bool,
+    compare_channels: bool,
+) -> Option<String> {
+    let mut parts = Vec::new();
+    if compare_channels {
+        let missing = pre_ids.iter().filter(|i| !ids.contains(i)).count();
+        let added = ids.iter().filter(|i| !pre_ids.contains(i)).count();
+        if missing > 0 {
+            parts.push(format!("{missing} telemetry channel(s) missing"));
+        }
+        if added > 0 {
+            parts.push(format!("{added} telemetry channel(s) added"));
+        }
+    }
+    if pre_hw != hw {
+        parts.push(format!("hardware error sources {}", if pre_hw { "on -> off" } else { "off -> on" }));
+    }
+    (!parts.is_empty()).then(|| parts.join(", "))
+}
+
+/// Sorted channel ids of `providers`.
+pub fn channel_ids(providers: &[Box<dyn telemetry::TelemetryProvider>]) -> Vec<String> {
+    let mut ids: Vec<String> = providers.iter().flat_map(|p| p.channels()).map(|c| c.id).collect();
+    ids.sort();
+    ids
+}
+
 fn name_ok(name: &str) -> bool {
     let mut chars = name.chars();
     let first_ok = chars.next().is_some_and(|c| c.is_ascii_lowercase() || c.is_ascii_digit());
