@@ -160,6 +160,8 @@ struct Phase {
     rows: Vec<Row>,
     ok: u32,
     failed: u32,
+    /// Wall time of each snapshot call (mutex + update + read), ms.
+    snap_ms: Vec<f64>,
 }
 
 fn g(d: &[f32], i: usize) -> f64 {
@@ -219,12 +221,15 @@ fn run_phase(cx: &mut Ctx<'_>, name: &'static str, threads: usize, warmup: Durat
     std::thread::sleep(warmup);
     let mut prev = None;
     rapl_watts(cx.be, cx.lp0, cx.unit, &mut prev);
-    let mut ph = Phase { name, rows: Vec::new(), ok: 0, failed: 0 };
+    let mut ph = Phase { name, rows: Vec::new(), ok: 0, failed: 0, snap_ms: Vec::new() };
     let mut consecutive = 0;
     for k in 1..=cx.samples {
         std::thread::sleep(cx.interval);
         let rapl = rapl_watts(cx.be, cx.lp0, cx.unit, &mut prev);
-        let d = match cx.smu.snapshot(cx.qwords, cx.known) {
+        let t_snap = Instant::now();
+        let snap = cx.smu.snapshot(cx.qwords, cx.known);
+        ph.snap_ms.push(t_snap.elapsed().as_secs_f64() * 1e3);
+        let d = match snap {
             Ok(d) => d,
             Err(e) => {
                 println!("sample {k}: {e}");
@@ -266,7 +271,9 @@ fn run_phase(cx: &mut Ctx<'_>, name: &'static str, threads: usize, warmup: Durat
 fn summarize(phases: &[Phase]) {
     println!("== summary");
     for p in phases {
-        println!("phase {}: ok={} failed={}", p.name, p.ok, p.failed);
+        let (lo, hi) = min_max(p.snap_ms.iter().copied()).unwrap_or((f64::NAN, f64::NAN));
+        let m = mean(p.snap_ms.iter().copied());
+        println!("phase {}: ok={} failed={} snapshot ms min/mean/max = {lo:.2}/{m:.2}/{hi:.2}", p.name, p.ok, p.failed);
         println!(
             "  mean PPT={:.1} TDC={:.1} THM={:.1} EDC={:.1} SOCK={:.1} RAPL={:.1} Tctl={:.1}",
             pmean(p, PPT),
