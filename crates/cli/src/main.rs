@@ -379,6 +379,9 @@ fn registry(plugins: &[PathBuf]) -> Result<(Registry, plugin_host::PluginReport)
     for f in workloads_storage::factories() {
         r.register(f).map_err(|e| e.to_string())?;
     }
+    for f in workloads_sys::factories() {
+        r.register(f).map_err(|e| e.to_string())?;
+    }
     let report = plugin_host::load_into(&mut r, plugin_host::exe_plugins_dir().as_deref(), plugins)?;
     for n in &report.notices {
         eprintln!("{n}");
@@ -1884,7 +1887,8 @@ mod tests {
             .into_iter()
             .chain(workloads_mem::factories())
             .chain(workloads_gpu::factories())
-            .chain(workloads_storage::factories());
+            .chain(workloads_storage::factories())
+            .chain(workloads_sys::factories());
         for f in all {
             let id = f.descriptor().id;
             assert!(doc.contains(&format!("`{id}`")), "docs/workloads.md does not mention `{id}`");

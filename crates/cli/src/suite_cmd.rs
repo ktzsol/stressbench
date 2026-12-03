@@ -474,6 +474,7 @@ mod tests {
     use engine::{Engine, Registry};
     use std::cell::{Cell, RefCell};
     use std::path::{Path, PathBuf};
+    use std::time::Duration;
     use suite::{Loaded, Source, StepCheck, StepOutcome, StepRecord, SuiteDef, SuiteSummary};
 
     fn builtin_loaded() -> Vec<Loaded> {
@@ -486,11 +487,139 @@ mod tests {
             .into_iter()
             .chain(workloads_mem::factories())
             .chain(workloads_gpu::factories())
-            .chain(workloads_storage::factories());
+            .chain(workloads_storage::factories())
+            .chain(workloads_sys::factories());
         for f in all {
             r.register(f).expect("register");
         }
         Engine::new(r)
+    }
+
+    fn sys_combined_spec(threads: u32) -> engine::RunSpec {
+        let mut spec = engine::RunSpec::new("sys.combined", workload_api::Mode::Stress);
+        spec.params = serde_json::json!({
+            "gpu_workload": "none",
+            "mem_threads": 1,
+            "mem_params": {"size_mib": 1, "pages": "normal"},
+            "cpu_params": {"size_log2": 8, "rounds": 1}
+        });
+        spec.threads = threads;
+        spec.duration = Duration::from_secs(1);
+        spec.max_iterations = Some(3);
+        spec.telemetry_interval = Duration::from_millis(50);
+        spec
+    }
+
+    /// Drains a run's events until Finished (bounded wait) and joins it.
+    fn drain(h: engine::RunHandle) -> (Vec<engine::RunEvent>, engine::RunSummary) {
+        let mut evs = Vec::new();
+        loop {
+            let ev = h.events().recv_timeout(Duration::from_secs(20)).expect("timeout waiting for run events");
+            let fin = matches!(ev, engine::RunEvent::Finished(_));
+            evs.push(ev);
+            if fin {
+                break;
+            }
+        }
+        (evs, h.join())
+    }
+
+    #[test]
+    fn sys_combined_runs_through_engine() {
+        use engine::{RunEvent, RunStatus};
+        let e = engine();
+
+        let (evs, sum) = drain(e.start(sys_combined_spec(3), vec![]).expect("start"));
+        assert_eq!(sum.status, RunStatus::Completed, "{:?}", sum.failure);
+        let mut workers: Vec<u32> = evs
+            .iter()
+            .filter_map(|ev| if let RunEvent::Iteration(r) = ev { Some(r.worker) } else { None })
+            .collect();
+        workers.sort_unstable();
+        workers.dedup();
+        assert_eq!(workers, [0, 1, 2]);
+        let infos: Vec<(u32, &serde_json::Value)> = evs
+            .iter()
+            .filter_map(|ev| if let RunEvent::WorkloadInfo { worker, info, .. } = ev { Some((*worker, info)) } else { None })
+            .collect();
+        assert_eq!(infos.len(), 1, "{infos:?}");
+        assert_eq!(infos[0].0, 0);
+        let roles = infos[0].1["roles"].as_array().expect("roles[]");
+        assert_eq!(roles.len(), 2);
+        assert_eq!(
+            (roles[0]["role"].as_str(), roles[0]["first_worker"].as_u64(), roles[0]["workers"].as_u64()),
+            (Some("mem"), Some(0), Some(1))
+        );
+        assert_eq!(
+            (roles[1]["role"].as_str(), roles[1]["first_worker"].as_u64(), roles[1]["workers"].as_u64()),
+            (Some("cpu"), Some(1), Some(2))
+        );
+        let fft_version = workloads_cpu::factories()
+            .iter()
+            .map(|f| f.descriptor())
+            .find(|d| d.id == "cpu.fft")
+            .expect("cpu.fft descriptor")
+            .version;
+        assert_eq!(roles[1]["workload"].as_str(), Some("cpu.fft"));
+        assert_eq!(roles[1]["version"].as_str(), Some(fft_version.as_str()));
+
+        // One worker cannot host a memory role plus a CPU role.
+        let (evs, sum) = drain(e.start(sys_combined_spec(1), vec![]).expect("start"));
+        assert_eq!(sum.status, RunStatus::Failed);
+        let msg = evs
+            .iter()
+            .find_map(|ev| if let RunEvent::WorkloadError { error, .. } = ev { Some(error.message.clone()) } else { None })
+            .expect("a workload error");
+        assert!(msg.contains("sys.combined needs at least"), "{msg}");
+
+        // Sub-params are validated against the chosen sub-workload's schema.
+        let mut bad = sys_combined_spec(3);
+        bad.params["cpu_params"] = serde_json::json!({"rounds": 0});
+        assert!(e.validate(&bad).is_err());
+        assert!(e.validate(&sys_combined_spec(3)).is_ok());
+    }
+
+    /// Needs a Vulkan GPU; run with `cargo test -p cli sys_combined_live_gpu -- --ignored --test-threads=1`.
+    #[test]
+    #[ignore]
+    fn sys_combined_live_gpu() {
+        use engine::{RunEvent, RunStatus};
+        let e = engine();
+        let mut spec = engine::RunSpec::new("sys.combined", workload_api::Mode::Stress);
+        spec.params = serde_json::json!({
+            "gpu_workload": "gpu.power",
+            "mem_threads": 1,
+            "mem_params": {"size_mib": 16, "pages": "normal"},
+            "cpu_params": {"size_log2": 8, "rounds": 1}
+        });
+        spec.threads = 3;
+        spec.duration = Duration::from_secs(2);
+        spec.telemetry_interval = Duration::from_millis(50);
+        let (evs, sum) = drain(e.start(spec, vec![]).expect("start"));
+        assert_eq!(sum.status, RunStatus::Completed, "{:?}", sum.failure);
+        let mut counts = [0u64; 3];
+        for ev in &evs {
+            if let RunEvent::Iteration(r) = ev {
+                counts[r.worker as usize] += 1;
+            }
+        }
+        eprintln!("iterations per worker: {counts:?}");
+        assert!(counts.iter().all(|&c| c > 0), "{counts:?}");
+        let infos: Vec<(u32, &serde_json::Value)> = evs
+            .iter()
+            .filter_map(|ev| if let RunEvent::WorkloadInfo { worker, info, .. } = ev { Some((*worker, info)) } else { None })
+            .collect();
+        assert_eq!(infos.len(), 1, "{infos:?}");
+        assert_eq!(infos[0].0, 0);
+        let roles = infos[0].1["roles"].as_array().expect("roles[]");
+        assert_eq!(roles.len(), 3);
+        for (i, (role, first, n)) in [("gpu", 0, 1), ("mem", 1, 1), ("cpu", 2, 1)].into_iter().enumerate() {
+            assert_eq!(
+                (roles[i]["role"].as_str(), roles[i]["first_worker"].as_u64(), roles[i]["workers"].as_u64()),
+                (Some(role), Some(first), Some(n))
+            );
+        }
+        assert_eq!(roles[0]["workload"].as_str(), Some("gpu.power"));
     }
 
     #[test]

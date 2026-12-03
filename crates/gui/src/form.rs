@@ -223,6 +223,7 @@ mod tests {
             .chain(workloads_mem::factories())
             .chain(workloads_gpu::factories())
             .chain(workloads_storage::factories())
+            .chain(workloads_sys::factories())
         {
             let d = f.descriptor();
             let form = FormState::from_descriptor(&d).unwrap();

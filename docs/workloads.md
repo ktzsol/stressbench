@@ -2,7 +2,7 @@
 
 Stressbench ships its built-in workloads in four classes: CPU, memory, GPU and storage. List them with
 `stressbench list` and print one descriptor with `stressbench describe <id>`. Workload versions are not listed here.
-`stressbench list` shows them.
+`stressbench list` shows them. A fifth group, system workloads, combines the others.
 
 ## How workloads verify results
 
@@ -342,6 +342,72 @@ Throughput unit: `MiB`.
 | `device` | integer | `-1` | -1 to 15 | Vulkan device index in enumeration order (-1 = auto: first discrete GPU, else the first usable device) |
 | `reps` | integer | `16` | 1 to 64 | Timed rounds per iteration |
 | `size_mib` | integer | `256` | 16 to 2048 | Bytes per copy, in MiB |
+
+## System
+
+System workloads load several components at once by delegating to the workloads above.
+
+### `sys.combined` — Combined CPU + memory + GPU load
+
+Loads the CPU, the memory and the GPU at the same time. Single-component tests can miss power-supply and
+voltage-regulator transients that only appear when all of them draw load together. Every engine worker gets a role:
+worker 0 hosts the GPU workload (its host thread; the GPU is driven from that one thread) when `gpu_workload` is not
+`none`, the next `mem_threads` workers run the memory workload (sharing its memory budget, as if the run had only
+that many workers), and all remaining workers run the CPU workload. The run needs at least GPU + `mem_threads` + 1
+workers; the default thread count is all logical processors. Each role delegates to an existing built-in workload, so
+its checks, errors and iteration metrics are those of the sub-workload; verification failures and workload errors are
+prefixed with `[<role> <workload id>]`.
+
+The sub-workload parameters go into `cpu_params`, `mem_params` and `gpu_params`. They are validated against the chosen
+sub-workload's schema (see its section above); omitted keys use the sub-workload's defaults. The parameters are given
+as JSON objects, so a params file is easier than `-p` when quoting (PowerShell): the examples below use both.
+The GPU device is set with `gpu_device` (passed to the GPU sub-workload as its `device` parameter; its meaning depends on the backend, see that workload), not with `gpu_params.device` (which is rejected).
+
+Throughput unit: `mixed`.
+
+The run throughput adds up different units. A role's throughput is the ops of its workers (the `worker` column of the
+iteration records). The worker-to-role map, each role's unit, version and the resolved sub-parameters are stored in the run's
+workload info (`roles[]` under the `workload` key of the run's devices). With pinning, the GPU worker's host thread is
+pinned like any other worker.
+
+Failure modes:
+
+- Too few workers (`--threads` below GPU + `mem_threads` + 1, `--pin core-cycle` which runs one worker, or a very
+  small machine) is reported only when the run starts, not by `suite validate` or the pre-flight check.
+- A machine without a usable Vulkan device fails on the defaults (the GPU role cannot prepare). Use
+  `-p gpu_workload=none` to run the CPU and memory roles only.
+
+Limitations:
+
+- Clock-stretch and core-map analysis are not applied to `sys.*` runs; throughput-based drift, compare and regression
+  use the mixed total of all roles and are indicative only (a change in one role is diluted by the others).
+- In `compare`, the configuration key holds only the top-level parameters: leaving a sub-parameter out and setting it
+  explicitly to its default count as different configurations, and the GPU identity is not part of the key. The
+  effective page kind of the memory role is not part of the key either, because it is derived only from a top-level
+  `pages` parameter.
+
+Example with a params file (`sys.json`):
+
+```
+{ "mem_threads": 4, "gpu_device": 1, "cpu_params": { "size_log2": 14 }, "mem_params": { "memory_pct": 25 } }
+```
+
+```
+stressbench run sys.combined --params-file sys.json --duration 10m
+stressbench run sys.combined -p mem_threads=4 -p gpu_device=1 --duration 10m
+stressbench run sys.combined -p gpu_workload=none --threads 8 --duration 60s
+```
+
+| Parameter | Type | Default | Allowed values | Description |
+|---|---|---|---|---|
+| `cpu_params` | object | `{}` | the chosen CPU workload's parameters | Params of the CPU sub-workload (omitted keys use its defaults) |
+| `cpu_workload` | string | `cpu.fft` | any `cpu.*` workload | CPU sub-workload run by the CPU workers |
+| `gpu_device` | integer | `-1` | -1 to 15 | Device index passed to the GPU sub-workload as its `device` parameter (its meaning depends on the backend; see that workload; -1 = auto) |
+| `gpu_params` | object | `{}` | the chosen GPU workload's parameters, without `device` | Params of the GPU sub-workload (omitted keys use its defaults) |
+| `gpu_workload` | string | `gpu.power` | any `gpu.*` workload, `none` | GPU sub-workload run by the GPU host worker; `none` disables the GPU role |
+| `mem_params` | object | `{}` | the chosen memory workload's parameters | Params of the memory sub-workload (omitted keys use its defaults) |
+| `mem_threads` | integer | `2` | 0 to 256 | Workers running the memory workload; 0 disables the memory role |
+| `mem_workload` | string | `mem.pattern` | any `mem.*` workload | Memory sub-workload run by the memory workers |
 
 ## Storage
 

@@ -17,6 +17,7 @@ workloads-cpu.workspace = true
 workloads-mem.workspace = true
 workloads-gpu.workspace = true
 workloads-storage.workspace = true
+workloads-sys.workspace = true
 telemetry.workspace = true
 store.workspace = true
 plugin-host.workspace = true
