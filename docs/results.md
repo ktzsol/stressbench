@@ -367,7 +367,10 @@ single last-loaded core and mark none.
 New telemetry channels: `amd.core<N>_req_clock` (requested clock, MHz) on all Zen families, and `amd.core<N>_vid`
 (voltage ID in volts, decoded from the 8-bit VID field) on most Zen to Zen3 models (SVI2) and on Zen5 (SVI3). The VID
 encoding of Van Gogh, Mendocino, Zen3+ (Rembrandt) and Zen4 is unverified, so there is no `vid` channel there. Zen to
-Zen4 decoding is tested against fixtures only (no hardware).
+Zen4 decoding is tested against fixtures only (no hardware). `amd.ccd<N>_temp` reports each CCD's die temperature
+(Tccd) where the CPU exposes it (Zen5 desktop: verified on hardware; other Zen families follow the Linux k10temp
+register map and are tested against fixtures only). Like every temperature channel it counts toward the temperature
+abort limit and the run's max temperature.
 
 Intel CPUs (Sandy Bridge or later) expose `intel.core<N>_eff_clock`, `intel.core<N>_active_clock`,
 `intel.core<N>_ratio_clock` (the current PERF_STATUS ratio, not a requested clock), `intel.core<N>_vid`,

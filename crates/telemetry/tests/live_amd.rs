@@ -104,6 +104,14 @@ fn provider_samples_sane() {
     let get = |id: &str| last.iter().find(|r| r.channel == id).unwrap_or_else(|| panic!("missing {id}")).value;
     assert!((3.0..=400.0).contains(&get("amd.package_power")));
     assert!((15.0..=110.0).contains(&get("amd.tctl")));
+    assert_eq!(p.info().ccds, vec![0, 1], "expected CCD 0 and 1 on the 9950X3D");
+    let tctl = get("amd.tctl");
+    for id in ["amd.ccd0_temp", "amd.ccd1_temp"] {
+        let c = get(id);
+        eprintln!("{id} = {c:.1} C (Tctl {tctl:.1} C)");
+        assert!((15.0..=110.0).contains(&c), "{id} = {c}");
+        assert!((c - tctl).abs() <= 25.0, "{id} = {c} too far from Tctl {tctl}");
+    }
     let mean = sample_ms.iter().sum::<f64>() / sample_ms.len() as f64;
     eprintln!("mean sample_ms {mean:.3}");
     assert!(mean < 10.0, "mean sample_ms {mean}");

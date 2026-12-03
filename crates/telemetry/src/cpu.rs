@@ -126,6 +126,7 @@ mod tests {
             tctl: true,
             hw_pstate: false,
             vid_scheme: VidScheme::Unknown,
+            ccds: Vec::new(),
         };
         assert_eq!(amd_summary(&i), "amd via PawnIO (16 cores, P0 4300 MHz, tctl on)");
     }

@@ -6,8 +6,8 @@ mod tests;
 
 pub use backend::{PawnioBackend, ZenBackend};
 pub use decode::{
-    VidScheme, decode_hw_pstate_mhz, decode_hw_pstate_volts, decode_pstate_mhz, decode_tctl, energy_delta,
-    energy_unit_joules, vid_scheme,
+    SMN_REPORTED_TEMP_CTRL_BASE, VidScheme, ccd_temp_addr, ccd_temp_layout, decode_ccd_temp, decode_hw_pstate_mhz,
+    decode_hw_pstate_volts, decode_pstate_mhz, decode_tctl, energy_delta, energy_unit_joules, vid_scheme,
 };
 
 use crate::{ChannelDesc, ChannelKind, Reading, TelemetryProvider};
@@ -122,6 +122,8 @@ pub struct ZenInfo {
     pub hw_pstate: bool,
     /// VID encoding for this CPU (`Unknown` -> no `_vid` channels).
     pub vid_scheme: VidScheme,
+    /// CCD indices with a valid temperature sensor at probe time (`amd.ccd<N>_temp`).
+    pub ccds: Vec<u32>,
 }
 
 #[derive(Clone, Copy)]
@@ -148,6 +150,8 @@ pub struct AmdZenProvider<B: ZenBackend = PawnioBackend> {
     cores: Vec<CoreState>,
     info: ZenInfo,
     channels: Vec<ChannelDesc>,
+    /// (SMN address, channel id) per CCD with a valid sensor at probe time.
+    ccd_channels: Vec<(u32, String)>,
     pkg_prev: Option<(Instant, u64)>,
 }
 
@@ -230,10 +234,35 @@ impl<B: ZenBackend> AmdZenProvider<B> {
         if tctl {
             channels.push(desc("amd.tctl", "Tctl".into(), "C", ChannelKind::TemperatureC));
         }
+        let mut ccds = Vec::new();
+        let mut ccd_channels = Vec::new();
+        if let Some((off, n)) = ccd_temp_layout(family, model) {
+            for i in 0..n {
+                let addr = ccd_temp_addr(off, i);
+                let mut res = backend.read_smn(addr);
+                for _ in 0..4 {
+                    if !matches!(res, Err(ZenError::Busy)) {
+                        break;
+                    }
+                    res = backend.read_smn(addr);
+                }
+                if let Ok(raw) = res
+                    && decode_ccd_temp(raw).is_some_and(|c| TCTL_RANGE.contains(&c))
+                {
+                    ccds.push(i);
+                }
+            }
+        }
+        for &i in &ccds {
+            let id = format!("amd.ccd{i}_temp");
+            channels.push(desc(&id, format!("CCD{i} temperature (Tccd)"), "C", ChannelKind::TemperatureC));
+            let Some((off, _)) = ccd_temp_layout(family, model) else { continue };
+            ccd_channels.push((ccd_temp_addr(off, i), id));
+        }
         channels.push(desc("amd.sample_ms", "Sample time".into(), "ms", ChannelKind::Other));
 
-        let info = ZenInfo { family, cores: cores.len(), p0_mhz, energy_unit_j, tctl, hw_pstate, vid_scheme };
-        Ok(Self { backend, cores: states, info, channels, pkg_prev: None })
+        let info = ZenInfo { family, cores: cores.len(), p0_mhz, energy_unit_j, tctl, hw_pstate, vid_scheme, ccds };
+        Ok(Self { backend, cores: states, info, channels, ccd_channels, pkg_prev: None })
     }
 
     /// What the probe found.
@@ -333,12 +362,32 @@ impl<B: ZenBackend> TelemetryProvider for AmdZenProvider<B> {
                 }
             }
         }
-        if self.info.tctl
-            && let Ok(raw) = self.backend.read_smn(SMN_THM_TCON_CUR_TMP)
-        {
-            let c = decode_tctl(raw);
-            if TCTL_RANGE.contains(&c) {
-                push(&mut out, "amd.tctl", c, false);
+        let mut tctl_busy = false;
+        if self.info.tctl {
+            match self.backend.read_smn(SMN_THM_TCON_CUR_TMP) {
+                Ok(raw) => {
+                    let c = decode_tctl(raw);
+                    if TCTL_RANGE.contains(&c) {
+                        push(&mut out, "amd.tctl", c, false);
+                    }
+                }
+                Err(ZenError::Busy) => tctl_busy = true,
+                Err(_) => {}
+            }
+        }
+        if !tctl_busy {
+            for (addr, id) in &self.ccd_channels {
+                match self.backend.read_smn(*addr) {
+                    Ok(raw) => {
+                        if let Some(c) = decode_ccd_temp(raw)
+                            && TCTL_RANGE.contains(&c)
+                        {
+                            push(&mut out, id, c, false);
+                        }
+                    }
+                    Err(ZenError::Busy) => break,
+                    Err(_) => {}
+                }
             }
         }
         push(&mut out, "amd.sample_ms", t0.elapsed().as_secs_f64() * 1e3, true);

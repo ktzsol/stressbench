@@ -3,9 +3,32 @@ use std::collections::VecDeque;
 
 type MsrScript = VecDeque<Result<(Vec<u64>, Instant), ZenError>>;
 
+type SmnQueue = VecDeque<Result<u32, ZenError>>;
+
+/// Address-keyed SMN scripts. `push_back`/`clear`/`from` act on the Tctl address so Tctl-only tests stay terse.
+#[derive(Default)]
+struct SmnScript(std::collections::HashMap<u32, SmnQueue>);
+
+impl SmnScript {
+    fn from<const N: usize>(items: [Result<u32, ZenError>; N]) -> Self {
+        let mut s = Self::default();
+        s.0.insert(SMN_THM_TCON_CUR_TMP, VecDeque::from(items));
+        s
+    }
+    fn push_back(&mut self, v: Result<u32, ZenError>) {
+        self.at(SMN_THM_TCON_CUR_TMP).push_back(v);
+    }
+    fn clear(&mut self) {
+        self.at(SMN_THM_TCON_CUR_TMP).clear();
+    }
+    fn at(&mut self, addr: u32) -> &mut SmnQueue {
+        self.0.entry(addr).or_default()
+    }
+}
+
 struct FakeBackend {
     msr: MsrScript,
-    smn: VecDeque<Result<u32, ZenError>>,
+    smn: SmnScript,
 }
 
 impl ZenBackend for FakeBackend {
@@ -21,8 +44,8 @@ impl ZenBackend for FakeBackend {
             None => Err(ZenError::Probe("script exhausted".into())),
         }
     }
-    fn read_smn(&mut self, _addr: u32) -> Result<u32, ZenError> {
-        self.smn.pop_front().unwrap_or(Err(ZenError::Probe("smn exhausted".into())))
+    fn read_smn(&mut self, addr: u32) -> Result<u32, ZenError> {
+        self.smn.at(addr).pop_front().unwrap_or(Err(ZenError::Probe("smn exhausted".into())))
     }
 }
 
@@ -42,14 +65,14 @@ fn fake(base: Instant, pstate: u64) -> FakeBackend {
     let mut msr = MsrScript::new();
     msr.push_back(Ok((vec![UNIT_REG, pstate], base)));
     msr.push_back(Err(ZenError::Probe("no hw pstate".into())));
-    FakeBackend { msr, smn: VecDeque::from([Ok(TCTL_RAW)]) }
+    FakeBackend { msr, smn: SmnScript::from([Ok(TCTL_RAW)]) }
 }
 
 fn fake_hwps(base: Instant, pstate: u64, hwps_probe: u64) -> FakeBackend {
     let mut msr = MsrScript::new();
     msr.push_back(Ok((vec![UNIT_REG, pstate], base)));
     msr.push_back(Ok((vec![hwps_probe], base)));
-    FakeBackend { msr, smn: VecDeque::from([Ok(TCTL_RAW)]) }
+    FakeBackend { msr, smn: SmnScript::from([Ok(TCTL_RAW)]) }
 }
 
 const HWPS: u64 = (225 << 14) | 1030;
@@ -382,7 +405,7 @@ fn channels_are_stable_and_cover_readings_hwps() {
 #[test]
 fn construction_failures() {
     let base = Instant::now();
-    let b = FakeBackend { msr: VecDeque::from([Err(ZenError::Probe("denied".into()))]), smn: VecDeque::new() };
+    let b = FakeBackend { msr: VecDeque::from([Err(ZenError::Probe("denied".into()))]), smn: SmnScript::default() };
     assert!(AmdZenProvider::with_backend(b, 0x1A, 0x44, two_cores()).is_err());
     assert!(AmdZenProvider::with_backend(fake(base, PSTATE), 0x1A, 0x44, vec![]).is_err());
 }
@@ -402,4 +425,120 @@ fn zen_error_hint() {
 #[test]
 fn module_dir_resolution() {
     assert_eq!(resolve_module_dir(Some(Path::new("X:\\m"))), PathBuf::from("X:\\m"));
+}
+
+#[test]
+fn ccd_layout_table() {
+    assert_eq!(ccd_temp_layout(0x1A, 0x44), Some((0x308, 8)));
+    assert_eq!(ccd_temp_addr(0x308, 1), 0x59B0C);
+    assert_eq!(ccd_temp_layout(0x19, 0x61), Some((0x308, 8)));
+    assert_eq!(ccd_temp_layout(0x17, 0x71), Some((0x154, 8)));
+    assert_eq!(ccd_temp_layout(0x17, 0x47), Some((0x154, 8)));
+    assert_eq!(ccd_temp_layout(0x17, 0x01), Some((0x154, 4)));
+    assert_eq!(ccd_temp_layout(0x17, 0xA5), Some((0x300, 8)));
+    assert_eq!(ccd_temp_layout(0x19, 0x44), Some((0x300, 8)));
+    assert_eq!(ccd_temp_layout(0x19, 0x11), Some((0x300, 12)));
+    assert_eq!(ccd_temp_layout(0x19, 0x21), Some((0x154, 8)));
+    assert_eq!(ccd_temp_layout(0x1A, 0x02), Some((0x1F0, 16)));
+    assert_eq!(ccd_temp_layout(0x1A, 0x20), None);
+    assert_eq!(ccd_temp_layout(0x16, 0), None);
+}
+
+#[test]
+fn ccd_decode() {
+    assert_eq!(decode_ccd_temp(600), None);
+    assert_eq!(decode_ccd_temp(0xFFFF_FFFF), None);
+    assert_eq!(decode_ccd_temp(0x800 | 600), Some(26.0));
+    assert_eq!(decode_ccd_temp(0x800 | 0x7FF), Some(255.875 - 49.0));
+}
+
+const CCD0: u32 = 0x59B08;
+const CCD1: u32 = 0x59B0C;
+const CCD2: u32 = 0x59B10;
+const V0: u32 = 0x800 | 600;
+const V1: u32 = 0x800 | 640;
+
+fn ccd_provider(base: Instant) -> AmdZenProvider<FakeBackend> {
+    let mut b = fake(base, PSTATE);
+    b.msr.push_back(core0(ms(base, 0), 0, 0, 0, 0));
+    b.msr.push_back(core1(ms(base, 0), 0, 0, 0));
+    b.smn.at(CCD0).push_back(Ok(V0));
+    b.smn.at(CCD1).push_back(Ok(V1));
+    b.smn.at(CCD2).push_back(Ok(0x100));
+    AmdZenProvider::with_backend(b, 0x1A, 0x44, two_cores()).unwrap()
+}
+
+fn queue_msr(p: &mut AmdZenProvider<FakeBackend>, base: Instant) {
+    p.backend.msr.push_back(core0(ms(base, 0), 0, 0, 0, 0));
+    p.backend.msr.push_back(core1(ms(base, 0), 0, 0, 0));
+}
+
+#[test]
+fn ccd_channels_probe_and_sample() {
+    let base = Instant::now();
+    let mut p = ccd_provider(base);
+    assert_eq!(p.info().ccds, vec![0, 1]);
+    let chans = p.channels();
+    let pos = |id: &str| chans.iter().position(|c| c.id == id);
+    assert!(pos("amd.ccd0_temp").is_some() && pos("amd.ccd1_temp").is_some());
+    assert!(pos("amd.ccd2_temp").is_none());
+    for id in ["amd.ccd0_temp", "amd.ccd1_temp"] {
+        assert_eq!(chans[pos(id).unwrap()].kind, ChannelKind::TemperatureC);
+        assert!(pos(id).unwrap() < pos("amd.sample_ms").unwrap());
+    }
+
+    // both readings
+    queue_msr(&mut p, base);
+    p.backend.smn.push_back(Ok(TCTL_RAW));
+    p.backend.smn.at(CCD0).push_back(Ok(V0));
+    p.backend.smn.at(CCD1).push_back(Ok(V1));
+    let r = p.sample();
+    assert_eq!(find(&r, "amd.ccd0_temp"), Some(26.0));
+    assert_eq!(find(&r, "amd.ccd1_temp"), Some(31.0));
+
+    // ccd1 busy: only ccd0
+    queue_msr(&mut p, base);
+    p.backend.smn.push_back(Ok(TCTL_RAW));
+    p.backend.smn.at(CCD0).push_back(Ok(V0));
+    p.backend.smn.at(CCD1).push_back(Err(ZenError::Busy));
+    let r = p.sample();
+    assert_eq!(find(&r, "amd.ccd0_temp"), Some(26.0));
+    assert!(find(&r, "amd.ccd1_temp").is_none());
+
+    // ccd0 busy: stop, ccd1 never read
+    queue_msr(&mut p, base);
+    p.backend.smn.push_back(Ok(TCTL_RAW));
+    p.backend.smn.at(CCD0).push_back(Err(ZenError::Busy));
+    p.backend.smn.at(CCD1).push_back(Ok(V1));
+    let r = p.sample();
+    assert!(find(&r, "amd.ccd0_temp").is_none() && find(&r, "amd.ccd1_temp").is_none());
+    assert_eq!(p.backend.smn.at(CCD1).len(), 1);
+    p.backend.smn.at(CCD1).clear();
+
+    // tctl busy: no ccd reads
+    queue_msr(&mut p, base);
+    p.backend.smn.push_back(Err(ZenError::Busy));
+    p.backend.smn.at(CCD0).push_back(Ok(V0));
+    let r = p.sample();
+    assert!(find(&r, "amd.ccd0_temp").is_none());
+    assert_eq!(p.backend.smn.at(CCD0).len(), 1);
+}
+
+#[test]
+fn ccd_probe_busy_retries() {
+    let base = Instant::now();
+    let mut b = fake(base, PSTATE);
+    for _ in 0..2 {
+        b.smn.at(CCD0).push_back(Err(ZenError::Busy));
+    }
+    b.smn.at(CCD0).push_back(Ok(V0));
+    let p = AmdZenProvider::with_backend(b, 0x1A, 0x44, two_cores()).unwrap();
+    assert_eq!(p.info().ccds, vec![0]);
+
+    let mut b = fake(base, PSTATE);
+    for _ in 0..5 {
+        b.smn.at(CCD0).push_back(Err(ZenError::Busy));
+    }
+    let p = AmdZenProvider::with_backend(b, 0x1A, 0x44, two_cores()).unwrap();
+    assert!(p.info().ccds.is_empty());
 }

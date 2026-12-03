@@ -6,6 +6,40 @@ pub fn decode_tctl(raw: u32) -> f64 {
     if (raw & (1 << 19)) != 0 || (raw & 0x3_0000) == 0x3_0000 { t - 49.0 } else { t }
 }
 
+/// k10temp ZEN_REPORTED_TEMP_CTRL_BASE.
+pub const SMN_REPORTED_TEMP_CTRL_BASE: u32 = 0x0005_9800;
+
+/// (CCD register offset from `SMN_REPORTED_TEMP_CTRL_BASE`, max CCD count) for this family/model, per Linux
+/// drivers/hwmon/k10temp.c; `None` = no per-CCD sensors known.
+pub fn ccd_temp_layout(family: u32, model: u32) -> Option<(u32, u32)> {
+    match (family, model) {
+        (0x17, 0x01 | 0x08 | 0x11 | 0x18) => Some((0x154, 4)),
+        (0x17, 0x31 | 0x47 | 0x60 | 0x68 | 0x71) => Some((0x154, 8)),
+        (0x17, 0xA0..=0xAF) => Some((0x300, 8)),
+        (0x19, 0x00..=0x01 | 0x08 | 0x21 | 0x50..=0x5F) => Some((0x154, 8)),
+        (0x19, 0x40..=0x4F) => Some((0x300, 8)),
+        (0x19, 0x60..=0x7F) => Some((0x308, 8)),
+        (0x19, 0x10..=0x1F | 0xA0..=0xAF) => Some((0x300, 12)),
+        (0x1A, 0x00..=0x1F) => Some((0x1F0, 16)),
+        (0x1A, 0x40..=0x4F) => Some((0x308, 8)),
+        _ => None,
+    }
+}
+
+/// SMN address of CCD `i`'s temperature register: base + offset + 4*i.
+pub fn ccd_temp_addr(offset: u32, i: u32) -> u32 {
+    SMN_REPORTED_TEMP_CTRL_BASE + offset + 4 * i
+}
+
+/// `Some(°C)` when the valid bit (bit 11) is set and `raw != 0xFFFF_FFFF` (PCI error response, which would pass the
+/// valid-bit check): `(raw & 0x7FF) * 0.125 - 49.0`; `None` otherwise.
+pub fn decode_ccd_temp(raw: u32) -> Option<f64> {
+    if raw == 0xFFFF_FFFF || raw & 0x800 == 0 {
+        return None;
+    }
+    Some(f64::from(raw & 0x7FF) * 0.125 - 49.0)
+}
+
 /// Energy counter unit in joules from `MSR_PWR_UNIT`.
 pub fn energy_unit_joules(pwr_unit: u64) -> f64 {
     0.5f64.powi(((pwr_unit >> 8) & 0x1F) as i32)
