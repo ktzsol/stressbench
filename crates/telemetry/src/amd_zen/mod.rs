@@ -1,10 +1,13 @@
 //! AMD Zen (family 0x17..=0x1A) telemetry through the PawnIO AMDFamily17 module.
 mod backend;
 mod decode;
+mod smu;
 #[cfg(test)]
 mod tests;
 
 pub use backend::{PawnioBackend, ZenBackend};
+pub use smu::{PawnioSmu, SMU_CODE_GRANITE_RIDGE, SMU_MODULE_FILE, SMU_TABLE_GRANITE_RIDGE, SmuSource};
+use smu::{SmuValues, TABLE_FLOATS, extract};
 pub use decode::{
     SMN_REPORTED_TEMP_CTRL_BASE, VidScheme, ccd_temp_addr, ccd_temp_layout, decode_ccd_temp, decode_hw_pstate_mhz,
     decode_hw_pstate_volts, decode_pstate_mhz, decode_tctl, energy_delta, energy_unit_joules, vid_scheme,
@@ -41,6 +44,11 @@ pub const SMN_THM_TCON_CUR_TMP: u32 = 0x0005_9800;
 
 /// Minimum interval between two counter reads that produces a rate.
 const MIN_DT: Duration = Duration::from_millis(10);
+/// Minimum interval between two SMU PM-table snapshots (user-approved <= 4 Hz).
+const SMU_MIN_INTERVAL: Duration = Duration::from_millis(250);
+/// CPU (family, model) on which the SMU channels are verified: Granite Ridge desktop.
+const SMU_FAMILY: u32 = 0x1A;
+const SMU_MODEL: u32 = 0x44;
 /// Plausible Tctl range in degrees Celsius.
 const TCTL_RANGE: std::ops::RangeInclusive<f64> = -20.0..=125.0;
 
@@ -124,6 +132,8 @@ pub struct ZenInfo {
     pub vid_scheme: VidScheme,
     /// CCD indices with a valid temperature sensor at probe time (`amd.ccd<N>_temp`).
     pub ccds: Vec<u32>,
+    /// SMU PM table version when the SMU channels are active.
+    pub smu_table: Option<u32>,
 }
 
 #[derive(Clone, Copy)]
@@ -153,6 +163,16 @@ pub struct AmdZenProvider<B: ZenBackend = PawnioBackend> {
     /// (SMN address, channel id) per CCD with a valid sensor at probe time.
     ccd_channels: Vec<(u32, String)>,
     pkg_prev: Option<(Instant, u64)>,
+    smu: Option<SmuState>,
+}
+
+/// Active SMU PM-table source, rate-limited to one snapshot per `SMU_MIN_INTERVAL`.
+struct SmuState {
+    src: Box<dyn SmuSource>,
+    /// Set on every `snapshot()` call, successful or not.
+    last_attempt: Instant,
+    /// Values of the last snapshot; `None` after a failed one.
+    cached: Option<SmuValues>,
 }
 
 /// Accept only AuthenticAMD family 0x17..=0x1A; returns `(family, model)`.
@@ -171,7 +191,14 @@ impl AmdZenProvider<PawnioBackend> {
         let topo = platform::Topology::detect()?;
         let cores: Vec<(u32, LogicalProcessor)> = topo.cores.iter().filter_map(|c| c.lps.first().map(|lp| (c.id, *lp))).collect();
         let backend = PawnioBackend::open(module_dir)?;
-        Self::with_backend(backend, family, model, cores)
+        let p = Self::with_backend(backend, family, model, cores)?;
+        if (family, model) != (SMU_FAMILY, SMU_MODEL) {
+            return Ok(p);
+        }
+        Ok(match PawnioSmu::open(module_dir) {
+            Ok(s) => p.with_smu(Box::new(s), family, model),
+            Err(_) => p,
+        })
     }
 }
 
@@ -261,8 +288,49 @@ impl<B: ZenBackend> AmdZenProvider<B> {
         }
         channels.push(desc("amd.sample_ms", "Sample time".into(), "ms", ChannelKind::Other));
 
-        let info = ZenInfo { family, cores: cores.len(), p0_mhz, energy_unit_j, tctl, hw_pstate, vid_scheme, ccds };
-        Ok(Self { backend, cores: states, info, channels, ccd_channels, pkg_prev: None })
+        let info = ZenInfo {
+            family,
+            cores: cores.len(),
+            p0_mhz,
+            energy_unit_j,
+            tctl,
+            hw_pstate,
+            vid_scheme,
+            ccds,
+            smu_table: None,
+        };
+        Ok(Self { backend, cores: states, info, channels, ccd_channels, pkg_prev: None, smu: None })
+    }
+
+    /// Attach SMU PM-table channels when this is a Granite Ridge desktop CPU, the module reports the verified code
+    /// name and table version, and a first snapshot extracts. Never fails: on any miss the provider is returned
+    /// unchanged. Non-matching CPUs never touch `src`.
+    pub fn with_smu(mut self, mut src: Box<dyn SmuSource>, family: u32, model: u32) -> Self {
+        if (family, model) != (SMU_FAMILY, SMU_MODEL) {
+            return self;
+        }
+        if !matches!(src.code_name(), Ok(SMU_CODE_GRANITE_RIDGE)) {
+            return self;
+        }
+        let Ok((version @ SMU_TABLE_GRANITE_RIDGE, _)) = src.resolve() else {
+            return self;
+        };
+        let last_attempt = Instant::now();
+        let Some(values) = src.snapshot(TABLE_FLOATS).ok().and_then(|d| extract(&d)) else {
+            return self;
+        };
+        let at = self.channels.iter().position(|c| c.id == "amd.sample_ms").unwrap_or(self.channels.len());
+        let descs = [
+            desc("amd.ppt_power_limit", "PPT limit (SMU)".into(), "W", ChannelKind::Other),
+            desc("amd.tdc_current", "TDC current (SMU)".into(), "A", ChannelKind::Other),
+            desc("amd.tdc_current_limit", "TDC limit (SMU)".into(), "A", ChannelKind::Other),
+            desc("amd.edc_current", "EDC current (SMU)".into(), "A", ChannelKind::Other),
+            desc("amd.edc_current_limit", "EDC limit (SMU)".into(), "A", ChannelKind::Other),
+        ];
+        self.channels.splice(at..at, descs);
+        self.info.smu_table = Some(version);
+        self.smu = Some(SmuState { src, last_attempt, cached: Some(values) });
+        self
     }
 
     /// What the probe found.
@@ -375,6 +443,7 @@ impl<B: ZenBackend> TelemetryProvider for AmdZenProvider<B> {
                 Err(_) => {}
             }
         }
+        let mut ccd_busy = false;
         if !tctl_busy {
             for (addr, id) in &self.ccd_channels {
                 match self.backend.read_smn(*addr) {
@@ -385,9 +454,25 @@ impl<B: ZenBackend> TelemetryProvider for AmdZenProvider<B> {
                             push(&mut out, id, c, false);
                         }
                     }
-                    Err(ZenError::Busy) => break,
+                    Err(ZenError::Busy) => {
+                        ccd_busy = true;
+                        break;
+                    }
                     Err(_) => {}
                 }
+            }
+        }
+        if let Some(s) = self.smu.as_mut() {
+            if s.last_attempt.elapsed() >= SMU_MIN_INTERVAL && !tctl_busy && !ccd_busy {
+                s.last_attempt = Instant::now();
+                s.cached = s.src.snapshot(TABLE_FLOATS).ok().and_then(|d| extract(&d));
+            }
+            if let Some(v) = s.cached {
+                push(&mut out, "amd.ppt_power_limit", v.ppt_limit, true);
+                push(&mut out, "amd.tdc_current", v.tdc, true);
+                push(&mut out, "amd.tdc_current_limit", v.tdc_limit, true);
+                push(&mut out, "amd.edc_current", v.edc, true);
+                push(&mut out, "amd.edc_current_limit", v.edc_limit, true);
             }
         }
         push(&mut out, "amd.sample_ms", t0.elapsed().as_secs_f64() * 1e3, true);

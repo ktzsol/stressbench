@@ -542,3 +542,273 @@ fn ccd_probe_busy_retries() {
     let p = AmdZenProvider::with_backend(b, 0x1A, 0x44, two_cores()).unwrap();
     assert!(p.info().ccds.is_empty());
 }
+
+// ---- SMU PM table channels ----
+
+use std::sync::Arc;
+use std::sync::atomic::{AtomicUsize, Ordering};
+
+#[derive(Default, Clone)]
+struct SmuCalls {
+    code: Arc<AtomicUsize>,
+    resolve: Arc<AtomicUsize>,
+    snapshot: Arc<AtomicUsize>,
+}
+
+impl SmuCalls {
+    fn total(&self) -> usize {
+        self.code.load(Ordering::SeqCst) + self.resolve.load(Ordering::SeqCst) + self.snapshot.load(Ordering::SeqCst)
+    }
+    fn snaps(&self) -> usize {
+        self.snapshot.load(Ordering::SeqCst)
+    }
+}
+
+/// Scripted `SmuSource`; the call counters are shared with the test because `with_smu` consumes the box.
+struct FakeSmu {
+    code: VecDeque<Result<i64, ZenError>>,
+    resolve: VecDeque<Result<(u32, u64), ZenError>>,
+    snap: SnapScript,
+    calls: SmuCalls,
+}
+
+impl SmuSource for FakeSmu {
+    fn code_name(&mut self) -> Result<i64, ZenError> {
+        self.calls.code.fetch_add(1, Ordering::SeqCst);
+        self.code.pop_front().unwrap_or(Err(ZenError::Probe("code exhausted".into())))
+    }
+    fn resolve(&mut self) -> Result<(u32, u64), ZenError> {
+        self.calls.resolve.fetch_add(1, Ordering::SeqCst);
+        self.resolve.pop_front().unwrap_or(Err(ZenError::Probe("resolve exhausted".into())))
+    }
+    fn snapshot(&mut self, floats: usize) -> Result<Vec<f32>, ZenError> {
+        assert_eq!(floats, 613);
+        self.calls.snapshot.fetch_add(1, Ordering::SeqCst);
+        self.snap.lock().unwrap().pop_front().unwrap_or(Err(ZenError::Probe("snapshot exhausted".into())))
+    }
+}
+
+type SnapScript = Arc<std::sync::Mutex<VecDeque<Result<Vec<f32>, ZenError>>>>;
+
+fn table(ppt_lim: f32, tdc_lim: f32, tdc: f32, edc_lim: f32, edc: f32) -> Vec<f32> {
+    let mut d = vec![0.0f32; 613];
+    d[2] = ppt_lim;
+    d[8] = tdc_lim;
+    d[9] = tdc;
+    d[63] = edc_lim;
+    d[64] = edc;
+    d
+}
+
+fn good_table() -> Vec<f32> {
+    table(720.0, 480.0, 10.0, 640.0, 30.0)
+}
+
+fn fake_smu(code: i64, version: u32, first: Vec<f32>) -> (Box<FakeSmu>, SmuCalls, SnapScript) {
+    let calls = SmuCalls::default();
+    let snap: SnapScript = Arc::new(std::sync::Mutex::new(VecDeque::from([Ok(first)])));
+    let s = FakeSmu {
+        code: VecDeque::from([Ok(code)]),
+        resolve: VecDeque::from([Ok((version, 0x1000))]),
+        snap: snap.clone(),
+        calls: calls.clone(),
+    };
+    (Box::new(s), calls, snap)
+}
+
+const SMU_IDS: [&str; 5] =
+    ["amd.ppt_power_limit", "amd.tdc_current", "amd.tdc_current_limit", "amd.edc_current", "amd.edc_current_limit"];
+
+fn attached(base: Instant) -> (AmdZenProvider<FakeBackend>, SmuCalls, SnapScript) {
+    let (s, calls, snap) = fake_smu(17, 0x0062_0205, good_table());
+    let p = ccd_provider(base).with_smu(s, 0x1A, 0x44);
+    assert_eq!(p.info().smu_table, Some(0x0062_0205));
+    (p, calls, snap)
+}
+
+fn queue_tctl_sample(p: &mut AmdZenProvider<FakeBackend>, base: Instant) {
+    queue_msr(p, base);
+    p.backend.smn.push_back(Ok(TCTL_RAW));
+    p.backend.smn.at(CCD0).push_back(Ok(V0));
+    p.backend.smn.at(CCD1).push_back(Ok(V1));
+}
+
+fn age_smu(p: &mut AmdZenProvider<FakeBackend>) {
+    p.smu.as_mut().unwrap().last_attempt = Instant::now().checked_sub(Duration::from_secs(1)).unwrap();
+}
+
+fn smu_ids_in(r: &[Reading]) -> usize {
+    SMU_IDS.iter().filter(|id| find(r, id).is_some()).count()
+}
+
+#[test]
+fn smu_attaches_on_granite_ridge() {
+    let base = Instant::now();
+    let (mut p, calls, _) = attached(base);
+    assert_eq!((calls.code.load(Ordering::SeqCst), calls.resolve.load(Ordering::SeqCst), calls.snaps()), (1, 1, 1));
+    let chans = p.channels();
+    let ids: Vec<&str> = chans.iter().map(|c| c.id.as_str()).collect();
+    let at = ids.iter().position(|i| *i == "amd.ppt_power_limit").unwrap();
+    assert_eq!(&ids[at..at + 5], SMU_IDS);
+    assert_eq!(ids[at + 5], "amd.sample_ms");
+    assert_eq!(ids.len(), at + 6);
+    let want = [("PPT limit (SMU)", "W"), ("TDC current (SMU)", "A"), ("TDC limit (SMU)", "A"), ("EDC current (SMU)", "A"), ("EDC limit (SMU)", "A")];
+    for (c, (name, unit)) in chans[at..at + 5].iter().zip(want) {
+        assert_eq!((c.name.as_str(), c.unit.as_str(), c.kind), (name, unit, ChannelKind::Other));
+    }
+    queue_tctl_sample(&mut p, base);
+    let r = p.sample();
+    assert_eq!(find(&r, "amd.ppt_power_limit"), Some(720.0));
+    assert_eq!(find(&r, "amd.tdc_current"), Some(10.0));
+    assert_eq!(find(&r, "amd.tdc_current_limit"), Some(480.0));
+    assert_eq!(find(&r, "amd.edc_current"), Some(30.0));
+    assert_eq!(find(&r, "amd.edc_current_limit"), Some(640.0));
+    for x in &r {
+        assert!(ids.contains(&x.channel.as_str()), "{}", x.channel);
+    }
+}
+
+#[test]
+fn smu_rate_cap() {
+    let base = Instant::now();
+    let (mut p, calls, _) = attached(base);
+    queue_tctl_sample(&mut p, base);
+    let r1 = p.sample();
+    queue_tctl_sample(&mut p, base);
+    let r2 = p.sample();
+    assert_eq!(calls.snaps(), 1);
+    assert_eq!(smu_ids_in(&r1), 5);
+    for id in SMU_IDS {
+        assert_eq!(find(&r1, id), find(&r2, id), "{id}");
+        assert!(find(&r2, id).is_some());
+    }
+}
+
+#[test]
+fn smu_snapshot_failure_emits_nothing() {
+    let base = Instant::now();
+    let (mut p, calls, snap) = attached(base);
+    age_smu(&mut p);
+    snap.lock().unwrap().push_back(Err(ZenError::Busy));
+    queue_tctl_sample(&mut p, base);
+    let r = p.sample();
+    assert_eq!(calls.snaps(), 2);
+    assert_eq!(smu_ids_in(&r), 0);
+    assert!(find(&r, "amd.sample_ms").is_some());
+    // Immediate next sample: no new snapshot call, still nothing.
+    queue_tctl_sample(&mut p, base);
+    let r = p.sample();
+    assert_eq!(calls.snaps(), 2);
+    assert_eq!(smu_ids_in(&r), 0);
+    // After the interval a valid snapshot recovers all five.
+    age_smu(&mut p);
+    snap.lock().unwrap().push_back(Ok(good_table()));
+    queue_tctl_sample(&mut p, base);
+    let r = p.sample();
+    assert_eq!(calls.snaps(), 3);
+    assert_eq!(smu_ids_in(&r), 5);
+}
+
+#[test]
+fn smu_skipped_when_pci_busy() {
+    let base = Instant::now();
+    // Tctl busy.
+    let (mut p, calls, _) = attached(base);
+    age_smu(&mut p);
+    queue_msr(&mut p, base);
+    p.backend.smn.push_back(Err(ZenError::Busy));
+    let r = p.sample();
+    assert_eq!(calls.snaps(), 1);
+    assert_eq!(smu_ids_in(&r), 5);
+    // The skipped tick must not consume the attempt: the next clear tick snapshots.
+    queue_tctl_sample(&mut p, base);
+    p.sample();
+    assert_eq!(calls.snaps(), 2);
+
+    // First CCD read busy.
+    let (mut p, calls, _) = attached(base);
+    age_smu(&mut p);
+    queue_msr(&mut p, base);
+    p.backend.smn.push_back(Ok(TCTL_RAW));
+    p.backend.smn.at(CCD0).push_back(Err(ZenError::Busy));
+    let r = p.sample();
+    assert_eq!(calls.snaps(), 1);
+    assert_eq!(smu_ids_in(&r), 5);
+}
+
+#[test]
+fn smu_not_attached() {
+    let base = Instant::now();
+    let plain: Vec<String> = ccd_provider(base).channels().into_iter().map(|c| c.id).collect();
+    let check = |p: AmdZenProvider<FakeBackend>| {
+        assert_eq!(p.info().smu_table, None);
+        assert!(p.smu.is_none());
+        let ids: Vec<String> = p.channels().into_iter().map(|c| c.id).collect();
+        assert_eq!(ids, plain);
+    };
+    // (a) wrong model: src never called.
+    let (s, calls, _) = fake_smu(17, 0x0062_0205, good_table());
+    check(ccd_provider(base).with_smu(s, 0x1A, 0x45));
+    assert_eq!(calls.total(), 0);
+    // (b) wrong code name: resolve never called.
+    let (s, calls, _) = fake_smu(16, 0x0062_0205, good_table());
+    check(ccd_provider(base).with_smu(s, 0x1A, 0x44));
+    assert_eq!((calls.code.load(Ordering::SeqCst), calls.resolve.load(Ordering::SeqCst), calls.snaps()), (1, 0, 0));
+    // (b2) code name error.
+    let (mut s, calls, _) = fake_smu(17, 0x0062_0205, good_table());
+    s.code = VecDeque::from([Err(ZenError::Probe("boom".into()))]);
+    check(ccd_provider(base).with_smu(s, 0x1A, 0x44));
+    assert_eq!((calls.code.load(Ordering::SeqCst), calls.resolve.load(Ordering::SeqCst), calls.snaps()), (1, 0, 0));
+    // (c) unverified table version: no snapshot.
+    let (s, calls, _) = fake_smu(17, 0x0062_0105, good_table());
+    check(ccd_provider(base).with_smu(s, 0x1A, 0x44));
+    assert_eq!(calls.snaps(), 0);
+    // (d) NaN in the first snapshot.
+    let mut d = good_table();
+    d[2] = f32::NAN;
+    let (s, _, _) = fake_smu(17, 0x0062_0205, d);
+    check(ccd_provider(base).with_smu(s, 0x1A, 0x44));
+    // (e) negative current in the first snapshot.
+    let mut d = good_table();
+    d[9] = -1.0;
+    let (s, _, _) = fake_smu(17, 0x0062_0205, d);
+    check(ccd_provider(base).with_smu(s, 0x1A, 0x44));
+}
+
+#[test]
+fn smu_extract() {
+    let v = extract(&good_table()).unwrap();
+    assert_eq!(
+        v,
+        SmuValues { ppt_limit: 720.0, tdc: 10.0, tdc_limit: 480.0, edc: 30.0, edc_limit: 640.0 }
+    );
+    for i in [2, 8, 9, 63, 64] {
+        for bad in [f32::NAN, f32::INFINITY, f32::NEG_INFINITY] {
+            let mut d = good_table();
+            d[i] = bad;
+            assert_eq!(extract(&d), None, "d[{i}] = {bad}");
+        }
+    }
+    for i in [2, 8, 63] {
+        let mut d = good_table();
+        d[i] = 0.0;
+        assert_eq!(extract(&d), None, "limit d[{i}] = 0");
+    }
+    for i in [9, 64] {
+        let mut d = good_table();
+        d[i] = -0.5;
+        assert_eq!(extract(&d), None, "value d[{i}] < 0");
+        d[i] = 0.0;
+        assert!(extract(&d).is_some());
+    }
+    assert_eq!(extract(&good_table()[..64]), None);
+    assert_eq!(extract(&[]), None);
+}
+
+#[test]
+fn smu_info_unchanged_without_smu() {
+    let base = Instant::now();
+    let p = ccd_provider(base);
+    assert_eq!(p.info().smu_table, None);
+    assert!(p.channels().iter().all(|c| !c.id.contains("(SMU)") && !c.name.contains("(SMU)")));
+}

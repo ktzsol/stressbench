@@ -7,7 +7,7 @@ Stressbench
 
 PawnIO modules (bundled, unmodified)
   Files: pawnio-modules\AMDFamily17.bin, pawnio-modules\IntelMSR.bin,
-         pawnio-modules\SmbusPIIX4.bin, pawnio-modules\SmbusI801.bin
+         pawnio-modules\SmbusPIIX4.bin, pawnio-modules\SmbusI801.bin, pawnio-modules\RyzenSMU.bin
   Origin: PawnIO.Modules release 0.2.12
   Licence: as stated in pawnio-modules\COPYING.txt (GNU Lesser General Public License, version 2.1)
   Source: https://github.com/namazso/PawnIO.Modules/tree/0.2.12

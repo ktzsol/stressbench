@@ -1035,7 +1035,7 @@ impl GuiApp {
             || matches!(self.hw_errors, HwErrorsChoice::Auto | HwErrorsChoice::Mca)
         {
             ui.label("PawnIO modules");
-            let hover = format!("folder containing AMDFamily17.bin / IntelMSR.bin\n{}", self.module_dir);
+            let hover = format!("folder containing AMDFamily17.bin / IntelMSR.bin / RyzenSMU.bin\n{}", self.module_dir);
             ui.add(egui::TextEdit::singleline(&mut self.module_dir).desired_width(f32::INFINITY))
                 .on_hover_text(hover);
         }

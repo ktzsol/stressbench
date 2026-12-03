@@ -21,7 +21,7 @@ $ModulesUrl    = 'https://github.com/namazso/PawnIO.Modules/releases/download/0.
 $ModulesSha256 = '09698897ce19b92f1043a2e322cfcf0b1fe823e0b576971b178a65244fb0af9d'
 $PawnIOUrl     = 'https://github.com/namazso/PawnIO.Setup/releases/download/2.2.0/PawnIO_setup.exe'
 $PawnIOSha256  = '1f519a22e47187f70a1379a48ca604981c4fcf694f4e65b734aaa74a9fba3032'
-$WantedModules = @('AMDFamily17.bin', 'IntelMSR.bin', 'SmbusPIIX4.bin', 'SmbusI801.bin')
+$WantedModules = @('AMDFamily17.bin', 'IntelMSR.bin', 'SmbusPIIX4.bin', 'SmbusI801.bin', 'RyzenSMU.bin')
 
 if ($PawnIOSha256Override -and -not $PawnIOTest) { throw '-PawnIOSha256Override is only valid together with -PawnIOTest' }
 if ($PawnIOSha256Override -and $PawnIOSha256Override -notmatch '^[0-9a-fA-F]{64}$') { throw '-PawnIOSha256Override must be 64 hex digits' }

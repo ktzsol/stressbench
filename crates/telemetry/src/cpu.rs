@@ -77,10 +77,11 @@ pub fn open_cpu_provider(module_dir: &Path) -> Result<CpuProvider, CpuOpenError>
 /// One-line AMD description.
 pub fn amd_summary(i: &ZenInfo) -> String {
     format!(
-        "amd via PawnIO ({} cores, P0 {} MHz, tctl {})",
+        "amd via PawnIO ({} cores, P0 {} MHz, tctl {}{})",
         i.cores,
         i.p0_mhz.map_or("n/a".to_string(), |v| format!("{v:.0}")),
-        if i.tctl { "on" } else { "off" }
+        if i.tctl { "on" } else { "off" },
+        i.smu_table.map_or(String::new(), |v| format!(", smu {v:#010x}"))
     )
 }
 
@@ -118,7 +119,7 @@ mod tests {
 
     #[test]
     fn amd_text_unchanged() {
-        let i = ZenInfo {
+        let mut i = ZenInfo {
             family: 0x19,
             cores: 16,
             p0_mhz: Some(4300.0),
@@ -127,8 +128,11 @@ mod tests {
             hw_pstate: false,
             vid_scheme: VidScheme::Unknown,
             ccds: Vec::new(),
+            smu_table: None,
         };
         assert_eq!(amd_summary(&i), "amd via PawnIO (16 cores, P0 4300 MHz, tctl on)");
+        i.smu_table = Some(0x0062_0205);
+        assert_eq!(amd_summary(&i), "amd via PawnIO (16 cores, P0 4300 MHz, tctl on, smu 0x00620205)");
     }
 
     fn intel(cores: usize, hybrid: bool, base: Option<f64>, temp: bool, pp0: bool, vid: usize) -> IntelInfo {

@@ -370,7 +370,11 @@ encoding of Van Gogh, Mendocino, Zen3+ (Rembrandt) and Zen4 is unverified, so th
 Zen4 decoding is tested against fixtures only (no hardware). `amd.ccd<N>_temp` reports each CCD's die temperature
 (Tccd) where the CPU exposes it (Zen5 desktop: verified on hardware; other Zen families follow the Linux k10temp
 register map and are tested against fixtures only). Like every temperature channel it counts toward the temperature
-abort limit and the run's max temperature.
+abort limit and the run's max temperature. On Zen5 desktop (Granite Ridge, SMU PM table 0x00620205) `amd.tdc_current`
+and `amd.edc_current` (A) report the SMU's TDC and EDC current, with `amd.tdc_current_limit`, `amd.edc_current_limit`
+and `amd.ppt_power_limit` reporting the limits the firmware is enforcing (PBO or motherboard limits show up here as
+set). They are read through the PawnIO RyzenSMU module, which only sends query messages, at most four times a second;
+other CPUs and table versions get no SMU channels.
 
 Intel CPUs (Sandy Bridge or later) expose `intel.core<N>_eff_clock`, `intel.core<N>_active_clock`,
 `intel.core<N>_ratio_clock` (the current PERF_STATUS ratio, not a requested clock), `intel.core<N>_vid`,

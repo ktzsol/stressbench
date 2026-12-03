@@ -125,7 +125,8 @@ Parameters:
 | `-PawnIOSha256Override` | Test only, with `-PawnIOTest`: a wrong hash, to exercise the failure path. |
 
 The pins are at the top of the script: PawnIO.Modules 0.2.12 (only `AMDFamily17.bin`, `IntelMSR.bin`, `SmbusPIIX4.bin`,
-`SmbusI801.bin` and the license text are staged into `pawnio-modules`) and the PawnIO 2.2.0 setup, each with a SHA-256.
+`SmbusI801.bin`, `RyzenSMU.bin` and the license text are staged into `pawnio-modules`) and the PawnIO 2.2.0 setup,
+each with a SHA-256.
 The PawnIO setup is never staged or shipped: the installer can download it at install time, check the hash and run it.
 The installer definition is `packaging\stressbench.iss`. The text files that ship with the package are
 `packaging\README.txt` and `packaging\THIRD-PARTY-NOTICES.txt`.

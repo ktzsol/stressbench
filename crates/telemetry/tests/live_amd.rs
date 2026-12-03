@@ -112,6 +112,26 @@ fn provider_samples_sane() {
         assert!((15.0..=110.0).contains(&c), "{id} = {c}");
         assert!((c - tctl).abs() <= 25.0, "{id} = {c} too far from Tctl {tctl}");
     }
+    assert_eq!(p.info().smu_table, Some(0x0062_0205), "SMU channels must be active on the 9950X3D");
+    let smu: Vec<f64> = [
+        "amd.ppt_power_limit",
+        "amd.tdc_current",
+        "amd.tdc_current_limit",
+        "amd.edc_current",
+        "amd.edc_current_limit",
+    ]
+    .iter()
+    .map(|id| {
+        let v = get(id);
+        eprintln!("SMU {id} = {v:.2}");
+        v
+    })
+    .collect();
+    assert!(smu[0].is_finite() && smu[0] > 0.0, "PPT limit {}", smu[0]);
+    assert!(smu[2].is_finite() && smu[2] > 0.0, "TDC limit {}", smu[2]);
+    assert!(smu[4].is_finite() && smu[4] > 0.0, "EDC limit {}", smu[4]);
+    assert!((0.0..=smu[2]).contains(&smu[1]), "TDC {} vs limit {}", smu[1], smu[2]);
+    assert!((0.0..=smu[4]).contains(&smu[3]), "EDC {} vs limit {}", smu[3], smu[4]);
     let mean = sample_ms.iter().sum::<f64>() / sample_ms.len() as f64;
     eprintln!("mean sample_ms {mean:.3}");
     assert!(mean < 10.0, "mean sample_ms {mean}");
