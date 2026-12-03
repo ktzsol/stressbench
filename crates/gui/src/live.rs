@@ -93,7 +93,7 @@ pub struct LiveRun {
 fn ms(v: u64) -> String {
     if v < 1000 {
         format!("{v} ms")
-    } else if v % 1000 == 0 {
+    } else if v.is_multiple_of(1000) {
         format!("{} s", v / 1000)
     } else {
         format!("{} s", v as f64 / 1000.0)

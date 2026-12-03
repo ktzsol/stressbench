@@ -111,7 +111,7 @@ pub fn analyze(buckets: &[Bucket], min_ms: f64, max_ms: f64, params: &FrameTimeP
     let (p1_ms, p50_ms, p95_ms, p99_ms) = (pct(1, 100)?, pct(1, 2)?, pct(95, 100)?, pct(99, 100)?);
 
     // Mean of the slowest ceil(1%) frames, from the highest bucket downwards.
-    let mut left = ((u128::from(n) + 99) / 100).max(1) as u64;
+    let mut left = u128::from(n).div_ceil(100).max(1) as u64;
     let want = left;
     let mut sum = 0.0;
     for b in used.iter().rev() {

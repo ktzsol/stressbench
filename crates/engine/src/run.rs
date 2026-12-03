@@ -1217,12 +1217,13 @@ fn coordinator(
     // A user cancel during a cooldown only ends the cooldown: the status comes from the load, so the value is
     // captured just before the cooldown starts. Without a cooldown the cancel is read at status time as always.
     let mut cancelled_at_cooldown: Option<bool> = None;
-    if let Some(s) = soak.filter(|s| s.cooldown_ms > 0) {
-        if body.is_ok() && !st.should_stop() {
-            cancelled_at_cooldown = Some(st.user.is_cancelled());
-            st.send(RunEvent::SoakPhase { t_ns: st.now_ns(), phase: SoakPhase::Cooldown, planned_ms: s.cooldown_ms });
-            wait_phase(&st, Duration::from_millis(s.cooldown_ms));
-        }
+    if let Some(s) = soak.filter(|s| s.cooldown_ms > 0)
+        && body.is_ok()
+        && !st.should_stop()
+    {
+        cancelled_at_cooldown = Some(st.user.is_cancelled());
+        st.send(RunEvent::SoakPhase { t_ns: st.now_ns(), phase: SoakPhase::Cooldown, planned_ms: s.cooldown_ms });
+        wait_phase(&st, Duration::from_millis(s.cooldown_ms));
     }
 
     sampler_stop.store(true, Ordering::Relaxed);
