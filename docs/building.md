@@ -79,7 +79,7 @@ stderr as "Vulkan validation errors at teardown" when the device is destroyed (v
 
 ```
 set STRESSBENCH_VK_VALIDATION=1
-cargo test -p workloads-gpu -- --ignored --test-threads=1
+cargo test -p workloads-gpu -- --ignored --nocapture --test-threads=1
 ```
 
 ## GPU shaders
