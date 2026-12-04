@@ -223,6 +223,12 @@ and hardware identity, ordered by start time, and each series is checked for dri
 ops/MHz and clock stretch, and for runs with a soak idle baseline also of the thermal resistance (°C/W). It also prints a
 "baseline overdue" reminder. It always exits 0: it is a report, not a gate.
 
+`sys.*` runs additionally get one series per role (cpu, mem, gpu) next to the whole-run series, in the role's own unit
+and split by the same whole-run configuration. The header shows the role, sub-workload and unit, for example
+`sys.combined [cpu: cpu.fp64, ops/s]`. The cpu and gpu roles carry clock and ops/MHz; role series have no clock stretch or
+°C/W, and never trigger the overdue reminder. In JSON, role series carry a `role` object. The whole-run `sys.*` ops/s sums
+roles that count in different units.
+
 | Flag | Value | Default | Meaning |
 |---|---|---|---|
 | `--label` | text | `baseline` | Track runs with this label. |

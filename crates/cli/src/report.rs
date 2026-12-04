@@ -556,7 +556,13 @@ fn track_text(r: &store::TrackReport, max_age_days: Option<f64>) -> String {
         if i > 0 {
             s.push('\n');
         }
-        s.push_str(&format!("{} · {}\n", se.workload_id, se.config));
+        match &se.role {
+            None => s.push_str(&format!("{} · {}\n", se.workload_id, se.config)),
+            Some(ro) => s.push_str(&format!(
+                "{} [{}: {}, {}/s] · {}\n",
+                se.workload_id, ro.role, ro.workload, ro.ops_unit, se.config
+            )),
+        }
         let h = &se.hardware;
         let mut hw = vec![h.cpu.clone()];
         hw.extend(h.bios.as_ref().map(|b| format!("bios {b}")));
@@ -1564,7 +1570,20 @@ mod tests {
             clock_note: None,
             link_note: None,
             thermal: vec![],
+            role: None,
         }
+    }
+
+    #[test]
+    fn track_text_role_series_header() {
+        let mut se = track_series(5, false);
+        se.workload_id = "sys.combined".into();
+        se.role = Some(store::SeriesRole { role: "cpu".into(), workload: "cpu.fp64".into(), ops_unit: "ops".into() });
+        let r = track_report(vec![se]);
+        let t = track_text(&r, None);
+        assert!(t.starts_with("sys.combined [cpu: cpu.fp64, ops/s] · bench · threads 4\n"), "{t}");
+        let j: Value = serde_json::from_str(&serde_json::to_string(&r).unwrap()).unwrap();
+        assert_eq!(j["series"][0]["role"]["workload"], "cpu.fp64");
     }
 
     fn thermal_series(cs: &[f64]) -> store::ThermalSeries {

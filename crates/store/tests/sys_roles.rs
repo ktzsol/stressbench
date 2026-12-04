@@ -87,13 +87,25 @@ fn record_as(
     events: Vec<RunEvent>,
     ops_per_sec: &[f64],
 ) -> i64 {
+    record_at(store, workload_id, label, resolved_params, events, ops_per_sec, chrono::Utc::now())
+}
+
+fn record_at(
+    store: &mut Store,
+    workload_id: &str,
+    label: &str,
+    resolved_params: Value,
+    events: Vec<RunEvent>,
+    ops_per_sec: &[f64],
+    started_at: chrono::DateTime<chrono::Utc>,
+) -> i64 {
     let mut spec = RunSpec::new(workload_id, Mode::Bench);
     spec.label = Some(label.into());
     let mut rec = store.recorder();
     let id = rec
         .record(&RunEvent::Started {
             run_id: uuid::Uuid::new_v4(),
-            started_at: chrono::Utc::now(),
+            started_at,
             spec,
             descriptor: descriptor(workload_id),
             resolved_params,
@@ -209,22 +221,27 @@ fn stressed_gpu_of_composite_workload() {
 // ---- c. role_throughput ----
 
 fn sys_events() -> Vec<RunEvent> {
+    sys_events_with(500_000_000, json!({}))
+}
+
+/// `sys_events` with a configurable mem iteration duration (repeat 0; repeat 1 uses 2/5 of it) and cpu role params.
+fn sys_events_with(mem_ns: u64, cpu_params: Value) -> Vec<RunEvent> {
     let mut ev = vec![info_event(
         vec![
             role("mem", "mem.stream", 0, 1, "B", json!({})),
-            role("cpu", "cpu.fp64", 1, 2, "ops", json!({})),
+            role("cpu", "cpu.fp64", 1, 2, "ops", cpu_params),
         ],
         Value::Null,
     )];
     // repeat 0: mem = 2000 ops in 1 s; cpu worker 1 = 30 ops in 0.3 s (100/s), worker 2 = 5 ops in 0.05 s (100/s)
-    ev.push(iter(0, 0, 0, 1000, 500_000_000, None));
-    ev.push(iter(0, 0, 1, 1000, 500_000_000, None));
+    ev.push(iter(0, 0, 0, 1000, mem_ns, None));
+    ev.push(iter(0, 0, 1, 1000, mem_ns, None));
     for i in 0..3 {
         ev.push(iter(0, 1, i, 10, 100_000_000, None));
     }
     ev.push(iter(0, 2, 0, 5, 50_000_000, None));
     // repeat 1: mem = 600 ops in 0.2 s; cpu worker 1 = 8 ops in 0.04 s; worker 2 idle
-    ev.push(iter(1, 0, 0, 600, 200_000_000, None));
+    ev.push(iter(1, 0, 0, 600, mem_ns * 2 / 5, None));
     ev.push(iter(1, 1, 0, 4, 20_000_000, None));
     ev.push(iter(1, 1, 1, 4, 20_000_000, None));
     ev
@@ -482,8 +499,19 @@ fn record_pinned(
     events: Vec<RunEvent>,
     ops_per_sec: &[f64],
 ) -> i64 {
+    record_pinned_as(store, "a", system, pinning, events, ops_per_sec)
+}
+
+fn record_pinned_as(
+    store: &mut Store,
+    label: &str,
+    system: engine::SystemInfo,
+    pinning: engine::Pinning,
+    events: Vec<RunEvent>,
+    ops_per_sec: &[f64],
+) -> i64 {
     let mut spec = RunSpec::new("sys.combined", Mode::Bench);
-    spec.label = Some("a".into());
+    spec.label = Some(label.into());
     spec.pinning = pinning;
     let mut rec = store.recorder();
     let id = rec
@@ -734,4 +762,165 @@ fn unpinned_cpu_role_drop_text() {
     let w = role_drift_warning(&ds[1]).expect("warning");
     assert!(w.contains("clock not available: run ") && w.contains("(unpinned"), "{w}");
     assert!(role_drift_warning(&ds[0]).is_none());
+}
+
+// ---- g. per-role longitudinal track (M11g) ----
+
+use chrono::{DateTime, Duration, TimeZone, Utc};
+use store::{DEFAULT_TRACK_LABEL, TrackReport, TrackRequest};
+
+fn day0() -> DateTime<Utc> {
+    Utc.with_ymd_and_hms(2026, 1, 1, 12, 0, 0).unwrap()
+}
+
+fn track_req(now_day: i64, last: usize, max_age_days: Option<f64>) -> TrackRequest {
+    TrackRequest {
+        label: DEFAULT_TRACK_LABEL.into(),
+        workload_id: None,
+        mode: None,
+        include_failed: false,
+        last,
+        max_age_days,
+        now: day0() + Duration::days(now_day),
+    }
+}
+
+fn track(store: &Store, r: &TrackRequest) -> TrackReport {
+    store.track(r, &analysis::longitudinal::LongParams::default()).expect("track")
+}
+
+fn sys_at(store: &mut Store, day: i64, ev: Vec<RunEvent>, ops: f64) -> i64 {
+    record_at(store, "sys.combined", "baseline", json!({}), ev, &[ops, ops], day0() + Duration::days(day))
+}
+
+fn role_of(s: &store::Series) -> Option<&str> {
+    s.role.as_ref().map(|r| r.role.as_str())
+}
+
+fn mean(v: &[f64]) -> f64 {
+    v.iter().sum::<f64>() / v.len() as f64
+}
+
+#[test]
+fn track_adds_one_series_per_role() {
+    let mut store = Store::open_in_memory().unwrap();
+    let a = sys_at(&mut store, 0, sys_events(), 2200.0);
+    let b = sys_at(&mut store, 1, sys_events(), 2400.0);
+    let r = track(&store, &track_req(2, 0, Some(0.0)));
+    assert_eq!(r.series.len(), 3, "{:?}", r.skipped);
+    let roles: Vec<Option<&str>> = r.series.iter().map(role_of).collect();
+    assert_eq!(roles, vec![None, Some("cpu"), Some("mem")]);
+    for s in &r.series {
+        assert_eq!(s.workload_id, "sys.combined");
+        assert_eq!(s.runs.len(), 2);
+    }
+    let whole = &r.series[0];
+    for (run, ops) in whole.runs.iter().zip([2200.0, 2400.0]) {
+        assert_eq!(run.point.ops_per_sec, ops);
+    }
+    assert!(whole.overdue);
+    for s in &r.series[1..] {
+        assert!(!s.overdue);
+        assert!(s.thermal.is_empty());
+        assert!(s.runs.iter().all(|run| run.point.stretch_pct.is_none()));
+        let ro = s.role.as_ref().unwrap();
+        for (run, id) in s.runs.iter().zip([a, b]) {
+            let tp = store.role_throughput(id).unwrap().expect("roles");
+            let t = tp.iter().find(|t| t.role == ro.role).expect("role");
+            assert_eq!(run.run_id, id);
+            assert_eq!(run.point.ops_per_sec, mean(&t.ops_per_sec()));
+        }
+    }
+    let mem = &r.series[2];
+    assert!(mem.runs.iter().all(|run| run.point.clock_mhz.is_none()));
+    assert_eq!(mem.clock_note.as_deref(), Some("clock not applicable to the mem role"));
+    let j = serde_json::to_value(&r).unwrap();
+    assert!(j["series"][0].get("role").is_none());
+    assert_eq!(j["series"][2]["role"], json!({"role": "mem", "workload": "mem.stream", "ops_unit": "B"}));
+}
+
+#[test]
+fn track_falling_mem_role_is_clock_unknown_drop() {
+    let mut store = Store::open_in_memory().unwrap();
+    for (day, ns) in [(0, 500_000_000u64), (2, 600_000_000), (4, 700_000_000)] {
+        sys_at(&mut store, day, sys_events_with(ns, json!({})), 2200.0);
+    }
+    let r = track(&store, &track_req(5, 0, None));
+    let mem = r.series.iter().find(|s| role_of(s) == Some("mem")).expect("mem series");
+    assert!(mem.analysis.verdicts.contains(&analysis::longitudinal::LongVerdict::ClockUnknownDrop), "{:?}", mem.analysis.verdicts);
+    assert_eq!(mem.clock_note.as_deref(), Some("clock not applicable to the mem role"));
+}
+
+#[test]
+fn track_role_series_split_with_run_config() {
+    let mut store = Store::open_in_memory().unwrap();
+    let old = sys_at(&mut store, 0, sys_events_with(500_000_000, json!({"width": 4})), 2200.0);
+    let new = sys_at(&mut store, 1, sys_events_with(500_000_000, json!({"width": 8})), 2200.0);
+    let r = track(&store, &track_req(2, 0, None));
+    let count = |role: Option<&str>| r.series.iter().filter(|s| role_of(s) == role).count();
+    assert_eq!((count(None), count(Some("cpu")), count(Some("mem"))), (2, 2, 2));
+    for role in [None, Some("cpu"), Some("mem")] {
+        let ids: Vec<i64> = r.series.iter().filter(|s| role_of(s) == role).map(|s| s.runs[0].run_id).collect();
+        assert_eq!(ids, vec![new, old], "role {role:?}");
+    }
+}
+
+#[test]
+fn track_gpu_role_series_has_clock() {
+    let mut store = Store::open_in_memory().unwrap();
+    record_pinned_as(
+        &mut store,
+        "baseline",
+        engine::SystemInfo::default(),
+        engine::Pinning::None,
+        gpu_run_with_clock_events(),
+        &[1.0, 2.0],
+    );
+    let r = track(&store, &track_req(1, 0, None));
+    let gpu = r.series.iter().find(|s| role_of(s) == Some("gpu")).expect("gpu series");
+    assert!(gpu.runs[0].point.clock_mhz.is_some(), "{:?}", gpu.runs[0].point);
+}
+
+#[test]
+fn track_cpu_role_series_has_clock() {
+    let mut store = Store::open_in_memory().unwrap();
+    let mut ev = ticks(2000, &[("amd.core0_active_clock", 2000.0), ("amd.core1_active_clock", 4000.0)]);
+    ev.extend(pinned_sys_events(1));
+    record_pinned_as(&mut store, "baseline", topo(), engine::Pinning::PhysicalFirst, ev, &[10.0, 11.0]);
+    let r = track(&store, &track_req(1, 0, None));
+    let cpu = r.series.iter().find(|s| role_of(s) == Some("cpu")).expect("cpu series");
+    let p = &cpu.runs[0].point;
+    assert_eq!(p.clock_mhz, Some(4000.0));
+    assert!(p.ops_per_mhz.is_some_and(|v| v > 0.0));
+}
+
+#[test]
+fn track_last_limits_role_loading() {
+    let mut store = Store::open_in_memory().unwrap();
+    sys_at(&mut store, 0, sys_events(), 2200.0);
+    sys_at(&mut store, 1, sys_events(), 2200.0);
+    let newest = sys_at(&mut store, 2, sys_events(), 2200.0);
+    let r = track(&store, &track_req(3, 1, None));
+    assert_eq!(r.series.len(), 3);
+    for s in &r.series {
+        assert_eq!(s.runs.iter().map(|x| x.run_id).collect::<Vec<_>>(), vec![newest]);
+    }
+}
+
+#[test]
+fn track_non_sys_run_has_no_role_series() {
+    let mut store = Store::open_in_memory().unwrap();
+    record_at(
+        &mut store,
+        "cpu.mock",
+        "baseline",
+        json!({}),
+        vec![iter(0, 0, 0, 1, 1000, None)],
+        &[1.0],
+        day0(),
+    );
+    let r = track(&store, &track_req(1, 0, None));
+    assert_eq!(r.series.len(), 1);
+    assert!(r.series[0].role.is_none());
+    assert!(r.skipped.iter().all(|s| !s.contains("per-role")), "{:?}", r.skipped);
 }

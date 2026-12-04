@@ -344,7 +344,7 @@ fn show_report(ui: &mut egui::Ui, report: &TrackReport, interval_days: f64) {
     let mut seen: Vec<(&Series, usize)> = Vec::new();
     for se in &report.series {
         let same = |o: &Series| {
-            o.workload_id == se.workload_id && o.config == se.config && o.hardware == se.hardware
+            o.workload_id == se.workload_id && o.config == se.config && o.hardware == se.hardware && o.role == se.role
         };
         let ordinal = report.series.iter().take_while(|o| !std::ptr::eq(*o, se)).filter(|o| same(o)).count();
         seen.push((se, ordinal));
@@ -371,10 +371,16 @@ fn series_ui(ui: &mut egui::Ui, se: &Series, ordinal: usize, n_series: usize, in
         &hw.bios,
         &hw.board,
         &hw.memory,
+        se.role.as_ref().map(|r| r.role.as_str()),
         ordinal,
     ));
     let a = &se.analysis;
-    let mut header = format!("{} · {}", se.workload_id, se.config);
+    let mut header = match &se.role {
+        None => format!("{} · {}", se.workload_id, se.config),
+        Some(r) => {
+            format!("{} [{}: {}, {}/s] · {}", se.workload_id, r.role, r.workload, r.ops_unit, se.config)
+        }
+    };
     if !a.verdicts.is_empty() {
         let texts: Vec<String> = a.verdicts.iter().map(long_verdict_text).collect();
         header.push_str(" — ");
@@ -531,6 +537,7 @@ mod tests {
             clock_note: None,
             link_note: None,
             thermal: vec![],
+            role: None,
         }
     }
 

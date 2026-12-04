@@ -54,7 +54,7 @@ pub struct RolePoints {
     pub points: RunPoints,
 }
 
-fn clock_applicable(workload: &str) -> bool {
+pub(crate) fn clock_applicable(workload: &str) -> bool {
     workload.starts_with("cpu.") || workload.starts_with("gpu.")
 }
 

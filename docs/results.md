@@ -420,6 +420,11 @@ The "baseline overdue" reminder appears for the newest series of each workload w
 `--max-age-days`. Older series (orphaned by a hardware or configuration change) never remind. The reminder is advisory
 only: there is no scheduler.
 
+A `sys.*` run also gets one series per role (cpu, mem, gpu) in the role's own unit, bucketed exactly like its whole-run
+series. The cpu and gpu roles carry clock and ops/MHz; the mem role shows throughput only ("clock not applicable"). Role
+series have no clock stretch or °C/W and never trigger the reminder. The GUI Track tab shows them as extra series headed
+`sys.combined [cpu: cpu.fp64, ops/s]`. The whole-run `sys.*` ops/s sums roles in mixed units.
+
 In the GUI: the Track tab shows the same series as `stressbench track` (label, workload, include-failed, last and the
 thresholds are editable). Each series has a chart of ops/s, clock and ops/MHz as a percentage of its first run. "Remind
 after" (default 7 days, 0 = off) is saved in `gui-settings.json`. At startup, after each run, after a bundle import and

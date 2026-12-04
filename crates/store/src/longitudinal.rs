@@ -1,8 +1,9 @@
 //! Longitudinal tracking: stored runs with one label are split into series by (workload, configuration, hardware
-//! identity), ordered by start time and analysed for drift across days.
+//! identity), plus one series per role of composite (sys.*) runs, ordered by start time and analysed for drift
+//! across days.
 
 use crate::compare::{CompareNote, ConfigKey, config_summary, drop_unusable, fill_wildcards};
-use crate::{RunFilter, RunId, RunRow, Store, StoreError};
+use crate::{NoClockReason, RepeatPoint, RunFilter, RunId, RunRow, Store, StoreError};
 use analysis::longitudinal::{LongParams, Point, SeriesAnalysis, ThermalAnalysis, ThermalPoint, analyze, analyze_thermal};
 use chrono::{DateTime, Utc};
 use serde::Serialize;
@@ -68,7 +69,7 @@ pub struct ThermalSeries {
     pub excluded: usize,
 }
 
-/// Runs of one workload, configuration and hardware identity.
+/// Runs of one workload, configuration and hardware identity, or of one role of a composite run.
 #[derive(Debug, Clone, Serialize)]
 pub struct Series {
     /// Workload id.
@@ -92,6 +93,20 @@ pub struct Series {
     /// °C/W series per thermal subject; empty when no run has a usable steady idle-baseline fit.
     #[serde(skip_serializing_if = "Vec::is_empty")]
     pub thermal: Vec<ThermalSeries>,
+    /// Set on the per-role series of a composite (sys.*) run; None on whole-run series.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub role: Option<SeriesRole>,
+}
+
+/// The role of a composite (sys.*) run a [`Series`] follows.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct SeriesRole {
+    /// "cpu" | "mem" | "gpu" (RoleThroughput.role).
+    pub role: String,
+    /// Sub-workload id (RoleThroughput.workload).
+    pub workload: String,
+    /// Unit of the role's ops (RoleThroughput.ops_unit); ops/s of this series are in this unit per second.
+    pub ops_unit: String,
 }
 
 /// Result of [`Store::track`].
@@ -99,7 +114,7 @@ pub struct Series {
 pub struct TrackReport {
     /// The tracked label.
     pub label: String,
-    /// Series, ordered by workload then newest run first.
+    /// Series, ordered by workload, then whole-run before role series (cpu, gpu, mem), each newest run first.
     pub series: Vec<Series>,
     /// Dropped runs.
     pub notes: Vec<CompareNote>,
@@ -149,6 +164,7 @@ pub(crate) fn hardware_key(sys: Option<&engine::SystemInfo>) -> HardwareKey {
 }
 
 /// A usable run on its way into a series.
+#[derive(Clone)]
 struct Item {
     id: RunId,
     at: DateTime<Utc>,
@@ -156,6 +172,14 @@ struct Item {
     ops: f64,
     key: ConfigKey,
     hw: HardwareKey,
+    role: Option<SeriesRole>,
+}
+
+/// Mean clock, mean ops/MHz and the first missing-clock reason over the repeats of one run (or role).
+fn clock_of(repeats: &[RepeatPoint]) -> (Option<f64>, Option<f64>, Option<NoClockReason>) {
+    let clocks: Vec<f64> = repeats.iter().filter_map(|r| r.clock.as_ref().ok().map(|c| c.mean_mhz)).collect();
+    let effs: Vec<f64> = repeats.iter().filter_map(|r| r.ops_per_mhz).collect();
+    (mean(&clocks), mean(&effs), repeats.iter().find_map(|r| r.clock.as_ref().err().copied()))
 }
 
 fn mean(v: &[f64]) -> Option<f64> {
@@ -194,7 +218,8 @@ impl Store {
                 }
             };
             let hw = self.hardware_of(r)?;
-            let item = Item { id: r.id, at: at.with_timezone(&Utc), started_at: r.started_at.clone(), ops, key, hw };
+            let item =
+                Item { id: r.id, at: at.with_timezone(&Utc), started_at: r.started_at.clone(), ops, key, hw, role: None };
             match by_workload.iter_mut().find(|(w, _)| *w == r.workload_id) {
                 Some((_, v)) => v.push(item),
                 None => by_workload.push((r.workload_id.clone(), vec![item])),
@@ -207,6 +232,8 @@ impl Store {
                 series.extend(split_series(bucket));
             }
             let mut built: Vec<(Series, DateTime<Utc>)> = Vec::new();
+            // Per-role series of composite runs; never part of the newest/overdue computation.
+            let mut role_built: Vec<(Series, DateTime<Utc>)> = Vec::new();
             for mut s in series {
                 s.sort_by_key(|i| (i.at, i.id));
                 // Before the expensive per-run loading.
@@ -214,6 +241,39 @@ impl Store {
                     s.drain(..s.len() - req.last);
                 }
                 built.push(self.build_series(&workload_id, &s, req, p));
+                if workload_id.starts_with("sys.") {
+                    let mut groups: Vec<(String, Vec<Item>)> = Vec::new();
+                    for it in &s {
+                        let tp = match self.role_throughput(it.id) {
+                            Ok(Some(tp)) => tp,
+                            Ok(None) => {
+                                report.skipped.push(format!("run {}: no per-role throughput", it.id));
+                                continue;
+                            }
+                            Err(e) => {
+                                report.skipped.push(format!("run {}: role throughput: {e}", it.id));
+                                continue;
+                            }
+                        };
+                        for t in &tp {
+                            let v: Vec<f64> = t.ops_per_sec().into_iter().filter(|o| o.is_finite()).collect();
+                            let Some(ops) = mean(&v) else {
+                                report.skipped.push(format!("run {}: role {}: no throughput", it.id, t.role));
+                                continue;
+                            };
+                            let role =
+                                SeriesRole { role: t.role.clone(), workload: t.workload.clone(), ops_unit: t.ops_unit.clone() };
+                            let item = Item { ops, role: Some(role), ..it.clone() };
+                            match groups.iter_mut().find(|(r, _)| *r == t.role) {
+                                Some((_, g)) => g.push(item),
+                                None => groups.push((t.role.clone(), vec![item])),
+                            }
+                        }
+                    }
+                    for (_, g) in groups {
+                        role_built.push(self.build_series(&workload_id, &g, req, p));
+                    }
+                }
             }
             // Only the newest series of a workload nags; older ones were orphaned by a hardware/config change.
             let mut newest = 0;
@@ -228,8 +288,12 @@ impl Store {
             }
             built.sort_by_key(|b| std::cmp::Reverse(b.1));
             report.series.extend(built.into_iter().map(|(s, _)| s));
+            role_built.sort_by_key(|b| std::cmp::Reverse(b.1));
+            report.series.extend(role_built.into_iter().map(|(s, _)| s));
         }
-        report.series.sort_by(|a, b| a.workload_id.cmp(&b.workload_id));
+        // Whole-run series (no role) precede their role series; the sort is stable.
+        let role_name = |s: &Series| s.role.as_ref().map(|r| r.role.clone());
+        report.series.sort_by(|a, b| a.workload_id.cmp(&b.workload_id).then_with(|| role_name(a).cmp(&role_name(b))));
         Ok(report)
     }
 
@@ -243,7 +307,9 @@ impl Store {
     fn build_series(&self, workload_id: &str, items: &[Item], req: &TrackRequest, p: &LongParams) -> (Series, DateTime<Utc>) {
         let first = items[0].at;
         let last = items[items.len() - 1].at;
+        let role = items[0].role.clone();
         let cpu = workload_id.starts_with("cpu.");
+        let role_clock = role.as_ref().is_some_and(|r| crate::roles::clock_applicable(&r.workload));
         let mut runs = Vec::with_capacity(items.len());
         let mut first_reason = None;
         let mut with_clock = 0usize;
@@ -251,19 +317,26 @@ impl Store {
         let mut thermal: Vec<(String, Vec<ThermalPoint>)> = Vec::new();
         for it in items {
             let (mut clock_mhz, mut ops_per_mhz) = (None, None);
-            if let Ok(rp) = self.repeat_points(it.id) {
-                let clocks: Vec<f64> = rp.repeats.iter().filter_map(|r| r.clock.as_ref().ok().map(|c| c.mean_mhz)).collect();
-                let effs: Vec<f64> = rp.repeats.iter().filter_map(|r| r.ops_per_mhz).collect();
-                clock_mhz = mean(&clocks);
-                ops_per_mhz = mean(&effs);
+            let repeats: Option<Vec<RepeatPoint>> = match &role {
+                None => self.repeat_points(it.id).ok().map(|rp| rp.repeats),
+                Some(r) if role_clock => match self.role_points(it.id) {
+                    Ok(Some(rps)) => rps.into_iter().find(|rp| rp.role == r.role).map(|rp| rp.points.repeats),
+                    _ => None,
+                },
+                Some(_) => None,
+            };
+            if let Some(repeats) = repeats {
+                let (c, e, reason) = clock_of(&repeats);
+                clock_mhz = c;
+                ops_per_mhz = e;
                 if first_reason.is_none() {
-                    first_reason = rp.repeats.iter().find_map(|r| r.clock.as_ref().err().copied());
+                    first_reason = reason;
                 }
             }
             if clock_mhz.is_some() {
                 with_clock += 1;
             }
-            let stretch_pct = if cpu {
+            let stretch_pct = if cpu && role.is_none() {
                 match self.core_map(it.id) {
                     Ok(Some(m)) if m.has_req_clock => mean(&m.cores.iter().filter_map(|c| c.stretch_pct).collect::<Vec<_>>()),
                     _ => None,
@@ -273,7 +346,8 @@ impl Store {
             };
             let days = (it.at - first).num_milliseconds() as f64 / MS_PER_DAY;
             // An error or no subjects both mean no thermal point for this run.
-            if let Ok(Some(subjects)) = self.thermal(it.id) {
+            let subjects = if role.is_some() { None } else { self.thermal(it.id).ok().flatten() };
+            if let Some(subjects) = subjects {
                 for sub in subjects {
                     let f = &sub.fit;
                     let Some(c_per_w) = f.c_per_w.filter(|c| c.is_finite()) else { continue };
@@ -301,7 +375,9 @@ impl Store {
             });
         }
         let points: Vec<Point> = runs.iter().map(|r| r.point.clone()).collect();
-        let clock_note = if with_clock == 0 {
+        let clock_note = if let Some(r) = role.as_ref().filter(|_| !role_clock) {
+            Some(format!("clock not applicable to the {} role", r.role))
+        } else if with_clock == 0 {
             Some(match first_reason {
                 Some(r) => format!("clock unknown: {}", crate::regression::reason_text(r)),
                 None => "clock unknown".to_string(),
@@ -312,7 +388,11 @@ impl Store {
             None
         };
         let ids: Vec<RunId> = items.iter().map(|it| it.id).collect();
-        let link_note = self.link_change(&ids).ok().flatten().map(|c| c.to_string());
+        let link_note = if role.as_ref().is_none_or(|r| r.role == "gpu") {
+            self.link_change(&ids).ok().flatten().map(|c| c.to_string())
+        } else {
+            None
+        };
         let age = ((req.now - last).num_milliseconds() as f64 / MS_PER_DAY).max(0.0);
         let thermal: Vec<ThermalSeries> = thermal
             .into_iter()
@@ -334,6 +414,7 @@ impl Store {
             clock_note,
             link_note,
             thermal,
+            role,
         };
         (series, last)
     }

@@ -34,7 +34,9 @@ pub use suites::{NewSuite, SuiteId, SuiteRow};
 pub use link_health::{LinkCaps, LinkHealth, LinkSubject, LinkThroughput, LinkVerdict};
 pub use devices::{RoleInfo, StressedGpu, is_gpu_workload, roles_of, roles_of_json, stressed_gpu, stressed_gpu_json};
 pub use roles::{RolePoints, RoleRepeat, RoleThroughput};
-pub use longitudinal::{DEFAULT_TRACK_LABEL, HardwareKey, Series, SeriesRun, ThermalSeries, TrackReport, TrackRequest};
+pub use longitudinal::{
+    DEFAULT_TRACK_LABEL, HardwareKey, Series, SeriesRole, SeriesRun, ThermalSeries, TrackReport, TrackRequest,
+};
 pub use regression::*;
 mod schema;
 
