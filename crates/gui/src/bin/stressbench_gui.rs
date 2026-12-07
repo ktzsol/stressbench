@@ -63,6 +63,12 @@ fn main() {
         "Stressbench",
         opts,
         Box::new(move |cc| {
+            let font_warnings = gui::fonts::install(&cc.egui_ctx);
+            let mut notices = notices;
+            for w in font_warnings {
+                eprintln!("{w}");
+                notices.push(w);
+            }
             let smoke_mode = smoke.is_some();
             let app = GuiApp::new(ctrl, smoke).with_plugins(notices, labels);
             if smoke_mode {

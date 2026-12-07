@@ -8,6 +8,7 @@ pub mod compare_view;
 pub mod controller;
 pub mod core_grid;
 pub mod export;
+pub mod fonts;
 pub mod form;
 pub mod history;
 pub mod live;

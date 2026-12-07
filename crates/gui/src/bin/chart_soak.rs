@@ -510,7 +510,12 @@ fn main() {
             .with_title("chart-soak"),
         ..Default::default()
     };
-    if let Err(e) = eframe::run_native("chart-soak", opts, Box::new(move |_cc| Ok(Box::new(app)))) {
+    if let Err(e) = eframe::run_native("chart-soak", opts, Box::new(move |cc| {
+        for w in gui::fonts::install(&cc.egui_ctx) {
+            eprintln!("{w}");
+        }
+        Ok(Box::new(app))
+    })) {
         eprintln!("eframe error: {e}");
         std::process::exit(1);
     }

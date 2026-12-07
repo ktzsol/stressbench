@@ -1893,6 +1893,7 @@ mod tests {
 
     fn render(a: &mut GuiApp, size: egui::Vec2) {
         let ctx = egui::Context::default();
+        let _ = crate::fonts::install(&ctx);
         let input = egui::RawInput {
             screen_rect: Some(egui::Rect::from_min_size(egui::Pos2::ZERO, size)),
             ..Default::default()

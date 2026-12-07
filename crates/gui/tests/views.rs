@@ -75,6 +75,7 @@ fn fixture() -> Fixture {
 
 fn frame_sized(size: egui::Vec2, f: &mut dyn FnMut(&mut egui::Ui)) {
     let ctx = egui::Context::default();
+    let _ = gui::fonts::install(&ctx);
     let input = egui::RawInput {
         screen_rect: Some(egui::Rect::from_min_size(egui::Pos2::ZERO, size)),
         ..Default::default()

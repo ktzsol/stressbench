@@ -52,5 +52,5 @@ plugin-abi = { path = "crates/plugin-abi" }
 plugin-host = { path = "crates/plugin-host" }
 reportgen = { path = "crates/reportgen" }
 suite = { path = "crates/suite" }
-eframe = { version = "0.37.0", default-features = false, features = ["glow", "default_fonts"] }
+eframe = { version = "0.37.0", default-features = false, features = ["glow"] }
 egui_plot = "0.38.0"
