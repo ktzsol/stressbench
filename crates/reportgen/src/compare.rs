@@ -17,7 +17,7 @@ fn regression_blocks(reg: Result<&RegressionReport, &str>) -> Vec<Block> {
     for (i, c) in p.configs.iter().enumerate() {
         let mark = if p.peak_before_regression == Some(i) { " (peak)" } else { "" };
         let mut row = vec![format!("{}{mark}", store::label_text(&c.label))];
-        row.extend(store::row_cells(c));
+        row.extend(store::row_cells(r, i));
         rows.push(row);
     }
     let mut b = vec![
@@ -56,6 +56,11 @@ pub(crate) fn compare_blocks(
         rows: (0..c.groups.len()).map(|i| group_cells(c, i)).collect(),
         numeric_from: 1,
     });
+    let scored = c.groups.iter().any(|g| g.score.is_some())
+        || matches!(reg, Some(Ok(r)) if r.config_scores.iter().any(Option::is_some));
+    if scored {
+        b.push(Block::Para(store::score::reference_note()));
+    }
     let items: Vec<Bar> = c
         .groups
         .iter()
@@ -68,7 +73,11 @@ pub(crate) fn compare_blocks(
             })
         })
         .collect();
-    b.push(Block::Bars { title: "Mean ops/s (95% CI)".into(), unit: "ops/s".into(), items });
+    let unit = match c.ops_unit.as_str() {
+        "" | "mixed" => "ops",
+        u => u,
+    };
+    b.push(Block::Bars { title: format!("Mean throughput ({unit}/s, 95% CI)"), unit: format!("{unit}/s"), items });
     b.push(Block::Para(CAVEAT.to_string()));
     if !c.thermal.is_empty() {
         b.push(Block::Heading("Thermal".into()));

@@ -13,6 +13,8 @@ use crate::{
     RepeatClock, RoleClocks, RunDetail, RunId, ScanIter, Store, StoreError, TelemetryRow, is_gpu_workload, roles_of_json,
     stressed_gpu_json,
 };
+use crate::score::{RunScore, pooled_score};
+use analysis::units::{fmt_rate, fmt_score};
 use analysis::{ConfigSeries, ConfigVerdict, Progression, RegressionKind, RegressionParams, Verdict, analyze_progression};
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, HashMap};
@@ -90,6 +92,10 @@ pub struct RegressionInput {
     pub notes: Vec<CompareNote>,
     /// Some(description) only when `allow_mixed` was set and the configurations differ.
     pub mixed: Option<String>,
+    /// First non-None `RunRow.ops_unit` of the runs, else "ops".
+    pub ops_unit: String,
+    /// Score of every run in `runs` (same run ids), for the per-config pooled score.
+    pub run_scores: Vec<(RunId, RunScore)>,
 }
 
 /// Progression analysis of the selected runs.
@@ -107,6 +113,10 @@ pub struct RegressionReport {
     pub notes: Vec<CompareNote>,
     /// Some(description) only when `allow_mixed` was set and the configurations differ.
     pub mixed: Option<String>,
+    /// First non-None `RunRow.ops_unit` of the runs, else "ops".
+    pub ops_unit: String,
+    /// `pooled_score` per progression config, same order and length as `progression.configs`.
+    pub config_scores: Vec<Option<f64>>,
 }
 
 impl RegressionInput {
@@ -148,13 +158,28 @@ impl RegressionInput {
                 s.label.as_ref().and_then(|l| self.labels.iter().position(|x| x == l)).unwrap_or(usize::MAX)
             });
         }
+        let progression = analyze_progression(&series, params);
+        let config_scores = progression
+            .configs
+            .iter()
+            .map(|c| {
+                let scores: Vec<&RunScore> = c
+                    .run_ids
+                    .iter()
+                    .filter_map(|id| self.run_scores.iter().find(|(rid, _)| rid == id).map(|(_, s)| s))
+                    .collect();
+                if scores.len() == c.run_ids.len() { pooled_score(scores) } else { None }
+            })
+            .collect();
         RegressionReport {
             workload_id: self.workload_id.clone(),
             params: *params,
-            progression: analyze_progression(&series, params),
+            progression,
             runs: self.runs.clone(),
             notes,
             mixed: self.mixed.clone(),
+            ops_unit: self.ops_unit.clone(),
+            config_scores,
         }
     }
 }
@@ -521,10 +546,11 @@ pub fn verdict_text(c: &ConfigVerdict) -> String {
 }
 
 /// Column headers of the progression table (shared by the CLI and the GUI).
-pub const COLUMNS: [&str; 8] = [
+pub const COLUMNS: [&str; 9] = [
     "Config",
     "n",
-    "ops/s mean ± CI95",
+    "score",
+    "throughput mean ± CI95",
     "clock MHz mean (min–max) [k/n repeats]",
     "ops/MHz mean",
     "Δ ops/s vs peak %",
@@ -550,12 +576,17 @@ fn opt_fmt(v: Option<f64>, f: impl Fn(f64) -> String) -> String {
     v.filter(|x| x.is_finite()).map_or_else(|| "—".into(), f)
 }
 
-/// The cells of one table row after the label, in [`COLUMNS`] order (7 cells).
-pub fn row_cells(c: &ConfigVerdict) -> Vec<String> {
+/// The cells of the table row of config `i` after the label, in [`COLUMNS`] order (8 cells).
+pub fn row_cells(r: &RegressionReport, i: usize) -> Vec<String> {
+    let c = &r.progression.configs[i];
+    let unit = r.ops_unit.as_str();
     let n = c.ops.map_or(0, |o| o.n).to_string();
+    let score = r.config_scores.get(i).copied().flatten().map_or_else(|| "—".to_string(), fmt_score);
     let ops = match c.ops {
-        Some(o) if o.n >= 2 && o.mean != 0.0 => format!("{:.4e} ±{:.1}%", o.mean, o.ci95_half / o.mean.abs() * 100.0),
-        Some(o) => format!("{:.4e}", o.mean),
+        Some(o) if o.n >= 2 && o.mean != 0.0 => {
+            format!("{} ±{:.1}%", fmt_rate(o.mean, unit), o.ci95_half / o.mean.abs() * 100.0)
+        }
+        Some(o) => fmt_rate(o.mean, unit),
         None => "—".into(),
     };
     let (k, total) = c.clock_coverage;
@@ -565,9 +596,10 @@ pub fn row_cells(c: &ConfigVerdict) -> Vec<String> {
     };
     vec![
         n,
+        score,
         ops,
         clock,
-        opt_fmt(c.ops_per_mhz.map(|s| s.mean), |v| format!("{v:.4e}")),
+        opt_fmt(c.ops_per_mhz.map(|s| s.mean), |v| format!("{}/MHz", fmt_rate(v, unit))),
         opt_fmt(c.vs_peak.map(|w| w.diff_pct), |v| format!("{v:+.2}")),
         opt_fmt(c.clock_delta_pct, |v| format!("{v:+.2}")),
         verdict_text(c),
@@ -580,7 +612,7 @@ pub fn summary_line(r: &RegressionReport) -> String {
     match (p.first_regression, p.peak_before_regression) {
         (Some(f), Some(pk)) => {
             let (peak, first) = (&p.configs[pk], &p.configs[f]);
-            let ops = peak.ops.map_or_else(|| "—".to_string(), |o| format!("{:.4e}", o.mean));
+            let ops = peak.ops.map_or_else(|| "—".to_string(), |o| fmt_rate(o.mean, &r.ops_unit));
             let mhz = opt_fmt(peak.clock.map(|c| c.mean), |v| format!("{v:.0}"));
             format!(
                 "Peak before regression: {} ({ops} @ {mhz} MHz); first regression: {} — {}",
@@ -780,6 +812,8 @@ impl Store {
     /// Selects runs like [`Store::compare`] (`req.baseline` is ignored) and loads their per-repeat points.
     pub fn regression_input(&self, req: &CompareRequest) -> Result<RegressionInput, CompareError> {
         let Loaded { rows, mut notes, workload_id, mixed } = self.load_rows(req)?;
+        let ops_unit = crate::compare::first_ops_unit(&rows);
+        let run_scores: Vec<(RunId, RunScore)> = rows.iter().map(|r| (r.id, r.score.clone())).collect();
         let mut runs = Vec::with_capacity(rows.len());
         for r in &rows {
             runs.push(self.repeat_points(r.id).map_err(|e| CompareError { error: e, notes: notes.clone() })?);
@@ -788,7 +822,7 @@ impl Store {
         if let Ok(Some(c)) = self.link_change(&ids) {
             notes.push(CompareNote::LinkChanged(c));
         }
-        Ok(RegressionInput { workload_id, labels: req.labels.clone(), runs, notes, mixed })
+        Ok(RegressionInput { workload_id, labels: req.labels.clone(), runs, notes, mixed, ops_unit, run_scores })
     }
 
     /// `regression_input(req)?.report(params)`. Config order is `req.labels` if non-empty, else ascending by each
@@ -1051,5 +1085,50 @@ mod tests {
         m.clear();
         assert!(m.bits.iter().all(|&w| w == 0));
         assert!(m.touched.is_none());
+    }
+
+    fn points_run(id: RunId, label: &str, ops: [f64; 3]) -> RunPoints {
+        RunPoints {
+            run_id: id,
+            label: Some(label.into()),
+            repeats: ops
+                .iter()
+                .enumerate()
+                .map(|(i, o)| RepeatPoint {
+                    repeat: i as u32,
+                    ops_per_sec: *o,
+                    clock: Err(NoClockReason::NoClockChannel),
+                    ops_per_mhz: None,
+                })
+                .collect(),
+        }
+    }
+
+    fn scored_at(v: f64) -> RunScore {
+        RunScore::Scored { score: v, repeat_scores: vec![v; 3], ci95_half: None }
+    }
+
+    #[test]
+    fn rows_show_score_and_human_units() {
+        let input = RegressionInput {
+            workload_id: "w".into(),
+            labels: Vec::new(),
+            runs: vec![points_run(1, "a", [1.0e9, 1.1e9, 0.9e9]), points_run(2, "b", [0.8e9, 0.9e9, 0.7e9])],
+            notes: Vec::new(),
+            mixed: None,
+            ops_unit: "FLOP".into(),
+            run_scores: vec![(1, scored_at(10_000.0)), (2, RunScore::NotScored(crate::score::NotScored::Errors))],
+        };
+        let r = input.report(&RegressionParams::default());
+        assert_eq!(r.config_scores, vec![Some(10_000.0), None]);
+        let a = row_cells(&r, 0);
+        assert_eq!(a.len(), COLUMNS.len() - 1);
+        assert_eq!(a[0], "3");
+        assert_eq!(a[1], "10,000");
+        assert!(a[2].starts_with("1.00 GFLOP/s ±") && a[2].ends_with('%'), "{a:?}");
+        let b = row_cells(&r, 1);
+        assert_eq!(b[1], "—");
+        assert!(b[2].starts_with("800 MFLOP/s"), "{b:?}");
+        assert!(!summary_line(&r).contains("e+"), "{}", summary_line(&r));
     }
 }

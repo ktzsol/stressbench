@@ -581,13 +581,14 @@ fn cmd_history(
             _ => String::new(),
         };
         println!(
-            "{:>4}  {}  {}  {}  {}  ops/s {}{}  errors {}  {}",
+            "{:>4}  {}  {}  {}  {}  score {}  {}{}  errors {}  {}",
             r.id,
             r.started_at,
             r.workload_id,
             r.mode,
             r.status.as_deref().unwrap_or("unfinished"),
-            r.ops_per_sec_mean.map_or("-".to_string(), |v| format!("{v:.3e}")),
+            r.score.cell(),
+            r.ops_per_sec_mean.map_or("-".to_string(), |v| analysis::units::fmt_rate(v, r.unit())),
             ci,
             r.errors.map_or("-".to_string(), |v| v.to_string()),
             r.label.as_deref().unwrap_or(""),
@@ -652,7 +653,10 @@ fn cmd_show(db: &std::path::Path, id: i64) -> Result<u8, String> {
 fn cmd_cores(db: &std::path::Path, id: i64) -> Result<u8, String> {
     let store = open_store(db).map_err(|e| e.to_string())?;
     match store.core_map(id).map_err(|e| e.to_string())? {
-        Some(m) => print!("{}", report::core_map_text(&m)),
+        Some(m) => {
+            let unit = store.get_runs(&[id]).map_err(|e| e.to_string())?.first().and_then(|r| r.ops_unit.clone());
+            print!("{}", report::core_map_text(&m, unit.as_deref().unwrap_or("ops")));
+        }
         None => println!(
             "run {id}: no per-core map (needs a stored cpu.* run pinned with --pin cores or --pin core-cycle, or a sys.* run with a CPU \
              role pinned with --pin physical-first or --pin cores, that stored pinned iterations)"
@@ -1646,6 +1650,8 @@ struct Live {
     in_load: bool,
     /// (t_ns, planned_ms) of the `Cooldown` marker, if one was seen.
     cooldown: Option<(u64, u64)>,
+    /// (workload id, version, spec, resolved params) of the run, for its score.
+    score_ctx: Option<(String, String, RunSpec, serde_json::Value)>,
 }
 
 #[derive(Clone, Copy)]
@@ -1692,6 +1698,8 @@ impl Live {
                 // Mixed units (a composite run) are summed, so show plain ops.
                 self.unit = if descriptor.ops_unit == "mixed" { "ops".to_string() } else { descriptor.ops_unit.clone() };
                 self.repeats_total = spec.repeats;
+                self.score_ctx =
+                    Some((descriptor.id.clone(), descriptor.version.clone(), spec.clone(), resolved_params.clone()));
                 self.started = Some(Instant::now());
                 let n = cycle.len();
                 if matches!(spec.pinning, Pinning::CoreCycle)
@@ -1842,12 +1850,11 @@ impl Live {
         let sum: u64 = self.window.iter().map(|(_, o)| *o).sum();
         self.last_print = Some(now);
         eprintln!(
-            "[t={:.1}s rep {}/{}] {:.2e} {}/s  iters {}  errors {}",
+            "[t={:.1}s rep {}/{}] {}  iters {}  errors {}",
             now.duration_since(start).as_secs_f64(),
             self.repeat + 1,
             self.repeats_total,
-            sum as f64,
-            self.unit,
+            analysis::units::fmt_rate(sum as f64, &self.unit),
             self.iterations,
             self.errors
         );
@@ -1918,6 +1925,12 @@ impl Live {
         Some(store::link_health::assess(&target, g, w, &means))
     }
 
+    /// Score of the finished run against its reference; None when the run's identity was not seen.
+    fn score(&self, s: &RunSummary) -> Option<store::score::RunScore> {
+        let (id, version, spec, resolved) = self.score_ctx.as_ref()?;
+        Some(store::score::evaluate(id, version, Some(spec), Some(resolved), Some(s)))
+    }
+
     fn print_summary(
         &self,
         s: &RunSummary,
@@ -1928,15 +1941,38 @@ impl Live {
         frame_times: Option<&str>,
     ) {
         println!("status: {:?}", s.status);
+        let score = self.score(s);
+        match &score {
+            Some(store::score::RunScore::NotScored(n)) => println!("score: — ({})", n.detail()),
+            Some(sc) => println!("score: {}  ({})", sc.text(), store::score::reference_note()),
+            None => {}
+        }
         println!("wall: {:.2}s  iterations: {}  errors: {}", s.wall_ns as f64 / 1e9, s.iterations, s.errors);
+        let scored = matches!(score, Some(store::score::RunScore::Scored { .. }));
         for r in &s.repeats {
-            println!("  repeat {}: {:.3e} {}/s  ({} iterations, {} errors)", r.repeat + 1, r.ops_per_sec, self.unit, r.iterations, r.errors);
+            let part = match (&self.score_ctx, scored) {
+                (Some((id, version, ..)), true) => store::score::repeat_score(id, version, r.ops_per_sec)
+                    .map_or_else(String::new, |v| format!("  score {}", analysis::units::fmt_score(v))),
+                _ => String::new(),
+            };
+            println!(
+                "  repeat {}: {}{part}  ({} iterations, {} errors)",
+                r.repeat + 1,
+                analysis::units::fmt_rate(r.ops_per_sec, &self.unit),
+                r.iterations,
+                r.errors
+            );
         }
         if s.repeats.len() > 1 {
             let xs: Vec<f64> = s.repeats.iter().map(|r| r.ops_per_sec).collect();
             if let Some(st) = analysis::sample_stats(&xs) {
                 let ci = if st.mean != 0.0 { st.ci95_half / st.mean.abs() * 100.0 } else { 0.0 };
-                println!("  mean: {:.3e} {}/s  ±{:.2}% (95% CI)  CV: {:.2}%", st.mean, self.unit, ci, st.cv_pct);
+                println!(
+                    "  mean: {}  ±{:.2}% (95% CI)  CV: {:.2}%",
+                    analysis::units::fmt_rate(st.mean, &self.unit),
+                    ci,
+                    st.cv_pct
+                );
             }
             let d = store::drift::run_drift(workload_id, s, points, &analysis::drift::DriftParams::default());
             if let Some(line) = store::drift::drift_summary(&d, s.repeats.len()) {
@@ -2535,5 +2571,66 @@ mod tests {
         assert!((t.gbs - 51.0).abs() < 1e-9);
         assert!((t.pct.unwrap() - 51.0 / 63.0154 * 100.0).abs() < 0.01, "{:?}", t.pct);
         assert!(super::Live::default().link_health().is_none());
+    }
+
+    #[test]
+    fn live_scores_the_run_it_saw_start() {
+        use engine::{RepeatSummary, RunEvent, RunSpec, RunStatus, RunSummary};
+        use workload_api::{CONTRACT_VERSION, Descriptor, Mode, Requirements, WorkloadClass};
+        let r = analysis::score::reference("cpu.fft", "1.0.0").unwrap();
+        let descriptor = Descriptor {
+            id: "cpu.fft".into(),
+            version: "1.0.0".into(),
+            class: WorkloadClass::Cpu,
+            name: "FFT".into(),
+            description: "d".into(),
+            params_schema: serde_json::json!({"type": "object"}),
+            default_params: serde_json::json!({}),
+            ops_unit: "FLOP".into(),
+            requirements: Requirements::default(),
+            contract_version: CONTRACT_VERSION,
+        };
+        let summary = |ops: f64| RunSummary {
+            status: RunStatus::Completed,
+            wall_ns: 1,
+            iterations: 1,
+            errors: 0,
+            repeats: vec![RepeatSummary {
+                repeat: 0,
+                wall_ns: 1,
+                busy_ns: 1,
+                ops: 1,
+                bytes: 0,
+                ops_per_sec: ops,
+                iterations: 1,
+                errors: 0,
+            }],
+            failure: None,
+            hw_errors: 0,
+            hw_memory_errors: 0,
+            hw_sources: Vec::new(),
+            abort: None,
+            abandoned_workers: 0,
+        };
+        let mut live = super::Live::default();
+        assert!(live.score(&summary(r.ops_per_sec)).is_none(), "no Started event seen");
+        live.on_event(&RunEvent::Started {
+            run_id: uuid::Uuid::new_v4(),
+            started_at: chrono::Utc::now(),
+            spec: RunSpec::new("cpu.fft", Mode::Bench),
+            descriptor,
+            resolved_params: serde_json::from_str(r.params_json).unwrap(),
+            threads: 1,
+            channels: Vec::new(),
+            system: engine::SystemInfo::default(),
+            affinity: Vec::new(),
+            cycle: Vec::new(),
+        });
+        let sc = live.score(&summary(r.ops_per_sec * 2.0)).expect("score");
+        assert!((sc.value().unwrap() - 20_000.0).abs() < 1e-6, "{sc:?}");
+        assert_eq!(live.unit, "FLOP");
+        let mut bad = summary(r.ops_per_sec);
+        bad.errors = 1;
+        assert!(live.score(&bad).unwrap().value().is_none());
     }
 }

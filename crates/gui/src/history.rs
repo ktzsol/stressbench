@@ -876,6 +876,7 @@ mod tests {
             errors: None,
             workload_version: "1.0.0".into(),
             score: store::score::RunScore::NotScored(store::score::NotScored::NoData),
+            ops_unit: None,
         }
     }
 

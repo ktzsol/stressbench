@@ -135,7 +135,7 @@ impl Store {
         ))?;
         let rows = st.query_map(params![id], |r| {
             let row = row_to_run(r)?;
-            let step = u32::try_from(r.get::<_, i64>(11)?).unwrap_or(0);
+            let step = u32::try_from(r.get::<_, i64>(12)?).unwrap_or(0);
             Ok((step, row))
         })?;
         let mut out = Vec::new();

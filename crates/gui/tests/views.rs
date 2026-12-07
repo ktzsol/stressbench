@@ -223,6 +223,8 @@ fn regression_view_renders_clock_columns() {
         runs: vec![run(1, "a", [110.0, 111.0, 109.0]), run(2, "b", [100.0, 101.0, 99.0]), broken],
         notes: Vec::new(),
         mixed: None,
+        ops_unit: "ops".into(),
+        run_scores: Vec::new(),
     };
     let report = input.report(&RegressionParams::default());
     assert_eq!(report.progression.first_regression, Some(1));

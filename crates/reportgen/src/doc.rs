@@ -1,5 +1,7 @@
 //! Intermediate report model and its two renderers (Markdown, self-contained HTML).
 
+use analysis::units::fmt_compact;
+
 /// One bar of a [`Block::Bars`] chart.
 #[derive(Debug, Clone)]
 pub(crate) struct Bar {
@@ -159,7 +161,7 @@ fn bars_html(title: &str, unit: &str, items: &[Bar]) -> String {
         let mid = top + SVG_ROW_H / 2.0;
         let x1 = x_of(b.value);
         let mut end = x1;
-        s.push_str(&format!("<g><title>{}: {:.4e} {}</title>\n", esc(&b.label), b.value, esc(unit)));
+        s.push_str(&format!("<g><title>{}: {} {}</title>\n", esc(&b.label), fmt_compact(b.value), esc(unit)));
         s.push_str(&format!(
             "<text x=\"{:.1}\" y=\"{:.1}\" text-anchor=\"end\">{}</text>\n",
             SVG_LABEL_W - 4.0,
@@ -185,7 +187,7 @@ fn bars_html(title: &str, unit: &str, items: &[Bar]) -> String {
                 mid + 5.0
             ));
         }
-        s.push_str(&format!("<text x=\"{:.1}\" y=\"{:.1}\">{:.4e}</text>\n</g>\n", end + 6.0, mid + 4.0, b.value));
+        s.push_str(&format!("<text x=\"{:.1}\" y=\"{:.1}\">{}</text>\n</g>\n", end + 6.0, mid + 4.0, fmt_compact(b.value)));
     }
     s.push_str("</svg>");
     s

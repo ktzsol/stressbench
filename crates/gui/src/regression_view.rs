@@ -30,7 +30,7 @@ pub fn ui(ui: &mut egui::Ui, r: &RegressionReport) {
         for (i, c) in p.configs.iter().enumerate() {
             let mark = if p.peak_before_regression == Some(i) { "★ " } else { "" };
             ui.label(format!("{mark}{}", store::label_text(&c.label)));
-            let cells = store::row_cells(c);
+            let cells = store::row_cells(r, i);
             let last = cells.len() - 1;
             for (j, cell) in cells.into_iter().enumerate() {
                 if j == last {

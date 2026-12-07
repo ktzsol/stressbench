@@ -54,6 +54,9 @@ pub struct SeriesRun {
     pub started_at: String,
     /// The analysed numbers.
     pub point: Point,
+    /// The run's score value when Scored (`RunRow.score.value()`); None for role series and unscored runs.
+    #[serde(default)]
+    pub score: Option<f64>,
 }
 
 /// °C/W series of one thermal subject ("CPU package", "GPU <name>") within a [`Series`].
@@ -170,6 +173,7 @@ struct Item {
     at: DateTime<Utc>,
     started_at: String,
     ops: f64,
+    score: Option<f64>,
     key: ConfigKey,
     hw: HardwareKey,
     role: Option<SeriesRole>,
@@ -218,8 +222,16 @@ impl Store {
                 }
             };
             let hw = self.hardware_of(r)?;
-            let item =
-                Item { id: r.id, at: at.with_timezone(&Utc), started_at: r.started_at.clone(), ops, key, hw, role: None };
+            let item = Item {
+                id: r.id,
+                at: at.with_timezone(&Utc),
+                started_at: r.started_at.clone(),
+                ops,
+                score: r.score.value(),
+                key,
+                hw,
+                role: None,
+            };
             match by_workload.iter_mut().find(|(w, _)| *w == r.workload_id) {
                 Some((_, v)) => v.push(item),
                 None => by_workload.push((r.workload_id.clone(), vec![item])),
@@ -263,7 +275,7 @@ impl Store {
                             };
                             let role =
                                 SeriesRole { role: t.role.clone(), workload: t.workload.clone(), ops_unit: t.ops_unit.clone() };
-                            let item = Item { ops, role: Some(role), ..it.clone() };
+                            let item = Item { ops, score: None, role: Some(role), ..it.clone() };
                             match groups.iter_mut().find(|(r, _)| *r == t.role) {
                                 Some((_, g)) => g.push(item),
                                 None => groups.push((t.role.clone(), vec![item])),
@@ -372,6 +384,7 @@ impl Store {
                 run_id: it.id,
                 started_at: it.started_at.clone(),
                 point: Point { run_id: it.id, days, ops_per_sec: it.ops, clock_mhz, ops_per_mhz, stretch_pct },
+                score: it.score,
             });
         }
         let points: Vec<Point> = runs.iter().map(|r| r.point.clone()).collect();

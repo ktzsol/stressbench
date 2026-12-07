@@ -47,7 +47,7 @@ fn descriptor() -> Descriptor {
         description: "mock".into(),
         params_schema: json!({"type": "object"}),
         default_params: json!({}),
-        ops_unit: "ops".into(),
+        ops_unit: "MiB".into(),
         requirements: Requirements::default(),
         contract_version: CONTRACT_VERSION,
     }
@@ -206,6 +206,7 @@ const SAME_COLS: &[&str] = &[
     "affinity_json",
     "devices_json",
     "heartbeat_at",
+    "ops_unit",
 ];
 
 fn children(store: &Store, id: i64) -> (Value, Value, Value) {
@@ -284,6 +285,7 @@ fn bundle_round_trip_keeps_runs_and_children() {
             .query_row("SELECT owner_pid, owner_created FROM runs WHERE uuid = ?1", [uuid], |r| Ok((r.get(0)?, r.get(1)?)))
             .unwrap();
         assert_eq!((pid, created), (None, None));
+        assert_eq!(b.get_run(new).unwrap().row.ops_unit.as_deref(), Some("MiB"));
     }
     // Crash report: equal after the post-mortem step is marked done.
     let crash = |p: &Path| -> Value {
@@ -360,7 +362,7 @@ fn bundle_export_is_a_single_file_and_info_matches() {
     assert_eq!(mode, "delete");
     let read = read_bundle_info(&bundle).unwrap();
     assert_eq!(read, info);
-    assert_eq!((read.bundle_version, read.schema_version, read.redacted), (BUNDLE_VERSION, 9, true));
+    assert_eq!((read.bundle_version, read.schema_version, read.redacted), (BUNDLE_VERSION, 10, true));
     let idx: i64 = raw(&bundle)
         .query_row("SELECT COUNT(*) FROM sqlite_master WHERE type='index' AND name='telemetry_by_time'", [], |r| r.get(0))
         .unwrap();
@@ -529,6 +531,9 @@ fn bundle_older_schema_imports_through_a_temp_copy() {
     let new = out.imported[0].1;
     let c = b.run_counts(new).unwrap();
     assert_eq!((c.iterations, c.telemetry, c.events), (2, 2, 1));
+    // Runs bundled before schema v10 have no unit; the migrated copy adds the column.
+    let row = b.get_run(new).unwrap().row;
+    assert_eq!((row.ops_unit.as_deref(), row.unit()), (None, "ops"));
     let v: i64 = raw(&old).query_row("PRAGMA user_version", [], |r| r.get(0)).unwrap();
     assert_eq!(v, 4);
     assert_no_temp_copy();

@@ -529,7 +529,7 @@ mod tests {
             hardware: HardwareKey { cpu: "CPU".into(), bios: None, board: None, memory: None },
             runs: pts
                 .into_iter()
-                .map(|p| SeriesRun { run_id: p.run_id, started_at: "2026-01-01T00:00:00Z".into(), point: p })
+                .map(|p| SeriesRun { run_id: p.run_id, started_at: "2026-01-01T00:00:00Z".into(), point: p, score: None })
                 .collect(),
             analysis,
             last_run_age_days: 10.0,

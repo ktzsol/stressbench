@@ -2,6 +2,8 @@
 //! Shared by the CLI `compare` command and the GUI Compare view.
 
 use crate::{RunFilter, RunId, RunRow, Store, StoreError};
+use crate::score::pooled_score;
+use analysis::units::{fmt_rate, fmt_score};
 use analysis::{ConfigGroup, Welch, group_by_label, welch};
 use engine::RunSpec;
 use serde_json::{Value, json};
@@ -11,9 +13,9 @@ pub const MULTIPLE_WORKLOADS: &str = "runs span multiple workloads";
 /// Start of the `StoreError::Compare` text raised when the requested baseline label is not among the groups.
 pub const BASELINE_NOT_FOUND: &str = "baseline label '";
 
-/// Compare table header (10 columns), same as the CLI text table.
-pub const GROUP_COLUMNS: [&str; 10] =
-    ["label", "runs", "n", "errors", "mean", "±CI95", "CV", "min", "max", "vs baseline"];
+/// Compare table header (11 columns), same as the CLI text table.
+pub const GROUP_COLUMNS: [&str; 11] =
+    ["label", "runs", "n", "errors", "score", "mean", "±CI95", "CV", "min", "max", "vs baseline"];
 
 /// Footnote explaining the `*` marker and the pooling of samples.
 pub const CAVEAT: &str = "* = Welch t-test p<0.05; samples are per-repeat ops/s pooled across runs (repeats within one run are correlated, so CIs are optimistic when a label has several runs)";
@@ -25,11 +27,11 @@ pub fn group_cells(r: &CompareReport, i: usize) -> Vec<String> {
     let (n, mean, ci, cv, min, max) = match &g.group.stats {
         Some(st) => (
             st.n,
-            format!("{:.4e}", st.mean),
+            fmt_rate(st.mean, &r.ops_unit),
             if st.n >= 2 && st.mean != 0.0 { format!("±{:.1}%", st.ci95_half / st.mean.abs() * 100.0) } else { dash() },
             if st.n >= 2 { format!("{:.2}%", st.cv_pct) } else { dash() },
-            format!("{:.4e}", st.min),
-            format!("{:.4e}", st.max),
+            fmt_rate(st.min, &r.ops_unit),
+            fmt_rate(st.max, &r.ops_unit),
         ),
         None => (0, dash(), dash(), dash(), dash(), dash()),
     };
@@ -46,6 +48,7 @@ pub fn group_cells(r: &CompareReport, i: usize) -> Vec<String> {
         g.group.run_ids.len().to_string(),
         n.to_string(),
         g.errors.to_string(),
+        g.score.map_or_else(|| "—".to_string(), fmt_score),
         mean,
         ci,
         cv,
@@ -166,6 +169,8 @@ pub struct GroupReport {
     pub errors: i64,
     /// Welch test against the baseline group (None for the baseline itself or when a side has n < 2).
     pub vs_baseline: Option<Welch>,
+    /// pooled_score of the group's runs (None when any run is not scored).
+    pub score: Option<f64>,
 }
 
 /// Thermal fit of one compared run and subject.
@@ -198,6 +203,13 @@ pub struct CompareReport {
     pub mixed: Option<String>,
     /// Thermal fits of the compared runs (empty when no run has one).
     pub thermal: Vec<ThermalRow>,
+    /// First non-None `RunRow.ops_unit` of the compared runs, else "ops".
+    pub ops_unit: String,
+}
+
+/// First stored ops unit of `rows`, else "ops".
+pub(crate) fn first_ops_unit(rows: &[RunRow]) -> String {
+    rows.iter().find_map(|r| r.ops_unit.clone()).unwrap_or_else(|| "ops".to_string())
 }
 
 /// Error of [`Store::compare`]; `notes` are the drop notes gathered before the failure (may be empty).
@@ -522,7 +534,8 @@ fn build_report(rows: &[RunRow], labels: &[String], baseline: Option<&str>) -> R
                 (false, Some(a), Some(b)) => welch(a, b),
                 _ => None,
             };
-            GroupReport { group: g, run_means, errors, vs_baseline }
+            let score = pooled_score(members.iter().map(|r| &r.score));
+            GroupReport { group: g, run_means, errors, vs_baseline, score }
         })
         .collect();
     Ok((rows[0].workload_id.clone(), base, groups, notes))
@@ -668,7 +681,8 @@ impl Store {
             notes.push(CompareNote::LinkChanged(c));
         }
         let thermal = self.thermal_rows(&groups, baseline);
-        Ok(CompareReport { workload_id, baseline, groups, notes, mixed, thermal })
+        let ops_unit = first_ops_unit(&rows);
+        Ok(CompareReport { workload_id, baseline, groups, notes, mixed, thermal, ops_unit })
     }
 
     /// Soak-run thermal fits of the groups' runs with the delta of each steady °C/W vs the baseline group.
@@ -730,7 +744,15 @@ mod tests {
             errors: Some(1),
             workload_version: "1.0.0".into(),
             score: RunScore::NotScored(NotScored::NoData),
+            ops_unit: None,
         }
+    }
+
+    fn scored_row(id: RunId, label: Option<&str>, samples: &[f64], unit: Option<&str>) -> RunRow {
+        let mut r = row(id, label, samples);
+        r.score = RunScore::Scored { score: 10_000.0, repeat_scores: vec![10_000.0; samples.len()], ci95_half: None };
+        r.ops_unit = unit.map(str::to_string);
+        r
     }
 
     #[test]
@@ -772,17 +794,55 @@ mod tests {
     fn group_cells_format() {
         let rows = vec![row(1, Some("x"), &[100.0, 101.0, 99.0]), row(2, Some("y"), &[110.0, 111.0, 109.0]), row(3, None, &[5.0])];
         let (workload_id, baseline, groups, notes) = build_report(&rows, &[], None).unwrap();
-        let r = CompareReport { workload_id, baseline, groups, notes, mixed: None, thermal: Vec::new() };
+        let r = CompareReport {
+            workload_id,
+            baseline,
+            groups,
+            notes,
+            mixed: None,
+            thermal: Vec::new(),
+            ops_unit: "ops".into(),
+        };
         let c0 = group_cells(&r, 0);
+        assert_eq!(c0.len(), 11);
         assert_eq!(c0.len(), GROUP_COLUMNS.len());
         assert_eq!(&c0[..4], ["x", "1", "3", "1"]);
-        assert_eq!(c0[4], "1.0000e2");
-        assert!(c0[5].starts_with('±') && c0[5].ends_with('%'));
-        assert_eq!(c0[9], "baseline");
+        assert_eq!(c0[4], "—");
+        assert_eq!(c0[5], "100 ops/s");
+        assert!(c0[6].starts_with('±') && c0[6].ends_with('%'));
+        assert_eq!((c0[8].as_str(), c0[9].as_str()), ("99.0 ops/s", "101 ops/s"));
+        assert_eq!(c0[10], "baseline");
         let c1 = group_cells(&r, 1);
-        assert!(c1[9].starts_with('+') && c1[9].ends_with(" *"), "{c1:?}");
+        assert!(c1[10].starts_with('+') && c1[10].ends_with(" *"), "{c1:?}");
         let c2 = group_cells(&r, 2);
-        assert_eq!((c2[0].as_str(), c2[5].as_str(), c2[6].as_str(), c2[9].as_str()), ("(unlabelled)", "-", "-", "n<2"));
+        assert_eq!((c2[0].as_str(), c2[6].as_str(), c2[7].as_str(), c2[10].as_str()), ("(unlabelled)", "-", "-", "n<2"));
+    }
+
+    #[test]
+    fn group_score_cell_needs_every_run_scored() {
+        let rows = vec![
+            scored_row(1, Some("x"), &[1.0e9, 1.0e9], Some("FLOP")),
+            scored_row(2, Some("x"), &[1.0e9], Some("FLOP")),
+            scored_row(3, Some("y"), &[1.0e9, 1.0e9], Some("FLOP")),
+            row(4, Some("y"), &[1.0e9]),
+        ];
+        let (workload_id, baseline, groups, notes) = build_report(&rows, &[], None).unwrap();
+        assert_eq!(groups[0].score, Some(10_000.0));
+        assert_eq!(groups[1].score, None);
+        let r = CompareReport {
+            workload_id,
+            baseline,
+            groups,
+            notes,
+            mixed: None,
+            thermal: Vec::new(),
+            ops_unit: first_ops_unit(&rows),
+        };
+        assert_eq!(r.ops_unit, "FLOP");
+        assert_eq!(group_cells(&r, 0)[4], "10,000");
+        assert_eq!(group_cells(&r, 1)[4], "—");
+        assert_eq!(group_cells(&r, 0)[5], "1.00 GFLOP/s");
+        assert_eq!(first_ops_unit(&[row(1, None, &[])]), "ops");
     }
 
     #[test]
@@ -827,7 +887,7 @@ mod tests {
             ThermalRow { group: 1, run_id: 2, subject: subject(fit), vs_baseline_pct: Some(12.5) },
             ThermalRow { group: 0, run_id: 1, subject: subject(plain), vs_baseline_pct: None },
         ];
-        let r = CompareReport { workload_id, baseline, groups, notes, mixed: None, thermal };
+        let r = CompareReport { workload_id, baseline, groups, notes, mixed: None, thermal, ops_unit: "ops".into() };
         let c = thermal_cells(&r, 0);
         assert_eq!(c.len(), THERMAL_COLUMNS.len());
         assert_eq!(

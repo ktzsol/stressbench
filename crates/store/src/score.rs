@@ -52,6 +52,24 @@ impl RunScore {
         }
     }
 
+    /// Half width of the 95% interval as a percent of the score; None when not scored, with a single repeat, or
+    /// for a zero score.
+    pub fn ci_pct(&self) -> Option<f64> {
+        match self {
+            Self::Scored { score, ci95_half: Some(h), .. } if *score != 0.0 => Some(h / score * 100.0),
+            _ => None,
+        }
+    }
+
+    /// The score with its interval, e.g. "10,413 ±1.2%"; "—" when not scored.
+    pub fn text(&self) -> String {
+        match (self.value(), self.ci_pct()) {
+            (Some(v), Some(p)) => format!("{} ±{p:.1}%", fmt_score(v)),
+            (Some(v), None) => fmt_score(v),
+            _ => "—".to_string(),
+        }
+    }
+
     /// Table cell text: the rounded score, or "—".
     pub fn cell(&self) -> String {
         match self {
@@ -86,6 +104,84 @@ impl NotScored {
             Self::CustomSettings(list) => format!("Not scored: custom settings — {}", list.join(", ")),
             Self::NoData => "Not scored: the run has no usable result data".to_string(),
         }
+    }
+}
+
+/// The sentence that explains the scale; shown once next to any score value.
+pub fn reference_note() -> String {
+    format!("{} = {} at default settings", fmt_score(analysis::score::SCORE_SCALE), analysis::score::REFERENCE_SYSTEM)
+}
+
+/// Mean of the pooled repeat scores of `scores`; None when empty or any is NotScored.
+pub fn pooled_score<'a>(scores: impl IntoIterator<Item = &'a RunScore>) -> Option<f64> {
+    let mut sum = 0.0;
+    let mut n = 0usize;
+    for s in scores {
+        let RunScore::Scored { repeat_scores, .. } = s else { return None };
+        sum += repeat_scores.iter().sum::<f64>();
+        n += repeat_scores.len();
+    }
+    (n > 0).then(|| sum / n as f64)
+}
+
+/// Score of one repeat against the run's reference (`analysis::score::score`); None for test workloads and for
+/// workloads without a reference. Callers show it only when the run's RunScore is Scored.
+pub fn repeat_score(workload_id: &str, workload_version: &str, ops_per_sec: f64) -> Option<f64> {
+    lookup(workload_id, workload_version).ok().map(|r| analysis::score::score(ops_per_sec, r))
+}
+
+/// One suite step for the composite.
+#[derive(Debug, Clone, Copy)]
+pub struct SuiteStep<'a> {
+    /// Step name, used in the reason when the step blocks the composite.
+    pub name: &'a str,
+    /// Workload id of the step.
+    pub workload_id: &'a str,
+    /// The outcome is `StepOutcome::Skipped` (optional step, unavailable).
+    pub skipped: bool,
+    /// The step's run score; None when the step produced no run or summary.
+    pub score: Option<&'a RunScore>,
+}
+
+/// Composite score of a suite, or why there is none.
+#[derive(Debug, Clone, PartialEq)]
+pub enum SuiteScore {
+    /// Geometric mean of the benchmark steps' scores.
+    Scored {
+        /// The composite.
+        score: f64,
+        /// Number of steps that went into it.
+        steps: usize,
+    },
+    /// Not scored, with the reason.
+    NotScored(String),
+}
+
+/// Composite of a suite. Pass every step of the suite. Skipped steps, steps of workloads in `NOT_BENCHMARKS` and
+/// steps scored `NotABenchmark` are ignored; a remaining step without a score blocks the composite
+/// ("{name}: no result", then "{name}: {reason}"); the rest is the geometric mean of the step scores.
+pub fn suite_composite(steps: &[SuiteStep<'_>]) -> SuiteScore {
+    let rest: Vec<&SuiteStep<'_>> = steps
+        .iter()
+        .filter(|s| !s.skipped)
+        .filter(|s| !NOT_BENCHMARKS.contains(&s.workload_id))
+        .filter(|s| !matches!(s.score, Some(RunScore::NotScored(NotScored::NotABenchmark))))
+        .collect();
+    if let Some(s) = rest.iter().find(|s| s.score.is_none()) {
+        return SuiteScore::NotScored(format!("{}: no result", s.name));
+    }
+    for s in &rest {
+        if let Some(RunScore::NotScored(n)) = s.score {
+            return SuiteScore::NotScored(format!("{}: {}", s.name, n.short()));
+        }
+    }
+    if rest.is_empty() {
+        return SuiteScore::NotScored("no benchmark steps".to_string());
+    }
+    let values: Vec<f64> = rest.iter().filter_map(|s| s.score.and_then(RunScore::value)).collect();
+    match analysis::score::geomean(&values) {
+        Some(score) => SuiteScore::Scored { score, steps: values.len() },
+        None => SuiteScore::NotScored("no usable step scores".to_string()),
     }
 }
 
@@ -615,6 +711,75 @@ mod tests {
         rec.record(&RunEvent::Finished(sum)).unwrap();
         rec.finish().unwrap();
         run
+    }
+
+    fn step<'a>(name: &'a str, id: &'a str, skipped: bool, score: Option<&'a RunScore>) -> SuiteStep<'a> {
+        SuiteStep { name, workload_id: id, skipped, score }
+    }
+
+    fn scored_at(v: f64) -> RunScore {
+        RunScore::Scored { score: v, repeat_scores: vec![v], ci95_half: None }
+    }
+
+    #[test]
+    fn composite_is_the_geomean_of_scored_steps() {
+        let (a, b) = (scored_at(1_000.0), scored_at(100_000.0));
+        let steps = [step("a", "cpu.fft", false, Some(&a)), step("b", "cpu.sort", false, Some(&b))];
+        let SuiteScore::Scored { score, steps } = suite_composite(&steps) else { panic!() };
+        assert!((score - 10_000.0).abs() < 1e-6);
+        assert_eq!(steps, 2);
+    }
+
+    #[test]
+    fn composite_ignores_skipped_and_test_steps() {
+        let (a, nb) = (scored_at(8_000.0), RunScore::NotScored(NotScored::NotABenchmark));
+        let custom = RunScore::NotScored(NotScored::Errors);
+        let steps = [
+            step("a", "cpu.fft", false, Some(&a)),
+            step("skipped", "gpu.fp32", true, None),
+            step("skipped2", "gpu.fp32", true, Some(&custom)),
+            step("pattern", "mem.pattern", false, None),
+            step("pattern2", "mem.pattern", false, Some(&custom)),
+            step("nb", "cpu.other", false, Some(&nb)),
+        ];
+        let SuiteScore::Scored { score, steps } = suite_composite(&steps) else { panic!() };
+        assert!((score - 8_000.0).abs() < 1e-6);
+        assert_eq!(steps, 1);
+    }
+
+    #[test]
+    fn composite_is_blocked_by_an_unscored_step() {
+        let a = scored_at(8_000.0);
+        let steps = [step("a", "cpu.fft", false, Some(&a)), step("b", "cpu.sort", false, None)];
+        assert_eq!(suite_composite(&steps), SuiteScore::NotScored("b: no result".into()));
+        let custom = RunScore::NotScored(NotScored::CustomSettings(vec!["threads 8 (reference: auto)".into()]));
+        let steps = [step("a", "cpu.fft", false, Some(&a)), step("c", "cpu.sort", false, Some(&custom))];
+        assert_eq!(suite_composite(&steps), SuiteScore::NotScored("c: custom settings".into()));
+    }
+
+    #[test]
+    fn composite_without_benchmark_steps() {
+        assert_eq!(suite_composite(&[]), SuiteScore::NotScored("no benchmark steps".into()));
+        let steps = [step("p", "mem.pattern", false, None), step("v", "gpu.vram", false, None)];
+        assert_eq!(suite_composite(&steps), SuiteScore::NotScored("no benchmark steps".into()));
+    }
+
+    #[test]
+    fn pooled_score_is_the_mean_of_all_repeat_scores() {
+        let a = RunScore::Scored { score: 150.0, repeat_scores: vec![100.0, 200.0], ci95_half: None };
+        let b = RunScore::Scored { score: 600.0, repeat_scores: vec![600.0], ci95_half: None };
+        assert!((pooled_score([&a, &b]).unwrap() - 300.0).abs() < 1e-9);
+        let bad = RunScore::NotScored(NotScored::Errors);
+        assert_eq!(pooled_score([&a, &bad]), None);
+        assert_eq!(pooled_score(std::iter::empty::<&RunScore>()), None);
+    }
+
+    #[test]
+    fn repeat_score_uses_the_reference() {
+        let o = refr("cpu.fft").ops_per_sec;
+        assert!((repeat_score("cpu.fft", "1.0.0", o * 2.0).unwrap() - 20_000.0).abs() < 1e-6);
+        assert_eq!(repeat_score("mem.pattern", "1.0.0", 1.0), None);
+        assert_eq!(repeat_score("cpu.fft", "9.9.9", 1.0), None);
     }
 
     #[test]

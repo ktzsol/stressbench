@@ -3,6 +3,8 @@
 use crate::doc::Block;
 use crate::run::{footer, run_body, system_rows_of};
 use crate::{Meta, SuiteReport, SuiteStepReport};
+use analysis::units::{fmt_rate, fmt_score};
+use store::score::{NotScored, RunScore, SuiteScore};
 use suite::StepOutcome;
 
 const DASH: &str = "—";
@@ -57,7 +59,12 @@ fn step_row(s: &SuiteStepReport) -> Vec<String> {
         s.workload.clone(),
         s.outcome_text.clone(),
         row.map_or_else(|| DASH.to_string(), |r| format!("#{}", r.id)),
-        row.and_then(|r| r.ops_per_sec_mean).filter(|v| v.is_finite()).map_or_else(|| DASH.to_string(), |v| format!("{v:.4e}")),
+        row.and_then(|r| r.ops_per_sec_mean.map(|v| fmt_rate(v, r.unit()))).unwrap_or_else(|| DASH.to_string()),
+        match &s.score {
+            Some(RunScore::NotScored(NotScored::NotABenchmark)) => String::new(),
+            Some(sc) => sc.cell(),
+            None => DASH.to_string(),
+        },
         summary.map_or_else(|| DASH.to_string(), |sm| sm.errors.to_string()),
         hw,
         s.max_temp.as_ref().map_or_else(|| DASH.to_string(), |t| format!("{:.1} °C ({})", t.value, t.channel_name)),
@@ -81,8 +88,22 @@ pub(crate) fn suite_blocks(r: &SuiteReport, meta: &Meta) -> (String, Vec<Block>)
         kv.push(("Wall time".into(), format!("{:.1} s", s.wall_s)));
     }
     kv.push(("Steps".into(), steps_text(r)));
+    let suite_score = match &r.composite {
+        SuiteScore::Scored { score, steps } => {
+            let unit = if *steps == 1 { "step" } else { "steps" };
+            format!("{} (geomean of {steps} {unit})", fmt_score(*score))
+        }
+        SuiteScore::NotScored(why) => format!("{DASH} ({why})"),
+    };
+    kv.push(("Suite score".into(), suite_score));
     kv.push(("UUID".into(), row.uuid.clone()));
     b.push(Block::KeyValues(kv));
+    let note = store::score::reference_note();
+    let any_scored = matches!(r.composite, SuiteScore::Scored { .. })
+        || r.steps.iter().any(|s| matches!(s.score, Some(RunScore::Scored { .. })));
+    if any_scored {
+        b.push(Block::Para(note.clone()));
+    }
     if let Some(c) = &row.crash {
         b.push(Block::Warn(format!(
             "Suite interrupted: {} — planned {}, got {} step(s)",
@@ -96,10 +117,11 @@ pub(crate) fn suite_blocks(r: &SuiteReport, meta: &Meta) -> (String, Vec<Block>)
     }
 
     b.push(Block::Heading("Steps".into()));
-    let head: Vec<String> = ["Step", "Name", "Workload", "Outcome", "Run", "Ops/s (mean)", "Errors", "HW errors", "Max temp"]
-        .iter()
-        .map(|h| (*h).to_string())
-        .collect();
+    let head: Vec<String> =
+        ["Step", "Name", "Workload", "Outcome", "Run", "Throughput", "Score", "Errors", "HW errors", "Max temp"]
+            .iter()
+            .map(|h| (*h).to_string())
+            .collect();
     b.push(Block::Table { head, rows: r.steps.iter().map(step_row).collect(), numeric_from: 4 });
 
     if r.with_runs {
@@ -119,7 +141,8 @@ pub(crate) fn suite_blocks(r: &SuiteReport, meta: &Meta) -> (String, Vec<Block>)
         for s in r.steps.iter().filter(|s| !skipped(s)) {
             let Some(run) = &s.run else { continue };
             b.push(Block::Heading(format!("Step {} — {} (run #{})", s.step, s.title, run.detail.row.id)));
-            for block in run_body(run, false) {
+            // The scale sentence appears once, under the suite header.
+            for block in run_body(run, false).into_iter().filter(|x| !matches!(x, Block::Para(p) if *p == note)) {
                 b.push(match block {
                     Block::Heading(x) => Block::Heading(format!("Step {} · {x}", s.step)),
                     other => other,

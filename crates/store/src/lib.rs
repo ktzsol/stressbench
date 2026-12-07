@@ -490,12 +490,12 @@ impl Store {
                         r.get::<_, String>(9)?,
                         r.get::<_, String>(10)?,
                         r.get::<_, Option<String>>(7)?,
-                        r.get::<_, Option<String>>(11)?,
                         r.get::<_, Option<String>>(12)?,
-                        r.get::<_, String>(13)?,
-                        r.get::<_, Option<String>>(14)?,
+                        r.get::<_, Option<String>>(13)?,
+                        r.get::<_, String>(14)?,
                         r.get::<_, Option<String>>(15)?,
                         r.get::<_, Option<String>>(16)?,
+                        r.get::<_, Option<String>>(17)?,
                     ))
                 },
             )
@@ -528,10 +528,10 @@ impl Store {
     }
 }
 
-/// Columns `row_to_run` reads, in this order (indices 0-10); queries may append more after them.
+/// Columns `row_to_run` reads, in this order (indices 0-11); queries may append more after them.
 pub(crate) const RUN_ROW_COLS: &str = concat!(
     "id, uuid, workload_id, mode, label, started_at, status, summary_json, ",
-    "workload_version, spec_json, resolved_params_json"
+    "workload_version, spec_json, resolved_params_json, ops_unit"
 );
 
 fn row_to_run(r: &rusqlite::Row<'_>) -> rusqlite::Result<RunRow> {
@@ -573,6 +573,7 @@ fn row_to_run(r: &rusqlite::Row<'_>) -> rusqlite::Result<RunRow> {
         repeat_ops_per_sec,
         errors,
         score,
+        ops_unit: r.get(11)?,
     })
 }
 
@@ -665,6 +666,15 @@ pub struct RunRow {
     pub errors: Option<i64>,
     /// Score against the reference system, computed on read (see [`score`]).
     pub score: score::RunScore,
+    /// `Descriptor.ops_unit`; None for runs recorded before schema v10.
+    pub ops_unit: Option<String>,
+}
+
+impl RunRow {
+    /// ops_unit for display: the stored unit, or "ops" when unknown.
+    pub fn unit(&self) -> &str {
+        self.ops_unit.as_deref().unwrap_or("ops")
+    }
 }
 
 /// Full detail of a stored run.
@@ -857,8 +867,8 @@ impl Recorder<'_> {
                 return Err(StoreError::Protocol("duplicate Started event".into()));
             }
             self.store.conn.execute(
-                "INSERT INTO runs(uuid, workload_id, workload_version, contract_version, mode, label, threads, spec_json, resolved_params_json, channels_json, started_at, system_json, affinity_json, owner_pid, owner_created, heartbeat_at, suite_id, suite_step)
-                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?11, ?16, ?17)",
+                "INSERT INTO runs(uuid, workload_id, workload_version, contract_version, mode, label, threads, spec_json, resolved_params_json, channels_json, started_at, system_json, affinity_json, owner_pid, owner_created, heartbeat_at, suite_id, suite_step, ops_unit)
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?11, ?16, ?17, ?18)",
                 params![
                     run_id.to_string(),
                     descriptor.id,
@@ -877,6 +887,7 @@ impl Recorder<'_> {
                     self.owner.map(|o| o.created as i64),
                     self.suite.map(|s| s.0),
                     self.suite.map(|s| i64::from(s.1)),
+                    descriptor.ops_unit,
                 ],
             )?;
             let id = self.store.conn.last_insert_rowid();

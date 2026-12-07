@@ -3,7 +3,7 @@ use crate::StoreError;
 use rusqlite::Connection;
 
 /// Highest schema version this build understands.
-pub const SCHEMA_VERSION: i64 = 9;
+pub const SCHEMA_VERSION: i64 = 10;
 
 const V1: &str = "
 CREATE TABLE runs(
@@ -142,6 +142,13 @@ pub fn migrate(conn: &mut Connection) -> Result<(), StoreError> {
         }
         tx.execute_batch("CREATE INDEX IF NOT EXISTS runs_by_suite ON runs(suite_id, suite_step);")?;
     }
+    if v < 10 {
+        // v10: the workload's ops unit ("MiB", "FLOP", ...) so stored runs format their throughput; scores stay
+        // computed on read.
+        if !has_column(&tx, "runs", "ops_unit")? {
+            tx.execute_batch("ALTER TABLE runs ADD COLUMN ops_unit TEXT;")?;
+        }
+    }
     tx.pragma_update(None, "user_version", SCHEMA_VERSION)?;
     tx.commit()?;
     Ok(())
@@ -223,6 +230,12 @@ mod tests {
         assert_eq!(idx, vec!["suite_id".to_string(), "suite_step".to_string()]);
     }
 
+    fn assert_v10_column(conn: &Connection) {
+        let mut st = conn.prepare("PRAGMA table_info(runs)").unwrap();
+        let cols: Vec<String> = st.query_map([], |r| r.get::<_, String>(1)).unwrap().map(Result::unwrap).collect();
+        assert!(cols.contains(&"ops_unit".to_string()), "missing column ops_unit");
+    }
+
     #[test]
     fn migrates_v7_to_current() {
         let mut conn = Connection::open_in_memory().unwrap();
@@ -251,6 +264,7 @@ mod tests {
         assert_v8_index(&conn);
         assert_v7_index(&conn);
         assert_v9_objects(&conn);
+        assert_v10_column(&conn);
         let n: i64 = conn.query_row("SELECT COUNT(*) FROM iterations", [], |r| r.get(0)).unwrap();
         assert_eq!(n, 3);
     }
@@ -271,6 +285,7 @@ mod tests {
         assert_v7_index(&conn);
         assert_v8_index(&conn);
         assert_v9_objects(&conn);
+        assert_v10_column(&conn);
         let v: i64 = conn.query_row("PRAGMA user_version", [], |r| r.get(0)).unwrap();
         assert_eq!(v, SCHEMA_VERSION);
         let n: i64 = conn.query_row("SELECT COUNT(*) FROM telemetry", [], |r| r.get(0)).unwrap();
@@ -292,6 +307,7 @@ mod tests {
         assert_v7_index(&conn);
         assert_v8_index(&conn);
         assert_v9_objects(&conn);
+        assert_v10_column(&conn);
         let cols = iter_columns(&conn);
         assert!(cols.contains(&"lp_group".to_string()));
         assert!(cols.contains(&"lp_number".to_string()));
@@ -393,6 +409,7 @@ mod tests {
         assert_v7_index(&conn);
         assert_v8_index(&conn);
         assert_v9_objects(&conn);
+        assert_v10_column(&conn);
         assert!(iter_columns(&conn).contains(&"lp_number".to_string()));
     }
 }

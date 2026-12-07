@@ -1,13 +1,16 @@
 //! `suite` command: list, show, validate and run suite definitions.
 
+use analysis::units::fmt_score;
 use clap::{ArgGroup, Args, Subcommand};
 use engine::Engine;
+use std::collections::BTreeMap;
 use std::panic::AssertUnwindSafe;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 use store::NewSuite;
+use store::score::{NotScored, RunScore, SuiteScore, SuiteStep, reference_note, suite_composite};
 use suite::{
     Loaded, Source, StepCheck, StepOutcome, StepRecord, StepRun, SuiteDef, SuiteSummary, channel_ids, drive_steps,
     source_diff,
@@ -277,8 +280,13 @@ fn mode_text(m: workload_api::Mode) -> &'static str {
     }
 }
 
-/// Plain-text suite summary for stdout.
-pub(crate) fn render_summary(def: &SuiteDef, s: &SuiteSummary, suite_id: Option<i64>) -> String {
+/// Plain-text suite summary for stdout. `step_scores` is aligned with `s.steps` (None: no score was computed).
+pub(crate) fn render_summary(
+    def: &SuiteDef,
+    s: &SuiteSummary,
+    suite_id: Option<i64>,
+    step_scores: &[Option<RunScore>],
+) -> String {
     let wall = humantime::format_duration(Duration::from_secs(s.wall_s.round() as u64));
     let mut lines = vec![format!(
         "suite {}: {} in {wall}{}",
@@ -286,14 +294,33 @@ pub(crate) fn render_summary(def: &SuiteDef, s: &SuiteSummary, suite_id: Option<
         suite::status_text(s.status),
         suite_id.map_or(String::new(), |id| format!(" (suite id {id})"))
     )];
-    for r in &s.steps {
+    let mut inputs = Vec::with_capacity(s.steps.len());
+    for (i, r) in s.steps.iter().enumerate() {
         let title = def
             .steps
             .get((r.step as usize).wrapping_sub(1))
             .map_or(r.workload.as_str(), |d| d.name.as_deref().unwrap_or(&d.workload));
         let run = r.run_id.map_or(String::new(), |id| format!("  run {id}"));
-        lines.push(format!("  {:>3}  {:<24} {}{run}", r.step, title, suite::outcome_text(&r.outcome)));
+        let score = step_scores.get(i).and_then(Option::as_ref);
+        let shown = match score {
+            Some(RunScore::NotScored(NotScored::NotABenchmark)) | None => String::new(),
+            Some(sc) => format!("  score {}", sc.cell()),
+        };
+        lines.push(format!("  {:>3}  {:<24} {}{run}{shown}", r.step, title, suite::outcome_text(&r.outcome)));
+        inputs.push(SuiteStep {
+            name: title,
+            workload_id: &r.workload,
+            skipped: matches!(r.outcome, StepOutcome::Skipped(_)),
+            score,
+        });
     }
+    lines.push(match suite_composite(&inputs) {
+        SuiteScore::Scored { score, steps } => {
+            let unit = if steps == 1 { "step" } else { "steps" };
+            format!("suite score: {} (geomean of {steps} {unit}; {})", fmt_score(score), reference_note())
+        }
+        SuiteScore::NotScored(why) => format!("suite score: — ({why})"),
+    });
     lines.join("\n")
 }
 
@@ -386,6 +413,7 @@ pub(crate) fn run_suite(a: SuiteRunArgs, db: &Path, slot: &CancelSlot) -> Result
 
     let t0 = Instant::now();
     let mut steps: Vec<StepRecord> = Vec::with_capacity(n);
+    let mut step_scores: BTreeMap<u32, RunScore> = BTreeMap::new();
     let synthetic = !a.src.no_telemetry && matches!(a.src.telemetry, crate::TelemetryArg::Synthetic);
     let driven = std::panic::catch_unwind(AssertUnwindSafe(|| {
         drive_steps(&def, &checks, &|| slot.pressed(), &mut steps, |i| {
@@ -435,6 +463,9 @@ pub(crate) fn run_suite(a: SuiteRunArgs, db: &Path, slot: &CancelSlot) -> Result
             let (summary, run_id, ui) = crate::drive_run(handle, rec);
             slot.clear();
             crate::print_run_end(&ui, &summary, run_id, &step.workload, db);
+            if let Some(sc) = ui.score(&summary) {
+                step_scores.insert(k, sc);
+            }
             let outcome = suite::classify(step, &summary);
             if let StepOutcome::Skipped(m) = &outcome {
                 eprintln!("step {k}: skipped ({m})");
@@ -465,7 +496,8 @@ pub(crate) fn run_suite(a: SuiteRunArgs, db: &Path, slot: &CancelSlot) -> Result
             Err(e) => eprintln!("warning: suite {id} could not be finished in the store: {e}"),
         }
     }
-    println!("{}", render_summary(&def, &summary, suite_id));
+    let scores: Vec<Option<RunScore>> = summary.steps.iter().map(|r| step_scores.get(&r.step).cloned()).collect();
+    println!("{}", render_summary(&def, &summary, suite_id, &scores));
     Ok(crate::exit_code(status))
 }
 
@@ -475,6 +507,7 @@ mod tests {
         CancelSlot, StepRun, SuiteCmd, drive_steps, render_list, render_summary, render_validate, run_suite,
         source_diff,
     };
+    use store::score::{NotScored, RunScore, reference_note};
     use engine::{Engine, Registry};
     use std::cell::{Cell, RefCell};
     use std::path::{Path, PathBuf};
@@ -828,13 +861,23 @@ mod tests {
                 StepRecord { step: 3, workload: "mem.pattern".into(), run_id: None, outcome: StepOutcome::NotRun },
             ],
         };
-        let expected = "suite demo: failed in 2m 5s (suite id 4)\n\
-                        \x20   1  CPU FFT                  completed  run 12\n\
-                        \x20   2  gpu.fp32                 skipped: no gpu\n\
-                        \x20   3  mem.pattern              not_run";
-        assert_eq!(render_summary(&def, &s, Some(4)), expected);
+        let scored = RunScore::Scored { score: 12_345.6, repeat_scores: vec![12_345.6], ci95_half: None };
+        let scores = [Some(scored), None, Some(RunScore::NotScored(NotScored::NotABenchmark))];
+        let expected = format!(
+            "suite demo: failed in 2m 5s (suite id 4)\n\
+             \x20   1  CPU FFT                  completed  run 12  score 12,346\n\
+             \x20   2  gpu.fp32                 skipped: no gpu\n\
+             \x20   3  mem.pattern              not_run\n\
+             suite score: 12,346 (geomean of 1 step; {})",
+            reference_note()
+        );
+        assert_eq!(render_summary(&def, &s, Some(4), &scores), expected);
         s.status = engine::RunStatus::CompletedWithErrors;
-        assert!(render_summary(&def, &s, None).starts_with("suite demo: completed_with_errors in 2m 5s\n"));
+        assert!(render_summary(&def, &s, None, &[]).starts_with("suite demo: completed_with_errors in 2m 5s\n"));
+        // A scoreless benchmark step blocks the composite and says which one.
+        let text = render_summary(&def, &s, None, &[None, None, None]);
+        assert!(text.ends_with("suite score: — (CPU FFT: no result)"), "{text}");
+        assert!(!text.contains("  score "), "{text}");
     }
 
     #[test]

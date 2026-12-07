@@ -2,7 +2,9 @@
 
 use crate::doc::{Bar, Block};
 use crate::{Meta, RunReport};
+use analysis::units::{fmt_rate, fmt_score};
 use serde_json::Value;
+use store::score::RunScore;
 
 pub(crate) const FOOTER_TAIL: &str = "Workloads are clean-room; scores are not comparable with other benchmarks.";
 
@@ -306,18 +308,36 @@ pub(crate) fn run_body(r: &RunReport, system: bool) -> Vec<Block> {
         None => b.push(Block::Para("Run did not finish; no per-repeat data.".into())),
         Some(s) => {
             if let Some(st) = analysis::sample_stats(&row.repeat_ops_per_sec) {
-                let mut kv = vec![("n".to_string(), st.n.to_string()), ("mean".into(), format!("{:.4e} ops/s", st.mean))];
+                let unit = row.unit();
+                let score = match &row.score {
+                    RunScore::Scored { .. } => row.score.text(),
+                    RunScore::NotScored(n) => n.detail(),
+                };
+                let mut kv = vec![
+                    ("Score".to_string(), score),
+                    ("n".to_string(), st.n.to_string()),
+                    ("mean".into(), fmt_rate(st.mean, unit)),
+                ];
                 if st.n >= 2 {
-                    kv.push(("stddev".into(), format!("{:.4e} ops/s", st.stddev)));
+                    kv.push(("stddev".into(), fmt_rate(st.stddev, unit)));
                     kv.push(("CV".into(), format!("{:.2}%", st.cv_pct)));
-                    kv.push(("95% CI".into(), format!("[{:.4e}, {:.4e}]", st.ci95_low, st.ci95_high)));
+                    kv.push((
+                        "95% CI".into(),
+                        format!("[{}, {}]", fmt_rate(st.ci95_low, unit), fmt_rate(st.ci95_high, unit)),
+                    ));
                 }
                 b.push(Block::KeyValues(kv));
+                if matches!(row.score, RunScore::Scored { .. }) {
+                    b.push(Block::Para(store::score::reference_note()));
+                }
             }
             // A composite run has no reference clock: its clock columns are omitted.
             let mixed = r.detail.row.workload_id.starts_with("sys.");
             let mut head: Vec<String> =
-                ["repeat", "ops/s", "ops", "iterations", "errors", "wall s"].iter().map(|h| (*h).to_string()).collect();
+                ["repeat", "throughput", "score", "ops", "iterations", "errors", "wall s"]
+                    .iter()
+                    .map(|h| (*h).to_string())
+                    .collect();
             if !mixed {
                 head.extend(["clock MHz", "ops/MHz"].iter().map(|h| (*h).to_string()));
             }
@@ -332,29 +352,44 @@ pub(crate) fn run_body(r: &RunReport, system: bool) -> Vec<Block> {
                             Ok(c) => format!("{:.0}", c.mean_mhz),
                             Err(why) => store::reason_text(*why).to_string(),
                         },
-                        p.ops_per_mhz.map_or_else(|| "-".to_string(), |v| format!("{v:.4e}")),
+                        p.ops_per_mhz.map_or_else(|| "-".to_string(), |v| format!("{}/MHz", fmt_rate(v, row.unit()))),
                     ),
                 };
-                let mut row = vec![
+                let rep_score = match &row.score {
+                    RunScore::Scored { .. } => {
+                        store::score::repeat_score(&row.workload_id, &row.workload_version, rep.ops_per_sec)
+                    }
+                    RunScore::NotScored(_) => None,
+                };
+                let mut cells = vec![
                     rep.repeat.to_string(),
-                    format!("{:.4e}", rep.ops_per_sec),
+                    fmt_rate(rep.ops_per_sec, row.unit()),
+                    rep_score.map_or_else(String::new, fmt_score),
                     rep.ops.to_string(),
                     rep.iterations.to_string(),
                     rep.errors.to_string(),
                     format!("{:.2}", rep.wall_ns as f64 / 1e9),
                 ];
                 if !mixed {
-                    row.push(clock);
-                    row.push(per_mhz);
+                    cells.push(clock);
+                    cells.push(per_mhz);
                 }
-                rows.push(row);
+                rows.push(cells);
                 bars.push(Bar { label: format!("repeat {}", rep.repeat), value: rep.ops_per_sec, ci: None });
             }
             if rows.is_empty() {
                 b.push(Block::Para("The run recorded no repeats.".into()));
             } else {
                 b.push(Block::Table { head, rows, numeric_from: 1 });
-                b.push(Block::Bars { title: "Ops/s per repeat".into(), unit: "ops/s".into(), items: bars });
+                let unit = match row.unit() {
+                    "" | "mixed" => "ops",
+                    u => u,
+                };
+                b.push(Block::Bars {
+                    title: format!("Throughput per repeat ({unit}/s)"),
+                    unit: format!("{unit}/s"),
+                    items: bars,
+                });
             }
             if let Some(roles) = r.roles.as_ref().filter(|rs| !rs.is_empty()) {
                 let (head, rows) = crate::role_table(roles);
@@ -424,15 +459,15 @@ pub(crate) fn run_body(r: &RunReport, system: bool) -> Vec<Block> {
                 "Core map: CPU role workers only; cores used only by the memory and GPU roles show no iterations.".into(),
             ));
         }
-        b.extend(core_quality_blocks(m));
+        b.extend(core_quality_blocks(m, row.unit()));
     }
     b
 }
 
 /// "Per-core quality" section: one table row per topology core plus the notes under it.
-fn core_quality_blocks(m: &store::CoreMap) -> Vec<Block> {
+fn core_quality_blocks(m: &store::CoreMap, ops_unit: &str) -> Vec<Block> {
     let head: Vec<String> = [
-        "Core", "L3", "Verdict", "Iterations", "Busy s", "Ops/s", "Verify", "Workload err", "HW err", "Active MHz",
+        "Core", "L3", "Verdict", "Iterations", "Busy s", "Throughput", "Verify", "Workload err", "HW err", "Active MHz",
         "Req MHz", "Stretch %", "VID V", "Power W", "Samples",
     ]
     .iter()
@@ -451,7 +486,7 @@ fn core_quality_blocks(m: &store::CoreMap) -> Vec<Block> {
                 store::core_verdict_text(c.verdict()).to_string(),
                 opt(tested.then(|| c.iterations.to_string())),
                 opt(tested.then(|| format!("{:.1}", c.busy_ns as f64 / 1e9))),
-                opt(c.ops_per_sec.map(|v| format!("{v:.4e}"))),
+                opt(c.ops_per_sec.map(|v| fmt_rate(v, ops_unit))),
                 cnt(c.verify_errors),
                 cnt(c.workload_errors),
                 cnt(c.hw_errors),
@@ -623,6 +658,7 @@ mod tests {
             errors: None,
             workload_version: "1.0.0".into(),
             score: store::score::RunScore::NotScored(store::score::NotScored::NoData),
+            ops_unit: None,
         };
         let detail = store::RunDetail {
             row,
@@ -690,6 +726,7 @@ mod tests {
             errors: None,
             workload_version: "1.0.0".into(),
             score: store::score::RunScore::NotScored(store::score::NotScored::NoData),
+            ops_unit: None,
         };
         let detail = store::RunDetail {
             row,
@@ -761,7 +798,7 @@ mod tests {
             skipped_events: 0,
         };
         let want = store::core_suspect_text(&[0]).unwrap();
-        let blocks = core_quality_blocks(&m);
+        let blocks = core_quality_blocks(&m, "ops");
         assert!(blocks.iter().any(|b| matches!(b, Block::Warn(t) if *t == want)), "{blocks:?}");
     }
 }

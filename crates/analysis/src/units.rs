@@ -102,6 +102,16 @@ pub fn fmt_rate(per_sec: f64, ops_unit: &str) -> String {
     }
 }
 
+/// An SI-prefixed number without a unit, the prefix attached: 412.3 -> "412", 1234 -> "1.23k", 999.96 -> "1.00k",
+/// 5.632e11 -> "563G", -2500 -> "-2.50k", 0 -> "0"; non-finite values give "—".
+pub fn fmt_compact(x: f64) -> String {
+    if !x.is_finite() {
+        return DASH.to_string();
+    }
+    let (s, p) = si_text(x);
+    format!("{s}{p}")
+}
+
 /// A telemetry or summary value with its unit, e.g. "3.00 GHz", "65.3 °C", "0x1F".
 pub fn fmt_value(v: f64, unit: &str) -> String {
     if !v.is_finite() {
@@ -257,6 +267,18 @@ mod tests {
         assert_eq!(fmt_score(999.5), "1,000");
         assert_eq!(fmt_score(-1500.2), "-1,500");
         assert_eq!(fmt_score(f64::NAN), "—");
+    }
+
+    #[test]
+    fn compact_examples() {
+        assert_eq!(fmt_compact(412.3), "412");
+        assert_eq!(fmt_compact(1234.0), "1.23k");
+        assert_eq!(fmt_compact(999.96), "1.00k");
+        assert_eq!(fmt_compact(5.632e11), "563G");
+        assert_eq!(fmt_compact(-2500.0), "-2.50k");
+        assert_eq!(fmt_compact(0.0), "0");
+        assert_eq!(fmt_compact(f64::NAN), "—");
+        assert_eq!(fmt_compact(f64::INFINITY), "—");
     }
 
     #[test]

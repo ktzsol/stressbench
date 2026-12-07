@@ -12,6 +12,7 @@ use store::compare::{
     CAVEAT, CompareNote, CompareReport, CompareRequest, GROUP_COLUMNS, THERMAL_COLUMNS, THERMAL_COMPARE_NOTE, group_cells,
     thermal_cells,
 };
+use store::score::RunScore;
 use store::{RegressionReport, RunDetail, RunRow, Store, StoreError};
 // the regression helpers live in the `store` crate's glob-exported module; alias them for readability
 use store as regression;
@@ -59,12 +60,26 @@ pub(crate) fn msg<T>(s: impl Into<String>) -> Result<T, ReportError> {
     Err(ReportError::Msg(s.into()))
 }
 
+/// The unit and score keys every run JSON gains: `ops_unit`, `score`, `score_ci95_half`, `score_note`.
+fn score_fields(r: &RunRow) -> serde_json::Map<String, Value> {
+    let (ci, note) = match &r.score {
+        RunScore::Scored { ci95_half, .. } => (*ci95_half, None),
+        RunScore::NotScored(n) => (None, Some(n.short())),
+    };
+    let mut m = serde_json::Map::new();
+    m.insert("ops_unit".into(), json!(r.ops_unit));
+    m.insert("score".into(), json!(r.score.value()));
+    m.insert("score_ci95_half".into(), json!(ci));
+    m.insert("score_note".into(), json!(note));
+    m
+}
+
 /// JSON object describing one stored run (shared by `show` and `export --what summary`).
 pub fn run_json(d: &RunDetail, counts: store::RunCounts) -> Value {
     fn parse_or_string(s: &str) -> Value {
         serde_json::from_str(s).unwrap_or_else(|_| Value::String(s.to_string()))
     }
-    json!({
+    let mut v = json!({
         "id": d.row.id,
         "uuid": d.row.uuid,
         "workload_id": d.row.workload_id,
@@ -84,7 +99,16 @@ pub fn run_json(d: &RunDetail, counts: store::RunCounts) -> Value {
         "iteration_count": counts.iterations,
         "telemetry_count": counts.telemetry,
         "event_count": counts.events,
-    })
+    });
+    if let Value::Object(m) = &mut v {
+        m.extend(score_fields(&d.row));
+        let repeat_scores = match &d.row.score {
+            RunScore::Scored { repeat_scores, .. } => repeat_scores.clone(),
+            RunScore::NotScored(_) => Vec::new(),
+        };
+        m.insert("repeat_scores".into(), json!(repeat_scores));
+    }
+    v
 }
 
 /// JSON array for `history --json`.
@@ -92,7 +116,7 @@ pub fn history_json(runs: &[RunRow]) -> Value {
     Value::Array(
         runs.iter()
             .map(|r| {
-                json!({
+                let mut v = json!({
                     "id": r.id,
                     "uuid": r.uuid,
                     "workload_id": r.workload_id,
@@ -102,7 +126,11 @@ pub fn history_json(runs: &[RunRow]) -> Value {
                     "status": r.status,
                     "errors": r.errors,
                     "ops_per_sec": sample_stats(&r.repeat_ops_per_sec),
-                })
+                });
+                if let Value::Object(m) = &mut v {
+                    m.extend(score_fields(r));
+                }
+                v
             })
             .collect(),
     )
@@ -146,8 +174,8 @@ fn render_text(r: &CompareReport) -> String {
     let mut s = format!("workload: {}  baseline: {}\n", r.workload_id, label_str(&r.groups[r.baseline].group.label));
     let line = |c: &[String]| {
         format!(
-            "{:<20} {:>4} {:>4} {:>6} {:>11} {:>8} {:>8} {:>11} {:>11}  {}\n",
-            c[0], c[1], c[2], c[3], c[4], c[5], c[6], c[7], c[8], c[9]
+            "{:<20} {:>4} {:>4} {:>6} {:>8} {:>14} {:>8} {:>8} {:>14} {:>14}  {}\n",
+            c[0], c[1], c[2], c[3], c[4], c[5], c[6], c[7], c[8], c[9], c[10]
         )
     };
     s.push_str(&line(&GROUP_COLUMNS.map(String::from)));
@@ -156,6 +184,10 @@ fn render_text(r: &CompareReport) -> String {
     }
     s.push_str(CAVEAT);
     s.push('\n');
+    if r.groups.iter().any(|g| g.score.is_some()) {
+        s.push_str(&store::score::reference_note());
+        s.push('\n');
+    }
     if !r.thermal.is_empty() {
         let mut table: Vec<Vec<String>> = vec![THERMAL_COLUMNS.iter().map(|h| h.to_string()).collect()];
         table.extend((0..r.thermal.len()).map(|i| thermal_cells(r, i)));
@@ -186,11 +218,13 @@ fn render_json(r: &CompareReport) -> Value {
                 "samples": g.group.samples,
                 "stats": g.group.stats,
                 "vs_baseline": g.vs_baseline,
+                "score": g.score,
             })
         })
         .collect();
     let mut out = json!({
         "workload_id": r.workload_id,
+        "ops_unit": r.ops_unit,
         "baseline": r.groups[r.baseline].group.label,
         "mixed_configs": r.mixed.is_some(),
         "groups": groups,
@@ -305,7 +339,7 @@ fn regress_text(r: &RegressionReport) -> String {
     for (i, c) in p.configs.iter().enumerate() {
         let mark = if p.peak_before_regression == Some(i) { " *" } else { "" };
         let mut row = vec![format!("{}{mark}", regression::label_text(&c.label))];
-        row.extend(regression::row_cells(c));
+        row.extend(regression::row_cells(r, i));
         rows.push(row);
     }
     let widths: Vec<usize> = (0..regression::COLUMNS.len())
@@ -325,6 +359,10 @@ fn regress_text(r: &RegressionReport) -> String {
     }
     s.push_str(&regression::summary_line(r));
     s.push('\n');
+    if r.config_scores.iter().any(Option::is_some) {
+        s.push_str(&store::score::reference_note());
+        s.push('\n');
+    }
     for run in &r.runs {
         if let Some(line) = regression::missing_clock_line(run) {
             s.push_str(&line);
@@ -380,9 +418,11 @@ fn regress_json(r: &RegressionReport) -> Value {
     let configs: Vec<Value> = p
         .configs
         .iter()
-        .map(|c| {
+        .enumerate()
+        .map(|(i, c)| {
             let mut v = serde_json::to_value(c).unwrap_or(Value::Null);
             if let Some(o) = v.as_object_mut() {
+                o.insert("score".into(), json!(r.config_scores.get(i).copied().flatten()));
                 o.insert("verdict".into(), json!(c.verdict.key()));
                 o.insert("verdict_text".into(), json!(regression::verdict_text(c)));
                 o.insert("clock_coverage".into(), json!({"with_clock": c.clock_coverage.0, "total": c.clock_coverage.1}));
@@ -413,6 +453,7 @@ fn regress_json(r: &RegressionReport) -> Value {
         .collect();
     json!({
         "workload_id": r.workload_id,
+        "ops_unit": r.ops_unit,
         "params": {"drop_pct": r.params.drop_pct, "clock_tol_pct": r.params.clock_tol_pct},
         "configs": configs,
         "overall_peak": p.overall_peak,
@@ -570,8 +611,10 @@ fn track_text(r: &store::TrackReport, max_age_days: Option<f64>) -> String {
         hw.extend(h.memory.as_ref().map(|m| format!("memory {m}")));
         s.push_str(&format!("hardware: {}\n", hw.join(" · ")));
         if let (Some(first), Some(last)) = (se.runs.first(), se.runs.last()) {
+            let latest =
+                last.score.map_or_else(String::new, |v| format!(" · latest score {}", analysis::units::fmt_score(v)));
             s.push_str(&format!(
-                "runs {} · {} → {} ({:.1} days)\n",
+                "runs {} · {} → {} ({:.1} days){latest}\n",
                 se.runs.len(),
                 date_of(&first.started_at),
                 date_of(&last.started_at),
@@ -607,6 +650,9 @@ fn track_text(r: &store::TrackReport, max_age_days: Option<f64>) -> String {
                 max_age_days.unwrap_or(0.0)
             ));
         }
+    }
+    if r.series.iter().any(|se| se.runs.last().is_some_and(|l| l.score.is_some())) {
+        s.push_str(&format!("\n{}\n", store::score::reference_note()));
     }
     if !r.series.is_empty() {
         s.push_str(&skipped_text(r, "\n"));
@@ -787,7 +833,7 @@ fn export_to(store: &Store, rows: &[RunRow], format: ExportFormat, what: ExportW
         ExportWhat::Summary if csv => {
             csv_header(
                 w,
-                "run_id,uuid,workload_id,mode,label,started_at,status,errors,repeats,ops_per_sec_mean,ops_per_sec_stddev,ci95_low,ci95_high,cv_pct",
+                "run_id,uuid,workload_id,mode,label,started_at,status,errors,repeats,ops_per_sec_mean,ops_per_sec_stddev,ci95_low,ci95_high,cv_pct,ops_unit,score",
             )?;
             for r in rows {
                 let st: Option<SampleStats> = sample_stats(&r.repeat_ops_per_sec);
@@ -808,6 +854,8 @@ fn export_to(store: &Store, rows: &[RunRow], format: ExportFormat, what: ExportW
                         opt_num(st.filter(|s| s.n >= 2).map(|s| s.ci95_low)),
                         opt_num(st.filter(|s| s.n >= 2).map(|s| s.ci95_high)),
                         opt_num(st.filter(|s| s.n >= 2).map(|s| s.cv_pct)),
+                        opt_text(r.ops_unit.as_deref()),
+                        opt_num(r.score.value()),
                     ],
                 )?;
             }
@@ -823,7 +871,7 @@ fn export_to(store: &Store, rows: &[RunRow], format: ExportFormat, what: ExportW
             csv_header(
                 w,
                 "run_id,label,repeat,wall_ns,busy_ns,ops,bytes,ops_per_sec,iterations,errors,ref_clock_mhz,\
-                 ref_clock_min_mhz,ref_clock_max_mhz,ref_clock_samples,no_clock_reason,ops_per_mhz",
+                 ref_clock_min_mhz,ref_clock_max_mhz,ref_clock_samples,no_clock_reason,ops_per_mhz,score",
             )?;
             for r in rows {
                 let Some(s) = store.summary(r.id)? else { continue };
@@ -844,6 +892,13 @@ fn export_to(store: &Store, rows: &[RunRow], format: ExportFormat, what: ExportW
                         num(p.errors),
                     ];
                     cells.extend(repeat_clock_cells(pt));
+                    let rs = match &r.score {
+                        RunScore::Scored { .. } => {
+                            store::score::repeat_score(&r.workload_id, &r.workload_version, p.ops_per_sec)
+                        }
+                        RunScore::NotScored(_) => None,
+                    };
+                    cells.push(opt_num(rs));
                     csv_row(w, &cells)?;
                 }
             }
@@ -940,7 +995,7 @@ pub fn run_export(store: &Store, a: &ExportArgs) -> Result<(), ReportError> {
 }
 
 /// Plain-text per-core quality map (`stressbench cores`).
-pub fn core_map_text(m: &store::CoreMap) -> String {
+pub fn core_map_text(m: &store::CoreMap, ops_unit: &str) -> String {
     use std::fmt::Write as _;
     let mut out = format!("run {} · {} · pinning {}", m.run_id, m.workload_id, m.pinning.as_deref().unwrap_or("-"));
     if m.interrupted {
@@ -948,7 +1003,7 @@ pub fn core_map_text(m: &store::CoreMap) -> String {
     }
     out.push('\n');
     let head = [
-        "core", "L3", "verdict", "iters", "busy s", "ops/s", "verify", "wl err", "hw err", "active MHz", "req MHz",
+        "core", "L3", "verdict", "iters", "busy s", "throughput", "verify", "wl err", "hw err", "active MHz", "req MHz",
         "stretch %", "VID V", "power W", "samples",
     ];
     let opt = |v: Option<String>| v.unwrap_or_else(|| "-".into());
@@ -964,7 +1019,7 @@ pub fn core_map_text(m: &store::CoreMap) -> String {
                 store::core_verdict_text(c.verdict()).to_string(),
                 opt(tested.then(|| c.iterations.to_string())),
                 opt(tested.then(|| format!("{:.1}", c.busy_ns as f64 / 1e9))),
-                opt(c.ops_per_sec.map(|v| format!("{v:.4e}"))),
+                opt(c.ops_per_sec.map(|v| analysis::units::fmt_rate(v, ops_unit))),
                 cnt(c.verify_errors),
                 cnt(c.workload_errors),
                 cnt(c.hw_errors),
@@ -1045,9 +1100,18 @@ mod tests {
                     _ => welch(&rows_stats(&input[0].2), &g.stats.unwrap()),
                 },
                 group: g,
+                score: Some(10_000.0 + i as f64 * 1_000.0),
             })
             .collect();
-        CompareReport { workload_id: "w".into(), baseline: 0, groups, notes: Vec::new(), mixed: None, thermal: Vec::new() }
+        CompareReport {
+            workload_id: "w".into(),
+            baseline: 0,
+            groups,
+            notes: Vec::new(),
+            mixed: None,
+            thermal: Vec::new(),
+            ops_unit: "MiB".into(),
+        }
     }
 
     fn rows_stats(s: &[f64]) -> SampleStats {
@@ -1073,12 +1137,21 @@ mod tests {
         assert_eq!(j["groups"].as_array().unwrap().len(), 2);
         assert_eq!(j["mixed_configs"], json!(false));
         assert!(j["groups"][0]["vs_baseline"].is_null());
+        assert_eq!((j["groups"][0]["score"].as_f64(), j["groups"][1]["score"].as_f64()), (Some(10_000.0), Some(11_000.0)));
+        assert_eq!(j["ops_unit"], json!("MiB"));
+        // Scores and human units in the table; the scale sentence once; no raw exponent.
+        assert!(text.contains("score") && text.contains("11,000") && text.contains("100 MiB/s"), "{text}");
+        assert_eq!(text.matches(&store::score::reference_note()).count(), 1, "{text}");
+        assert!(!text.contains("e2"), "{text}");
         let mut r = r;
         r.mixed = Some("d".into());
         assert_eq!(render_json(&r)["mixed_configs"], json!(true));
 
-        let r = report(&[(1, "x", &[100.0]), (2, "y", &[200.0])]);
+        let mut r = report(&[(1, "x", &[100.0]), (2, "y", &[200.0])]);
+        r.groups.iter_mut().for_each(|g| g.score = None);
         let text = render_text(&r);
+        assert!(!text.contains(&store::score::reference_note()), "{text}");
+        assert!(render_json(&r)["groups"][0]["score"].is_null());
         assert!(text.contains("n<2"));
         assert!(!text.contains("±0.0%"));
     }
@@ -1257,6 +1330,24 @@ mod tests {
     }
 
     #[test]
+    fn run_and_history_json_gain_unit_and_score_keys() {
+        let store = populated();
+        let rows = store.list_runs(10).unwrap();
+        let h = history_json(&rows);
+        let first = &h[0];
+        assert_eq!(first["ops_unit"], json!("op"));
+        assert!(first["score"].is_null() && first["score_ci95_half"].is_null());
+        assert_eq!(first["score_note"], json!("no reference (v1)"));
+        let d = store.get_run(1).unwrap();
+        let v = run_json(&d, store.run_counts(1).unwrap());
+        assert_eq!(v["ops_unit"], json!("op"));
+        assert_eq!(v["repeat_scores"], json!([]));
+        assert_eq!(v["score_note"], json!("no reference (v1)"));
+        // Existing keys are kept.
+        assert!(v.get("ops_per_sec_mean").is_some() && v.get("spec").is_some());
+    }
+
+    #[test]
     fn export_repeat_clock_cells_and_json() {
         let ok = point(0, 1000.0, Some(2000.0));
         let cells = repeat_clock_cells(Some(&ok));
@@ -1312,13 +1403,14 @@ mod tests {
         assert_eq!(
             s.lines().next().unwrap(),
             "run_id,label,repeat,wall_ns,busy_ns,ops,bytes,ops_per_sec,iterations,errors,ref_clock_mhz,\
-             ref_clock_min_mhz,ref_clock_max_mhz,ref_clock_samples,no_clock_reason,ops_per_mhz"
+             ref_clock_min_mhz,ref_clock_max_mhz,ref_clock_samples,no_clock_reason,ops_per_mhz,score"
         );
         let pts = store.repeat_points(1).unwrap();
         let data: Vec<&str> = s.lines().skip(1).collect();
         assert_eq!(data.len(), pts.repeats.len());
         for (line, pt) in data.iter().zip(&pts.repeats) {
-            assert!(line.ends_with(&format!(",{}", repeat_clock_cells(Some(pt)).join(","))), "{line}");
+            // The score column is last and empty for an unscored run.
+            assert!(line.ends_with(&format!(",{},", repeat_clock_cells(Some(pt)).join(","))), "{line}");
         }
     }
 
@@ -1346,7 +1438,8 @@ mod tests {
         }
         let s = export_string(&store, &[1], ExportFormat::Csv, ExportWhat::Summary);
         let row = s.lines().nth(1).unwrap();
-        assert!(row.ends_with(",100,,,,"), "{row}");
+        assert!(row.ends_with(",100,,,,,op,"), "{row}");
+        assert!(s.lines().next().unwrap().ends_with(",cv_pct,ops_unit,score"), "{s}");
         let s = export_string(&populated(), &[1], ExportFormat::Csv, ExportWhat::Summary);
         assert!(!s.lines().nth(1).unwrap().ends_with(",,,,"));
     }
@@ -1377,6 +1470,10 @@ mod tests {
         store::RepeatPoint { repeat, ops_per_sec: ops, clock, ops_per_mhz: mhz.map(|m| ops / m) }
     }
 
+    fn scored_at(v: f64) -> RunScore {
+        RunScore::Scored { score: v, repeat_scores: vec![v; 3], ci95_half: None }
+    }
+
     fn regress_report() -> RegressionReport {
         let run = |id: i64, label: &str, ops: [f64; 3], mhz: Option<f64>| store::RunPoints {
             run_id: id,
@@ -1393,6 +1490,8 @@ mod tests {
             ],
             notes: Vec::new(),
             mixed: None,
+            ops_unit: "FLOP".into(),
+            run_scores: vec![(1, scored_at(10_000.0)), (2, scored_at(9_000.0)), (3, scored_at(8_000.0))],
         };
         input.report(&RegressionParams::default())
     }
@@ -1431,6 +1530,8 @@ mod tests {
         assert_eq!(v["runs"][0]["repeats"][0]["clock"]["mean_mhz"], 4000.0);
         assert_eq!(v["configs"][2]["clock_coverage"]["with_clock"], 0);
         assert_eq!(v["mixed"], Value::Null);
+        assert_eq!(v["ops_unit"], "FLOP");
+        assert_eq!((v["configs"][0]["score"].as_f64(), v["configs"][2]["score"].as_f64()), (Some(10_000.0), Some(8_000.0)));
     }
 
     #[test]
@@ -1442,6 +1543,9 @@ mod tests {
         assert!(t.contains("first regression: b — REGRESSION (clock held or rose)"), "{t}");
         assert!(t.contains("run 3: no reference clock in 3/3 repeats (no clock telemetry channel)"), "{t}");
         assert!(!t.contains("run 1:"));
+        assert!(t.contains("score") && t.contains("10,000") && t.contains("100 FLOP/s"), "{t}");
+        assert_eq!(t.matches(&store::score::reference_note()).count(), 1, "{t}");
+        assert!(!t.contains("e+") && !t.contains("e2"), "{t}");
     }
 
     fn stats(mean: f64, samples: u32) -> store::ChannelStats {
@@ -1498,7 +1602,7 @@ mod tests {
 
     #[test]
     fn core_map_text_rows() {
-        let t = core_map_text(&core_map_fixture());
+        let t = core_map_text(&core_map_fixture(), "ops");
         assert!(t.starts_with("run 7 · cpu.mock · pinning core_cycle\n"), "{t}");
         assert!(t.contains("core  L3  verdict"), "{t}");
         assert!(row_of(&t, "0").contains("errors"), "{t}");
@@ -1519,7 +1623,7 @@ mod tests {
         m.has_req_clock = false;
         m.unattributed = store::Unattributed { verify_errors: 2, workload_errors: 1, hw_errors: 4 };
         m.skipped_events = 2;
-        let t = core_map_text(&m);
+        let t = core_map_text(&m, "ops");
         assert!(t.lines().next().unwrap().ends_with(" · interrupted"), "{t}");
         assert!(t.contains("suspect core 1: the run was interrupted while this core was loaded"), "{t}");
         assert!(t.contains("unattributed: verify 2 · workload 1 · hardware 4 (memory/uncore or no core)"), "{t}");
@@ -1535,7 +1639,7 @@ mod tests {
         m.cores = vec![quality(0, 0), quality(1, 0)];
         m.cores[0].suspect = true;
         m.suspect_cores = vec![0];
-        let t = core_map_text(&m);
+        let t = core_map_text(&m, "ops");
         assert!(t.contains(&store::core_suspect_text(&[0]).unwrap()), "{t}");
         assert!(row_of(&t, "0").contains("suspect") && row_of(&t, "1").contains("not tested"), "{t}");
     }
@@ -1562,6 +1666,7 @@ mod tests {
                     run_id: p.run_id,
                     started_at: format!("2026-01-{:02}T12:00:00+00:00", 1 + p.days as u32),
                     point: p.clone(),
+                    score: None,
                 })
                 .collect(),
             analysis: analyze(&pts, &LongParams::default()),
@@ -1641,6 +1746,18 @@ mod tests {
 
     fn track_report(series: Vec<store::Series>) -> store::TrackReport {
         store::TrackReport { label: "baseline".into(), series, notes: Vec::new(), skipped: vec!["run 9: unparseable started_at".into()] }
+    }
+
+    #[test]
+    fn track_text_shows_the_latest_score() {
+        let mut se = track_series(5, false);
+        let none = track_text(&track_report(vec![se.clone()]), None);
+        assert!(!none.contains("latest score"));
+        assert!(!none.contains(&store::score::reference_note()), "{none}");
+        se.runs.last_mut().unwrap().score = Some(10_412.6);
+        let t = track_text(&track_report(vec![se]), None);
+        assert_eq!(t.matches(&store::score::reference_note()).count(), 1, "{t}");
+        assert!(t.contains(" days) · latest score 10,413\n"), "{t}");
     }
 
     #[test]
