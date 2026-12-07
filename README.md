@@ -28,6 +28,8 @@ It has a graphical interface (`stressbench-gui`) and a command-line tool (`stres
   against a SHA-256 hash and is never bundled).
 - Portable zip: unpack it anywhere. It does not install PawnIO, so install PawnIO yourself if you want the sensors
   above.
+- The installer and the executables are not code-signed. Windows SmartScreen may show "Windows protected your PC" the
+  first time: choose More info, then Run anyway.
 
 Source code: https://github.com/ktzsol/stressbench
 

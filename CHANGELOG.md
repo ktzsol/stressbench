@@ -1,0 +1,115 @@
+# Changelog
+
+All notable changes to Stressbench are documented here. The format follows Keep a Changelog
+(https://keepachangelog.com/en/1.1.0/) and the project uses Semantic Versioning.
+
+## [0.1.0] - unreleased
+
+First public release.
+
+### Added
+
+#### Workloads
+
+- CPU workloads (`cpu.*`): `cpu.fft`, `cpu.int-mix`, `cpu.integer-hash`, `cpu.sort` and `cpu.cache-latency`.
+- Memory workloads (`mem.*`): `mem.bandwidth` (read, write and copy), `mem.latency` and `mem.pattern`, a pattern
+  tester that checks every word inline.
+- GPU workloads (`gpu.*`) on Vulkan: `gpu.fp16`, `gpu.fp32`, `gpu.int`, `gpu.power`, `gpu.raster`, `gpu.rt`,
+  `gpu.vram` and `gpu.pcie`.
+- Direct3D 12 variants of the graphics workloads: `gpu.raster.d3d12` and `gpu.rt.d3d12`.
+- Ray-tracing workloads use inline ray queries and need a GPU and driver that support them.
+- Storage workloads (`storage.*`): `storage.random`, `storage.seq` and `storage.slc`, which finds the SLC cache cliff
+  of a drive. All use unbuffered I/O and verify what they read back.
+- `sys.combined` runs CPU, memory and GPU load together, with a chosen sub-workload for each role.
+- Every workload verifies its own results: a wrong result is reported as a verification failure, not a slower score.
+- Stress mode and bench mode. Bench mode repeats the run (three repeats by default) so results carry a confidence
+  interval.
+- Thread count and pinning options: none, physical cores first, chosen cores, or cycling through the cores with a
+  dwell time per core.
+- Idle-to-load transition schedules to look at how the system reacts to sudden load changes.
+- Optional idle baseline before a run and cooldown after it, recorded with the same telemetry.
+- Suites: named sequences of workloads that can be listed, shown, validated and run.
+
+#### Telemetry and error detection
+
+- CPU sensors on AMD and Intel CPUs (temperatures, clocks, power, voltage) through PawnIO.
+- NVIDIA GPU telemetry through NVML, which comes with the NVIDIA driver.
+- Hardware error detection from the Windows WHEA event log, and from the AMD Zen machine-check (MCA) banks, which are
+  read-only.
+- Runs that see new hardware errors end as "completed with errors" and use a distinct exit code.
+- Optional abort limits: temperature, power, any named telemetry channel, hardware error count, and a stall watchdog
+  for a stuck worker. A limit that can no longer be checked because its sensor was lost stops the run.
+- `--stop-on-error` (on by default in stress mode) stops the run at the first verification, workload or hardware error.
+- Per-core quality map of a pinned CPU run: errors, WHEA and MCA events, clock stretch and VID per core.
+- DIMM SPD reading and decoding over SMBus (read-only), `stressbench spd`.
+- NVMe health and SMART data for every physical drive, `stressbench nvme`.
+- PCIe link state for GPUs and NVMe drives, `stressbench pcie`, also shown in the summary of GPU and storage runs.
+- Interrupted runs are detected and marked the next time the database is opened, and a crash log is written to
+  `panic.log`.
+- Stressbench never changes hardware settings: no clocks, voltages, power limits or fan control.
+
+#### Results, history and comparison
+
+- Every run is stored in a local database together with its options, system information and telemetry.
+- Run labels, and `stressbench history` with filters by label, workload and mode.
+- `stressbench compare` groups runs by label and shows the mean, a 95% confidence interval, the change against the
+  baseline and its significance. It refuses to mix runs with different options unless you ask for it.
+- `stressbench regress` finds the peak before a throughput regression across labelled configurations, normalised by
+  reference clock.
+- `stressbench track` follows labelled baseline runs across days: drift of throughput, clock, ops/MHz and clock stretch.
+- Thermal analysis, frame-time analysis and load-transition analysis of stored runs.
+- HTML and Markdown reports of a run, a suite or a comparison, `stressbench report`.
+- JSON and CSV export of stored runs, `stressbench export`.
+- Portable run bundles (`.sbrun`): export, import and info with `stressbench bundle`. Exports redact personal data
+  such as user-profile paths by default; `bundle export --no-redact` keeps it (the GUI always redacts).
+- `stressbench show` and `stressbench sysinfo` print a stored run and the system information as JSON.
+- `stressbench sensors` and `stressbench hw-errors` show the live sensor channels and recent hardware error events
+  without starting a run.
+
+#### GUI
+
+- `stressbench-gui`, a native Windows application with Run, History, Compare and Track views.
+- Setup form for any workload with its parameters, abort limits, telemetry and hardware error options.
+- Live charts of throughput and telemetry while a run is in progress, and a Stop button.
+- Per-core grid for pinned runs.
+- Comparison, regression and tracking views for stored runs.
+- Suite runs, report export and bundle export and import from the GUI.
+- Settings are kept in `gui-settings.json` next to the database. The GUI uses the Windows system fonts.
+
+#### CLI
+
+- `stressbench` with the commands `list`, `describe`, `run`, `history`, `compare`, `regress`, `track`, `export`,
+  `report`, `bundle`, `suite`, `sysinfo`, `show`, `cores`, `sensors`, `hw-errors`, `spd`, `nvme` and `pcie`.
+- `--no-store` for throwaway runs and `--db` to use another database file.
+- Parameters through `-p key=value` or a JSON params file, a fixed seed, and a duration or iteration cap.
+- Documented exit codes, for example 2 for completed with errors, 3 for failed, 4 for aborted and 130 for cancelled.
+- Ctrl+C stops a run cleanly and stores it as cancelled. A second Ctrl+C exits at once.
+- Documentation for commands, workloads, safety, results and plugins in the `docs` folder.
+
+#### Plugins
+
+- Third-party workloads can be added as plugin DLLs: placed in the `plugins` folder next to the executable (only if
+  that folder and the program folder are writable by administrators only), or loaded with `--plugin <absolute path>` on `list`, `describe` and `run`.
+- A reference plugin and a written contract for plugin authors.
+
+#### Packaging
+
+- Windows installer that can download and install PawnIO for you, with a checked download.
+- Portable zip with `stressbench.exe` and `stressbench-gui.exe`. It does not install PawnIO.
+- Both executables ask for administrator rights and carry version information.
+- Licence texts for all bundled Rust crates are included.
+
+### Known limitations
+
+- Windows 11 x64 only.
+- Administrator rights are always required; both executables ask for elevation.
+- PawnIO 2.2.0 or newer is needed for the CPU, SPD and MCA sensors. Without it the rest of Stressbench still works.
+- The executables and the installer are not code-signed, so Windows SmartScreen may show a prompt.
+- GPU telemetry covers NVIDIA through NVML only. AMD and Intel GPU telemetry is not available yet.
+- Some hardware paths have not yet been verified on real hardware: Intel CPUs, DDR4 SPD over the I801 controller, and
+  VID readout on Zen 4.
+- MCA reads are blind under Hyper-V or virtualization-based security. WHEA is used instead.
+- Scores are not comparable with Cinebench, 3DMark or other tools. Compare only runs made with Stressbench on the
+  same options.
+
+[0.1.0]: https://github.com/ktzsol/stressbench/releases/tag/v0.1.0
