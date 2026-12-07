@@ -315,8 +315,9 @@ impl LiveRun {
                 self.agg_of = vec![None; channels.len()];
                 let descs: Vec<&ChannelDesc> = channels.iter().collect();
                 for g in crate::monitor::chart_groups(&descs) {
-                    if g.series.len() > crate::monitor::AGG_THRESHOLD {
-                        for &i in &g.series {
+                    let measured = g.measured();
+                    if measured.len() > crate::monitor::AGG_THRESHOLD {
+                        for &i in &measured {
                             self.agg_of[i] = Some(self.aggs.len());
                         }
                         self.aggs.push(GroupAgg {

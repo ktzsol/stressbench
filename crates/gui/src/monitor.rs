@@ -51,10 +51,81 @@ pub(crate) struct ChartGroup {
     pub series: Vec<usize>,
     /// Plotted on the Graphs page (all groups appear on the Table page).
     pub graph: bool,
+    /// Indices (subset of `series`, same order) of limit channels drawn with this group's sensor; never part of the
+    /// group's now/avg/peak values or its aggregate.
+    pub limits: Vec<usize>,
+    /// Id and title of the (kind, provider, unit) bucket this group belongs to (the pre-split grouping: the old id
+    /// format "kind-{kind:?}-{prov}-{unit}" and the old title "{provider_label} · {kind_label}"). The Table page shows
+    /// one section per bucket.
+    pub bucket: String,
+    pub bucket_title: String,
+}
+
+impl ChartGroup {
+    /// `series` minus `limits`, in order; all of `series` when every series is a limit (a limit-only group).
+    pub(crate) fn measured(&self) -> Vec<usize> {
+        let m: Vec<usize> = self.series.iter().copied().filter(|i| !self.limits.contains(i)).collect();
+        if m.is_empty() { self.series.clone() } else { m }
+    }
 }
 
 fn provider(d: &ChannelDesc) -> &str {
     d.id.split_once('.').map_or(d.id.as_str(), |(p, _)| p)
+}
+
+/// Instance prefixes stripped from a channel id's role: "core", "gpu", "ccd" followed by >=1 ASCII digit and '_'.
+const INSTANCE_PREFIXES: [&str; 3] = ["core", "gpu", "ccd"];
+
+/// Role of a channel: the id text after the first '.', minus one leading instance prefix.
+fn role(d: &ChannelDesc) -> &str {
+    let rest = d.id.split_once('.').map_or(d.id.as_str(), |(_, r)| r);
+    for p in INSTANCE_PREFIXES {
+        if let Some(after) = rest.strip_prefix(p) {
+            let digits = after.bytes().take_while(u8::is_ascii_digit).count();
+            if digits > 0 && after[digits..].starts_with('_') {
+                return &after[digits + 1..];
+            }
+        }
+    }
+    rest
+}
+
+/// Grouping key of a role and whether it is a limit (only a trailing "_limit" counts).
+fn role_key(role: &str) -> (&str, bool) {
+    match role.strip_suffix("_limit") {
+        Some(k) if !k.is_empty() => (k, true),
+        _ => (role, false),
+    }
+}
+
+/// Sensor label of a channel name for a group title (see the tests for the forms).
+fn sensor_label(name: &str) -> String {
+    let mut s = name;
+    for tok in ["GPU", "CCD"] {
+        if let Some(after) = s.strip_prefix(tok) {
+            let digits = after.bytes().take_while(u8::is_ascii_digit).count();
+            if digits > 0 && after[digits..].starts_with(' ') {
+                s = &after[digits + 1..];
+                break;
+            }
+        }
+    }
+    let core;
+    if let Some(after) = s.strip_prefix("Core ") {
+        let digits = after.bytes().take_while(u8::is_ascii_digit).count();
+        if digits > 0 && after[digits..].starts_with(' ') {
+            core = format!("Core {}", &after[digits + 1..]);
+            s = &core;
+        }
+    }
+    for suffix in [" (P-core)", " (E-core)"] {
+        if let Some(t) = s.strip_suffix(suffix) {
+            s = t;
+            break;
+        }
+    }
+    let mut chars = s.chars();
+    chars.next().map_or_else(String::new, |c| c.to_uppercase().chain(chars).collect())
 }
 
 fn provider_label(p: &str) -> String {
@@ -100,7 +171,8 @@ fn is_graph(kind: ChannelKind, unit: &str) -> bool {
 }
 
 /// Group channels by (kind, provider, unit): clocks of a CPU and a GPU must not share one y-axis, and `Other` mixes
-/// units. The provider is the id text before the first '.'. Groups come in `KIND_ORDER`, then by first appearance.
+/// units. Graphable buckets are split further by sensor role (a limit channel joins the sensor it limits). The
+/// provider is the id text before the first '.'. Groups come in `KIND_ORDER`, then by first appearance.
 pub(crate) fn chart_groups(descs: &[&ChannelDesc]) -> Vec<ChartGroup> {
     let mut groups = Vec::new();
     for kind in KIND_ORDER {
@@ -112,17 +184,56 @@ pub(crate) fn chart_groups(descs: &[&ChannelDesc]) -> Vec<ChartGroup> {
             }
         }
         for (prov, unit) in keys {
-            let series: Vec<usize> = (0..descs.len())
+            let bucket_series: Vec<usize> = (0..descs.len())
                 .filter(|&i| descs[i].kind == kind && provider(descs[i]) == prov && descs[i].unit == unit)
                 .collect();
-            groups.push(ChartGroup {
-                id: format!("kind-{kind:?}-{prov}-{unit}"),
-                title: format!("{} \u{b7} {}", provider_label(prov), kind_label(kind, unit)),
-                kind,
-                unit: unit.to_string(),
-                series,
-                graph: is_graph(kind, unit),
-            });
+            let bucket = format!("kind-{kind:?}-{prov}-{unit}");
+            let bucket_title = format!("{} \u{b7} {}", provider_label(prov), kind_label(kind, unit));
+            let graph = is_graph(kind, unit);
+            if !graph {
+                groups.push(ChartGroup {
+                    id: bucket.clone(),
+                    title: bucket_title.clone(),
+                    kind,
+                    unit: unit.to_string(),
+                    series: bucket_series,
+                    graph,
+                    limits: Vec::new(),
+                    bucket,
+                    bucket_title,
+                });
+                continue;
+            }
+            let mut role_keys: Vec<&str> = Vec::new();
+            for &i in &bucket_series {
+                let k = role_key(role(descs[i])).0;
+                if !role_keys.contains(&k) {
+                    role_keys.push(k);
+                }
+            }
+            for &key in &role_keys {
+                let series: Vec<usize> =
+                    bucket_series.iter().copied().filter(|&i| role_key(role(descs[i])).0 == key).collect();
+                let limits: Vec<usize> =
+                    series.iter().copied().filter(|&i| role_key(role(descs[i])).1).collect();
+                let title = if role_keys.len() == 1 {
+                    bucket_title.clone()
+                } else {
+                    let first = series.iter().copied().find(|i| !limits.contains(i)).unwrap_or(series[0]);
+                    format!("{} \u{b7} {}", provider_label(prov), sensor_label(&descs[first].name))
+                };
+                groups.push(ChartGroup {
+                    id: format!("{bucket}-{key}"),
+                    title,
+                    kind,
+                    unit: unit.to_string(),
+                    series,
+                    graph,
+                    limits,
+                    bucket: bucket.clone(),
+                    bucket_title: bucket_title.clone(),
+                });
+            }
         }
     }
     groups
@@ -244,7 +355,7 @@ fn group_run_max(live: &LiveRun, g: &ChartGroup) -> f64 {
 }
 
 fn group_lasts(live: &LiveRun, g: &ChartGroup) -> Vec<f64> {
-    g.series.iter().filter_map(|&i| live.series[i].stats.last()).collect()
+    g.measured().iter().filter_map(|&i| live.series[i].stats.last()).collect()
 }
 
 fn mean(xs: &[f64]) -> Option<f64> {
@@ -261,7 +372,7 @@ fn card_value(live: &LiveRun, g: &ChartGroup) -> String {
     let f = |v: Option<f64>| v.map_or_else(|| "\u{2014}".to_string(), |v| fmt_value(v, &g.unit));
     if agg_index(live, g).is_some() {
         format!("avg {} \u{b7} max {}", f(mean(&lasts)), f(max_of(&lasts)))
-    } else if g.series.len() > 1 {
+    } else if g.measured().len() > 1 {
         format!("max {}", f(max_of(&lasts)))
     } else {
         f(lasts.first().copied())
@@ -304,11 +415,17 @@ fn group_card(ui: &mut egui::Ui, v: &View<'_>, g: &ChartGroup) {
         let lines: Vec<PlotLine<'_>> = match agg_index(live, g) {
             Some(a) => {
                 let s = agg_slot(live, a);
-                ["highest", "average", "lowest"]
+                let mut lines: Vec<PlotLine<'_>> = ["highest", "average", "lowest"]
                     .iter()
                     .enumerate()
                     .map(|(k, name)| PlotLine { name, pts: &v.scratch[s + k], color: theme::series(k, v.dark) })
-                    .collect()
+                    .collect();
+                lines.extend(g.limits.iter().enumerate().map(|(k, &i)| PlotLine {
+                    name: live.series[i].desc.name.as_str(),
+                    pts: &v.scratch[i + 1],
+                    color: theme::series(3 + k, v.dark),
+                }));
+                lines
             }
             None => g
                 .series
@@ -572,12 +689,13 @@ fn glance_section(ui: &mut egui::Ui, live: &LiveRun, groups: &[ChartGroup]) {
             ui.end_row();
             for g in graphs {
                 let lasts = group_lasts(live, g);
-                let now = match (g.series.len(), mean(&lasts)) {
+                let measured = g.measured();
+                let now = match (measured.len(), mean(&lasts)) {
                     (_, None) => "\u{2014}".to_string(),
                     (1, Some(m)) => fmt_value(m, &g.unit),
                     (_, Some(m)) => format!("avg {}", fmt_value(m, &g.unit)),
                 };
-                let peak = g.series.iter().filter_map(|&i| live.series[i].stats.max()).reduce(f64::max);
+                let peak = measured.iter().filter_map(|&i| live.series[i].stats.max()).reduce(f64::max);
                 ui.label(g.title.as_str());
                 ui.label(now);
                 ui.label(peak.map_or_else(|| "\u{2014}".to_string(), |p| fmt_value(p, &g.unit)));
@@ -636,11 +754,18 @@ fn table(ui: &mut egui::Ui, live: &LiveRun, groups: &[ChartGroup]) {
             stat_row(ui, "Throughput", &live.throughput_stats, |v| fmt_rate(v, &live.ops_unit));
         });
     });
-    for g in groups {
-        egui::CollapsingHeader::new(g.title.as_str()).id_salt(g.id.as_str()).default_open(true).show(ui, |ui| {
-            egui::Grid::new(("table-grid", g.id.as_str())).striped(true).num_columns(5).show(ui, |ui| {
+    for (n, g) in groups.iter().enumerate() {
+        if groups[..n].iter().any(|o| o.bucket == g.bucket) {
+            continue;
+        }
+        let mut rows: Vec<usize> =
+            groups[n..].iter().filter(|o| o.bucket == g.bucket).flat_map(|o| o.series.iter().copied()).collect();
+        rows.sort_unstable();
+        let header = egui::CollapsingHeader::new(g.bucket_title.as_str()).id_salt(g.bucket.as_str());
+        header.default_open(true).show(ui, |ui| {
+            egui::Grid::new(("table-grid", g.bucket.as_str())).striped(true).num_columns(5).show(ui, |ui| {
                 stat_header(ui);
-                for &i in &g.series {
+                for &i in &rows {
                     let s = &live.series[i];
                     stat_row(ui, &s.desc.name, &s.stats, |v| fmt_value(v, &s.desc.unit));
                 }
@@ -682,6 +807,11 @@ fn fill_scratch(
                     let agg = &live.aggs[a];
                     for (k, ring) in [&agg.max, &agg.avg, &agg.min].into_iter().enumerate() {
                         ring.decimate(x.0, x.1, columns, |t, v| scratch[s + k].push(PlotPoint::new(t, v)));
+                    }
+                    // Limit lines are drawn per series even though the group is aggregated.
+                    for &i in &g.limits {
+                        let ring = &live.series[i].ring;
+                        ring.decimate(x.0, x.1, columns, |t, v| scratch[i + 1].push(PlotPoint::new(t, v)));
                     }
                 } else {
                     for &i in &g.series {
@@ -886,6 +1016,127 @@ mod tests {
     #[test]
     fn chart_groups_empty() {
         assert!(chart_groups(&[]).is_empty());
+    }
+
+    #[test]
+    fn role_key_and_label_forms() {
+        let r = |id: &str| role(&ch(id, "", ChannelKind::Other)).to_string();
+        assert_eq!(r("amd.core3_active_clock"), "active_clock");
+        assert_eq!(r("nvml.gpu0_mem_clock"), "mem_clock");
+        assert_eq!(r("amd.ccd1_temp"), "temp");
+        assert_eq!(r("amd.tctl"), "tctl");
+        assert_eq!(r("intel.pp0_power"), "pp0_power");
+        assert_eq!(r("x"), "x");
+        assert_eq!(role_key("power_limit"), ("power", true));
+        assert_eq!(role_key("tdc_current_limit"), ("tdc_current", true));
+        assert_eq!(role_key("mem_clock"), ("mem_clock", false));
+        assert_eq!(role_key("limit_power"), ("limit_power", false));
+        for (name, want) in [
+            ("GPU0 memory clock", "Memory clock"),
+            ("GPU12 memory clock", "Memory clock"),
+            ("Core 3 active clock (thread 0)", "Core active clock (thread 0)"),
+            ("Core 3 power", "Core power"),
+            ("Core 2 temperature (P-core)", "Core temperature"),
+            ("CCD1 temperature (Tccd)", "Temperature (Tccd)"),
+            ("Tctl", "Tctl"),
+            ("Package power", "Package power"),
+        ] {
+            assert_eq!(sensor_label(name), want);
+        }
+    }
+
+    fn named(id: &str, name: &str, unit: &str, kind: ChannelKind) -> ChannelDesc {
+        ChannelDesc { id: id.into(), name: name.into(), unit: unit.into(), kind }
+    }
+
+    #[test]
+    fn nvml_clocks_split_by_role() {
+        let d = [
+            named("nvml.gpu0_graphics_clock", "GPU0 graphics clock", "MHz", ChannelKind::ClockMhz),
+            named("nvml.gpu0_sm_clock", "GPU0 SM clock", "MHz", ChannelKind::ClockMhz),
+            named("nvml.gpu0_mem_clock", "GPU0 memory clock", "MHz", ChannelKind::ClockMhz),
+        ];
+        let g = groups(&d);
+        assert_eq!(titles(&d), ["GPU \u{b7} Graphics clock", "GPU \u{b7} SM clock", "GPU \u{b7} Memory clock"]);
+        assert!(g.iter().all(|g| g.series.len() == 1));
+        assert_ne!(g[0].id, g[1].id);
+        assert_ne!(g[1].id, g[2].id);
+        assert_ne!(g[0].id, g[2].id);
+    }
+
+    #[test]
+    fn per_instance_channels_stay_together() {
+        let d = [
+            ch("amd.core0_active_clock", "MHz", ChannelKind::ClockMhz),
+            ch("amd.core1_active_clock", "MHz", ChannelKind::ClockMhz),
+            ch("amd.core0_req_clock", "MHz", ChannelKind::ClockMhz),
+            ch("amd.core1_req_clock", "MHz", ChannelKind::ClockMhz),
+        ];
+        let g = groups(&d);
+        assert_eq!(g.len(), 2);
+        assert_eq!(g[0].series, [0, 1]);
+        assert_eq!(g[1].series, [2, 3]);
+    }
+
+    #[test]
+    fn limit_joins_its_sensor() {
+        let d = [ch("nvml.gpu0_power", "W", ChannelKind::PowerW), ch("nvml.gpu0_power_limit", "W", ChannelKind::PowerW)];
+        let g = groups(&d);
+        assert_eq!(g.len(), 1);
+        assert_eq!(g[0].series, [0, 1]);
+        assert_eq!(g[0].limits, [1]);
+        assert_eq!(g[0].measured(), [0]);
+        let d = [
+            ch("amd.tdc_current", "A", ChannelKind::Other),
+            ch("amd.tdc_current_limit", "A", ChannelKind::Other),
+            ch("amd.edc_current", "A", ChannelKind::Other),
+            ch("amd.edc_current_limit", "A", ChannelKind::Other),
+        ];
+        let g = groups(&d);
+        assert_eq!(g.len(), 2);
+        assert!(g.iter().all(|g| g.limits.len() == 1 && g.measured().len() == 1));
+        let d = [ch("amd.ppt_power_limit", "W", ChannelKind::Other)];
+        let g = groups(&d);
+        assert_eq!(g.len(), 1);
+        assert_eq!(g[0].measured(), g[0].series);
+    }
+
+    #[test]
+    fn glance_and_card_values_exclude_limits() {
+        let mut live = populated(false);
+        let d = [ch("nvml.gpu0_power", "W", ChannelKind::PowerW), ch("nvml.gpu0_power_limit", "W", ChannelKind::PowerW)];
+        let g = groups(&d).remove(0);
+        live.series.clear();
+        for (desc, v) in d.iter().zip([100.0, 450.0]) {
+            let mut s = crate::live::Series {
+                desc: desc.clone(),
+                ring: crate::ring::RingSeries::new(8),
+                stats: Default::default(),
+            };
+            s.stats.push(v);
+            live.series.push(s);
+        }
+        assert_eq!(group_lasts(&live, &g), [100.0]);
+        assert_eq!(card_value(&live, &g), fmt_value(100.0, "W"));
+        assert_eq!(group_run_max(&live, &g), 450.0);
+    }
+
+    #[test]
+    fn table_buckets() {
+        let d = [
+            ch("nvml.gpu0_graphics_clock", "MHz", ChannelKind::ClockMhz),
+            ch("nvml.gpu0_sm_clock", "MHz", ChannelKind::ClockMhz),
+            ch("nvml.gpu0_mem_clock", "MHz", ChannelKind::ClockMhz),
+        ];
+        let g = groups(&d);
+        assert!(g.iter().all(|x| x.bucket == g[0].bucket && x.bucket_title == "GPU \u{b7} Clock"));
+        let d = [ch("nvml.gpu0_pstate", "", ChannelKind::Other), ch("nvml.gpu0_pcie_gen", "", ChannelKind::Other)];
+        let g = groups(&d);
+        assert_eq!(g.len(), 1);
+        assert_eq!(g[0].series, [0, 1]);
+        assert_eq!(g[0].id, g[0].bucket);
+        assert_eq!(g[0].title, g[0].bucket_title);
+        assert_eq!(g[0].title, "GPU \u{b7} State");
     }
 
     #[test]
