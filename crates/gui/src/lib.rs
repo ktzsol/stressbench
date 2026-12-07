@@ -12,6 +12,7 @@ pub mod fonts;
 pub mod form;
 pub mod history;
 pub mod live;
+pub mod monitor;
 pub mod regression_view;
 pub mod ring;
 pub mod settings;

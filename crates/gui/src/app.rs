@@ -6,18 +6,18 @@ use crate::controller::{
 use crate::export;
 use crate::form::{FieldKind, FieldValue, FormState};
 use crate::history::{HistoryAction, HistoryView};
-use crate::live::{LiveRun, LiveStatus, StoreStatus};
+use crate::live::LiveStatus;
+use crate::monitor;
 use crate::settings::{self, GuiSettings, RunKind, WindowChoice};
 use crate::suite_run::{SuiteProgress, lock_suite};
 use crate::theme::{self, ThemeChoice};
 use crate::track_view::{self, TrackView};
 use eframe::egui;
-use egui_plot::{Legend, Line, Plot, PlotBounds, PlotPoint, PlotPoints};
+use egui_plot::PlotPoint;
 use engine::{Pinning, RunSpec};
 use std::collections::{BTreeMap, HashMap};
 use std::sync::atomic::{AtomicI32, Ordering};
 use std::time::{Duration, Instant};
-use telemetry::{ChannelDesc, ChannelKind};
 use telemetry::amd_zen::resolve_module_dir;
 use workload_api::{Descriptor, Mode};
 
@@ -26,8 +26,6 @@ pub static SMOKE_EXIT: AtomicI32 = AtomicI32::new(0);
 
 const SMOKE_TIMEOUT: Duration = Duration::from_secs(60);
 const SMOKE_CLOSE_GRACE: Duration = Duration::from_secs(10);
-const PLOT_HEIGHT: f32 = 170.0;
-const MAX_LEGEND_SERIES: usize = 12;
 const SETTINGS_DEBOUNCE: Duration = Duration::from_secs(1);
 const SETTINGS_ERROR_CHARS: usize = 60;
 const PLUGIN_NOTICE_CHARS: usize = 32;
@@ -130,6 +128,8 @@ pub struct GuiApp {
     store_enabled: bool,
     db_path: std::path::PathBuf,
     window: WindowChoice,
+    /// Page of the live monitor (never persisted).
+    monitor_page: monitor::MonitorPage,
     last_error: Option<String>,
     scratch: Vec<Vec<PlotPoint>>,
     smoke: Option<SmokeState>,
@@ -338,6 +338,7 @@ impl GuiApp {
             store_enabled: true,
             db_path: default_db_path(),
             window: WindowChoice::Min1,
+            monitor_page: monitor::MonitorPage::default(),
             last_error,
             scratch: Vec::new(),
             smoke: smoke.map(|opts| SmokeState {
@@ -616,24 +617,33 @@ impl GuiApp {
                 ui.label("Configure a run and press Start.");
                 return;
             }
-            egui::ScrollArea::vertical().show(ui, |ui| {
-                if let Some(p) = &progress {
-                    let click = suite_header(ui, &lock_suite(p), self.suite_export.is_none());
-                    let id = lock_suite(p).suite_id;
-                    if let (Some(fmt), Some(id)) = (click, id) {
-                        self.start_suite_export(id, fmt);
-                    }
-                    if self.suite_export.is_some() {
-                        ui.weak("Exporting suite report\u{2026}");
-                    }
-                    export::result_ui(ui, &self.suite_export_result);
-                    ui.separator();
+            if let Some(p) = &progress {
+                let max_h = if live.is_some() { ui.available_height() * 0.4 } else { ui.available_height() };
+                let mut start = None;
+                egui::ScrollArea::vertical()
+                    .id_salt("suite-header-scroll")
+                    .max_height(max_h)
+                    .auto_shrink([false, true])
+                    .show(ui, |ui| {
+                        let click = suite_header(ui, &lock_suite(p), self.suite_export.is_none());
+                        let id = lock_suite(p).suite_id;
+                        if let (Some(fmt), Some(id)) = (click, id) {
+                            start = Some((id, fmt));
+                        }
+                        if self.suite_export.is_some() {
+                            ui.weak("Exporting suite report\u{2026}");
+                        }
+                        export::result_ui(ui, &self.suite_export_result);
+                    });
+                if let Some((id, fmt)) = start {
+                    self.start_suite_export(id, fmt);
                 }
-                if let Some(live) = &live {
-                    let guard = lock_live(live);
-                    dashboard(ui, &guard, &mut self.window, &mut self.scratch);
-                }
-            });
+                ui.separator();
+            }
+            if let Some(live) = &live {
+                let guard = lock_live(live);
+                monitor::ui(ui, &guard, &mut self.monitor_page, &mut self.window, &mut self.scratch);
+            }
         });
     }
 
@@ -1342,268 +1352,6 @@ impl GuiApp {
     }
 }
 
-const KIND_ORDER: [(ChannelKind, &str); 8] = [
-    (ChannelKind::ClockMhz, "Clock"),
-    (ChannelKind::EffectiveClockMhz, "Effective clock"),
-    (ChannelKind::TemperatureC, "Temperature"),
-    (ChannelKind::PowerW, "Power"),
-    (ChannelKind::VoltageV, "Voltage"),
-    (ChannelKind::Percent, "Percent"),
-    (ChannelKind::Counter, "Counter"),
-    (ChannelKind::Other, "Other"),
-];
-
-/// One telemetry plot: the series (indices into the descriptor slice) that share a kind, provider and unit.
-#[derive(Debug, PartialEq)]
-struct ChartGroup {
-    id: String,
-    title: String,
-    series: Vec<usize>,
-}
-
-/// Group channels into plots by (kind, provider, unit): clocks of a CPU and a GPU must not share one y-axis, and `Other`
-/// mixes units. The provider is the id text before the first '.'. Titles carry a `provider · ` prefix only when the
-/// channels span more than one provider.
-fn chart_groups(descs: &[&ChannelDesc]) -> Vec<ChartGroup> {
-    fn provider(d: &ChannelDesc) -> &str {
-        d.id.split_once('.').map_or(d.id.as_str(), |(p, _)| p)
-    }
-    let mut providers: Vec<&str> = descs.iter().map(|d| provider(d)).collect();
-    providers.sort_unstable();
-    providers.dedup();
-    let multi = providers.len() > 1;
-    let mut groups = Vec::new();
-    for (kind, label) in KIND_ORDER {
-        let mut keys: Vec<(&str, &str)> = Vec::new();
-        for d in descs.iter().filter(|d| d.kind == kind) {
-            let key = (provider(d), d.unit.as_str());
-            if !keys.contains(&key) {
-                keys.push(key);
-            }
-        }
-        for (prov, unit) in keys {
-            let series: Vec<usize> = (0..descs.len())
-                .filter(|&i| descs[i].kind == kind && provider(descs[i]) == prov && descs[i].unit == unit)
-                .collect();
-            let base = if unit.is_empty() { label.to_string() } else { format!("{label} ({unit})") };
-            let title = if multi { format!("{prov} \u{b7} {base}") } else { base };
-            groups.push(ChartGroup { id: format!("kind-{label}-{prov}-{unit}"), title, series });
-        }
-    }
-    groups
-}
-
-fn y_range(sets: &[&Vec<PlotPoint>]) -> (f64, f64) {
-    let (mut lo, mut hi) = (f64::INFINITY, f64::NEG_INFINITY);
-    for p in sets.iter().flat_map(|s| s.iter()) {
-        if p.y.is_finite() {
-            lo = lo.min(p.y);
-            hi = hi.max(p.y);
-        }
-    }
-    if !lo.is_finite() || !hi.is_finite() {
-        return (0.0, 1.0);
-    }
-    if hi - lo < 1e-12 {
-        return (lo - 1.0, hi + 1.0);
-    }
-    let pad = (hi - lo) * 0.05;
-    (lo - pad, hi + pad)
-}
-
-fn draw_plot(
-    ui: &mut egui::Ui,
-    id: &str,
-    title: &str,
-    x: (f64, f64),
-    lines: &[(&str, &Vec<PlotPoint>)],
-) {
-    ui.strong(title);
-    let sets: Vec<&Vec<PlotPoint>> = lines.iter().map(|l| l.1).collect();
-    let (y0, y1) = y_range(&sets);
-    let mut plot = Plot::new(id)
-        .height(PLOT_HEIGHT)
-        .allow_drag(false)
-        .allow_zoom(false)
-        .allow_scroll(false)
-        .allow_boxed_zoom(false)
-        .allow_double_click_reset(false);
-    if lines.len() <= MAX_LEGEND_SERIES {
-        plot = plot.legend(Legend::default());
-    }
-    plot.show(ui, |plot_ui| {
-        plot_ui.set_plot_bounds(PlotBounds::from_min_max([x.0, y0], [x.1, y1]));
-        for (name, pts) in lines {
-            plot_ui.line(Line::new(*name, PlotPoints::Borrowed(pts)));
-        }
-    });
-}
-
-fn dashboard(
-    ui: &mut egui::Ui,
-    live: &LiveRun,
-    window: &mut WindowChoice,
-    scratch: &mut Vec<Vec<PlotPoint>>,
-) {
-    // Status row.
-    ui.horizontal_wrapped(|ui| {
-        match &live.status {
-            LiveStatus::Running => ui.label("Running"),
-            LiveStatus::Finished(s) => ui.label(format!("Finished: {:?}", s.status)),
-        };
-        ui.label(live.workload_name.as_str());
-        ui.label(format!("elapsed {:.1} s", live.latest_t().unwrap_or(0.0)));
-        ui.label(format!("iterations {}", live.iterations));
-        let err = format!("errors {}", live.errors);
-        if live.errors > 0 {
-            ui.colored_label(theme::error(ui), err);
-        } else {
-            ui.label(err);
-        }
-        let mut hw = format!("hw errors {}", live.hw_errors);
-        if live.hw_detections > live.hw_errors {
-            hw.push_str(&format!(" (+{} not counted)", live.hw_detections - live.hw_errors));
-        }
-        if live.hw_errors > 0 {
-            ui.colored_label(theme::error(ui), hw);
-        } else {
-            ui.label(hw);
-        }
-        match &live.store {
-            StoreStatus::Off => ui.label("not stored"),
-            StoreStatus::Pending => ui.label("storing…"),
-            StoreStatus::Stored(id) => ui.label(format!("stored #{id}")),
-            StoreStatus::Failed { .. } => ui.colored_label(theme::error(ui), "store error"),
-        };
-        if let Some(v) = live.current_ops_per_sec() {
-            ui.label(format!("{v:.1} {}/s", live.ops_unit));
-        }
-    });
-    ui.horizontal(|ui| {
-        ui.label("Window");
-        ui.selectable_value(window, WindowChoice::Min1, "1 min");
-        ui.selectable_value(window, WindowChoice::Min5, "5 min");
-        ui.selectable_value(window, WindowChoice::Min15, "15 min");
-        ui.selectable_value(window, WindowChoice::All, "All");
-    });
-
-    // X range.
-    let x1 = live.latest_t().unwrap_or(0.0);
-    let x0 = match window.secs() {
-        // Clamp to the first sample so a young run fills the plot instead of hugging the right edge.
-        Some(w) => (x1 - w).max(live.earliest_t().unwrap_or(0.0)),
-        None => live.earliest_t().unwrap_or(0.0),
-    };
-    let x = if x1 > x0 { (x0, x1) } else { (0.0, 1.0) };
-
-    // Decimation into reused scratch vectors: slot 0 = throughput, 1.. = telemetry series.
-    let ppp = ui.ctx().pixels_per_point();
-    let columns = ((ui.available_width() * ppp) as usize).max(1);
-    while scratch.len() < live.series.len() + 1 {
-        scratch.push(Vec::new());
-    }
-    for v in scratch.iter_mut() {
-        v.clear();
-    }
-    live.throughput.decimate(x.0, x.1, columns, |t, v| {
-        scratch[0].push(PlotPoint::new(t, v))
-    });
-    for (i, s) in live.series.iter().enumerate() {
-        s.ring.decimate(x.0, x.1, columns, |t, v| {
-            scratch[i + 1].push(PlotPoint::new(t, v))
-        });
-    }
-    let scratch: &Vec<Vec<PlotPoint>> = scratch;
-
-    draw_plot(
-        ui,
-        "throughput",
-        &format!("Throughput ({}/s)", live.ops_unit),
-        x,
-        &[("throughput", &scratch[0])],
-    );
-    let descs: Vec<&ChannelDesc> = live.series.iter().map(|s| &s.desc).collect();
-    for group in chart_groups(&descs) {
-        let lines: Vec<(&str, &Vec<PlotPoint>)> = group
-            .series
-            .iter()
-            .map(|&i| (live.series[i].desc.name.as_str(), &scratch[i + 1]))
-            .collect();
-        draw_plot(ui, &group.id, &group.title, x, &lines);
-    }
-
-    if let LiveStatus::Finished(s) = &live.status {
-        ui.group(|ui| {
-            ui.heading("Summary");
-            ui.label(format!("Status: {:?}", s.status));
-            ui.label(format!("Wall time: {:.2} s", s.wall_ns as f64 / 1e9));
-            ui.label(format!("Iterations: {}", s.iterations));
-            ui.label(format!("Errors: {}", s.errors));
-            let sources = if s.hw_sources.is_empty() {
-                "none".to_string()
-            } else {
-                s.hw_sources.join(", ")
-            };
-            let mem = if s.hw_memory_errors > 0 { format!(" ({} memory)", s.hw_memory_errors) } else { String::new() };
-            ui.label(format!("Hardware errors: {}{mem} (sources: {sources})", s.hw_errors));
-            match &live.store {
-                StoreStatus::Stored(id) => {
-                    ui.label(format!("History: stored as run #{id}"));
-                }
-                StoreStatus::Failed { id, error } => {
-                    let mut t = format!("History: store error: {error}");
-                    if let Some(id) = id {
-                        t.push_str(&format!(" (run #{id} partially stored)"));
-                    }
-                    ui.colored_label(theme::error(ui), t);
-                }
-                StoreStatus::Off | StoreStatus::Pending => {
-                    ui.label("History: not stored");
-                }
-            }
-            if live.late_dropped() > 0 {
-                ui.weak(format!("chart dropped late ops from {} iterations", live.late_dropped()));
-            }
-            if let Some(f) = &s.failure {
-                ui.colored_label(theme::error(ui), format!("Failure: {f}"));
-            }
-            if let Some(a) = &s.abort {
-                ui.colored_label(theme::warn(ui), format!("Aborted: {}", a.detail));
-            }
-            if s.abandoned_workers > 0 {
-                ui.colored_label(theme::warn(ui), abandoned_warning(s.abandoned_workers));
-            }
-            for r in &s.repeats {
-                ui.label(format!(
-                    "repeat {}: {:.2} {}/s",
-                    r.repeat, r.ops_per_sec, live.ops_unit
-                ));
-            }
-            let d = store::drift::run_drift(&live.workload_id, s, None, &analysis::drift::DriftParams::default());
-            if let Some(line) = store::drift::drift_summary(&d, s.repeats.len()) {
-                ui.label(line);
-            }
-            if let Some(w) = store::drift::drift_warning(&d) {
-                ui.colored_label(theme::warn(ui), w);
-            }
-        });
-    }
-
-    egui::CollapsingHeader::new(format!("Event log ({})", live.log.len()))
-        .id_salt("event-log")
-        .default_open(true)
-        .show(ui, |ui| {
-            egui::ScrollArea::vertical()
-                .max_height(200.0)
-                .stick_to_bottom(true)
-                .show(ui, |ui| {
-                    for line in &live.log {
-                        ui.monospace(line);
-                    }
-                });
-        });
-}
-
 impl eframe::App for GuiApp {
     fn logic(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
         self.theme = theme::current(ctx);
@@ -1740,77 +1488,19 @@ impl eframe::App for GuiApp {
 
 #[cfg(test)]
 mod tests {
-    use super::{GuiApp, SETTINGS_ERROR_CHARS, chart_groups, cycle_shortfall, ellipsize, selected_core_ids};
+    use super::{GuiApp, SETTINGS_ERROR_CHARS, cycle_shortfall, ellipsize, selected_core_ids};
     use crate::controller::{RunController, default_registry};
     use crate::settings::{GuiSettings, RunKind};
     use eframe::egui;
     use std::borrow::Cow;
     use std::collections::BTreeMap;
     use workload_api::Descriptor;
-    use telemetry::{ChannelDesc, ChannelKind};
-
-    fn ch(id: &str, unit: &str, kind: ChannelKind) -> ChannelDesc {
-        ChannelDesc { id: id.into(), name: id.into(), unit: unit.into(), kind }
-    }
-
-    fn titles(descs: &[ChannelDesc]) -> Vec<String> {
-        let refs: Vec<&ChannelDesc> = descs.iter().collect();
-        chart_groups(&refs).into_iter().map(|g| g.title).collect()
-    }
 
     #[test]
     fn reminder_is_off_without_settings_path() {
         let mut a = app();
         a.refresh_reminder();
         assert!(a.track_reminder.is_none());
-    }
-
-    #[test]
-    fn chart_groups_single_provider_matches_kind_titles() {
-        let d = [
-            ch("amd.core0_active_clock", "MHz", ChannelKind::ClockMhz),
-            ch("amd.core1_active_clock", "MHz", ChannelKind::ClockMhz),
-            ch("amd.tctl", "C", ChannelKind::TemperatureC),
-            ch("amd.package_power", "W", ChannelKind::PowerW),
-        ];
-        assert_eq!(titles(&d), ["Clock (MHz)", "Temperature (C)", "Power (W)"]);
-        let refs: Vec<&ChannelDesc> = d.iter().collect();
-        assert_eq!(chart_groups(&refs)[0].series, [0, 1]);
-    }
-
-    #[test]
-    fn chart_groups_split_by_provider() {
-        let d = [
-            ch("amd.core0_active_clock", "MHz", ChannelKind::ClockMhz),
-            ch("nvml.gpu0_graphics_clock", "MHz", ChannelKind::ClockMhz),
-            ch("amd.core1_active_clock", "MHz", ChannelKind::ClockMhz),
-        ];
-        assert_eq!(titles(&d), ["amd \u{b7} Clock (MHz)", "nvml \u{b7} Clock (MHz)"]);
-        let refs: Vec<&ChannelDesc> = d.iter().collect();
-        let g = chart_groups(&refs);
-        assert_eq!(g[0].series, [0, 2]);
-        assert_eq!(g[1].series, [1]);
-        assert_ne!(g[0].id, g[1].id);
-        let d = [d[1].clone(), d[0].clone()];
-        assert_eq!(titles(&d), ["nvml \u{b7} Clock (MHz)", "amd \u{b7} Clock (MHz)"]);
-    }
-
-    #[test]
-    fn chart_groups_other_splits_by_unit() {
-        let d = [
-            ch("nvml.sample_ms", "ms", ChannelKind::Other),
-            ch("nvml.gpu0_pstate", "", ChannelKind::Other),
-            ch("nvml.gpu0_clock_reasons", "bits", ChannelKind::Other),
-            ch("nvml.gpu0_pcie_gen", "", ChannelKind::Other),
-        ];
-        assert_eq!(titles(&d), ["Other (ms)", "Other", "Other (bits)"]);
-        let refs: Vec<&ChannelDesc> = d.iter().collect();
-        assert_eq!(chart_groups(&refs)[1].series, [1, 3]);
-    }
-
-    #[test]
-    fn chart_groups_empty() {
-        assert!(chart_groups(&[]).is_empty());
     }
 
     fn app() -> GuiApp {

@@ -10,12 +10,80 @@ pub const RETENTION_SECS: f64 = 7200.0;
 /// Maximum number of log lines kept.
 pub const LOG_CAP: usize = 500;
 
+/// Running statistics of a stream of values over the whole run (not limited to the ring's retention).
+#[derive(Debug, Clone, Copy, Default, PartialEq)]
+pub struct LiveStats {
+    /// Latest value.
+    pub last: f64,
+    /// Smallest value; meaningful only when `n > 0`.
+    pub min: f64,
+    /// Largest value; meaningful only when `n > 0`.
+    pub max: f64,
+    /// Sum of all values.
+    pub sum: f64,
+    /// Number of values.
+    pub n: u64,
+}
+
+impl LiveStats {
+    /// Adds a value; non-finite values are ignored.
+    pub fn push(&mut self, v: f64) {
+        if !v.is_finite() {
+            return;
+        }
+        if self.n == 0 {
+            self.min = v;
+            self.max = v;
+        } else {
+            self.min = self.min.min(v);
+            self.max = self.max.max(v);
+        }
+        self.last = v;
+        self.sum += v;
+        self.n += 1;
+    }
+
+    /// Mean of the values, `None` when empty.
+    pub fn avg(&self) -> Option<f64> {
+        (self.n > 0).then(|| self.sum / self.n as f64)
+    }
+
+    /// Latest value, `None` when empty.
+    pub fn last(&self) -> Option<f64> {
+        (self.n > 0).then_some(self.last)
+    }
+
+    /// Smallest value, `None` when empty.
+    pub fn min(&self) -> Option<f64> {
+        (self.n > 0).then_some(self.min)
+    }
+
+    /// Largest value, `None` when empty.
+    pub fn max(&self) -> Option<f64> {
+        (self.n > 0).then_some(self.max)
+    }
+}
+
 /// One telemetry channel and its samples.
 pub struct Series {
     /// Channel description.
     pub desc: ChannelDesc,
     /// Samples (t seconds, value).
     pub ring: RingSeries,
+    /// Running statistics over the whole run.
+    pub stats: LiveStats,
+}
+
+/// Per-event lowest, mean and highest value of a chart group with many series.
+pub struct GroupAgg {
+    /// Id of the `monitor::ChartGroup` this aggregates.
+    pub group_id: String,
+    /// Lowest reading per telemetry event.
+    pub min: RingSeries,
+    /// Mean reading per telemetry event.
+    pub avg: RingSeries,
+    /// Highest reading per telemetry event.
+    pub max: RingSeries,
 }
 
 /// Whether the run is still going.
@@ -59,6 +127,16 @@ pub struct LiveRun {
     pub series: Vec<Series>,
     /// (t seconds, ops per second), one point per full 1 s bucket.
     pub throughput: RingSeries,
+    /// Running statistics of the throughput points.
+    pub throughput_stats: LiveStats,
+    /// Aggregate rings of the chart groups with more than `monitor::AGG_THRESHOLD` series.
+    pub aggs: Vec<GroupAgg>,
+    /// Workload version from the descriptor (reference lookup for the score).
+    pub workload_version: String,
+    /// Spec of the run, for the score and the planned duration.
+    pub spec: Option<engine::RunSpec>,
+    /// Resolved workload parameters, for the score.
+    pub resolved_params: serde_json::Value,
     /// Completed iterations.
     pub iterations: u64,
     /// Verify failures and workload errors.
@@ -80,6 +158,8 @@ pub struct LiveRun {
     /// Memory workload with `pages` auto: a large-page fallback is worth reporting.
     mem_auto_pages: bool,
     index: HashMap<String, usize>,
+    /// Series index -> index into `aggs`.
+    agg_of: Vec<Option<usize>>,
     pending: BTreeMap<u64, u64>,
     /// Per-worker watermark: latest iteration end in ns.
     workers: Vec<u64>,
@@ -115,6 +195,11 @@ impl LiveRun {
             ops_unit: String::new(),
             series: Vec::new(),
             throughput: RingSeries::new(RETENTION_SECS as usize),
+            throughput_stats: LiveStats::default(),
+            aggs: Vec::new(),
+            workload_version: String::new(),
+            spec: None,
+            resolved_params: serde_json::Value::Null,
             iterations: 0,
             errors: 0,
             hw_errors: 0,
@@ -126,6 +211,7 @@ impl LiveRun {
             log: VecDeque::new(),
             status: LiveStatus::Running,
             index: HashMap::new(),
+            agg_of: Vec::new(),
             pending: BTreeMap::new(),
             workers: Vec::new(),
             max_end_ns: 0,
@@ -150,6 +236,7 @@ impl LiveRun {
             }
             self.pending.remove(&b);
             self.throughput.push((b + 1) as f64, ops as f64);
+            self.throughput_stats.push(ops as f64);
             self.last_flushed = Some(b);
         }
     }
@@ -172,6 +259,7 @@ impl LiveRun {
             }
             self.pending.remove(&b);
             self.throughput.push((b + 1) as f64, ops as f64);
+            self.throughput_stats.push(ops as f64);
             self.last_flushed = Some(b);
         }
     }
@@ -206,6 +294,9 @@ impl LiveRun {
                 self.workers = vec![0; *threads as usize];
                 self.workload_name = descriptor.name.clone();
                 self.workload_id = spec.workload_id.clone();
+                self.workload_version = descriptor.version.clone();
+                self.spec = Some(spec.clone());
+                self.resolved_params = resolved_params.clone();
                 // Mixed units (a composite run) are summed, so show plain ops.
                 self.ops_unit = if descriptor.ops_unit == "mixed" { "ops".to_string() } else { descriptor.ops_unit.clone() };
                 let secs = spec.telemetry_interval.as_secs_f64().max(1e-3);
@@ -215,7 +306,26 @@ impl LiveRun {
                     self.series.push(Series {
                         desc: c.clone(),
                         ring: RingSeries::new(cap),
+                        stats: LiveStats::default(),
                     });
+                }
+                self.aggs.clear();
+                self.agg_of.clear();
+                self.throughput_stats = LiveStats::default();
+                self.agg_of = vec![None; channels.len()];
+                let descs: Vec<&ChannelDesc> = channels.iter().collect();
+                for g in crate::monitor::chart_groups(&descs) {
+                    if g.series.len() > crate::monitor::AGG_THRESHOLD {
+                        for &i in &g.series {
+                            self.agg_of[i] = Some(self.aggs.len());
+                        }
+                        self.aggs.push(GroupAgg {
+                            group_id: g.id,
+                            min: RingSeries::new(cap),
+                            avg: RingSeries::new(cap),
+                            max: RingSeries::new(cap),
+                        });
+                    }
                 }
                 self.push_log(format!("started {}", descriptor.name));
                 for n in self.notes.clone() {
@@ -272,9 +382,26 @@ impl LiveRun {
             RunEvent::TelemetryDevices { .. } | RunEvent::WorkloadInfo { .. } => {}
             RunEvent::Telemetry { t_ns, readings } => {
                 let t = *t_ns as f64 / 1e9;
+                // Per-agg (min, max, sum, count) over this event's finite readings.
+                let mut acc = vec![(f64::INFINITY, f64::NEG_INFINITY, 0.0, 0u32); self.aggs.len()];
                 for r in readings {
                     if let Some(&i) = self.index.get(&r.channel) {
                         self.series[i].ring.push(t, r.value);
+                        self.series[i].stats.push(r.value);
+                        if let (Some(a), true) = (self.agg_of[i], r.value.is_finite()) {
+                            let e = &mut acc[a];
+                            e.0 = e.0.min(r.value);
+                            e.1 = e.1.max(r.value);
+                            e.2 += r.value;
+                            e.3 += 1;
+                        }
+                    }
+                }
+                for (agg, (lo, hi, sum, n)) in self.aggs.iter_mut().zip(acc) {
+                    if n > 0 {
+                        agg.min.push(t, lo);
+                        agg.avg.push(t, sum / n as f64);
+                        agg.max.push(t, hi);
                     }
                 }
             }
@@ -421,6 +548,27 @@ impl LiveRun {
             .filter_map(|s| s.ring.first_t())
             .chain(self.throughput.first_t())
             .reduce(f64::min)
+    }
+
+    /// Score of the finished run, computed like the history view does; `None` while running.
+    pub fn score(&self) -> Option<store::score::RunScore> {
+        let LiveStatus::Finished(summary) = &self.status else { return None };
+        Some(store::score::evaluate(
+            &self.workload_id,
+            &self.workload_version,
+            self.spec.as_ref(),
+            Some(&self.resolved_params),
+            Some(summary),
+        ))
+    }
+
+    /// Planned run length in seconds (duration x repeats); `None` for iteration-bounded or unbounded runs.
+    pub fn planned_secs(&self) -> Option<f64> {
+        let spec = self.spec.as_ref()?;
+        let d = spec.duration.as_secs_f64();
+        // A soak adds idle and cooldown phases outside duration x repeats.
+        (spec.max_iterations.is_none() && spec.soak.is_none() && d > 0.0)
+            .then(|| d * f64::from(spec.repeats.max(1)))
     }
 
     /// Last throughput value.
@@ -788,5 +936,92 @@ mod tests {
         assert_eq!(l.series.len(), 2);
         assert!(l.series[0].ring.is_empty());
         assert_eq!(l.log.len(), 1);
+    }
+
+    #[test]
+    fn live_stats_push_and_ignore_non_finite() {
+        let mut s = LiveStats::default();
+        assert_eq!((s.avg(), s.last(), s.min(), s.max()), (None, None, None, None));
+        for v in [3.0, f64::NAN, -1.0, f64::INFINITY, 7.0] {
+            s.push(v);
+        }
+        assert_eq!(s.n, 3);
+        assert_eq!(s.last(), Some(7.0));
+        assert_eq!(s.min(), Some(-1.0));
+        assert_eq!(s.max(), Some(7.0));
+        assert_eq!(s.avg(), Some(3.0));
+    }
+
+    #[test]
+    fn throughput_stats_follow_flushed_points() {
+        let mut l = LiveRun::new();
+        l.apply(&started(&[]));
+        for (s, o) in [(0, 10), (1, 7), (2, 1), (3, 1)] {
+            l.apply(&iter_ev(s, o));
+        }
+        assert_eq!(l.throughput_stats.n as usize, l.throughput.len());
+        assert_eq!(l.throughput_stats.max(), Some(10.0));
+        assert_eq!(l.throughput_stats.last(), l.current_ops_per_sec());
+    }
+
+    #[test]
+    fn many_series_of_one_group_get_one_agg() {
+        let ids: Vec<String> = (0..8).map(|i| format!("p.c{i}")).collect();
+        let refs: Vec<&str> = ids.iter().map(String::as_str).collect();
+        let mut l = LiveRun::new();
+        l.apply(&started(&refs));
+        assert_eq!(l.aggs.len(), 1);
+        for k in 0..3u64 {
+            let readings = ids
+                .iter()
+                .enumerate()
+                .map(|(i, c)| Reading { channel: c.clone(), value: (i as u64 + k * 10) as f64 })
+                .collect();
+            l.apply(&RunEvent::Telemetry { t_ns: k * 1_000_000_000, readings });
+        }
+        let a = &l.aggs[0];
+        assert_eq!((a.min.len(), a.avg.len(), a.max.len()), (3, 3, 3));
+        assert_eq!(a.min.get(2), Some([2.0, 20.0]));
+        assert_eq!(a.avg.get(2), Some([2.0, 23.5]));
+        assert_eq!(a.max.get(2), Some([2.0, 27.0]));
+        assert_eq!(l.series[7].stats.max(), Some(27.0));
+        // Groups at or below the threshold are not aggregated.
+        let mut l = LiveRun::new();
+        l.apply(&started(&["p.c0", "p.c1"]));
+        assert!(l.aggs.is_empty());
+    }
+
+    #[test]
+    fn planned_secs_needs_a_duration_bound_run() {
+        let mut l = LiveRun::new();
+        assert_eq!(l.planned_secs(), None);
+        l.apply(&started(&[]));
+        let mut spec = RunSpec::new("x", Mode::Stress);
+        spec.duration = std::time::Duration::from_secs(20);
+        spec.repeats = 3;
+        spec.max_iterations = None;
+        l.spec = Some(spec.clone());
+        assert_eq!(l.planned_secs(), Some(60.0));
+        spec.max_iterations = Some(10);
+        l.spec = Some(spec.clone());
+        assert_eq!(l.planned_secs(), None);
+        spec.max_iterations = None;
+        spec.soak = Some(engine::Soak { idle_before_ms: 1000, cooldown_ms: 0 });
+        l.spec = Some(spec.clone());
+        assert_eq!(l.planned_secs(), None);
+        spec.soak = None;
+        spec.duration = std::time::Duration::ZERO;
+        l.spec = Some(spec);
+        assert_eq!(l.planned_secs(), None);
+    }
+
+    #[test]
+    fn score_only_when_finished() {
+        let mut l = LiveRun::new();
+        l.apply(&started(&[]));
+        assert!(l.score().is_none());
+        l.apply(&RunEvent::Finished(summary()));
+        assert!(matches!(l.score(), Some(store::score::RunScore::NotScored(_))));
+        assert_eq!(l.workload_version, "1");
     }
 }
