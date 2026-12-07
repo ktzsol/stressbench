@@ -1,5 +1,5 @@
 //! Suites: a named group of runs recorded and reported as one unit.
-use crate::{CrashReport, Recorder, RunRow, Store, StoreError, enum_str, row_to_run};
+use crate::{CrashReport, RUN_ROW_COLS, Recorder, RunRow, Store, StoreError, enum_str, row_to_run};
 use rusqlite::params;
 
 /// Row id of a suite.
@@ -130,13 +130,12 @@ impl Store {
 
     /// The suite's runs as (suite_step, row), ORDER BY suite_step, id. Same RunRow mapping as `list_runs`.
     pub fn suite_runs(&self, id: SuiteId) -> Result<Vec<(u32, RunRow)>, StoreError> {
-        let mut st = self.conn.prepare(
-            "SELECT id, uuid, workload_id, mode, label, started_at, status, summary_json, suite_step FROM runs \
-             WHERE suite_id = ?1 ORDER BY suite_step, id",
-        )?;
+        let mut st = self.conn.prepare(&format!(
+            "SELECT {RUN_ROW_COLS}, suite_step FROM runs WHERE suite_id = ?1 ORDER BY suite_step, id"
+        ))?;
         let rows = st.query_map(params![id], |r| {
             let row = row_to_run(r)?;
-            let step = u32::try_from(r.get::<_, i64>(8)?).unwrap_or(0);
+            let step = u32::try_from(r.get::<_, i64>(11)?).unwrap_or(0);
             Ok((step, row))
         })?;
         let mut out = Vec::new();

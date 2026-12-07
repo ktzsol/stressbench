@@ -713,6 +713,7 @@ impl Store {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::score::{NotScored, RunScore};
     use workload_api::Mode;
 
     fn row(id: RunId, label: Option<&str>, samples: &[f64]) -> RunRow {
@@ -727,6 +728,8 @@ mod tests {
             ops_per_sec_mean: None,
             repeat_ops_per_sec: samples.to_vec(),
             errors: Some(1),
+            workload_version: "1.0.0".into(),
+            score: RunScore::NotScored(NotScored::NoData),
         }
     }
 

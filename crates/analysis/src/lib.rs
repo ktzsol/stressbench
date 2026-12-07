@@ -7,7 +7,9 @@ pub mod drift;
 pub mod longitudinal;
 mod progression;
 pub mod frametime;
+pub mod score;
 pub mod thermal;
+pub mod units;
 pub use progression::*;
 
 /// Descriptive statistics of one sample.

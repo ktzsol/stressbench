@@ -1,0 +1,650 @@
+//! Run scores, computed at read time from the stored spec, resolved params and summary; nothing is persisted.
+//! The arithmetic and the reference table live in `analysis::score`; this module decides which runs are scorable.
+use analysis::score::{NOT_BENCHMARKS, Reference, reference};
+use analysis::units::fmt_score;
+use engine::{Pinning, RunSpec, RunStatus, RunSummary};
+use serde_json::Value;
+
+/// The score of one run, or why it has none.
+#[derive(Debug, Clone, PartialEq)]
+pub enum RunScore {
+    /// Scored run.
+    Scored {
+        /// Mean of `repeat_scores`.
+        score: f64,
+        /// Score of each usable repeat.
+        repeat_scores: Vec<f64>,
+        /// Half width of the 95% confidence interval of the mean score; `None` with a single repeat.
+        ci95_half: Option<f64>,
+    },
+    /// Not scored, with the reason.
+    NotScored(NotScored),
+}
+
+/// Why a run has no score.
+#[derive(Debug, Clone, PartialEq)]
+pub enum NotScored {
+    /// The workload id is in `NOT_BENCHMARKS`.
+    NotABenchmark,
+    /// Plugin or unknown id, or a version without a reference.
+    NoReference {
+        /// Workload id.
+        workload_id: String,
+        /// Workload version.
+        version: String,
+    },
+    /// No summary, or the status is not `Completed`.
+    Incomplete,
+    /// `errors`, `hw_errors` or `abandoned_workers` is above zero.
+    Errors,
+    /// What differs from the reference, user-readable.
+    CustomSettings(Vec<String>),
+    /// Unparsable spec or summary, or no usable repeat.
+    NoData,
+}
+
+impl RunScore {
+    /// The score, if scored.
+    pub fn value(&self) -> Option<f64> {
+        match self {
+            Self::Scored { score, .. } => Some(*score),
+            Self::NotScored(_) => None,
+        }
+    }
+
+    /// Table cell text: the rounded score, or "—".
+    pub fn cell(&self) -> String {
+        match self {
+            Self::Scored { score, .. } => fmt_score(*score),
+            Self::NotScored(_) => "—".to_string(),
+        }
+    }
+}
+
+impl NotScored {
+    /// Short reason for a table cell or label.
+    pub fn short(&self) -> String {
+        match self {
+            Self::NotABenchmark => "test workload".to_string(),
+            Self::NoReference { version, .. } => format!("no reference (v{version})"),
+            Self::Incomplete => "incomplete".to_string(),
+            Self::Errors => "errors".to_string(),
+            Self::CustomSettings(_) => "custom settings".to_string(),
+            Self::NoData => "no data".to_string(),
+        }
+    }
+
+    /// Full reason for a tooltip.
+    pub fn detail(&self) -> String {
+        match self {
+            Self::NotABenchmark => "Not scored: this workload is a test or stressor, not a benchmark".to_string(),
+            Self::NoReference { workload_id, version } => {
+                format!("Not scored: no reference value for {workload_id} v{version} yet")
+            }
+            Self::Incomplete => "Not scored: the run did not complete".to_string(),
+            Self::Errors => "Not scored: the run had errors".to_string(),
+            Self::CustomSettings(list) => format!("Not scored: custom settings — {}", list.join(", ")),
+            Self::NoData => "Not scored: the run has no usable result data".to_string(),
+        }
+    }
+}
+
+/// The checks that need only the workload id and version: not a benchmark, then no reference.
+fn lookup(workload_id: &str, workload_version: &str) -> Result<&'static Reference, NotScored> {
+    if NOT_BENCHMARKS.contains(&workload_id) {
+        return Err(NotScored::NotABenchmark);
+    }
+    reference(workload_id, workload_version).ok_or_else(|| NotScored::NoReference {
+        workload_id: workload_id.to_string(),
+        version: workload_version.to_string(),
+    })
+}
+
+/// Score of a run. The first matching rule wins: test workload, no reference, no summary, errors (before the status:
+/// a run with verify errors finishes as `CompletedWithErrors`), status other than `Completed`, no spec or params,
+/// custom settings, no usable repeat.
+pub fn evaluate(
+    workload_id: &str,
+    workload_version: &str,
+    spec: Option<&RunSpec>,
+    resolved_params: Option<&Value>,
+    summary: Option<&RunSummary>,
+) -> RunScore {
+    match lookup(workload_id, workload_version) {
+        Ok(r) => evaluate_with(r, spec, resolved_params, summary),
+        Err(n) => RunScore::NotScored(n),
+    }
+}
+
+fn evaluate_with(
+    r: &Reference,
+    spec: Option<&RunSpec>,
+    resolved_params: Option<&Value>,
+    summary: Option<&RunSummary>,
+) -> RunScore {
+    let Some(summary) = summary else { return RunScore::NotScored(NotScored::Incomplete) };
+    if summary.errors > 0 || summary.hw_errors > 0 || summary.abandoned_workers > 0 {
+        return RunScore::NotScored(NotScored::Errors);
+    }
+    if summary.status != RunStatus::Completed {
+        return RunScore::NotScored(NotScored::Incomplete);
+    }
+    let (Some(spec), Some(resolved)) = (spec, resolved_params) else { return RunScore::NotScored(NotScored::NoData) };
+    let custom = custom_settings(r, spec, resolved);
+    if !custom.is_empty() {
+        return RunScore::NotScored(NotScored::CustomSettings(custom));
+    }
+    let repeat_scores: Vec<f64> = summary
+        .repeats
+        .iter()
+        .map(|rep| rep.ops_per_sec)
+        .filter(|ops| ops.is_finite() && *ops > 0.0)
+        .map(|ops| analysis::score::score(ops, r))
+        .collect();
+    if repeat_scores.is_empty() {
+        return RunScore::NotScored(NotScored::NoData);
+    }
+    let score = repeat_scores.iter().sum::<f64>() / repeat_scores.len() as f64;
+    let ci95_half = analysis::sample_stats(&repeat_scores).filter(|s| s.n >= 2).map(|s| s.ci95_half);
+    RunScore::Scored { score, repeat_scores, ci95_half }
+}
+
+/// `evaluate` over the JSON columns as stored. Parse failures give `NotScored::NoData`, after the not-a-benchmark and
+/// no-reference checks; a missing summary is `Incomplete`.
+pub fn evaluate_json(
+    workload_id: &str,
+    workload_version: &str,
+    spec_json: Option<&str>,
+    resolved_params_json: Option<&str>,
+    summary_json: Option<&str>,
+) -> RunScore {
+    let r = match lookup(workload_id, workload_version) {
+        Ok(r) => r,
+        Err(n) => return RunScore::NotScored(n),
+    };
+    let summary = match summary_json {
+        None => None,
+        Some(s) => match serde_json::from_str::<RunSummary>(s) {
+            Ok(v) => Some(v),
+            Err(_) => return RunScore::NotScored(NotScored::NoData),
+        },
+    };
+    let spec = spec_json.and_then(|s| serde_json::from_str::<RunSpec>(s).ok());
+    let resolved = resolved_params_json.and_then(|s| serde_json::from_str::<Value>(s).ok());
+    evaluate_with(r, spec.as_ref(), resolved.as_ref(), summary.as_ref())
+}
+
+/// What makes the run differ from the reference run, user-readable; empty when the run is at reference settings.
+/// Mode, duration, repeats, soak, seed, verify_every, label, ambient and abort do not count: the score is a rate.
+pub fn custom_settings(r: &Reference, spec: &RunSpec, resolved: &Value) -> Vec<String> {
+    let mut out = Vec::new();
+    if spec.threads != 0 {
+        out.push(format!("threads {} (reference: auto)", spec.threads));
+    }
+    if spec.pinning != Pinning::None {
+        let name = match spec.pinning {
+            Pinning::PhysicalFirst => "physical cores first",
+            Pinning::Cores => "selected cores",
+            Pinning::CoreCycle => "core cycling",
+            Pinning::None => "none",
+        };
+        out.push(format!("pinning {name} (reference: none)"));
+    }
+    if !spec.cores.is_empty() {
+        out.push("core selection".to_string());
+    }
+    if spec.load_schedule.is_some() {
+        out.push("idle/load transitions".to_string());
+    }
+    if spec.max_iterations.is_some() {
+        out.push("iteration cap".to_string());
+    }
+    out.extend(params_diff(r, resolved));
+    out
+}
+
+/// The params that differ from the reference run's, as "{key} {value} (reference {refvalue})", sorted by key.
+/// Keys in `r.ignore_params` are skipped; numbers compare by value (1400 equals 1400.0).
+pub fn params_diff(r: &Reference, resolved: &Value) -> Vec<String> {
+    let Some(have) = resolved.as_object() else { return vec!["params unreadable".to_string()] };
+    let want = match serde_json::from_str::<Value>(r.params_json) {
+        Ok(Value::Object(m)) => m,
+        _ => return vec!["reference params unreadable".to_string()],
+    };
+    let mut keys: Vec<&String> = want.keys().chain(have.keys()).collect();
+    keys.sort();
+    keys.dedup();
+    let mut out = Vec::new();
+    for key in keys {
+        if r.ignore_params.contains(&key.as_str()) {
+            continue;
+        }
+        let (a, b) = (have.get(key), want.get(key));
+        if !same_value(a, b) {
+            out.push(format!("{key} {} (reference {})", show(a), show(b)));
+        }
+    }
+    out
+}
+
+fn same_value(a: Option<&Value>, b: Option<&Value>) -> bool {
+    match (a, b) {
+        (Some(Value::Number(x)), Some(Value::Number(y))) => x.as_f64() == y.as_f64(),
+        _ => a == b,
+    }
+}
+
+fn show(v: Option<&Value>) -> String {
+    match v {
+        None => "unset".to_string(),
+        Some(Value::String(s)) => s.clone(),
+        Some(v) => v.to_string(),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use analysis::score::{REFERENCES, SCORE_SCALE};
+    use engine::{RepeatSummary, RunEvent};
+    use serde_json::json;
+    use workload_api::{CONTRACT_VERSION, Descriptor, Mode, Requirements, WorkloadClass};
+
+    fn refr(id: &str) -> &'static Reference {
+        REFERENCES.iter().find(|r| r.workload_id == id).unwrap()
+    }
+
+    fn ref_params(id: &str) -> Value {
+        serde_json::from_str(refr(id).params_json).unwrap()
+    }
+
+    fn repeat(i: u32, ops_per_sec: f64) -> RepeatSummary {
+        RepeatSummary { repeat: i, wall_ns: 1, busy_ns: 1, ops: 1, bytes: 0, ops_per_sec, iterations: 1, errors: 0 }
+    }
+
+    fn summary(status: RunStatus, errors: u64, ops: &[f64]) -> RunSummary {
+        RunSummary {
+            status,
+            wall_ns: 10,
+            iterations: 1,
+            errors,
+            repeats: ops.iter().enumerate().map(|(i, o)| repeat(i as u32, *o)).collect(),
+            failure: None,
+            hw_errors: 0,
+            hw_memory_errors: 0,
+            hw_sources: Vec::new(),
+            abort: None,
+            abandoned_workers: 0,
+        }
+    }
+
+    fn spec(id: &str) -> RunSpec {
+        RunSpec::new(id, Mode::Bench)
+    }
+
+    fn ok_summary(id: &str, n: usize) -> RunSummary {
+        summary(RunStatus::Completed, 0, &vec![refr(id).ops_per_sec; n])
+    }
+
+    fn eval(id: &str, version: &str, sp: &RunSpec, params: &Value, sum: &RunSummary) -> RunScore {
+        evaluate(id, version, Some(sp), Some(params), Some(sum))
+    }
+
+    fn scored(s: &RunScore) -> (f64, usize, Option<f64>) {
+        match s {
+            RunScore::Scored { score, repeat_scores, ci95_half } => (*score, repeat_scores.len(), *ci95_half),
+            other => panic!("expected Scored, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn every_reference_params_json_is_an_object() {
+        for r in REFERENCES {
+            let v: Value = serde_json::from_str(r.params_json).unwrap_or_else(|e| panic!("{}: {e}", r.workload_id));
+            assert!(v.is_object(), "{}", r.workload_id);
+            for k in r.ignore_params {
+                assert!(v.get(k).is_some(), "{} ignores {k}, which is not a param", r.workload_id);
+            }
+        }
+    }
+
+    #[test]
+    fn default_params_score_ten_thousand() {
+        let s = eval("cpu.fft", "1.0.0", &spec("cpu.fft"), &ref_params("cpu.fft"), &ok_summary("cpu.fft", 3));
+        let (score, n, ci) = scored(&s);
+        assert!((score - 10_000.0).abs() < 1e-6);
+        assert_eq!(n, 3);
+        assert!(ci.is_some_and(|c| c.abs() < 1e-6));
+        assert_eq!(s.value(), Some(score));
+        assert_eq!(s.cell(), "10,000");
+    }
+
+    #[test]
+    fn score_is_linear_in_ops() {
+        let id = "cpu.sort";
+        let sum = summary(RunStatus::Completed, 0, &[refr(id).ops_per_sec * 1.5]);
+        let s = eval(id, "1.0.0", &spec(id), &ref_params(id), &sum);
+        assert!((scored(&s).0 - 15_000.0).abs() < 1e-6);
+    }
+
+    #[test]
+    fn threads_make_the_run_custom() {
+        let mut sp = spec("cpu.fft");
+        sp.threads = 8;
+        let s = eval("cpu.fft", "1.0.0", &sp, &ref_params("cpu.fft"), &ok_summary("cpu.fft", 1));
+        let RunScore::NotScored(NotScored::CustomSettings(list)) = &s else { panic!("{s:?}") };
+        assert!(list.iter().any(|l| l.contains("threads 8")), "{list:?}");
+        assert_eq!(s.cell(), "—");
+        assert_eq!(s.value(), None);
+    }
+
+    #[test]
+    fn other_engine_settings_make_the_run_custom() {
+        let mut sp = spec("cpu.fft");
+        sp.pinning = Pinning::PhysicalFirst;
+        sp.cores = vec![0, 1];
+        sp.max_iterations = Some(5);
+        sp.load_schedule = Some(engine::LoadSchedule::default());
+        let list = custom_settings(refr("cpu.fft"), &sp, &ref_params("cpu.fft"));
+        assert_eq!(
+            list,
+            vec![
+                "pinning physical cores first (reference: none)",
+                "core selection",
+                "idle/load transitions",
+                "iteration cap"
+            ]
+        );
+    }
+
+    #[test]
+    fn rate_irrelevant_settings_stay_scored() {
+        let mut sp = spec("cpu.fft");
+        sp.mode = Mode::Stress;
+        sp.duration = std::time::Duration::from_secs(5);
+        sp.repeats = 7;
+        sp.verify_every = 3;
+        sp.seed = 99;
+        sp.label = Some("x".into());
+        sp.ambient_c = Some(21.0);
+        sp.soak = Some(engine::Soak { idle_before_ms: 1000, cooldown_ms: 1000 });
+        let s = eval("cpu.fft", "1.0.0", &sp, &ref_params("cpu.fft"), &ok_summary("cpu.fft", 1));
+        assert!((scored(&s).0 - 10_000.0).abs() < 1e-6);
+    }
+
+    #[test]
+    fn a_changed_param_names_the_key() {
+        let mut p = ref_params("cpu.fft");
+        p["size_log2"] = json!(12);
+        p["isa"] = json!("avx2");
+        let s = eval("cpu.fft", "1.0.0", &spec("cpu.fft"), &p, &ok_summary("cpu.fft", 1));
+        let RunScore::NotScored(n @ NotScored::CustomSettings(list)) = &s else { panic!("{s:?}") };
+        assert_eq!(list, &vec!["isa avx2 (reference auto)".to_string(), "size_log2 12 (reference 13)".to_string()]);
+        assert_eq!(n.short(), "custom settings");
+        assert_eq!(
+            n.detail(),
+            "Not scored: custom settings — isa avx2 (reference auto), size_log2 12 (reference 13)"
+        );
+    }
+
+    #[test]
+    fn missing_and_extra_params_are_reported() {
+        let mut p = ref_params("cpu.fft");
+        p.as_object_mut().unwrap().remove("rounds");
+        p["extra"] = json!(true);
+        let d = params_diff(refr("cpu.fft"), &p);
+        assert_eq!(d, vec!["extra true (reference unset)".to_string(), "rounds unset (reference 1400)".to_string()]);
+        assert_eq!(params_diff(refr("cpu.fft"), &json!([1])), vec!["params unreadable".to_string()]);
+    }
+
+    #[test]
+    fn ignored_params_do_not_matter() {
+        let mut p = ref_params("storage.seq");
+        p["dir"] = json!("D:\\sbtest");
+        let s = eval("storage.seq", "0.1.0", &spec("storage.seq"), &p, &ok_summary("storage.seq", 2));
+        assert!((scored(&s).0 - 10_000.0).abs() < 1e-6);
+        let mut g = ref_params("gpu.fp32");
+        g["device"] = json!(1);
+        let s = eval("gpu.fp32", "0.2.0", &spec("gpu.fp32"), &g, &ok_summary("gpu.fp32", 1));
+        assert!((scored(&s).0 - 10_000.0).abs() < 1e-6);
+        // The ignore list is per reference: "dir" is a real param for a workload that does not ignore it.
+        let mut m = ref_params("cpu.fft");
+        m["dir"] = json!("x");
+        assert!(!params_diff(refr("cpu.fft"), &m).is_empty());
+    }
+
+    #[test]
+    fn numbers_compare_by_value() {
+        let mut p = ref_params("cpu.fft");
+        p["rounds"] = json!(1400.0);
+        let s = eval("cpu.fft", "1.0.0", &spec("cpu.fft"), &p, &ok_summary("cpu.fft", 1));
+        assert!((scored(&s).0 - 10_000.0).abs() < 1e-6);
+        p["rounds"] = json!(1400.5);
+        assert!(!params_diff(refr("cpu.fft"), &p).is_empty());
+    }
+
+    #[test]
+    fn verify_errors_beat_the_status() {
+        let id = "cpu.fft";
+        let sum = summary(RunStatus::CompletedWithErrors, 1, &[refr(id).ops_per_sec]);
+        let s = eval(id, "1.0.0", &spec(id), &ref_params(id), &sum);
+        assert_eq!(s, RunScore::NotScored(NotScored::Errors));
+        assert_eq!(s.cell(), "—");
+        let mut hw = ok_summary(id, 1);
+        hw.hw_errors = 1;
+        assert_eq!(eval(id, "1.0.0", &spec(id), &ref_params(id), &hw), RunScore::NotScored(NotScored::Errors));
+        let mut ab = ok_summary(id, 1);
+        ab.abandoned_workers = 1;
+        assert_eq!(eval(id, "1.0.0", &spec(id), &ref_params(id), &ab), RunScore::NotScored(NotScored::Errors));
+    }
+
+    #[test]
+    fn unfinished_statuses_are_incomplete() {
+        let id = "cpu.fft";
+        for status in [RunStatus::Failed, RunStatus::Cancelled, RunStatus::Aborted, RunStatus::CompletedWithErrors] {
+            let sum = summary(status, 0, &[refr(id).ops_per_sec]);
+            let s = eval(id, "1.0.0", &spec(id), &ref_params(id), &sum);
+            assert_eq!(s, RunScore::NotScored(NotScored::Incomplete), "{status:?}");
+        }
+        let none = evaluate(id, "1.0.0", Some(&spec(id)), Some(&ref_params(id)), None);
+        assert_eq!(none, RunScore::NotScored(NotScored::Incomplete));
+        assert_eq!(NotScored::Incomplete.short(), "incomplete");
+    }
+
+    #[test]
+    fn test_workloads_are_not_benchmarks() {
+        for id in NOT_BENCHMARKS {
+            let s = evaluate(id, "1.0.0", None, None, None);
+            assert_eq!(s, RunScore::NotScored(NotScored::NotABenchmark), "{id}");
+        }
+        assert_eq!(NotScored::NotABenchmark.short(), "test workload");
+    }
+
+    #[test]
+    fn unknown_versions_and_ids_have_no_reference() {
+        let s = evaluate("cpu.fft", "9.9.9", None, None, None);
+        let RunScore::NotScored(n) = &s else { panic!("{s:?}") };
+        assert_eq!(*n, NotScored::NoReference { workload_id: "cpu.fft".into(), version: "9.9.9".into() });
+        assert_eq!(n.short(), "no reference (v9.9.9)");
+        let plugin = evaluate("cpu.sample.xorshift", "1.2.3", None, None, None);
+        assert!(matches!(plugin, RunScore::NotScored(NotScored::NoReference { .. })));
+        // The Vulkan ray tracer deliberately has no reference (it is not a test workload).
+        let rt = evaluate_json("gpu.rt", "0.1.0", None, None, None);
+        let RunScore::NotScored(n) = &rt else { panic!("{rt:?}") };
+        assert_eq!(n.detail(), "Not scored: no reference value for gpu.rt v0.1.0 yet");
+    }
+
+    #[test]
+    fn single_repeat_has_no_interval() {
+        let s = eval("cpu.fft", "1.0.0", &spec("cpu.fft"), &ref_params("cpu.fft"), &ok_summary("cpu.fft", 1));
+        assert_eq!(scored(&s).2, None);
+    }
+
+    #[test]
+    fn interval_covers_the_spread() {
+        let id = "cpu.fft";
+        let o = refr(id).ops_per_sec;
+        let sum = summary(RunStatus::Completed, 0, &[o * 0.9, o * 1.1]);
+        let (score, n, ci) = scored(&eval(id, "1.0.0", &spec(id), &ref_params(id), &sum));
+        assert!((score - 10_000.0).abs() < 1e-6);
+        assert_eq!(n, 2);
+        assert!(ci.is_some_and(|c| c > 0.0));
+    }
+
+    #[test]
+    fn bad_repeats_are_dropped_not_averaged() {
+        let id = "cpu.fft";
+        let o = refr(id).ops_per_sec;
+        let sum = summary(RunStatus::Completed, 0, &[o, f64::NAN, 0.0, o]);
+        let (score, n, _) = scored(&eval(id, "1.0.0", &spec(id), &ref_params(id), &sum));
+        assert_eq!(n, 2);
+        assert!((score - 10_000.0).abs() < 1e-6);
+    }
+
+    #[test]
+    fn all_bad_or_no_repeats_is_no_data() {
+        let id = "cpu.fft";
+        let sum = summary(RunStatus::Completed, 0, &[0.0, 0.0, -1.0]);
+        let s = eval(id, "1.0.0", &spec(id), &ref_params(id), &sum);
+        assert_eq!(s, RunScore::NotScored(NotScored::NoData));
+        let empty = summary(RunStatus::Completed, 0, &[]);
+        assert_eq!(eval(id, "1.0.0", &spec(id), &ref_params(id), &empty), RunScore::NotScored(NotScored::NoData));
+        assert_eq!(NotScored::NoData.short(), "no data");
+    }
+
+    #[test]
+    fn missing_spec_or_params_is_no_data() {
+        let id = "cpu.fft";
+        let sum = ok_summary(id, 1);
+        let s = evaluate(id, "1.0.0", None, Some(&ref_params(id)), Some(&sum));
+        assert_eq!(s, RunScore::NotScored(NotScored::NoData));
+        let s = evaluate(id, "1.0.0", Some(&spec(id)), None, Some(&sum));
+        assert_eq!(s, RunScore::NotScored(NotScored::NoData));
+    }
+
+    #[test]
+    fn json_parse_failures_are_no_data() {
+        let id = "cpu.fft";
+        let spec_json = serde_json::to_string(&spec(id)).unwrap();
+        let params = refr(id).params_json;
+        let sum = serde_json::to_string(&ok_summary(id, 1)).unwrap();
+        let good = evaluate_json(id, "1.0.0", Some(&spec_json), Some(params), Some(&sum));
+        assert!((scored(&good).0 - 10_000.0).abs() < 1e-6);
+        let bad = RunScore::NotScored(NotScored::NoData);
+        assert_eq!(evaluate_json(id, "1.0.0", Some("{"), Some(params), Some(&sum)), bad);
+        assert_eq!(evaluate_json(id, "1.0.0", Some(&spec_json), Some("nope"), Some(&sum)), bad);
+        assert_eq!(evaluate_json(id, "1.0.0", Some(&spec_json), Some(params), Some("{}")), bad);
+        assert_eq!(evaluate_json(id, "1.0.0", None, Some(params), Some(&sum)), bad);
+        // No summary yet is incomplete, not bad data.
+        let unfinished = evaluate_json(id, "1.0.0", Some(&spec_json), Some(params), None);
+        assert_eq!(unfinished, RunScore::NotScored(NotScored::Incomplete));
+        // Unscorable ids are reported as such even with garbage columns.
+        let tests = evaluate_json("mem.pattern", "1.0.0", Some("{"), Some("{"), Some("{"));
+        assert_eq!(tests, RunScore::NotScored(NotScored::NotABenchmark));
+    }
+
+    #[test]
+    fn cell_and_details() {
+        let sc = RunScore::Scored { score: 10_412.6, repeat_scores: vec![10_412.6], ci95_half: None };
+        assert_eq!(sc.cell(), "10,413");
+        let custom =
+            NotScored::CustomSettings(vec!["threads 8 (reference: auto)".into(), "rounds 5 (reference 1400)".into()]);
+        assert_eq!(
+            custom.detail(),
+            "Not scored: custom settings — threads 8 (reference: auto), rounds 5 (reference 1400)"
+        );
+        for n in [
+            NotScored::NotABenchmark,
+            NotScored::Incomplete,
+            NotScored::Errors,
+            NotScored::NoData,
+            NotScored::NoReference { workload_id: "a".into(), version: "1".into() },
+        ] {
+            assert!(n.detail().starts_with("Not scored: "), "{n:?}");
+        }
+        assert!(SCORE_SCALE > 0.0);
+    }
+
+    /// The reference box persisted these exact params strings; replaying them must score as the reference.
+    #[test]
+    fn replayed_reference_runs_score_ten_thousand() {
+        for id in ["cpu.fft", "mem.bandwidth", "storage.seq"] {
+            let r = refr(id);
+            let mut params = r.params_json.to_string();
+            if id == "storage.seq" {
+                params = params.replace(r#""dir":"""#, r#""dir":"D:\\sbtest""#);
+                assert!(params.contains("sbtest"));
+            }
+            let spec_json = serde_json::to_string(&spec(id)).unwrap();
+            let sum = serde_json::to_string(&summary(RunStatus::Completed, 0, &[r.ops_per_sec; 3])).unwrap();
+            let s = evaluate_json(id, r.version, Some(&spec_json), Some(&params), Some(&sum));
+            assert!((scored(&s).0 - 10_000.0).abs() < 1e-6, "{id}: {s:?}");
+        }
+    }
+
+    /// Records one finished run through a store recorder.
+    fn record(store: &mut crate::Store, id: &str, version: &str, params: Value, sum: RunSummary) -> crate::RunId {
+        let descriptor = Descriptor {
+            id: id.into(),
+            version: version.into(),
+            class: WorkloadClass::Cpu,
+            name: "n".into(),
+            description: "d".into(),
+            params_schema: json!({"type": "object"}),
+            default_params: params.clone(),
+            ops_unit: "op".into(),
+            requirements: Requirements::default(),
+            contract_version: CONTRACT_VERSION,
+        };
+        let mut rec = store.recorder();
+        let run = rec
+            .record(&RunEvent::Started {
+                run_id: uuid::Uuid::new_v4(),
+                started_at: chrono::Utc::now(),
+                spec: spec(id),
+                descriptor,
+                resolved_params: params,
+                threads: 1,
+                channels: Vec::new(),
+                system: engine::SystemInfo::default(),
+                affinity: Vec::new(),
+                cycle: Vec::new(),
+            })
+            .unwrap()
+            .unwrap();
+        rec.record(&RunEvent::Finished(sum)).unwrap();
+        rec.finish().unwrap();
+        run
+    }
+
+    #[test]
+    fn run_rows_carry_version_and_score() {
+        let mut store = crate::Store::open_in_memory().unwrap();
+        let id = "cpu.fft";
+        let ops = refr(id).ops_per_sec;
+        let good = record(&mut store, id, "1.0.0", ref_params(id), summary(RunStatus::Completed, 0, &[ops, ops]));
+        let errored = record(
+            &mut store,
+            id,
+            "1.0.0",
+            ref_params(id),
+            summary(RunStatus::CompletedWithErrors, 2, &[ops]),
+        );
+        let old = record(&mut store, id, "0.9.0", ref_params(id), summary(RunStatus::Completed, 0, &[ops]));
+
+        let rows = store.list_runs(10).unwrap();
+        assert_eq!(rows.len(), 3);
+        let by_id = |i: crate::RunId| rows.iter().find(|r| r.id == i).unwrap();
+        assert_eq!(by_id(good).workload_version, "1.0.0");
+        assert!((scored(&by_id(good).score).0 - 10_000.0).abs() < 1e-6);
+        assert_eq!(by_id(errored).score, RunScore::NotScored(NotScored::Errors));
+        assert_eq!(by_id(old).workload_version, "0.9.0");
+        assert!(matches!(by_id(old).score, RunScore::NotScored(NotScored::NoReference { .. })));
+
+        let detail = store.get_run(good).unwrap();
+        assert_eq!(detail.row.workload_version, "1.0.0");
+        assert!((scored(&detail.row.score).0 - 10_000.0).abs() < 1e-6);
+        let again = store.get_runs(&[good, errored]).unwrap();
+        assert_eq!(again[1].score, RunScore::NotScored(NotScored::Errors));
+    }
+}

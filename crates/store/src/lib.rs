@@ -19,6 +19,7 @@ mod max_temp;
 pub use max_temp::MaxTemp;
 mod regression;
 mod roles;
+pub mod score;
 mod suites;
 mod thermal;
 pub use thermal::{THERMAL_NOTE, ThermalSubject};
@@ -258,9 +259,7 @@ impl Store {
 
     /// Runs matching `f`, most recent first.
     pub fn list_runs_filtered(&self, f: &RunFilter) -> Result<Vec<RunRow>, StoreError> {
-        let mut sql = String::from(
-            "SELECT id, uuid, workload_id, mode, label, started_at, status, summary_json FROM runs WHERE 1=1",
-        );
+        let mut sql = format!("SELECT {RUN_ROW_COLS} FROM runs WHERE 1=1");
         let mut args: Vec<rusqlite::types::Value> = Vec::new();
         for (col, v) in [("label", &f.label), ("workload_id", &f.workload_id), ("mode", &f.mode)] {
             if let Some(v) = v {
@@ -287,9 +286,7 @@ impl Store {
 
     /// The given runs in input order; `NotFound` for the first missing id.
     pub fn get_runs(&self, ids: &[RunId]) -> Result<Vec<RunRow>, StoreError> {
-        let mut st = self.conn.prepare(
-            "SELECT id, uuid, workload_id, mode, label, started_at, status, summary_json FROM runs WHERE id = ?1",
-        )?;
+        let mut st = self.conn.prepare(&format!("SELECT {RUN_ROW_COLS} FROM runs WHERE id = ?1"))?;
         let mut out = Vec::with_capacity(ids.len());
         for &id in ids {
             out.push(st.query_row(params![id], row_to_run).optional()?.ok_or(StoreError::NotFound(id))?);
@@ -479,20 +476,26 @@ impl Store {
         let found = self
             .conn
             .query_row(
-                "SELECT id, uuid, workload_id, mode, label, started_at, status, summary_json, spec_json, resolved_params_json, system_json, affinity_json, channels_json, devices_json, crash_json, derived_json FROM runs WHERE id = ?1",
+                &format!(
+                    concat!(
+                        "SELECT {}, system_json, affinity_json, channels_json, devices_json, crash_json, ",
+                        "derived_json FROM runs WHERE id = ?1"
+                    ),
+                    RUN_ROW_COLS
+                ),
                 params![id],
                 |r| {
                     Ok((
                         row_to_run(r)?,
-                        r.get::<_, String>(8)?,
                         r.get::<_, String>(9)?,
+                        r.get::<_, String>(10)?,
                         r.get::<_, Option<String>>(7)?,
-                        r.get::<_, Option<String>>(10)?,
                         r.get::<_, Option<String>>(11)?,
-                        r.get::<_, String>(12)?,
-                        r.get::<_, Option<String>>(13)?,
+                        r.get::<_, Option<String>>(12)?,
+                        r.get::<_, String>(13)?,
                         r.get::<_, Option<String>>(14)?,
                         r.get::<_, Option<String>>(15)?,
+                        r.get::<_, Option<String>>(16)?,
                     ))
                 },
             )
@@ -525,6 +528,12 @@ impl Store {
     }
 }
 
+/// Columns `row_to_run` reads, in this order (indices 0-10); queries may append more after them.
+pub(crate) const RUN_ROW_COLS: &str = concat!(
+    "id, uuid, workload_id, mode, label, started_at, status, summary_json, ",
+    "workload_version, spec_json, resolved_params_json"
+);
+
 fn row_to_run(r: &rusqlite::Row<'_>) -> rusqlite::Result<RunRow> {
     let summary: Option<String> = r.get(7)?;
     let parsed = summary.as_deref().and_then(|s| serde_json::from_str::<serde_json::Value>(s).ok());
@@ -540,10 +549,22 @@ fn row_to_run(r: &rusqlite::Row<'_>) -> rusqlite::Result<RunRow> {
     } else {
         Some(repeat_ops_per_sec.iter().sum::<f64>() / repeat_ops_per_sec.len() as f64)
     };
+    let workload_id: String = r.get(2)?;
+    let workload_version: String = r.get(8)?;
+    let spec_json: Option<String> = r.get(9)?;
+    let resolved_params_json: Option<String> = r.get(10)?;
+    let score = score::evaluate_json(
+        &workload_id,
+        &workload_version,
+        spec_json.as_deref(),
+        resolved_params_json.as_deref(),
+        summary.as_deref(),
+    );
     Ok(RunRow {
         id: r.get(0)?,
         uuid: r.get(1)?,
-        workload_id: r.get(2)?,
+        workload_id,
+        workload_version,
         mode: r.get(3)?,
         label: r.get(4)?,
         started_at: r.get(5)?,
@@ -551,6 +572,7 @@ fn row_to_run(r: &rusqlite::Row<'_>) -> rusqlite::Result<RunRow> {
         ops_per_sec_mean,
         repeat_ops_per_sec,
         errors,
+        score,
     })
 }
 
@@ -625,6 +647,8 @@ pub struct RunRow {
     pub uuid: String,
     /// Workload id.
     pub workload_id: String,
+    /// `Descriptor.version` the run was recorded with.
+    pub workload_version: String,
     /// "stress" or "bench".
     pub mode: String,
     /// User label.
@@ -639,6 +663,8 @@ pub struct RunRow {
     pub repeat_ops_per_sec: Vec<f64>,
     /// Total verify errors.
     pub errors: Option<i64>,
+    /// Score against the reference system, computed on read (see [`score`]).
+    pub score: score::RunScore,
 }
 
 /// Full detail of a stored run.

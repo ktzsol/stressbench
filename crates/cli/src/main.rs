@@ -2031,6 +2031,47 @@ mod tests {
         }
     }
 
+    /// Scores are only comparable while the reference matches the workload: a version bump or a changed default
+    /// parameter must come with a new measurement.
+    #[test]
+    fn every_builtin_benchmark_has_a_current_reference() {
+        let all = workloads_cpu::factories()
+            .into_iter()
+            .chain(workloads_mem::factories())
+            .chain(workloads_gpu::factories())
+            .chain(workloads_storage::factories())
+            .chain(workloads_sys::factories());
+        let mut ids = Vec::new();
+        for f in all {
+            let d = f.descriptor();
+            ids.push(d.id.clone());
+            if analysis::score::NOT_BENCHMARKS.contains(&d.id.as_str()) || d.id == "gpu.rt" {
+                continue;
+            }
+            let Some(r) = analysis::score::reference(&d.id, &d.version) else {
+                panic!(
+                    "{} v{} has no reference: re-measure the reference and update analysis::score::REFERENCES",
+                    d.id, d.version
+                );
+            };
+            let diff = store::score::params_diff(r, &d.default_params);
+            assert!(
+                diff.is_empty(),
+                "default params of {} v{} differ from its reference: {diff:?}; re-measure the reference and update \
+                 analysis::score::REFERENCES",
+                d.id,
+                d.version
+            );
+        }
+        // The storage and D3D12 factories exist on Windows only.
+        #[cfg(windows)]
+        for r in analysis::score::REFERENCES {
+            assert!(ids.iter().any(|i| i == r.workload_id), "reference for unknown built-in {}", r.workload_id);
+        }
+        #[cfg(not(windows))]
+        let _ = ids;
+    }
+
     fn desc() -> workload_api::Descriptor {
         workload_api::Descriptor {
             id: "cpu.sample.xorshift".into(),

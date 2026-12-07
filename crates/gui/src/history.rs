@@ -874,6 +874,8 @@ mod tests {
             ops_per_sec_mean: None,
             repeat_ops_per_sec: samples.to_vec(),
             errors: None,
+            workload_version: "1.0.0".into(),
+            score: store::score::RunScore::NotScored(store::score::NotScored::NoData),
         }
     }
 
