@@ -1,12 +1,13 @@
 //! Compare view: labelled run groups with mean, CI, Welch significance and a chart.
 use crate::{export, theme};
 use analysis::RegressionParams;
+use analysis::units::fmt_compact;
 use eframe::egui;
 use egui_plot::{GridMark, HLine, Line, Plot, PlotPoints, Points};
 use std::path::{Path, PathBuf};
 use store::compare::{
-    BASELINE_NOT_FOUND, CompareNote, CompareReport, CompareRequest, GroupReport, MULTIPLE_WORKLOADS, THERMAL_COLUMNS,
-    THERMAL_COMPARE_NOTE, thermal_cells,
+    BASELINE_NOT_FOUND, CompareNote, CompareReport, CompareRequest, GROUP_COLUMNS, MULTIPLE_WORKLOADS,
+    THERMAL_COLUMNS, THERMAL_COMPARE_NOTE, group_cells, thermal_cells,
 };
 use store::{RegressionInput, RegressionReport, Store, StoreError};
 
@@ -300,40 +301,6 @@ impl CompareView {
     }
 }
 
-fn group_row(ui: &mut egui::Ui, g: &GroupReport, is_baseline: bool) {
-    let dash = || "-".to_string();
-    let (n, mean, ci, cv, min, max) = match &g.group.stats {
-        Some(st) => (
-            st.n,
-            format!("{:.4e}", st.mean),
-            if st.n >= 2 && st.mean != 0.0 { format!("±{:.1}%", st.ci95_half / st.mean.abs() * 100.0) } else { dash() },
-            if st.n >= 2 { format!("{:.2}%", st.cv_pct) } else { dash() },
-            format!("{:.4e}", st.min),
-            format!("{:.4e}", st.max),
-        ),
-        None => (0, dash(), dash(), dash(), dash(), dash()),
-    };
-    let vs = if is_baseline {
-        "baseline".to_string()
-    } else {
-        match &g.vs_baseline {
-            Some(w) => format!("{:+.2}%{}", w.diff_pct, if w.significant_95 { " *" } else { "" }),
-            None => "n<2".to_string(),
-        }
-    };
-    ui.label(label_str(&g.group.label));
-    ui.label(g.group.run_ids.len().to_string());
-    ui.label(n.to_string());
-    ui.label(g.errors.to_string());
-    ui.label(mean);
-    ui.label(ci);
-    ui.label(cv);
-    ui.label(min);
-    ui.label(max);
-    ui.label(vs);
-    ui.end_row();
-}
-
 fn report_ui(ui: &mut egui::Ui, r: &CompareReport) {
     if let Some(d) = &r.mixed {
         ui.colored_label(theme::warn(ui), format!("warning: {d}"));
@@ -346,14 +313,25 @@ fn report_ui(ui: &mut egui::Ui, r: &CompareReport) {
         ui.weak("Use Bench mode with ≥2 repeats, or several runs per label, to get confidence intervals.");
     }
     egui::Grid::new("compare-table").striped(true).show(ui, |ui| {
-        for h in ["label", "runs", "n", "errors", "mean", "±CI95", "CV", "min", "max", "vs baseline"] {
-            ui.strong(h);
+        for h in GROUP_COLUMNS {
+            let resp = ui.strong(h);
+            if h == "score" {
+                resp.on_hover_text(analysis::score::SCORE_HELP);
+            }
         }
         ui.end_row();
-        for (i, g) in r.groups.iter().enumerate() {
-            group_row(ui, g, i == r.baseline);
+        for i in 0..r.groups.len() {
+            for c in group_cells(r, i) {
+                ui.label(c);
+            }
+            ui.end_row();
         }
     });
+    if r.groups.iter().any(|g| g.score.is_some()) {
+        ui.weak(store::score::reference_note());
+    }
+    let unit = if r.ops_unit.is_empty() || r.ops_unit == "mixed" { "ops" } else { r.ops_unit.as_str() };
+    ui.weak(format!("Throughput per repeat ({unit}/s): samples, mean and 95% CI"));
     chart(ui, r);
     ui.weak(CAVEAT);
     if !r.thermal.is_empty() {
@@ -388,7 +366,7 @@ fn chart(ui: &mut egui::Ui, r: &CompareReport) {
         .allow_double_click_reset(false)
         .include_x(-0.5)
         .include_x(n as f64 - 0.5)
-        .y_axis_formatter(|mark: GridMark, _| format!("{:.2e}", mark.value))
+        .y_axis_formatter(|mark: GridMark, _| fmt_compact(mark.value))
         .x_axis_formatter(move |mark: GridMark, _| {
             let v = mark.value;
             if (v - v.round()).abs() < 1e-6 && v >= 0.0 && (v.round() as usize) < names.len() {

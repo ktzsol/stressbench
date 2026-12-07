@@ -1551,7 +1551,7 @@ fn drive_run(handle: engine::RunHandle, rec: Option<Recorder<'_>>) -> (RunSummar
     let mut rec = rec;
     let mut stored_id = None;
 
-    let mut ui = Live::default();
+    let mut ui = Live { score_note: true, ..Live::default() };
     let mut summary: Option<RunSummary> = None;
     loop {
         match handle.events().recv_timeout(Duration::from_millis(250)) {
@@ -1618,6 +1618,8 @@ fn print_run_end(ui: &Live, summary: &RunSummary, stored_id: Option<i64>, worklo
 
 #[derive(Default)]
 struct Live {
+    /// Print the reference note on the `score:` line (the suite sets false: its `suite score:` line carries it).
+    score_note: bool,
     unit: String,
     repeats_total: u32,
     repeat: u32,
@@ -1944,7 +1946,8 @@ impl Live {
         let score = self.score(s);
         match &score {
             Some(store::score::RunScore::NotScored(n)) => println!("score: — ({})", n.detail()),
-            Some(sc) => println!("score: {}  ({})", sc.text(), store::score::reference_note()),
+            Some(sc) if self.score_note => println!("score: {}  ({})", sc.text(), store::score::reference_note()),
+            Some(sc) => println!("score: {}", sc.text()),
             None => {}
         }
         println!("wall: {:.2}s  iterations: {}  errors: {}", s.wall_ns as f64 / 1e9, s.iterations, s.errors);

@@ -1,5 +1,6 @@
 //! Per-core quality heat grid of the History run detail: cores grouped by L3, coloured by verdict.
 use crate::theme;
+use analysis::units::fmt_rate;
 use eframe::egui;
 use std::collections::BTreeMap;
 use store::CoreVerdict;
@@ -61,13 +62,13 @@ fn stats_text(s: &Option<store::ChannelStats>, prec: usize, unit: &str) -> Strin
 }
 
 /// Hover text of one core.
-pub(crate) fn tooltip(c: &store::CoreQuality) -> String {
+pub(crate) fn tooltip(c: &store::CoreQuality, unit: &str) -> String {
     let l3 = c.l3.map_or("?".to_string(), |l| l.to_string());
     let mut t = format!("Core {} · L3 {l3} · {}", c.core, store::core_verdict_text(c.verdict()));
     let cnt = |n: u64| if c.tested() || n > 0 { n.to_string() } else { "-".into() };
     if c.tested() {
-        let ops = c.ops_per_sec.map_or("n/a".to_string(), |v| format!("{v:.4e}"));
-        t.push_str(&format!("\niterations {} · busy {:.1} s · {ops} ops/s", c.iterations, c.busy_ns as f64 / 1e9));
+        let ops = c.ops_per_sec.map_or("n/a".to_string(), |v| fmt_rate(v, unit));
+        t.push_str(&format!("\niterations {} · busy {:.1} s · {ops}", c.iterations, c.busy_ns as f64 / 1e9));
     } else {
         t.push_str("\nno iterations on this core");
     }
@@ -143,7 +144,7 @@ fn paint_box(ui: &egui::Ui, rect: egui::Rect, v: CoreVerdict) -> egui::Color32 {
 }
 
 /// Header, grid, legend and notes.
-pub(crate) fn ui(ui: &mut egui::Ui, m: &store::CoreMap) {
+pub(crate) fn ui(ui: &mut egui::Ui, m: &store::CoreMap, unit: &str) {
     let tested = m.cores.iter().filter(|c| c.tested()).count();
     let mut head = format!("{tested}/{} cores tested · pinning {}", m.cores.len(), m.pinning.as_deref().unwrap_or("?"));
     if m.interrupted {
@@ -175,7 +176,7 @@ pub(crate) fn ui(ui: &mut egui::Ui, m: &store::CoreMap) {
                     egui::FontId::proportional(10.0),
                     col,
                 );
-                resp.on_hover_text(tooltip(c));
+                resp.on_hover_text(tooltip(c, unit));
             }
         });
     }
@@ -256,7 +257,7 @@ mod tests {
     fn tooltip_untested_suspect() {
         let mut c = q(4, Some(0), 0);
         c.suspect = true;
-        let t = tooltip(&c);
+        let t = tooltip(&c, "ops");
         assert!(t.contains("suspect") && t.contains("no iterations"), "{t}");
         assert!(!t.contains("MHz"), "{t}");
     }
@@ -269,11 +270,11 @@ mod tests {
         c.stretch_pct = Some(4.0);
         c.vid = Some(st(1.35, 9));
         c.power = Some(st(11.0, 9));
-        let t = tooltip(&c);
+        let t = tooltip(&c, "ops");
         assert!(t.contains("Core 7") && t.contains("L3 1") && t.contains("stretched"), "{t}");
         assert!(t.contains("4800") && t.contains("5000") && t.contains("+4.0 %"), "{t}");
         assert!(t.contains("1.350") && t.contains("11.0") && t.contains("samples 9"), "{t}");
-        assert!(t.contains("1.0000e2"), "{t}");
+        assert!(t.contains(&fmt_rate(100.0, "ops")), "{t}");
     }
 
     #[test]

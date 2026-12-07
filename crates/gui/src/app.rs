@@ -9,9 +9,10 @@ use crate::history::{HistoryAction, HistoryView};
 use crate::live::LiveStatus;
 use crate::monitor;
 use crate::settings::{self, GuiSettings, RunKind, WindowChoice};
-use crate::suite_run::{SuiteProgress, lock_suite};
+use crate::suite_run::{SuiteProgress, lock_suite, suite_score};
 use crate::theme::{self, ThemeChoice};
 use crate::track_view::{self, TrackView};
+use analysis::units::fmt_score;
 use eframe::egui;
 use egui_plot::PlotPoint;
 use engine::{Pinning, RunSpec};
@@ -247,6 +248,20 @@ fn suite_header(ui: &mut egui::Ui, p: &SuiteProgress, export_enabled: bool) -> O
     if let Some(e) = &p.error {
         ui.colored_label(theme::error(ui), e);
     }
+    match suite_score(p) {
+        Some(store::score::SuiteScore::Scored { score, steps }) => {
+            ui.horizontal(|ui| {
+                ui.label(egui::RichText::new(format!("Suite score {}", fmt_score(score))).size(20.0).strong())
+                    .on_hover_text(analysis::score::SCORE_HELP);
+                ui.weak(format!("geomean of {steps} {}", if steps == 1 { "step" } else { "steps" }));
+            });
+            ui.weak(store::score::reference_note());
+        }
+        Some(store::score::SuiteScore::NotScored(reason)) => {
+            ui.weak(format!("Suite score \u{2014} ({reason})"));
+        }
+        None => {}
+    }
     egui::Grid::new("suite-progress-steps").striped(true).show(ui, |ui| {
         for k in 1..=p.planned {
             let i = (k - 1) as usize;
@@ -262,6 +277,15 @@ fn suite_header(ui: &mut egui::Ui, p: &SuiteProgress, export_enabled: bool) -> O
                 }
                 (None, _, Some(suite::StepCheck::Skipped(m))) => {
                     ui.label(egui::RichText::new(format!("skipped: {m}")).weak());
+                }
+                _ => {
+                    ui.label("");
+                }
+            }
+            match p.step_scores.get(&k) {
+                Some(s) if !matches!(s, store::score::RunScore::NotScored(store::score::NotScored::NotABenchmark)) => {
+                    let (text, _, hover) = monitor::score_parts(s);
+                    ui.label(text).on_hover_text(hover);
                 }
                 _ => {
                     ui.label("");

@@ -547,7 +547,8 @@ mod tests {
             assert!(out.contains("Throughput per repeat (op/s)") || fmt == Format::Markdown);
             assert!(out.contains("Not scored: no reference value for t.x v1 yet"), "{out}");
             assert!(!out.contains("at default settings"), "{out}");
-            assert!(out.contains("105 op/s") && !out.contains("e2"), "{out}");
+            // The random run UUID is rendered and may contain "e2": check the rest of the report only.
+            assert!(out.contains("105 op/s") && !out.replace(&r.detail.row.uuid, "").contains("e2"), "{out}");
             assert!(out.contains("16.0 GiB") && out.contains("ACME"), "{out}");
             assert!(out.contains("size"), "{out}");
         }

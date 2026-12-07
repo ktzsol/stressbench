@@ -5,6 +5,7 @@ use crate::controller::{RunOptions, SharedLive, Sources, TelemetryChoice, lock_l
 use crate::live::{LiveRun, LiveStatus, StoreStatus};
 use engine::{AbortLimits, Engine, RunEvent, RunStatus};
 use std::any::Any;
+use std::collections::BTreeMap;
 use std::panic::AssertUnwindSafe;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
@@ -46,6 +47,8 @@ pub struct SuiteProgress {
     pub summary: Option<SuiteSummary>,
     /// Set when the driver panicked (the suite finished as Failed in the store).
     pub error: Option<String>,
+    /// Score of each step that ran to a summary, keyed by 1-based step (`StepRecord.step`).
+    pub step_scores: BTreeMap<u32, store::score::RunScore>,
 }
 
 // `LiveRun` has no Debug impl, so this one leaves its contents out.
@@ -61,8 +64,26 @@ impl std::fmt::Debug for SuiteProgress {
             .field("live", &self.live.is_some())
             .field("summary", &self.summary)
             .field("error", &self.error)
+            .field("step_scores", &self.step_scores)
             .finish_non_exhaustive()
     }
+}
+
+/// Suite composite once the suite has ended normally (`p.summary` is Some); None otherwise.
+pub(crate) fn suite_score(p: &SuiteProgress) -> Option<store::score::SuiteScore> {
+    p.summary.as_ref()?;
+    let steps: Vec<store::score::SuiteStep<'_>> = (1..=p.planned)
+        .map(|k| {
+            let rec = p.steps.iter().find(|r| r.step == k);
+            store::score::SuiteStep {
+                name: p.titles.get(k as usize - 1).map_or("", String::as_str),
+                workload_id: rec.map_or("", |r| r.workload.as_str()),
+                skipped: rec.is_some_and(|r| matches!(r.outcome, StepOutcome::Skipped(_))),
+                score: p.step_scores.get(&k),
+            }
+        })
+        .collect();
+    Some(store::score::suite_composite(&steps))
 }
 
 /// Cancel state shared by the UI and the driver: `press` cancels the current step's token and makes the driver stop
@@ -264,6 +285,61 @@ fn run_step(d: &Driver, st: &mut DriverState, k: u32, i: usize) -> StepRun {
             g.apply(&RunEvent::Finished(summary.clone()));
         }
     }
+    let score = lock_live(&live).score();
+    if let Some(s) = score {
+        lock_suite(&d.progress).step_scores.insert(k, s);
+    }
     d.cancel.clear();
     StepRun { outcome: suite::classify(step, &summary), run_id }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use store::score::{RunScore, SuiteScore};
+
+    fn scored(v: f64) -> RunScore {
+        RunScore::Scored { score: v, repeat_scores: vec![v], ci95_half: None }
+    }
+
+    fn rec(step: u32, workload: &str, outcome: StepOutcome) -> StepRecord {
+        StepRecord { step, workload: workload.into(), run_id: None, outcome }
+    }
+
+    fn progress(with_summary: bool) -> SuiteProgress {
+        let steps = vec![
+            rec(1, "cpu.fft", StepOutcome::Completed),
+            rec(2, "cpu.matmul", StepOutcome::Completed),
+            rec(3, "gpu.fft", StepOutcome::Skipped("x".into())),
+        ];
+        let summary = SuiteSummary { status: RunStatus::Completed, steps: steps.clone(), wall_s: 1.0 };
+        SuiteProgress {
+            planned: 3,
+            titles: vec!["a".into(), "b".into(), "c".into()],
+            steps,
+            summary: with_summary.then_some(summary),
+            step_scores: BTreeMap::from([(1, scored(10_000.0)), (2, scored(40_000.0))]),
+            ..SuiteProgress::default()
+        }
+    }
+
+    #[test]
+    fn composite_is_geomean_of_scored_steps() {
+        let Some(SuiteScore::Scored { score, steps }) = suite_score(&progress(true)) else { panic!("not scored") };
+        assert_eq!(steps, 2);
+        assert!((score - 20_000.0).abs() < 1e-6, "{score}");
+    }
+
+    #[test]
+    fn no_composite_before_the_suite_ends() {
+        assert!(suite_score(&progress(false)).is_none());
+    }
+
+    #[test]
+    fn step_without_score_blocks_the_composite() {
+        let mut p = progress(true);
+        p.step_scores.remove(&2);
+        let Some(SuiteScore::NotScored(why)) = suite_score(&p) else { panic!("scored") };
+        assert!(why.contains("no result"), "{why}");
+    }
 }

@@ -319,7 +319,14 @@ pub(crate) fn render_summary(
             let unit = if steps == 1 { "step" } else { "steps" };
             format!("suite score: {} (geomean of {steps} {unit}; {})", fmt_score(score), reference_note())
         }
-        SuiteScore::NotScored(why) => format!("suite score: — ({why})"),
+        SuiteScore::NotScored(why) => {
+            // Step lines that show scores need the note; the composite line carries it exactly once.
+            if step_scores.iter().flatten().any(|sc| matches!(sc, RunScore::Scored { .. })) {
+                format!("suite score: — ({why}); {}", reference_note())
+            } else {
+                format!("suite score: — ({why})")
+            }
+        }
     });
     lines.join("\n")
 }
@@ -460,8 +467,9 @@ pub(crate) fn run_suite(a: SuiteRunArgs, db: &Path, slot: &CancelSlot) -> Result
                 (Some(s), Some(id)) => Some(s.recorder_for_suite(id, k)),
                 _ => None,
             };
-            let (summary, run_id, ui) = crate::drive_run(handle, rec);
+            let (summary, run_id, mut ui) = crate::drive_run(handle, rec);
             slot.clear();
+            ui.score_note = false;
             crate::print_run_end(&ui, &summary, run_id, &step.workload, db);
             if let Some(sc) = ui.score(&summary) {
                 step_scores.insert(k, sc);
@@ -878,6 +886,12 @@ mod tests {
         let text = render_summary(&def, &s, None, &[None, None, None]);
         assert!(text.ends_with("suite score: — (CPU FFT: no result)"), "{text}");
         assert!(!text.contains("  score "), "{text}");
+        // A scored step line plus a blocked composite: the reference note appears once, on the composite line.
+        s.steps[1].outcome = StepOutcome::Completed;
+        let scored = RunScore::Scored { score: 1.0, repeat_scores: vec![1.0], ci95_half: None };
+        let text = render_summary(&def, &s, None, &[Some(scored), None, None]);
+        assert!(text.contains("suite score: —"), "{text}");
+        assert_eq!(text.matches(&reference_note()).count(), 1, "{text}");
     }
 
     #[test]

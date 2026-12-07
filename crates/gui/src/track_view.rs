@@ -404,14 +404,18 @@ fn series_ui(ui: &mut egui::Ui, se: &Series, ordinal: usize, n_series: usize, in
         parts.extend(hw.memory.as_ref().map(|m| format!("memory {m}")));
         ui.colored_label(theme::muted(ui), format!("hardware: {}", parts.join(" · ")));
         if let (Some(first), Some(last)) = (se.runs.first(), se.runs.last()) {
-            ui.label(format!(
+            let mut line = format!(
                 "runs {} · {} → {} ({:.1} days) · last run {:.1} days ago",
                 se.runs.len(),
                 date_of(&first.started_at),
                 date_of(&last.started_at),
                 last.point.days,
                 se.last_run_age_days
-            ));
+            );
+            if let Some(v) = last.score {
+                line.push_str(&format!(" · latest score {}", analysis::units::fmt_score(v)));
+            }
+            ui.label(line);
         }
         egui::Grid::new(sid.with("metrics")).striped(true).show(ui, |ui| {
             for h in ["Metric", "n", "change", "trend"] {

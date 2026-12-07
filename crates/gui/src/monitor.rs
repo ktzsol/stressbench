@@ -373,7 +373,7 @@ fn hw_errors_text(live: &LiveRun) -> String {
 }
 
 /// Score text, the reason it is missing (short) and the hover text.
-fn score_parts(score: &RunScore) -> (String, Option<String>, String) {
+pub(crate) fn score_parts(score: &RunScore) -> (String, Option<String>, String) {
     match score {
         RunScore::Scored { score, ci95_half, .. } => {
             let mut t = fmt_score(*score);
@@ -388,7 +388,7 @@ fn score_parts(score: &RunScore) -> (String, Option<String>, String) {
 }
 
 /// The score as a line of text of the given size, with the explanation on hover.
-fn score_line(ui: &mut egui::Ui, score: &RunScore, size: f32) {
+pub(crate) fn score_line(ui: &mut egui::Ui, score: &RunScore, size: f32) {
     let (text, reason, hover) = score_parts(score);
     ui.horizontal(|ui| {
         ui.label(RichText::new(text).size(size).strong()).on_hover_text(hover.as_str());

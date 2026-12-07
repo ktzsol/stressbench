@@ -1,5 +1,6 @@
 //! History view: filtered run table with mean ±CI, multi-select for Compare, and a run detail panel.
 use crate::{bundles, core_grid, export, theme};
+use analysis::units::{fmt_rate, fmt_score};
 use analysis::sample_stats;
 use eframe::egui;
 use engine::RepeatSummary;
@@ -14,7 +15,8 @@ const COL_STARTED: f32 = 140.0;
 const COL_WORKLOAD: f32 = 130.0;
 const COL_MODE: f32 = 50.0;
 const COL_STATUS: f32 = 130.0;
-const COL_OPS: f32 = 130.0;
+const COL_SCORE: f32 = 70.0;
+const COL_OPS: f32 = 160.0;
 const COL_ERRORS: f32 = 46.0;
 const TABLE_HEIGHT: f32 = 260.0;
 
@@ -27,15 +29,15 @@ pub enum HistoryAction {
     Compare(Vec<i64>),
 }
 
-/// "6.682e8 ±9.1%" with at least two repeats, "6.682e8" with one, "-" without samples.
+/// "<mean rate> ±9.1%" with at least two repeats, "<mean rate>" with one, "-" without samples (rate in human units).
 pub fn ops_ci_text(row: &RunRow) -> String {
     let Some(st) = sample_stats(&row.repeat_ops_per_sec) else {
         return "-".to_string();
     };
     if st.n >= 2 && st.mean > 0.0 {
-        format!("{:.3e} ±{:.1}%", st.mean, st.ci95_half / st.mean * 100.0)
+        format!("{} ±{:.1}%", fmt_rate(st.mean, row.unit()), st.ci95_half / st.mean * 100.0)
     } else {
-        format!("{:.3e}", st.mean)
+        fmt_rate(st.mean, row.unit())
     }
 }
 
@@ -47,6 +49,8 @@ struct RowText {
     workload: String,
     mode: String,
     status: String,
+    score: String,
+    score_hover: String,
     ops: String,
     errors: String,
     label: String,
@@ -61,6 +65,8 @@ impl RowText {
             workload: r.workload_id.clone(),
             mode: r.mode.clone(),
             status: r.status.clone().unwrap_or_else(|| "unfinished".to_string()),
+            score: r.score.cell(),
+            score_hover: crate::monitor::score_parts(&r.score).2,
             ops: ops_ci_text(r),
             errors: r.errors.map_or("-".to_string(), |e| e.to_string()),
             label: r.label.clone().unwrap_or_default(),
@@ -83,6 +89,14 @@ struct Detail {
     /// Frame-time line of an M6 scene run (or the "not available" line).
     frame_times: Option<String>,
     repeats: Vec<RepeatSummary>,
+    /// Run score (shown above the stats).
+    score: store::score::RunScore,
+    /// Unit of the run's throughput.
+    unit: String,
+    /// Unit of the per-core map (a sys.* run's map covers the CPU role, not the run unit).
+    core_unit: String,
+    /// Per-repeat score cells aligned with `repeats` ("" when not scored).
+    repeat_scores: Vec<String>,
     /// Per-role table (header, rows) of a composite (sys.*) run, each role in its own unit.
     roles: Option<(Vec<String>, Vec<Vec<String>>)>,
     hw: Option<String>,
@@ -121,13 +135,13 @@ fn load_detail(db: &Path, id: i64) -> Result<Detail, store::StoreError> {
     );
     let stats = match sample_stats(&r.repeat_ops_per_sec) {
         Some(st) if st.n >= 2 && st.mean > 0.0 => format!(
-            "mean {:.4e} ops/s   ±{:.2}% (95% CI)   CV {:.2}%   n={}",
-            st.mean,
+            "mean {}   ±{:.2}% (95% CI)   CV {:.2}%   n={}",
+            fmt_rate(st.mean, r.unit()),
             st.ci95_half / st.mean * 100.0,
             st.cv_pct,
             st.n
         ),
-        Some(st) => format!("mean {:.4e} ops/s   n={}", st.mean, st.n),
+        Some(st) => format!("mean {}   n={}", fmt_rate(st.mean, r.unit()), st.n),
         None => "no repeats recorded".to_string(),
     };
     let mut warnings = Vec::new();
@@ -249,6 +263,9 @@ fn load_detail(db: &Path, id: i64) -> Result<Detail, store::StoreError> {
             Err(e) => warnings.push(format!("Per-core quality map unavailable: {e}")),
         }
     }
+    let repeat_ops: Vec<f64> = repeats.iter().map(|x| x.ops_per_sec).collect();
+    let repeat_scores = repeat_score_cells(r, &repeat_ops);
+    let core_unit = if r.workload_id.starts_with("sys.") { "ops".to_string() } else { r.unit().to_string() };
     Ok(Detail {
         header,
         stats,
@@ -258,6 +275,10 @@ fn load_detail(db: &Path, id: i64) -> Result<Detail, store::StoreError> {
         thermal,
         frame_times,
         repeats,
+        score: r.score.clone(),
+        unit: r.unit().to_string(),
+        core_unit,
+        repeat_scores,
         roles,
         hw,
         failure,
@@ -269,6 +290,32 @@ fn load_detail(db: &Path, id: i64) -> Result<Detail, store::StoreError> {
         spec: pretty(&d.spec_json),
         system: d.system_json.as_deref().map(pretty).unwrap_or_else(|| "(not recorded)".to_string()),
     })
+}
+
+/// Per-repeat score cells aligned with `ops`: the repeat's score when the run is scored and the workload has a
+/// reference, "" otherwise.
+fn repeat_score_cells(row: &RunRow, ops: &[f64]) -> Vec<String> {
+    let scored = matches!(row.score, store::score::RunScore::Scored { .. });
+    ops.iter()
+        .map(|&o| {
+            scored
+                .then(|| store::score::repeat_score(&row.workload_id, &row.workload_version, o))
+                .flatten()
+                .map_or(String::new(), fmt_score)
+        })
+        .collect()
+}
+
+/// Label cell like `cell` that also shows `hover` on hover.
+fn hover_cell(ui: &mut egui::Ui, w: f32, text: &str, hover: &str) {
+    ui.allocate_ui_with_layout(
+        egui::vec2(w, ui.spacing().interact_size.y),
+        egui::Layout::left_to_right(egui::Align::Center),
+        |ui| {
+            ui.set_min_width(w);
+            ui.add(egui::Label::new(text).truncate()).on_hover_text(hover);
+        },
+    );
 }
 
 fn cell(ui: &mut egui::Ui, w: f32, text: &str) {
@@ -518,7 +565,8 @@ impl HistoryView {
                 (COL_WORKLOAD, "workload"),
                 (COL_MODE, "mode"),
                 (COL_STATUS, "status"),
-                (COL_OPS, "ops/s ±CI95"),
+                (COL_SCORE, "score"),
+                (COL_OPS, "throughput ±CI95"),
                 (COL_ERRORS, "errors"),
             ] {
                 if t == "id" {
@@ -562,6 +610,7 @@ impl HistoryView {
                         cell(ui, COL_WORKLOAD, &t.workload);
                         cell(ui, COL_MODE, &t.mode);
                         cell(ui, COL_STATUS, &t.status);
+                        hover_cell(ui, COL_SCORE, &t.score, &t.score_hover);
                         cell(ui, COL_OPS, &t.ops);
                         cell(ui, COL_ERRORS, &t.errors);
                         if clickable_cell(ui, ui.available_width().max(60.0), &t.label, sel) {
@@ -578,6 +627,10 @@ impl HistoryView {
         let Some((_, d)) = self.detail.as_ref() else { return DetailClicks::default() };
         ui.separator();
         ui.strong(&d.header);
+        crate::monitor::score_line(ui, &d.score, 20.0);
+        if matches!(d.score, store::score::RunScore::Scored { .. }) {
+            ui.weak(store::score::reference_note());
+        }
         let export = export::buttons(ui, true);
         let bundle = ui
             .add(egui::Button::new("Save bundle").small())
@@ -602,13 +655,14 @@ impl HistoryView {
         }
         if !d.repeats.is_empty() {
             egui::Grid::new("history-repeats").striped(true).show(ui, |ui| {
-                for h in ["repeat", "ops/s", "iterations", "errors", "wall s"] {
+                for h in ["repeat", "throughput", "score", "iterations", "errors", "wall s"] {
                     ui.strong(h);
                 }
                 ui.end_row();
-                for r in &d.repeats {
+                for (idx, r) in d.repeats.iter().enumerate() {
                     ui.label(r.repeat.to_string());
-                    ui.label(format!("{:.4e}", r.ops_per_sec));
+                    ui.label(fmt_rate(r.ops_per_sec, &d.unit));
+                    ui.label(d.repeat_scores.get(idx).map_or("", String::as_str));
                     ui.label(r.iterations.to_string());
                     ui.label(r.errors.to_string());
                     ui.label(format!("{:.2}", r.wall_ns as f64 / 1e9));
@@ -647,7 +701,7 @@ impl HistoryView {
             egui::CollapsingHeader::new("Per-core quality")
                 .id_salt(("history-detail", "Per-core quality"))
                 .default_open(true)
-                .show(ui, |ui| core_grid::ui(ui, m));
+                .show(ui, |ui| core_grid::ui(ui, m, &d.core_unit));
         } else if let Some(hint) = &d.core_hint {
             ui.weak(hint);
         }
@@ -883,9 +937,29 @@ mod tests {
     #[test]
     fn ops_ci_text_cases() {
         assert_eq!(ops_ci_text(&row(&[])), "-");
-        assert_eq!(ops_ci_text(&row(&[6.682e8])), "6.682e8");
+        assert_eq!(ops_ci_text(&row(&[6.682e8])), fmt_rate(6.682e8, "ops"));
         let t = ops_ci_text(&row(&[100.0, 110.0, 90.0]));
-        assert!(t.starts_with("1.000e2 ±") && t.ends_with('%'), "{t}");
+        let prefix = format!("{} ±", fmt_rate(100.0, "ops"));
+        assert!(t.starts_with(&prefix) && t.ends_with('%'), "{t}");
+    }
+
+    #[test]
+    fn repeat_score_cells_only_when_scored() {
+        let ops = [1.0e9, 2.0e9];
+        let r = row(&ops);
+        assert_eq!(repeat_score_cells(&r, &ops), vec![String::new(), String::new()]);
+        let reference = &analysis::score::REFERENCES[0];
+        let mut r = row(&ops);
+        r.workload_id = reference.workload_id.into();
+        r.workload_version = reference.version.into();
+        r.score = store::score::RunScore::Scored { score: 1.0, repeat_scores: vec![1.0, 2.0], ci95_half: None };
+        let cells = repeat_score_cells(&r, &ops);
+        assert_eq!(cells.len(), 2);
+        for (c, o) in cells.iter().zip(ops) {
+            let want = fmt_score(store::score::repeat_score(&r.workload_id, &r.workload_version, o).unwrap());
+            assert_eq!(c, &want);
+            assert!(!c.is_empty());
+        }
     }
 
     fn temp_db() -> PathBuf {

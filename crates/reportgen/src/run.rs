@@ -307,12 +307,12 @@ pub(crate) fn run_body(r: &RunReport, system: bool) -> Vec<Block> {
     match &r.summary {
         None => b.push(Block::Para("Run did not finish; no per-repeat data.".into())),
         Some(s) => {
+            let score = match &row.score {
+                RunScore::Scored { .. } => row.score.text(),
+                RunScore::NotScored(n) => n.detail(),
+            };
             if let Some(st) = analysis::sample_stats(&row.repeat_ops_per_sec) {
                 let unit = row.unit();
-                let score = match &row.score {
-                    RunScore::Scored { .. } => row.score.text(),
-                    RunScore::NotScored(n) => n.detail(),
-                };
                 let mut kv = vec![
                     ("Score".to_string(), score),
                     ("n".to_string(), st.n.to_string()),
@@ -327,9 +327,11 @@ pub(crate) fn run_body(r: &RunReport, system: bool) -> Vec<Block> {
                     ));
                 }
                 b.push(Block::KeyValues(kv));
-                if matches!(row.score, RunScore::Scored { .. }) {
-                    b.push(Block::Para(store::score::reference_note()));
-                }
+            } else {
+                b.push(Block::KeyValues(vec![("Score".to_string(), score)]));
+            }
+            if matches!(row.score, RunScore::Scored { .. }) {
+                b.push(Block::Para(store::score::reference_note()));
             }
             // A composite run has no reference clock: its clock columns are omitted.
             let mixed = r.detail.row.workload_id.starts_with("sys.");
@@ -692,6 +694,65 @@ mod tests {
         r.thermal = None;
         let md = crate::render_run(&r, crate::Format::Markdown, &crate::Meta::now());
         assert!(!md.contains("## Thermal"), "{md}");
+    }
+
+    #[test]
+    fn score_row_is_shown_without_repeat_samples() {
+        let nd = store::score::NotScored::NoData;
+        let row = store::RunRow {
+            id: 1,
+            uuid: "u".into(),
+            workload_id: "cpu.mock".into(),
+            mode: "bench".into(),
+            label: None,
+            started_at: "2026-01-01T00:00:00Z".into(),
+            status: Some("completed".into()),
+            ops_per_sec_mean: None,
+            repeat_ops_per_sec: Vec::new(),
+            errors: None,
+            workload_version: "1.0.0".into(),
+            score: store::score::RunScore::NotScored(nd.clone()),
+            ops_unit: None,
+        };
+        let detail = store::RunDetail {
+            row,
+            spec_json: SPEC.into(),
+            resolved_params_json: "{}".into(),
+            summary_json: None,
+            system_json: None,
+            affinity_json: None,
+            channels_json: "[]".into(),
+            devices_json: None,
+            crash: None,
+            derived_json: None,
+        };
+        let summary = engine::RunSummary {
+            status: engine::RunStatus::Completed,
+            wall_ns: 1,
+            iterations: 0,
+            errors: 0,
+            repeats: Vec::new(),
+            failure: None,
+            hw_errors: 0,
+            hw_memory_errors: 0,
+            hw_sources: Vec::new(),
+            abort: None,
+            abandoned_workers: 0,
+        };
+        let r = RunReport {
+            detail,
+            summary: Some(summary),
+            points: None,
+            core_map: None,
+            link: None,
+            roles: None,
+            role_points: None,
+            thermal: None,
+            frame_times: None,
+            frame_times_unavailable: false,
+        };
+        let md = crate::render_run(&r, crate::Format::Markdown, &crate::Meta::now());
+        assert!(md.contains("Score") && md.contains(&nd.detail()), "{md}");
     }
 
     #[test]
