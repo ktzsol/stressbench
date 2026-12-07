@@ -176,6 +176,35 @@ fn fmt_secs(secs: u64) -> String {
     }
 }
 
+/// Splits seconds into (hours, minutes, seconds).
+fn split_hms(secs: u64) -> (u64, u64, u64) {
+    (secs / 3600, secs % 3600 / 60, secs % 60)
+}
+
+/// Joins h/min/s into seconds, clamped to the field's valid range 1..=86_400.
+fn join_hms(h: u64, m: u64, s: u64) -> u64 {
+    h.saturating_mul(3600)
+        .saturating_add(m.saturating_mul(60))
+        .saturating_add(s)
+        .clamp(1, 86_400)
+}
+
+/// Preset durations (seconds, button label) for a mode.
+fn duration_presets(mode: Mode) -> &'static [(u64, &'static str)] {
+    match mode {
+        Mode::Bench => &[(10, "10 s"), (30, "30 s"), (60, "1 min"), (120, "2 min"), (300, "5 min")],
+        Mode::Stress => &[
+            (900, "15 min"),
+            (1800, "30 min"),
+            (3600, "1 h"),
+            (7200, "2 h"),
+            (14_400, "4 h"),
+            (28_800, "8 h"),
+            (43_200, "12 h"),
+        ],
+    }
+}
+
 /// Duration column of the suite step grid: the duration and/or the iteration bound.
 fn step_bound_text(step: &suite::StepDef) -> String {
     let mut parts = Vec::new();
@@ -1112,12 +1141,30 @@ impl GuiApp {
         self.ambient_row(ui);
         ui.horizontal(|ui| {
             ui.label("Duration");
-            ui.add(
-                egui::DragValue::new(&mut self.duration_secs)
-                    .range(1..=86_400)
-                    .suffix(" s"),
-            )
-            .on_hover_text("Run time per repeat (Bench) or total run time (Stress)");
+            let tip = "Run time per repeat (Bench) or total run time (Stress)";
+            let (mut h, mut m, mut s) = split_hms(self.duration_secs);
+            let mut changed = ui
+                .add(egui::DragValue::new(&mut h).range(0..=24).suffix(" h"))
+                .on_hover_text(tip)
+                .changed();
+            changed |= ui
+                .add(egui::DragValue::new(&mut m).range(0..=59).suffix(" min"))
+                .on_hover_text(tip)
+                .changed();
+            changed |= ui
+                .add(egui::DragValue::new(&mut s).range(0..=59).suffix(" s"))
+                .on_hover_text(tip)
+                .changed();
+            if changed {
+                self.duration_secs = join_hms(h, m, s);
+            }
+        });
+        ui.horizontal_wrapped(|ui| {
+            for &(secs, label) in duration_presets(self.mode) {
+                if ui.selectable_label(self.duration_secs == secs, label).clicked() {
+                    self.duration_secs = secs;
+                }
+            }
         });
         let cycle = self.pinning == Pinning::CoreCycle;
         let thread_max = if self.pinning == Pinning::Cores {
@@ -2023,6 +2070,21 @@ mod tests {
         assert_eq!(super::fmt_secs(750), "12 min 30 s");
         assert_eq!(super::fmt_secs(720), "12 min");
         assert_eq!(super::fmt_secs(3900), "1 h 05 min");
+    }
+
+    #[test]
+    fn duration_hms() {
+        assert_eq!(super::split_hms(3725), (1, 2, 5));
+        assert_eq!(super::join_hms(1, 2, 5), 3725);
+        assert_eq!(super::join_hms(0, 0, 0), 1);
+        assert_eq!(super::join_hms(24, 59, 59), 86_400);
+        for mode in [super::Mode::Bench, super::Mode::Stress] {
+            for &(secs, _) in super::duration_presets(mode) {
+                assert!((1..=86_400).contains(&secs));
+                let (h, m, s) = super::split_hms(secs);
+                assert_eq!(super::join_hms(h, m, s), secs);
+            }
+        }
     }
 
     #[test]
