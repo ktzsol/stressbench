@@ -7,6 +7,7 @@
 - Rust 1.94 or newer (`rust-version` in the workspace `Cargo.toml`), edition 2024. Install it with `rustup`.
 - A GPU with a Vulkan driver, and for the `.d3d12` workloads a Direct3D 12 GPU, only to run the GPU workloads and the
   live GPU tests. Building does not need them.
+- To package (zip or installer): cargo-about (`cargo install --locked --features cli cargo-about`).
 - To make the installer: Inno Setup 7 (see "Packaging").
 
 The repository is one Cargo workspace (`crates/*`). The SQLite library is bundled. The compiled GPU shaders are
@@ -107,7 +108,9 @@ powershell -NoProfile -ExecutionPolicy Bypass -File packaging\build.ps1
 
 It builds the two executables with `cargo build --release --locked`, downloads the PawnIO module package, checks its
 SHA-256 against a pinned value (it also downloads the PawnIO setup once to check its pinned hash), stages the files
-and writes the outputs to `target\packaging\out`:
+and writes the outputs to `target\packaging\out`. While staging it generates `THIRD-PARTY-RUST.txt` (crate list and
+full licence texts) with cargo-about from `packaging\about.toml` and `packaging\about.hbs`; it fails on a crate licence
+that is not in `accepted`. Outputs:
 
 - `Stressbench-<version>-portable-x64.zip`
 - `Stressbench-<version>-setup-x64.exe`

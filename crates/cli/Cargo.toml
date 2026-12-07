@@ -30,6 +30,7 @@ uuid.workspace = true
 
 [build-dependencies]
 embed-manifest.workspace = true
+embed-resource.workspace = true
 
 [[bin]]
 name = "stressbench"

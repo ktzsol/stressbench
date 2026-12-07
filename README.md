@@ -29,7 +29,7 @@ It has a graphical interface (`stressbench-gui`) and a command-line tool (`stres
 - Portable zip: unpack it anywhere. It does not install PawnIO, so install PawnIO yourself if you want the sensors
   above.
 
-Source code: `<STRESSBENCH_SOURCE_URL>`
+Source code: https://github.com/ktzsol/stressbench
 
 ## Quick start
 

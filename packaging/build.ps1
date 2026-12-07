@@ -69,6 +69,7 @@ if (-not $Version) {
 Write-Host "Stressbench version $Version"
 
 # b. release build
+if (-not (Get-Command cargo-about -ErrorAction SilentlyContinue)) { throw 'cargo-about not found (cargo install --locked --features cli cargo-about)' }
 Push-Location $root
 try {
   if (-not $SkipBuild) {
@@ -111,6 +112,12 @@ Copy-Item -LiteralPath (Join-Path $root 'target\release\stressbench.exe') -Desti
 Copy-Item -LiteralPath (Join-Path $root 'target\release\stressbench-gui.exe') -Destination $stage
 Copy-Item -LiteralPath (Join-Path $root 'LICENSE') -Destination (Join-Path $stage 'LICENSE.txt')
 Copy-Item -LiteralPath (Join-Path $PSScriptRoot 'THIRD-PARTY-NOTICES.txt') -Destination $stage
+Push-Location $root
+try {
+  Invoke-Native 'cargo about' {
+    cargo about generate --locked --workspace --fail -c packaging/about.toml -o (Join-Path $stage 'THIRD-PARTY-RUST.txt') packaging/about.hbs
+  }
+} finally { Pop-Location }
 Copy-Item -LiteralPath (Join-Path $PSScriptRoot 'README.txt') -Destination $stage
 foreach ($n in $WantedModules) { Copy-Item -LiteralPath $found[$n] -Destination (Join-Path $stage "pawnio-modules\$n") }
 Copy-Item -LiteralPath $found['COPYING'] -Destination (Join-Path $stage 'pawnio-modules\COPYING.txt')

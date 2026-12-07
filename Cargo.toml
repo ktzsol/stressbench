@@ -21,6 +21,7 @@ jsonschema = { version = "0.63.1", default-features = false }
 ctrlc = "3.5.3"
 libloading = "0.9.1"
 embed-manifest = "1.5.1"
+embed-resource = "3.0.12"
 windows = { version = "0.62.2", features = [
     "Win32_Foundation",
     "Win32_Graphics_Dxgi",

@@ -21,4 +21,4 @@ Plugins (optional)
   only), or load one explicitly with --plugin <absolute path>.
 
 Licence and sources
-  See LICENSE.txt and THIRD-PARTY-NOTICES.txt. Source code: <STRESSBENCH_SOURCE_URL>
+  See LICENSE.txt and THIRD-PARTY-NOTICES.txt. Source code: https://github.com/ktzsol/stressbench

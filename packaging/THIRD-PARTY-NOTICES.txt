@@ -3,7 +3,7 @@ Stressbench third-party notices
 
 Stressbench
   Licensed under the GNU General Public License, version 3 or later (see LICENSE.txt).
-  Source code: <STRESSBENCH_SOURCE_URL>
+  Source code: https://github.com/ktzsol/stressbench
 
 PawnIO modules (bundled, unmodified)
   Files: pawnio-modules\AMDFamily17.bin, pawnio-modules\IntelMSR.bin,
@@ -19,5 +19,12 @@ PawnIO driver (NOT included)
   see https://pawnio.eu/.
 
 Rust libraries
-  Stressbench statically links Rust crates, each under its own licence. The exact list is in the Cargo.lock file of
-  the source repository: <STRESSBENCH_SOURCE_URL>
+  Stressbench statically links Rust crates, each under its own licence. The full licence texts and the crate list
+  are in THIRD-PARTY-RUST.txt (installed next to this file).
+  Rust standard library: MIT OR Apache-2.0, (c) The Rust Project contributors (both licence texts are included in
+  THIRD-PARTY-RUST.txt via other crates).
+  SQLite (bundled via rusqlite/libsqlite3-sys) is in the public domain.
+
+Fonts
+  The GUI uses Windows system fonts (Segoe UI, Segoe UI Symbol, Consolas) loaded at runtime from %WINDIR%\Fonts.
+  No fonts are shipped; egui's bundled fonts are disabled.
