@@ -231,6 +231,21 @@ impl FormState {
     }
 }
 
+/// (field label, selected option, hint) for every Enum field of `form` whose selected option has a hint, in form order.
+pub fn selected_option_hints(form: &FormState) -> Vec<(String, String, String)> {
+    form.fields
+        .iter()
+        .filter_map(|f| {
+            let (FieldKind::Enum(opts), FieldValue::Text(s)) = (&f.kind, &f.value) else {
+                return None;
+            };
+            let i = opts.iter().position(|o| o == s)?;
+            let hint = f.option_help.get(i)?;
+            Some((f.label.clone(), s.clone(), hint.clone()))
+        })
+        .collect()
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -371,6 +386,22 @@ mod tests {
         let a = form.fields.iter().find(|f| f.key == "a").unwrap();
         assert_eq!(a.option_help, ["hx", "hy"]);
         assert!(form.build_params().is_ok());
+    }
+
+    #[test]
+    fn selected_option_hints_only_for_hinted_enums() {
+        let mut form = form_for(json!({"type":"object","properties":{
+            "a":{"type":"string","enum":["x","y"],"enumDescriptions":["hx","hy"]},
+            "b":{"type":"string","enum":["p","q"]},
+            "c":{"type":"integer"}}}));
+        let a = form.fields.iter_mut().find(|f| f.key == "a").unwrap();
+        a.value = FieldValue::Text("y".into());
+        let hints = selected_option_hints(&form);
+        assert_eq!(hints, [(a_label(&form), "y".to_string(), "hy".to_string())]);
+    }
+
+    fn a_label(form: &FormState) -> String {
+        form.fields.iter().find(|f| f.key == "a").unwrap().label.clone()
     }
 
     #[test]

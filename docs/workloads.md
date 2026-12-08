@@ -176,6 +176,13 @@ Throughput unit: `MiB`.
 | `pages` | string | `auto` | `auto`, `large`, `normal` | auto falls back to normal pages; large requires the Lock pages in memory right and a re-logon |
 | `numa` | string | `auto` | `auto`, `local`, `remote` | auto = OS first-touch placement; local/remote prefer the worker CPU's NUMA node or the next node |
 
+`test` options:
+
+- `cycle`: Moving inversions, random and address in turn. Default: the general check, for a short run or a long soak.
+- `moving_inversions`: One bit pattern per round (zeros, alternating, stripes, then a walking bit), written, checked and inverted going up and down memory. Finds stuck bits and neighbouring bits that disturb each other; all 71 patterns take 71 rounds.
+- `random`: Fresh random data every round, checked and then inverted. Closest to real use; best for hunting rare errors from memory overclocks or tight timings.
+- `address`: Each word holds its own offset, inverted on alternate rounds. Finds addressing faults (data landing in the wrong place).
+
 ## GPU
 
 GPU workloads use Vulkan compute or graphics. The workloads with the `.d3d12` suffix use Direct3D 12 instead. All

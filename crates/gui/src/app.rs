@@ -4,7 +4,7 @@ use crate::controller::{
     HwErrorsChoice, RunController, RunOptions, TelemetryChoice, default_db_path, lock_live,
 };
 use crate::export;
-use crate::form::{FieldKind, FieldValue, FormState};
+use crate::form::{FieldKind, FieldValue, FormState, selected_option_hints};
 use crate::history::{HistoryAction, HistoryView};
 use crate::live::LiveStatus;
 use crate::monitor;
@@ -805,6 +805,7 @@ impl GuiApp {
                 if let Some(e) = &self.last_error {
                     ui.colored_label(theme::error(ui), e);
                 }
+                self.about_tile(ui);
                 return;
             }
             let params = self
@@ -840,6 +841,42 @@ impl GuiApp {
             });
             if let Some(e) = &self.last_error {
                 ui.colored_label(theme::error(ui), e);
+            }
+            self.about_tile(ui);
+        });
+    }
+
+    /// The "About this run" tile under Start/Stop.
+    fn about_tile(&self, ui: &mut egui::Ui) {
+        if self.run_kind == RunKind::Suite {
+            let Some(def) = self.suites.get(self.selected_suite).map(|l| &l.def) else {
+                return;
+            };
+            monitor::card(ui, |ui| {
+                ui.strong(&def.name);
+                ui.add(egui::Label::new(egui::RichText::new(&def.description).weak()).wrap());
+            });
+            return;
+        }
+        let Some(cur) = self.descriptors.get(self.selected) else {
+            return;
+        };
+        let hints = self.forms.get(&cur.id).map(selected_option_hints).unwrap_or_default();
+        monitor::card(ui, |ui| {
+            ui.strong(self.workload_label(cur));
+            ui.add(egui::Label::new(egui::RichText::new(&cur.description).weak()).wrap());
+            if !cur.stresses.is_empty() {
+                ui.add(egui::Label::new(format!("Stresses: {}", cur.stresses.join(" · "))).wrap());
+            }
+            if let Some(label) = self.plugin_labels.get(&cur.id) {
+                ui.label(egui::RichText::new(format!("From {label}")).weak());
+            }
+            ui.label(format!("Unit: {}", cur.ops_unit));
+            for (label, option, hint) in hints {
+                ui.horizontal_wrapped(|ui| {
+                    ui.strong(format!("{label}: {option}"));
+                    ui.label(egui::RichText::new(hint).weak());
+                });
             }
         });
     }
@@ -1011,7 +1048,6 @@ impl GuiApp {
             ui.label("No suites available.");
             return;
         };
-        ui.add(egui::Label::new(egui::RichText::new(&def.description).weak()).wrap());
         let (est, lower_bound) = def.estimated();
         let prefix = if lower_bound { "at least " } else { "" };
         ui.label(format!("Estimated: {prefix}{}", fmt_secs(est.as_secs())));
@@ -1162,14 +1198,6 @@ impl GuiApp {
                     ui.selectable_value(&mut self.selected, i, n.as_str());
                 }
             });
-        ui.add(egui::Label::new(egui::RichText::new(&cur.description).weak()).wrap());
-        if !cur.stresses.is_empty() {
-            ui.add(egui::Label::new(format!("Stresses: {}", cur.stresses.join(" · "))).wrap());
-        }
-        if let Some(label) = self.plugin_labels.get(&cur.id) {
-            ui.label(egui::RichText::new(format!("From {label}")).weak());
-        }
-        ui.label(format!("Unit: {}", cur.ops_unit));
         ui.separator();
         ui.horizontal(|ui| {
             ui.label("Mode");
@@ -1377,12 +1405,6 @@ impl GuiApp {
                         resp.on_hover_text(h);
                     }
                 });
-                if let (FieldKind::Enum(opts), FieldValue::Text(s)) = (&f.kind, &f.value) {
-                    let hint = opts.iter().position(|o| o == s).and_then(|i| f.option_help.get(i));
-                    if let Some(hint) = hint {
-                        ui.label(egui::RichText::new(hint).weak().small());
-                    }
-                }
             }
             if ui.button("Reset to defaults").clicked() {
                 form.reset();

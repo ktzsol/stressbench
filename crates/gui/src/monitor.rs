@@ -477,7 +477,7 @@ fn card_value(live: &LiveRun, g: &ChartGroup) -> String {
 }
 
 /// A framed block spanning the full width of `ui`.
-fn card(ui: &mut egui::Ui, add: impl FnOnce(&mut egui::Ui)) {
+pub(crate) fn card(ui: &mut egui::Ui, add: impl FnOnce(&mut egui::Ui)) {
     egui::Frame::group(ui.style()).show(ui, |ui| {
         ui.set_width(ui.available_width());
         add(ui);

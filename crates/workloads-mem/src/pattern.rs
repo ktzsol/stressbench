@@ -35,7 +35,13 @@ impl WorkloadFactory for PatternFactory {
                 "additionalProperties": false,
                 "x-order": ["test", "memory_pct", "size_mib", "pages", "numa"],
                 "properties": {
-                    "test": { "type": "string", "enum": ["cycle", "moving_inversions", "random", "address"], "default": "cycle" },
+                    "test": { "type": "string", "enum": ["cycle", "moving_inversions", "random", "address"], "default": "cycle",
+                        "enumDescriptions": [
+                            "Moving inversions, random and address in turn. Default: the general check, for a short run or a long soak.",
+                            "One bit pattern per round (zeros, alternating, stripes, then a walking bit), written, checked and inverted going up and down memory. Finds stuck bits and neighbouring bits that disturb each other; all 71 patterns take 71 rounds.",
+                            "Fresh random data every round, checked and then inverted. Closest to real use; best for hunting rare errors from memory overclocks or tight timings.",
+                            "Each word holds its own offset, inverted on alternate rounds. Finds addressing faults (data landing in the wrong place)."
+                        ] },
                     "memory_pct": {
                         "type": "integer",
                         "minimum": 1,
@@ -388,6 +394,16 @@ impl Workload for Pattern {
 mod tests {
     use super::*;
     use workload_api::CancelToken;
+
+    #[test]
+    fn test_option_hints_match_the_enum() {
+        let schema = PatternFactory.descriptor().params_schema;
+        let test = &schema["properties"]["test"];
+        let opts = test["enum"].as_array().unwrap();
+        let hints = test["enumDescriptions"].as_array().unwrap();
+        assert_eq!(hints.len(), opts.len());
+        assert!(hints.iter().all(|h| h.as_str().is_some_and(|s| !s.is_empty())));
+    }
 
     fn ctx() -> WorkerCtx {
         WorkerCtx { worker_index: 0, worker_count: 2, seed: 0x5EED, cancel: CancelToken::new() }
