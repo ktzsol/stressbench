@@ -315,9 +315,11 @@ pub(crate) fn render_summary(
         });
     }
     lines.push(match suite_composite(&inputs) {
-        SuiteScore::Scored { score, steps } => {
+        SuiteScore::Scored { score, steps, caveat_steps } => {
             let unit = if steps == 1 { "step" } else { "steps" };
-            format!("suite score: {} (geomean of {steps} {unit}; {})", fmt_score(score), reference_note())
+            let caveats =
+                if caveat_steps.is_empty() { String::new() } else { format!("; caveats in: {}", caveat_steps.join(", ")) };
+            format!("suite score: {} (geomean of {steps} {unit}{caveats}; {})", fmt_score(score), reference_note())
         }
         SuiteScore::NotScored(why) => {
             // Step lines that show scores need the note; the composite line carries it exactly once.
@@ -328,6 +330,9 @@ pub(crate) fn render_summary(
             }
         }
     });
+    if step_scores.iter().flatten().any(|sc| !sc.caveats().is_empty()) {
+        lines.push(store::score::CAVEAT_LEGEND.to_string());
+    }
     lines.join("\n")
 }
 
@@ -869,7 +874,7 @@ mod tests {
                 StepRecord { step: 3, workload: "mem.pattern".into(), run_id: None, outcome: StepOutcome::NotRun },
             ],
         };
-        let scored = RunScore::Scored { score: 12_345.6, repeat_scores: vec![12_345.6], ci95_half: None };
+        let scored = RunScore::Scored { score: 12_345.6, repeat_scores: vec![12_345.6], ci95_half: None, caveats: Vec::new() };
         let scores = [Some(scored), None, Some(RunScore::NotScored(NotScored::NotABenchmark))];
         let expected = format!(
             "suite demo: failed in 2m 5s (suite id 4)\n\
@@ -888,10 +893,33 @@ mod tests {
         assert!(!text.contains("  score "), "{text}");
         // A scored step line plus a blocked composite: the reference note appears once, on the composite line.
         s.steps[1].outcome = StepOutcome::Completed;
-        let scored = RunScore::Scored { score: 1.0, repeat_scores: vec![1.0], ci95_half: None };
+        let scored = RunScore::Scored { score: 1.0, repeat_scores: vec![1.0], ci95_half: None, caveats: Vec::new() };
         let text = render_summary(&def, &s, None, &[Some(scored), None, None]);
         assert!(text.contains("suite score: —"), "{text}");
         assert_eq!(text.matches(&reference_note()).count(), 1, "{text}");
+        assert!(!text.contains(store::score::CAVEAT_LEGEND), "{text}");
+    }
+
+    #[test]
+    fn caveated_steps_are_scored_starred_and_named() {
+        let def =
+            SuiteDef::from_json(r#"{"name": "demo", "steps": [{"name": "CPU FFT", "workload": "cpu.fft"}]}"#, "t")
+                .expect("parse");
+        let s = SuiteSummary {
+            status: engine::RunStatus::Completed,
+            wall_s: 1.0,
+            steps: vec![StepRecord { step: 1, workload: "cpu.fft".into(), run_id: Some(1), outcome: StepOutcome::Completed }],
+        };
+        let marked = RunScore::Scored {
+            score: 9_000.0,
+            repeat_scores: vec![9_000.0],
+            ci95_half: None,
+            caveats: vec![store::score::Caveat::Errors],
+        };
+        let text = render_summary(&def, &s, None, &[Some(marked)]);
+        assert!(text.contains("score 9,000 *"), "{text}");
+        assert!(text.contains("suite score: 9,000 (geomean of 1 step; caveats in: CPU FFT;"), "{text}");
+        assert_eq!(text.matches(store::score::CAVEAT_LEGEND).count(), 1, "{text}");
     }
 
     #[test]

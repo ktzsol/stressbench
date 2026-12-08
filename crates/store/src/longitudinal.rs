@@ -57,6 +57,9 @@ pub struct SeriesRun {
     /// The run's score value when Scored (`RunRow.score.value()`); None for role series and unscored runs.
     #[serde(default)]
     pub score: Option<f64>,
+    /// Caveat shorts of the run's score; empty when unscored or no caveats.
+    #[serde(default)]
+    pub score_caveats: Vec<String>,
 }
 
 /// °C/W series of one thermal subject ("CPU package", "GPU <name>") within a [`Series`].
@@ -174,6 +177,7 @@ struct Item {
     started_at: String,
     ops: f64,
     score: Option<f64>,
+    score_caveats: Vec<String>,
     key: ConfigKey,
     hw: HardwareKey,
     role: Option<SeriesRole>,
@@ -228,6 +232,7 @@ impl Store {
                 started_at: r.started_at.clone(),
                 ops,
                 score: r.score.value(),
+                score_caveats: r.score.caveats().iter().map(crate::score::Caveat::short).collect(),
                 key,
                 hw,
                 role: None,
@@ -275,7 +280,7 @@ impl Store {
                             };
                             let role =
                                 SeriesRole { role: t.role.clone(), workload: t.workload.clone(), ops_unit: t.ops_unit.clone() };
-                            let item = Item { ops, score: None, role: Some(role), ..it.clone() };
+                            let item = Item { ops, score: None, score_caveats: Vec::new(), role: Some(role), ..it.clone() };
                             match groups.iter_mut().find(|(r, _)| *r == t.role) {
                                 Some((_, g)) => g.push(item),
                                 None => groups.push((t.role.clone(), vec![item])),
@@ -385,6 +390,7 @@ impl Store {
                 started_at: it.started_at.clone(),
                 point: Point { run_id: it.id, days, ops_per_sec: it.ops, clock_mhz, ops_per_mhz, stretch_pct },
                 score: it.score,
+                score_caveats: it.score_caveats.clone(),
             });
         }
         let points: Vec<Point> = runs.iter().map(|r| r.point.clone()).collect();

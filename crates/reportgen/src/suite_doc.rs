@@ -89,9 +89,11 @@ pub(crate) fn suite_blocks(r: &SuiteReport, meta: &Meta) -> (String, Vec<Block>)
     }
     kv.push(("Steps".into(), steps_text(r)));
     let suite_score = match &r.composite {
-        SuiteScore::Scored { score, steps } => {
+        SuiteScore::Scored { score, steps, caveat_steps } => {
             let unit = if *steps == 1 { "step" } else { "steps" };
-            format!("{} (geomean of {steps} {unit})", fmt_score(*score))
+            let caveats =
+                if caveat_steps.is_empty() { String::new() } else { format!("; caveats in: {}", caveat_steps.join(", ")) };
+            format!("{} (geomean of {steps} {unit}{caveats})", fmt_score(*score))
         }
         SuiteScore::NotScored(why) => format!("{DASH} ({why})"),
     };
@@ -103,6 +105,9 @@ pub(crate) fn suite_blocks(r: &SuiteReport, meta: &Meta) -> (String, Vec<Block>)
         || r.steps.iter().any(|s| matches!(s.score, Some(RunScore::Scored { .. })));
     if any_scored {
         b.push(Block::Para(note.clone()));
+    }
+    if r.steps.iter().any(|s| s.score.as_ref().is_some_and(|sc| !sc.caveats().is_empty())) {
+        b.push(Block::Para(store::score::CAVEAT_LEGEND.to_string()));
     }
     if let Some(c) = &row.crash {
         b.push(Block::Warn(format!(

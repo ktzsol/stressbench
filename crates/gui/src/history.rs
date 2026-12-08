@@ -619,6 +619,9 @@ impl HistoryView {
                     });
                 }
             });
+        if self.texts.iter().any(|t| t.score.ends_with(" *")) {
+            ui.weak(store::score::CAVEAT_LEGEND);
+        }
         clicked
     }
 
@@ -952,7 +955,12 @@ mod tests {
         let mut r = row(&ops);
         r.workload_id = reference.workload_id.into();
         r.workload_version = reference.version.into();
-        r.score = store::score::RunScore::Scored { score: 1.0, repeat_scores: vec![1.0, 2.0], ci95_half: None };
+        r.score = store::score::RunScore::Scored {
+            score: 1.0,
+            repeat_scores: vec![1.0, 2.0],
+            ci95_half: None,
+            caveats: vec![store::score::Caveat::Errors],
+        };
         let cells = repeat_score_cells(&r, &ops);
         assert_eq!(cells.len(), 2);
         for (c, o) in cells.iter().zip(ops) {

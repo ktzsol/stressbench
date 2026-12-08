@@ -299,7 +299,7 @@ mod tests {
     use store::score::{RunScore, SuiteScore};
 
     fn scored(v: f64) -> RunScore {
-        RunScore::Scored { score: v, repeat_scores: vec![v], ci95_half: None }
+        RunScore::Scored { score: v, repeat_scores: vec![v], ci95_half: None, caveats: Vec::new() }
     }
 
     fn rec(step: u32, workload: &str, outcome: StepOutcome) -> StepRecord {
@@ -325,9 +325,29 @@ mod tests {
 
     #[test]
     fn composite_is_geomean_of_scored_steps() {
-        let Some(SuiteScore::Scored { score, steps }) = suite_score(&progress(true)) else { panic!("not scored") };
+        let Some(SuiteScore::Scored { score, steps, caveat_steps }) = suite_score(&progress(true)) else {
+            panic!("not scored")
+        };
         assert_eq!(steps, 2);
         assert!((score - 20_000.0).abs() < 1e-6, "{score}");
+        assert!(caveat_steps.is_empty());
+    }
+
+    #[test]
+    fn caveated_step_is_included_and_named() {
+        let mut p = progress(true);
+        p.step_scores.insert(
+            2,
+            RunScore::Scored {
+                score: 40_000.0,
+                repeat_scores: vec![40_000.0],
+                ci95_half: None,
+                caveats: vec![store::score::Caveat::Unfinished],
+            },
+        );
+        let Some(SuiteScore::Scored { steps, caveat_steps, .. }) = suite_score(&p) else { panic!("not scored") };
+        assert_eq!(steps, 2);
+        assert_eq!(caveat_steps, vec!["b".to_string()]);
     }
 
     #[test]

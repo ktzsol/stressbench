@@ -12,7 +12,7 @@ use store::compare::{
     CAVEAT, CompareNote, CompareReport, CompareRequest, GROUP_COLUMNS, THERMAL_COLUMNS, THERMAL_COMPARE_NOTE, group_cells,
     thermal_cells,
 };
-use store::score::RunScore;
+use store::score::{CAVEAT_LEGEND, Caveat, RunScore, score_cell};
 use store::{RegressionReport, RunDetail, RunRow, Store, StoreError};
 // the regression helpers live in the `store` crate's glob-exported module; alias them for readability
 use store as regression;
@@ -60,17 +60,25 @@ pub(crate) fn msg<T>(s: impl Into<String>) -> Result<T, ReportError> {
     Err(ReportError::Msg(s.into()))
 }
 
-/// The unit and score keys every run JSON gains: `ops_unit`, `score`, `score_ci95_half`, `score_note`.
+/// The unit and score keys every run JSON gains: `ops_unit`, `score`, `score_ci95_half`, `score_note` and, for a
+/// scored run, `score_caveats` (the caveat details; an empty array at reference conditions).
+///
+/// `score_note` is set whenever the score is missing (the reason) or present with caveats (their short labels);
+/// consumers must test `score` for null, never `score_note`, to decide whether a run is scored.
 fn score_fields(r: &RunRow) -> serde_json::Map<String, Value> {
-    let (ci, note) = match &r.score {
-        RunScore::Scored { ci95_half, .. } => (*ci95_half, None),
-        RunScore::NotScored(n) => (None, Some(n.short())),
+    let ci = match &r.score {
+        RunScore::Scored { ci95_half, .. } => *ci95_half,
+        RunScore::NotScored(_) => None,
     };
     let mut m = serde_json::Map::new();
     m.insert("ops_unit".into(), json!(r.ops_unit));
     m.insert("score".into(), json!(r.score.value()));
     m.insert("score_ci95_half".into(), json!(ci));
-    m.insert("score_note".into(), json!(note));
+    m.insert("score_note".into(), json!(r.score.note()));
+    if r.score.value().is_some() {
+        let details: Vec<String> = r.score.caveats().iter().map(Caveat::detail).collect();
+        m.insert("score_caveats".into(), json!(details));
+    }
     m
 }
 
@@ -188,6 +196,13 @@ fn render_text(r: &CompareReport) -> String {
         s.push_str(&store::score::reference_note());
         s.push('\n');
     }
+    if r.groups.iter().any(|g| !g.score_caveats.is_empty()) {
+        s.push_str(CAVEAT_LEGEND);
+        s.push('\n');
+        for g in r.groups.iter().filter(|g| !g.score_caveats.is_empty()) {
+            s.push_str(&format!("  {}: with caveats: {}\n", label_str(&g.group.label), g.score_caveats.join(", ")));
+        }
+    }
     if !r.thermal.is_empty() {
         let mut table: Vec<Vec<String>> = vec![THERMAL_COLUMNS.iter().map(|h| h.to_string()).collect()];
         table.extend((0..r.thermal.len()).map(|i| thermal_cells(r, i)));
@@ -219,6 +234,7 @@ fn render_json(r: &CompareReport) -> Value {
                 "stats": g.group.stats,
                 "vs_baseline": g.vs_baseline,
                 "score": g.score,
+                "score_caveats": g.score_caveats,
             })
         })
         .collect();
@@ -363,6 +379,13 @@ fn regress_text(r: &RegressionReport) -> String {
         s.push_str(&store::score::reference_note());
         s.push('\n');
     }
+    if r.config_score_caveats.iter().any(|c| !c.is_empty()) {
+        s.push_str(CAVEAT_LEGEND);
+        s.push('\n');
+        for (c, caveats) in p.configs.iter().zip(&r.config_score_caveats).filter(|(_, v)| !v.is_empty()) {
+            s.push_str(&format!("  {}: with caveats: {}\n", regression::label_text(&c.label), caveats.join(", ")));
+        }
+    }
     for run in &r.runs {
         if let Some(line) = regression::missing_clock_line(run) {
             s.push_str(&line);
@@ -423,6 +446,7 @@ fn regress_json(r: &RegressionReport) -> Value {
             let mut v = serde_json::to_value(c).unwrap_or(Value::Null);
             if let Some(o) = v.as_object_mut() {
                 o.insert("score".into(), json!(r.config_scores.get(i).copied().flatten()));
+                o.insert("score_caveats".into(), json!(r.config_score_caveats.get(i).cloned().unwrap_or_default()));
                 o.insert("verdict".into(), json!(c.verdict.key()));
                 o.insert("verdict_text".into(), json!(regression::verdict_text(c)));
                 o.insert("clock_coverage".into(), json!({"with_clock": c.clock_coverage.0, "total": c.clock_coverage.1}));
@@ -611,8 +635,14 @@ fn track_text(r: &store::TrackReport, max_age_days: Option<f64>) -> String {
         hw.extend(h.memory.as_ref().map(|m| format!("memory {m}")));
         s.push_str(&format!("hardware: {}\n", hw.join(" · ")));
         if let (Some(first), Some(last)) = (se.runs.first(), se.runs.last()) {
-            let latest =
-                last.score.map_or_else(String::new, |v| format!(" · latest score {}", analysis::units::fmt_score(v)));
+            let latest = last.score.map_or_else(String::new, |v| {
+                let note = if last.score_caveats.is_empty() {
+                    String::new()
+                } else {
+                    format!(" ({})", last.score_caveats.join(", "))
+                };
+                format!(" · latest score {}{note}", score_cell(v, &last.score_caveats))
+            });
             s.push_str(&format!(
                 "runs {} · {} → {} ({:.1} days){latest}\n",
                 se.runs.len(),
@@ -653,6 +683,9 @@ fn track_text(r: &store::TrackReport, max_age_days: Option<f64>) -> String {
     }
     if r.series.iter().any(|se| se.runs.last().is_some_and(|l| l.score.is_some())) {
         s.push_str(&format!("\n{}\n", store::score::reference_note()));
+    }
+    if r.series.iter().any(|se| se.runs.last().is_some_and(|l| l.score.is_some() && !l.score_caveats.is_empty())) {
+        s.push_str(&format!("{CAVEAT_LEGEND}\n"));
     }
     if !r.series.is_empty() {
         s.push_str(&skipped_text(r, "\n"));
@@ -1101,6 +1134,7 @@ mod tests {
                 },
                 group: g,
                 score: Some(10_000.0 + i as f64 * 1_000.0),
+                score_caveats: Vec::new(),
             })
             .collect();
         CompareReport {
@@ -1143,6 +1177,8 @@ mod tests {
         assert!(text.contains("score") && text.contains("11,000") && text.contains("100 MiB/s"), "{text}");
         assert_eq!(text.matches(&store::score::reference_note()).count(), 1, "{text}");
         assert!(!text.contains("e2"), "{text}");
+        assert!(!text.contains(store::score::CAVEAT_LEGEND), "{text}");
+        assert_eq!(j["groups"][0]["score_caveats"], json!([]));
         let mut r = r;
         r.mixed = Some("d".into());
         assert_eq!(render_json(&r)["mixed_configs"], json!(true));
@@ -1471,7 +1507,7 @@ mod tests {
     }
 
     fn scored_at(v: f64) -> RunScore {
-        RunScore::Scored { score: v, repeat_scores: vec![v; 3], ci95_half: None }
+        RunScore::Scored { score: v, repeat_scores: vec![v; 3], ci95_half: None, caveats: Vec::new() }
     }
 
     fn regress_report() -> RegressionReport {
@@ -1667,6 +1703,7 @@ mod tests {
                     started_at: format!("2026-01-{:02}T12:00:00+00:00", 1 + p.days as u32),
                     point: p.clone(),
                     score: None,
+                    score_caveats: Vec::new(),
                 })
                 .collect(),
             analysis: analyze(&pts, &LongParams::default()),
@@ -1758,6 +1795,78 @@ mod tests {
         let t = track_text(&track_report(vec![se]), None);
         assert_eq!(t.matches(&store::score::reference_note()).count(), 1, "{t}");
         assert!(t.contains(" days) · latest score 10,413\n"), "{t}");
+        assert!(!t.contains(store::score::CAVEAT_LEGEND), "{t}");
+        let mut se = track_series(5, false);
+        let last = se.runs.last_mut().unwrap();
+        last.score = Some(9_592.0);
+        last.score_caveats = vec!["custom settings".into()];
+        let t = track_text(&track_report(vec![se]), None);
+        assert!(t.contains(" days) · latest score 9,592 * (custom settings)\n"), "{t}");
+        assert_eq!(t.matches(store::score::CAVEAT_LEGEND).count(), 1, "{t}");
+    }
+
+    #[test]
+    fn caveated_group_is_marked_with_one_legend() {
+        let mut r = report(&[(1, "x", &[100.0, 101.0, 99.0]), (2, "y", &[110.0, 111.0, 109.0])]);
+        r.groups[1].score_caveats = vec!["errors".into(), "custom settings".into()];
+        let text = render_text(&r);
+        assert!(text.contains("11,000 *"), "{text}");
+        assert_eq!(text.matches(store::score::CAVEAT_LEGEND).count(), 1, "{text}");
+        assert!(text.contains("y: with caveats: errors, custom settings"), "{text}");
+        assert_eq!(render_json(&r)["groups"][1]["score_caveats"], json!(["errors", "custom settings"]));
+    }
+
+    #[test]
+    fn caveated_config_adds_the_legend_and_json_key() {
+        let mut r = regress_report();
+        r.config_score_caveats[1] = vec!["incomplete".into()];
+        let t = regress_text(&r);
+        assert!(t.contains("9,000 *"), "{t}");
+        assert_eq!(t.matches(store::score::CAVEAT_LEGEND).count(), 1, "{t}");
+        let v = regress_json(&r);
+        assert_eq!(v["configs"][1]["score_caveats"], json!(["incomplete"]));
+        assert_eq!(v["configs"][0]["score_caveats"], json!([]));
+    }
+
+    fn row_with(score: RunScore) -> RunRow {
+        RunRow {
+            id: 1,
+            uuid: "u".into(),
+            workload_id: "cpu.fft".into(),
+            mode: "bench".into(),
+            label: None,
+            started_at: "2026-01-01T00:00:00+00:00".into(),
+            status: Some("completed".into()),
+            ops_per_sec_mean: None,
+            repeat_ops_per_sec: vec![1.0],
+            errors: Some(0),
+            workload_version: "1.0.0".into(),
+            score,
+            ops_unit: None,
+        }
+    }
+
+    #[test]
+    fn score_fields_carry_caveats_next_to_the_score() {
+        use store::score::NotScored;
+        let marked = RunScore::Scored {
+            score: 9_000.0,
+            repeat_scores: vec![9_000.0],
+            ci95_half: None,
+            caveats: vec![Caveat::Errors, Caveat::CustomSettings(vec!["isa avx2 (reference auto)".into()])],
+        };
+        let m = score_fields(&row_with(marked));
+        assert_eq!(m["score"], json!(9_000.0));
+        assert_eq!(m["score_note"], json!("errors, custom settings"));
+        assert_eq!(m["score_caveats"], json!(["the run had errors", "custom settings: isa avx2 (reference auto)"]));
+        let clean = score_fields(&row_with(scored_at(10_000.0)));
+        assert_eq!(clean["score"], json!(10_000.0));
+        assert!(clean["score_note"].is_null());
+        assert_eq!(clean["score_caveats"], json!([]));
+        let none = score_fields(&row_with(RunScore::NotScored(NotScored::NoData)));
+        assert!(none["score"].is_null());
+        assert_eq!(none["score_note"], json!("no data"));
+        assert!(none.get("score_caveats").is_none());
     }
 
     #[test]

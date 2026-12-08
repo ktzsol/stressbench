@@ -1,5 +1,7 @@
 //! Run scores, computed at read time from the stored spec, resolved params and summary; nothing is persisted.
 //! The arithmetic and the reference table live in `analysis::score`; this module decides which runs are scorable.
+//! A run is scored at any settings: errors, an unfinished status and settings that differ from the reference run are
+//! caveats shown next to the score, never a reason to hide it.
 use analysis::score::{NOT_BENCHMARKS, Reference, reference};
 use analysis::units::fmt_score;
 use engine::{Pinning, RunSpec, RunStatus, RunSummary};
@@ -16,6 +18,9 @@ pub enum RunScore {
         repeat_scores: Vec<f64>,
         /// Half width of the 95% confidence interval of the mean score; `None` with a single repeat.
         ci95_half: Option<f64>,
+        /// What makes the run differ from reference conditions, in the order errors, unfinished, custom settings;
+        /// empty at reference conditions.
+        caveats: Vec<Caveat>,
     },
     /// Not scored, with the reason.
     NotScored(NotScored),
@@ -33,14 +38,43 @@ pub enum NotScored {
         /// Workload version.
         version: String,
     },
-    /// No summary, or the status is not `Completed`.
+    /// No summary at all.
     Incomplete,
-    /// `errors`, `hw_errors` or `abandoned_workers` is above zero.
-    Errors,
-    /// What differs from the reference, user-readable.
-    CustomSettings(Vec<String>),
-    /// Unparsable spec or summary, or no usable repeat.
+    /// Unparsable summary, or no usable repeat.
     NoData,
+}
+
+/// Why a score is shown with a mark: the run differs from reference conditions.
+#[derive(Debug, Clone, PartialEq)]
+pub enum Caveat {
+    /// Verify errors, hardware errors or abandoned workers.
+    Errors,
+    /// Status other than `Completed`/`CompletedWithErrors` (cancelled, aborted, failed) but with usable repeats.
+    Unfinished,
+    /// Settings that differ from the reference run (`custom_settings`), or `["settings unavailable"]` when the spec or
+    /// resolved params are missing or unparsable.
+    CustomSettings(Vec<String>),
+}
+
+impl Caveat {
+    /// Short label for a cell or note.
+    pub fn short(&self) -> String {
+        match self {
+            Self::Errors => "errors",
+            Self::Unfinished => "incomplete",
+            Self::CustomSettings(_) => "custom settings",
+        }
+        .to_string()
+    }
+
+    /// Full text for a tooltip or detail line.
+    pub fn detail(&self) -> String {
+        match self {
+            Self::Errors => "the run had errors".to_string(),
+            Self::Unfinished => "the run did not complete".to_string(),
+            Self::CustomSettings(list) => format!("custom settings: {}", list.join(", ")),
+        }
+    }
 }
 
 impl RunScore {
@@ -70,11 +104,44 @@ impl RunScore {
         }
     }
 
-    /// Table cell text: the rounded score, or "—".
+    /// Table cell text: the rounded score ("*" appended when it has caveats), or "—".
     pub fn cell(&self) -> String {
         match self {
+            Self::Scored { score, caveats, .. } if !caveats.is_empty() => format!("{} *", fmt_score(*score)),
             Self::Scored { score, .. } => fmt_score(*score),
             Self::NotScored(_) => "—".to_string(),
+        }
+    }
+
+    /// The caveats of a scored run; empty for a run without a score.
+    pub fn caveats(&self) -> &[Caveat] {
+        match self {
+            Self::Scored { caveats, .. } => caveats,
+            Self::NotScored(_) => &[],
+        }
+    }
+
+    /// Short note: the caveat labels joined by ", " for a scored run with caveats, the reason for a run without a
+    /// score, None for a clean scored run.
+    pub fn note(&self) -> Option<String> {
+        match self {
+            Self::Scored { caveats, .. } if !caveats.is_empty() => {
+                Some(caveats.iter().map(Caveat::short).collect::<Vec<_>>().join(", "))
+            }
+            Self::Scored { .. } => None,
+            Self::NotScored(n) => Some(n.short()),
+        }
+    }
+
+    /// Full note for a tooltip; see `note`.
+    pub fn note_detail(&self) -> Option<String> {
+        match self {
+            Self::Scored { caveats, .. } if !caveats.is_empty() => {
+                let details = caveats.iter().map(Caveat::detail).collect::<Vec<_>>().join("; ");
+                Some(format!("Scored with caveats: {details}"))
+            }
+            Self::Scored { .. } => None,
+            Self::NotScored(n) => Some(n.detail()),
         }
     }
 }
@@ -86,8 +153,6 @@ impl NotScored {
             Self::NotABenchmark => "test workload".to_string(),
             Self::NoReference { version, .. } => format!("no reference (v{version})"),
             Self::Incomplete => "incomplete".to_string(),
-            Self::Errors => "errors".to_string(),
-            Self::CustomSettings(_) => "custom settings".to_string(),
             Self::NoData => "no data".to_string(),
         }
     }
@@ -100,8 +165,6 @@ impl NotScored {
                 format!("Not scored: no reference value for {workload_id} v{version} yet")
             }
             Self::Incomplete => "Not scored: the run did not complete".to_string(),
-            Self::Errors => "Not scored: the run had errors".to_string(),
-            Self::CustomSettings(list) => format!("Not scored: custom settings — {}", list.join(", ")),
             Self::NoData => "Not scored: the run has no usable result data".to_string(),
         }
     }
@@ -110,6 +173,39 @@ impl NotScored {
 /// The sentence that explains the scale; shown once next to any score value.
 pub fn reference_note() -> String {
     format!("{} = {} at default settings", fmt_score(analysis::score::SCORE_SCALE), analysis::score::REFERENCE_SYSTEM)
+}
+
+/// The legend line printed once under any text or HTML output that contains a starred score cell.
+pub const CAVEAT_LEGEND: &str =
+    "* after a score: scored with caveats (errors, incomplete run or settings that differ from the reference run)";
+
+/// A pooled or series score as a cell: the rounded score, with " *" appended when `caveats` is non-empty.
+pub fn score_cell(score: f64, caveats: &[String]) -> String {
+    if caveats.is_empty() { fmt_score(score) } else { format!("{} *", fmt_score(score)) }
+}
+
+/// Union of the caveat labels (`Caveat::short`) of the scored members of `scores`, de-duplicated, in the order errors,
+/// incomplete, custom settings; empty when no member has caveats.
+pub fn pooled_caveats<'a>(scores: impl IntoIterator<Item = &'a RunScore>) -> Vec<String> {
+    let (mut errors, mut unfinished, mut custom) = (false, false, false);
+    for c in scores.into_iter().flat_map(RunScore::caveats) {
+        match c {
+            Caveat::Errors => errors = true,
+            Caveat::Unfinished => unfinished = true,
+            Caveat::CustomSettings(_) => custom = true,
+        }
+    }
+    let mut out = Vec::new();
+    if errors {
+        out.push(Caveat::Errors.short());
+    }
+    if unfinished {
+        out.push(Caveat::Unfinished.short());
+    }
+    if custom {
+        out.push(Caveat::CustomSettings(Vec::new()).short());
+    }
+    out
 }
 
 /// Mean of the pooled repeat scores of `scores`; None when empty or any is NotScored.
@@ -152,6 +248,8 @@ pub enum SuiteScore {
         score: f64,
         /// Number of steps that went into it.
         steps: usize,
+        /// Names of the included steps whose score has caveats, in step order.
+        caveat_steps: Vec<String>,
     },
     /// Not scored, with the reason.
     NotScored(String),
@@ -159,7 +257,8 @@ pub enum SuiteScore {
 
 /// Composite of a suite. Pass every step of the suite. Skipped steps, steps of workloads in `NOT_BENCHMARKS` and
 /// steps scored `NotABenchmark` are ignored; a remaining step without a score blocks the composite
-/// ("{name}: no result", then "{name}: {reason}"); the rest is the geometric mean of the step scores.
+/// ("{name}: no result", then "{name}: {reason}"); the rest is the geometric mean of the step scores, steps with
+/// caveats included and named in `caveat_steps`.
 pub fn suite_composite(steps: &[SuiteStep<'_>]) -> SuiteScore {
     let rest: Vec<&SuiteStep<'_>> = steps
         .iter()
@@ -180,7 +279,11 @@ pub fn suite_composite(steps: &[SuiteStep<'_>]) -> SuiteScore {
     }
     let values: Vec<f64> = rest.iter().filter_map(|s| s.score.and_then(RunScore::value)).collect();
     match analysis::score::geomean(&values) {
-        Some(score) => SuiteScore::Scored { score, steps: values.len() },
+        Some(score) => {
+            let caveat_steps =
+                rest.iter().filter(|s| s.score.is_some_and(|sc| !sc.caveats().is_empty())).map(|s| s.name.to_string());
+            SuiteScore::Scored { score, steps: values.len(), caveat_steps: caveat_steps.collect() }
+        }
         None => SuiteScore::NotScored("no usable step scores".to_string()),
     }
 }
@@ -196,9 +299,9 @@ fn lookup(workload_id: &str, workload_version: &str) -> Result<&'static Referenc
     })
 }
 
-/// Score of a run. The first matching rule wins: test workload, no reference, no summary, errors (before the status:
-/// a run with verify errors finishes as `CompletedWithErrors`), status other than `Completed`, no spec or params,
-/// custom settings, no usable repeat.
+/// Score of a run at any settings. The first matching rule wins: test workload, no reference, no summary, no usable
+/// repeat. Otherwise the run is scored and its caveats say how it differs from the reference run: errors (a run with
+/// verify errors finishes as `CompletedWithErrors`), a status other than `Completed`/`CompletedWithErrors`, custom settings.
 pub fn evaluate(
     workload_id: &str,
     workload_version: &str,
@@ -219,17 +322,6 @@ fn evaluate_with(
     summary: Option<&RunSummary>,
 ) -> RunScore {
     let Some(summary) = summary else { return RunScore::NotScored(NotScored::Incomplete) };
-    if summary.errors > 0 || summary.hw_errors > 0 || summary.abandoned_workers > 0 {
-        return RunScore::NotScored(NotScored::Errors);
-    }
-    if summary.status != RunStatus::Completed {
-        return RunScore::NotScored(NotScored::Incomplete);
-    }
-    let (Some(spec), Some(resolved)) = (spec, resolved_params) else { return RunScore::NotScored(NotScored::NoData) };
-    let custom = custom_settings(r, spec, resolved);
-    if !custom.is_empty() {
-        return RunScore::NotScored(NotScored::CustomSettings(custom));
-    }
     let repeat_scores: Vec<f64> = summary
         .repeats
         .iter()
@@ -240,13 +332,30 @@ fn evaluate_with(
     if repeat_scores.is_empty() {
         return RunScore::NotScored(NotScored::NoData);
     }
+    let mut caveats = Vec::new();
+    if summary.errors > 0 || summary.hw_errors > 0 || summary.abandoned_workers > 0 {
+        caveats.push(Caveat::Errors);
+    }
+    if !matches!(summary.status, RunStatus::Completed | RunStatus::CompletedWithErrors) {
+        caveats.push(Caveat::Unfinished);
+    }
+    match (spec, resolved_params) {
+        (Some(spec), Some(resolved)) => {
+            let custom = custom_settings(r, spec, resolved);
+            if !custom.is_empty() {
+                caveats.push(Caveat::CustomSettings(custom));
+            }
+        }
+        _ => caveats.push(Caveat::CustomSettings(vec!["settings unavailable".to_string()])),
+    }
     let score = repeat_scores.iter().sum::<f64>() / repeat_scores.len() as f64;
     let ci95_half = analysis::sample_stats(&repeat_scores).filter(|s| s.n >= 2).map(|s| s.ci95_half);
-    RunScore::Scored { score, repeat_scores, ci95_half }
+    RunScore::Scored { score, repeat_scores, ci95_half, caveats }
 }
 
-/// `evaluate` over the JSON columns as stored. Parse failures give `NotScored::NoData`, after the not-a-benchmark and
-/// no-reference checks; a missing summary is `Incomplete`.
+/// `evaluate` over the JSON columns as stored. An unparsable summary gives `NotScored::NoData`, after the
+/// not-a-benchmark and no-reference checks; a missing summary is `Incomplete`. An unparsable spec or params column
+/// counts as missing (a "settings unavailable" caveat).
 pub fn evaluate_json(
     workload_id: &str,
     workload_version: &str,
@@ -389,7 +498,7 @@ mod tests {
 
     fn scored(s: &RunScore) -> (f64, usize, Option<f64>) {
         match s {
-            RunScore::Scored { score, repeat_scores, ci95_half } => (*score, repeat_scores.len(), *ci95_half),
+            RunScore::Scored { score, repeat_scores, ci95_half, .. } => (*score, repeat_scores.len(), *ci95_half),
             other => panic!("expected Scored, got {other:?}"),
         }
     }
@@ -414,6 +523,9 @@ mod tests {
         assert!(ci.is_some_and(|c| c.abs() < 1e-6));
         assert_eq!(s.value(), Some(score));
         assert_eq!(s.cell(), "10,000");
+        assert!(s.caveats().is_empty());
+        assert_eq!(s.note(), None);
+        assert_eq!(s.note_detail(), None);
     }
 
     #[test]
@@ -425,14 +537,16 @@ mod tests {
     }
 
     #[test]
-    fn threads_make_the_run_custom() {
+    fn threads_make_the_run_custom_but_still_scored() {
         let mut sp = spec("cpu.fft");
         sp.threads = 8;
         let s = eval("cpu.fft", "1.0.0", &sp, &ref_params("cpu.fft"), &ok_summary("cpu.fft", 1));
-        let RunScore::NotScored(NotScored::CustomSettings(list)) = &s else { panic!("{s:?}") };
+        let [Caveat::CustomSettings(list)] = s.caveats() else { panic!("{s:?}") };
         assert!(list.iter().any(|l| l.contains("threads 8")), "{list:?}");
-        assert_eq!(s.cell(), "—");
-        assert_eq!(s.value(), None);
+        assert!((scored(&s).0 - 10_000.0).abs() < 1e-6);
+        assert_eq!(s.cell(), "10,000 *");
+        assert_eq!(s.text(), "10,000");
+        assert_eq!(s.note().as_deref(), Some("custom settings"));
     }
 
     #[test]
@@ -502,13 +616,16 @@ mod tests {
         p["size_log2"] = json!(12);
         p["isa"] = json!("avx2");
         let s = eval("cpu.fft", "1.0.0", &spec("cpu.fft"), &p, &ok_summary("cpu.fft", 1));
-        let RunScore::NotScored(n @ NotScored::CustomSettings(list)) = &s else { panic!("{s:?}") };
+        let [c @ Caveat::CustomSettings(list)] = s.caveats() else { panic!("{s:?}") };
         assert_eq!(list, &vec!["isa avx2 (reference auto)".to_string(), "size_log2 12 (reference 13)".to_string()]);
-        assert_eq!(n.short(), "custom settings");
+        assert!(list.iter().any(|l| l.starts_with("isa")));
+        assert_eq!(c.short(), "custom settings");
+        assert_eq!(c.detail(), "custom settings: isa avx2 (reference auto), size_log2 12 (reference 13)");
         assert_eq!(
-            n.detail(),
-            "Not scored: custom settings — isa avx2 (reference auto), size_log2 12 (reference 13)"
+            s.note_detail().as_deref(),
+            Some("Scored with caveats: custom settings: isa avx2 (reference auto), size_log2 12 (reference 13)")
         );
+        assert!(scored(&s).0 > 0.0);
     }
 
     #[test]
@@ -548,31 +665,69 @@ mod tests {
     }
 
     #[test]
-    fn verify_errors_beat_the_status() {
+    fn errors_are_a_caveat_not_a_blocker() {
         let id = "cpu.fft";
         let sum = summary(RunStatus::CompletedWithErrors, 1, &[refr(id).ops_per_sec]);
         let s = eval(id, "1.0.0", &spec(id), &ref_params(id), &sum);
-        assert_eq!(s, RunScore::NotScored(NotScored::Errors));
-        assert_eq!(s.cell(), "—");
+        assert!((scored(&s).0 - 10_000.0).abs() < 1e-6);
+        assert_eq!(s.caveats(), [Caveat::Errors]);
+        assert_eq!(s.cell(), "10,000 *");
+        assert_eq!(s.note().as_deref(), Some("errors"));
         let mut hw = ok_summary(id, 1);
         hw.hw_errors = 1;
-        assert_eq!(eval(id, "1.0.0", &spec(id), &ref_params(id), &hw), RunScore::NotScored(NotScored::Errors));
+        assert_eq!(eval(id, "1.0.0", &spec(id), &ref_params(id), &hw).caveats(), [Caveat::Errors]);
         let mut ab = ok_summary(id, 1);
         ab.abandoned_workers = 1;
-        assert_eq!(eval(id, "1.0.0", &spec(id), &ref_params(id), &ab), RunScore::NotScored(NotScored::Errors));
+        assert_eq!(eval(id, "1.0.0", &spec(id), &ref_params(id), &ab).caveats(), [Caveat::Errors]);
     }
 
     #[test]
-    fn unfinished_statuses_are_incomplete() {
+    fn caveats_keep_their_order() {
         let id = "cpu.fft";
-        for status in [RunStatus::Failed, RunStatus::Cancelled, RunStatus::Aborted, RunStatus::CompletedWithErrors] {
+        let mut sp = spec(id);
+        sp.threads = 8;
+        let sum = summary(RunStatus::Cancelled, 2, &[refr(id).ops_per_sec]);
+        let s = eval(id, "1.0.0", &sp, &ref_params(id), &sum);
+        let c = s.caveats();
+        assert_eq!(c.len(), 3);
+        assert_eq!(c[0], Caveat::Errors);
+        assert_eq!(c[1], Caveat::Unfinished);
+        assert!(matches!(c[2], Caveat::CustomSettings(_)));
+        assert_eq!(s.note().as_deref(), Some("errors, incomplete, custom settings"));
+        let d = s.note_detail().unwrap();
+        assert!(d.starts_with("Scored with caveats: the run had errors; the run did not complete; custom settings: "));
+    }
+
+    #[test]
+    fn unfinished_statuses_with_repeats_are_scored_with_a_caveat() {
+        let id = "cpu.fft";
+        for status in [RunStatus::Failed, RunStatus::Cancelled, RunStatus::Aborted] {
             let sum = summary(status, 0, &[refr(id).ops_per_sec]);
             let s = eval(id, "1.0.0", &spec(id), &ref_params(id), &sum);
-            assert_eq!(s, RunScore::NotScored(NotScored::Incomplete), "{status:?}");
+            assert_eq!(s.caveats(), [Caveat::Unfinished], "{status:?}");
+            assert!((scored(&s).0 - 10_000.0).abs() < 1e-6);
         }
+        // No usable repeat is still no data, whatever the status.
+        let sum = summary(RunStatus::Failed, 0, &[]);
+        assert_eq!(eval(id, "1.0.0", &spec(id), &ref_params(id), &sum), RunScore::NotScored(NotScored::NoData));
+        // No summary at all is incomplete.
         let none = evaluate(id, "1.0.0", Some(&spec(id)), Some(&ref_params(id)), None);
         assert_eq!(none, RunScore::NotScored(NotScored::Incomplete));
         assert_eq!(NotScored::Incomplete.short(), "incomplete");
+        assert_eq!(Caveat::Unfinished.short(), "incomplete");
+        assert_eq!(Caveat::Errors.detail(), "the run had errors");
+        assert_eq!(Caveat::Unfinished.detail(), "the run did not complete");
+    }
+
+    #[test]
+    fn completed_run_at_reference_settings_has_no_caveats() {
+        let id = "cpu.fft";
+        let mut sp = spec(id);
+        sp.threads = 16;
+        sp.threads_auto = true;
+        let s = eval(id, "1.0.0", &sp, &ref_params(id), &ok_summary(id, 2));
+        assert!(s.caveats().is_empty());
+        assert_eq!(s.cell(), "10,000");
     }
 
     #[test]
@@ -637,28 +792,31 @@ mod tests {
     }
 
     #[test]
-    fn missing_spec_or_params_is_no_data() {
+    fn missing_spec_or_params_is_a_settings_caveat() {
         let id = "cpu.fft";
         let sum = ok_summary(id, 1);
+        let unavailable = [Caveat::CustomSettings(vec!["settings unavailable".to_string()])];
         let s = evaluate(id, "1.0.0", None, Some(&ref_params(id)), Some(&sum));
-        assert_eq!(s, RunScore::NotScored(NotScored::NoData));
+        assert_eq!(s.caveats(), unavailable);
+        assert!((scored(&s).0 - 10_000.0).abs() < 1e-6);
         let s = evaluate(id, "1.0.0", Some(&spec(id)), None, Some(&sum));
-        assert_eq!(s, RunScore::NotScored(NotScored::NoData));
+        assert_eq!(s.caveats(), unavailable);
     }
 
     #[test]
-    fn json_parse_failures_are_no_data() {
+    fn json_parse_failures_are_no_data_or_a_settings_caveat() {
         let id = "cpu.fft";
         let spec_json = serde_json::to_string(&spec(id)).unwrap();
         let params = refr(id).params_json;
         let sum = serde_json::to_string(&ok_summary(id, 1)).unwrap();
         let good = evaluate_json(id, "1.0.0", Some(&spec_json), Some(params), Some(&sum));
         assert!((scored(&good).0 - 10_000.0).abs() < 1e-6);
+        let unavailable = [Caveat::CustomSettings(vec!["settings unavailable".to_string()])];
+        assert_eq!(evaluate_json(id, "1.0.0", Some("{"), Some(params), Some(&sum)).caveats(), unavailable);
+        assert_eq!(evaluate_json(id, "1.0.0", Some(&spec_json), Some("nope"), Some(&sum)).caveats(), unavailable);
+        assert_eq!(evaluate_json(id, "1.0.0", None, Some(params), Some(&sum)).caveats(), unavailable);
         let bad = RunScore::NotScored(NotScored::NoData);
-        assert_eq!(evaluate_json(id, "1.0.0", Some("{"), Some(params), Some(&sum)), bad);
-        assert_eq!(evaluate_json(id, "1.0.0", Some(&spec_json), Some("nope"), Some(&sum)), bad);
         assert_eq!(evaluate_json(id, "1.0.0", Some(&spec_json), Some(params), Some("{}")), bad);
-        assert_eq!(evaluate_json(id, "1.0.0", None, Some(params), Some(&sum)), bad);
         // No summary yet is incomplete, not bad data.
         let unfinished = evaluate_json(id, "1.0.0", Some(&spec_json), Some(params), None);
         assert_eq!(unfinished, RunScore::NotScored(NotScored::Incomplete));
@@ -669,18 +827,23 @@ mod tests {
 
     #[test]
     fn cell_and_details() {
-        let sc = RunScore::Scored { score: 10_412.6, repeat_scores: vec![10_412.6], ci95_half: None };
+        let sc = scored_at(10_412.6);
         assert_eq!(sc.cell(), "10,413");
         let custom =
-            NotScored::CustomSettings(vec!["threads 8 (reference: auto)".into(), "rounds 5 (reference 1400)".into()]);
+            Caveat::CustomSettings(vec!["threads 8 (reference: auto)".into(), "rounds 5 (reference 1400)".into()]);
+        assert_eq!(custom.detail(), "custom settings: threads 8 (reference: auto), rounds 5 (reference 1400)");
+        let marked = caveated(10_412.6, vec![custom]);
+        assert_eq!(marked.cell(), "10,413 *");
+        assert_eq!(marked.text(), "10,413");
+        assert_eq!(RunScore::NotScored(NotScored::NoData).note().as_deref(), Some("no data"));
         assert_eq!(
-            custom.detail(),
-            "Not scored: custom settings — threads 8 (reference: auto), rounds 5 (reference 1400)"
+            RunScore::NotScored(NotScored::NoData).note_detail().as_deref(),
+            Some("Not scored: the run has no usable result data")
         );
+        assert!(RunScore::NotScored(NotScored::NoData).caveats().is_empty());
         for n in [
             NotScored::NotABenchmark,
             NotScored::Incomplete,
-            NotScored::Errors,
             NotScored::NoData,
             NotScored::NoReference { workload_id: "a".into(), version: "1".into() },
         ] {
@@ -746,22 +909,40 @@ mod tests {
     }
 
     fn scored_at(v: f64) -> RunScore {
-        RunScore::Scored { score: v, repeat_scores: vec![v], ci95_half: None }
+        caveated(v, Vec::new())
+    }
+
+    fn caveated(v: f64, caveats: Vec<Caveat>) -> RunScore {
+        RunScore::Scored { score: v, repeat_scores: vec![v], ci95_half: None, caveats }
     }
 
     #[test]
     fn composite_is_the_geomean_of_scored_steps() {
         let (a, b) = (scored_at(1_000.0), scored_at(100_000.0));
         let steps = [step("a", "cpu.fft", false, Some(&a)), step("b", "cpu.sort", false, Some(&b))];
-        let SuiteScore::Scored { score, steps } = suite_composite(&steps) else { panic!() };
+        let SuiteScore::Scored { score, steps, caveat_steps } = suite_composite(&steps) else { panic!() };
         assert!((score - 10_000.0).abs() < 1e-6);
         assert_eq!(steps, 2);
+        assert!(caveat_steps.is_empty());
+    }
+
+    #[test]
+    fn composite_includes_steps_with_caveats_and_names_them() {
+        let a = scored_at(1_000.0);
+        let b = caveated(100_000.0, vec![Caveat::Errors]);
+        let c = caveated(10_000.0, vec![Caveat::Unfinished]);
+        let steps =
+            [step("a", "cpu.fft", false, Some(&a)), step("b", "cpu.sort", false, Some(&b)), step("c", "cpu.fft", false, Some(&c))];
+        let SuiteScore::Scored { score, steps, caveat_steps } = suite_composite(&steps) else { panic!() };
+        assert!((score - 10_000.0).abs() < 1e-6);
+        assert_eq!(steps, 3);
+        assert_eq!(caveat_steps, vec!["b".to_string(), "c".to_string()]);
     }
 
     #[test]
     fn composite_ignores_skipped_and_test_steps() {
         let (a, nb) = (scored_at(8_000.0), RunScore::NotScored(NotScored::NotABenchmark));
-        let custom = RunScore::NotScored(NotScored::Errors);
+        let custom = RunScore::NotScored(NotScored::NoData);
         let steps = [
             step("a", "cpu.fft", false, Some(&a)),
             step("skipped", "gpu.fp32", true, None),
@@ -770,7 +951,7 @@ mod tests {
             step("pattern2", "mem.pattern", false, Some(&custom)),
             step("nb", "cpu.other", false, Some(&nb)),
         ];
-        let SuiteScore::Scored { score, steps } = suite_composite(&steps) else { panic!() };
+        let SuiteScore::Scored { score, steps, .. } = suite_composite(&steps) else { panic!() };
         assert!((score - 8_000.0).abs() < 1e-6);
         assert_eq!(steps, 1);
     }
@@ -780,9 +961,9 @@ mod tests {
         let a = scored_at(8_000.0);
         let steps = [step("a", "cpu.fft", false, Some(&a)), step("b", "cpu.sort", false, None)];
         assert_eq!(suite_composite(&steps), SuiteScore::NotScored("b: no result".into()));
-        let custom = RunScore::NotScored(NotScored::CustomSettings(vec!["threads 8 (reference: auto)".into()]));
-        let steps = [step("a", "cpu.fft", false, Some(&a)), step("c", "cpu.sort", false, Some(&custom))];
-        assert_eq!(suite_composite(&steps), SuiteScore::NotScored("c: custom settings".into()));
+        let bad = RunScore::NotScored(NotScored::NoData);
+        let steps = [step("a", "cpu.fft", false, Some(&a)), step("c", "cpu.sort", false, Some(&bad))];
+        assert_eq!(suite_composite(&steps), SuiteScore::NotScored("c: no data".into()));
     }
 
     #[test]
@@ -794,12 +975,37 @@ mod tests {
 
     #[test]
     fn pooled_score_is_the_mean_of_all_repeat_scores() {
-        let a = RunScore::Scored { score: 150.0, repeat_scores: vec![100.0, 200.0], ci95_half: None };
-        let b = RunScore::Scored { score: 600.0, repeat_scores: vec![600.0], ci95_half: None };
+        let a = RunScore::Scored { score: 150.0, repeat_scores: vec![100.0, 200.0], ci95_half: None, caveats: vec![] };
+        let b = RunScore::Scored { score: 600.0, repeat_scores: vec![600.0], ci95_half: None, caveats: vec![] };
         assert!((pooled_score([&a, &b]).unwrap() - 300.0).abs() < 1e-9);
-        let bad = RunScore::NotScored(NotScored::Errors);
+        let bad = RunScore::NotScored(NotScored::NoData);
         assert_eq!(pooled_score([&a, &bad]), None);
         assert_eq!(pooled_score(std::iter::empty::<&RunScore>()), None);
+        let marked =
+            RunScore::Scored { score: 150.0, repeat_scores: vec![100.0, 200.0], ci95_half: None, caveats: vec![Caveat::Errors] };
+        assert!((pooled_score([&marked, &b]).unwrap() - 300.0).abs() < 1e-9);
+    }
+
+    #[test]
+    fn pooled_caveats_dedupe_in_caveat_order() {
+        let with = |c: Vec<Caveat>| caveated(1.0, c);
+        let custom = || Caveat::CustomSettings(vec!["x".into()]);
+        let a = with(vec![Caveat::Errors, custom()]);
+        let b = with(vec![Caveat::Unfinished, custom()]);
+        let c = with(vec![Caveat::Errors]);
+        let nope = RunScore::NotScored(NotScored::NoData);
+        assert_eq!(
+            pooled_caveats([&b, &a, &c, &nope]),
+            vec!["errors".to_string(), "incomplete".to_string(), "custom settings".to_string()]
+        );
+        assert_eq!(pooled_caveats([&custom_only(), &nope]), vec!["custom settings".to_string()]);
+        let clean = scored_at(5.0);
+        assert!(pooled_caveats([&clean, &nope]).is_empty());
+        assert!(pooled_caveats(std::iter::empty::<&RunScore>()).is_empty());
+    }
+
+    fn custom_only() -> RunScore {
+        caveated(1.0, vec![Caveat::CustomSettings(vec!["y".into()])])
     }
 
     #[test]
@@ -830,7 +1036,8 @@ mod tests {
         let by_id = |i: crate::RunId| rows.iter().find(|r| r.id == i).unwrap();
         assert_eq!(by_id(good).workload_version, "1.0.0");
         assert!((scored(&by_id(good).score).0 - 10_000.0).abs() < 1e-6);
-        assert_eq!(by_id(errored).score, RunScore::NotScored(NotScored::Errors));
+        assert_eq!(by_id(errored).score.caveats(), [Caveat::Errors]);
+        assert!((scored(&by_id(errored).score).0 - 10_000.0).abs() < 1e-6);
         assert_eq!(by_id(old).workload_version, "0.9.0");
         assert!(matches!(by_id(old).score, RunScore::NotScored(NotScored::NoReference { .. })));
 
@@ -838,6 +1045,6 @@ mod tests {
         assert_eq!(detail.row.workload_version, "1.0.0");
         assert!((scored(&detail.row.score).0 - 10_000.0).abs() < 1e-6);
         let again = store.get_runs(&[good, errored]).unwrap();
-        assert_eq!(again[1].score, RunScore::NotScored(NotScored::Errors));
+        assert_eq!(again[1].score.caveats(), [Caveat::Errors]);
     }
 }

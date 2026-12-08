@@ -44,12 +44,20 @@ pub fn ui(ui: &mut egui::Ui, r: &RegressionReport) {
                         None => ui.label(cell),
                     };
                 } else {
-                    ui.label(cell);
+                    let resp = ui.label(cell);
+                    // Cell 1 is the score; its hover names the caveats of a starred cell.
+                    let caveats = r.config_score_caveats.get(i).filter(|v| j == 1 && !v.is_empty());
+                    if let Some(caveats) = caveats {
+                        resp.on_hover_text(format!("with caveats: {}", caveats.join(", ")));
+                    }
                 }
             }
             ui.end_row();
         }
     });
+    if r.config_score_caveats.iter().any(|v| !v.is_empty()) {
+        ui.weak(store::score::CAVEAT_LEGEND);
+    }
     for run in &r.runs {
         if let Some(line) = store::missing_clock_line(run) {
             ui.weak(line);

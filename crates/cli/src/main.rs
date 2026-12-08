@@ -575,6 +575,7 @@ fn cmd_history(
     if runs.is_empty() {
         println!("no runs");
     }
+    let marked = runs.iter().any(|r| !r.score.caveats().is_empty());
     for r in runs {
         let ci = match (r.ops_per_sec_mean, analysis::sample_stats(&r.repeat_ops_per_sec)) {
             (Some(m), Some(st)) if r.repeat_ops_per_sec.len() >= 2 && m > 0.0 => format!(" ±{:.1}%", st.ci95_half / m * 100.0),
@@ -593,6 +594,9 @@ fn cmd_history(
             r.errors.map_or("-".to_string(), |v| v.to_string()),
             r.label.as_deref().unwrap_or(""),
         );
+    }
+    if marked {
+        println!("{}", store::score::CAVEAT_LEGEND);
     }
     Ok(0)
 }
@@ -1946,8 +1950,17 @@ impl Live {
         let score = self.score(s);
         match &score {
             Some(store::score::RunScore::NotScored(n)) => println!("score: — ({})", n.detail()),
-            Some(sc) if self.score_note => println!("score: {}  ({})", sc.text(), store::score::reference_note()),
-            Some(sc) => println!("score: {}", sc.text()),
+            Some(sc @ store::score::RunScore::Scored { .. }) => {
+                if self.score_note {
+                    println!("score: {}  ({})", sc.text(), store::score::reference_note());
+                } else {
+                    println!("score: {}", sc.text());
+                }
+                if !sc.caveats().is_empty() {
+                    let details: Vec<String> = sc.caveats().iter().map(store::score::Caveat::detail).collect();
+                    println!("  caveats: {}", details.join("; "));
+                }
+            }
             None => {}
         }
         println!("wall: {:.2}s  iterations: {}  errors: {}", s.wall_ns as f64 / 1e9, s.iterations, s.errors);
@@ -2634,6 +2647,8 @@ mod tests {
         assert_eq!(live.unit, "FLOP");
         let mut bad = summary(r.ops_per_sec);
         bad.errors = 1;
-        assert!(live.score(&bad).unwrap().value().is_none());
+        let marked = live.score(&bad).unwrap();
+        assert!((marked.value().unwrap() - 10_000.0).abs() < 1e-6, "errors are a caveat, not a blocker");
+        assert_eq!(marked.caveats(), [store::score::Caveat::Errors]);
     }
 }

@@ -2,8 +2,8 @@
 //! Shared by the CLI `compare` command and the GUI Compare view.
 
 use crate::{RunFilter, RunId, RunRow, Store, StoreError};
-use crate::score::pooled_score;
-use analysis::units::{fmt_rate, fmt_score};
+use crate::score::{pooled_caveats, pooled_score, score_cell};
+use analysis::units::fmt_rate;
 use analysis::{ConfigGroup, Welch, group_by_label, welch};
 use engine::RunSpec;
 use serde_json::{Value, json};
@@ -48,7 +48,7 @@ pub fn group_cells(r: &CompareReport, i: usize) -> Vec<String> {
         g.group.run_ids.len().to_string(),
         n.to_string(),
         g.errors.to_string(),
-        g.score.map_or_else(|| "—".to_string(), fmt_score),
+        g.score.map_or_else(|| "—".to_string(), |v| score_cell(v, &g.score_caveats)),
         mean,
         ci,
         cv,
@@ -171,6 +171,8 @@ pub struct GroupReport {
     pub vs_baseline: Option<Welch>,
     /// pooled_score of the group's runs (None when any run is not scored).
     pub score: Option<f64>,
+    /// Caveat shorts of the pooled score (`pooled_caveats`); empty when score is None or no member has caveats.
+    pub score_caveats: Vec<String>,
 }
 
 /// Thermal fit of one compared run and subject.
@@ -535,7 +537,8 @@ fn build_report(rows: &[RunRow], labels: &[String], baseline: Option<&str>) -> R
                 _ => None,
             };
             let score = pooled_score(members.iter().map(|r| &r.score));
-            GroupReport { group: g, run_means, errors, vs_baseline, score }
+            let score_caveats = if score.is_some() { pooled_caveats(members.iter().map(|r| &r.score)) } else { Vec::new() };
+            GroupReport { group: g, run_means, errors, vs_baseline, score, score_caveats }
         })
         .collect();
     Ok((rows[0].workload_id.clone(), base, groups, notes))
@@ -750,7 +753,12 @@ mod tests {
 
     fn scored_row(id: RunId, label: Option<&str>, samples: &[f64], unit: Option<&str>) -> RunRow {
         let mut r = row(id, label, samples);
-        r.score = RunScore::Scored { score: 10_000.0, repeat_scores: vec![10_000.0; samples.len()], ci95_half: None };
+        r.score = RunScore::Scored {
+            score: 10_000.0,
+            repeat_scores: vec![10_000.0; samples.len()],
+            ci95_half: None,
+            caveats: Vec::new(),
+        };
         r.ops_unit = unit.map(str::to_string);
         r
     }
@@ -816,6 +824,30 @@ mod tests {
         assert!(c1[10].starts_with('+') && c1[10].ends_with(" *"), "{c1:?}");
         let c2 = group_cells(&r, 2);
         assert_eq!((c2[0].as_str(), c2[6].as_str(), c2[7].as_str(), c2[10].as_str()), ("(unlabelled)", "-", "-", "n<2"));
+    }
+
+    #[test]
+    fn a_caveated_member_keeps_the_group_score_and_marks_it() {
+        let mut caveated = scored_row(2, Some("x"), &[1.0e9], Some("FLOP"));
+        if let RunScore::Scored { caveats, .. } = &mut caveated.score {
+            caveats.push(crate::score::Caveat::Errors);
+        }
+        let rows = vec![scored_row(1, Some("x"), &[1.0e9, 1.0e9], Some("FLOP")), caveated];
+        let (workload_id, baseline, groups, notes) = build_report(&rows, &[], None).unwrap();
+        assert_eq!(groups[0].score, Some(10_000.0));
+        assert_eq!(groups[0].score_caveats, vec!["errors".to_string()]);
+        let clean = build_report(&rows[..1], &[], None).unwrap().2;
+        assert!(clean[0].score_caveats.is_empty());
+        let r = CompareReport {
+            workload_id,
+            baseline,
+            groups,
+            notes,
+            mixed: None,
+            thermal: Vec::new(),
+            ops_unit: first_ops_unit(&rows),
+        };
+        assert_eq!(group_cells(&r, 0)[4], "10,000 *");
     }
 
     #[test]

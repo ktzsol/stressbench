@@ -13,8 +13,8 @@ use crate::{
     RepeatClock, RoleClocks, RunDetail, RunId, ScanIter, Store, StoreError, TelemetryRow, is_gpu_workload, roles_of_json,
     stressed_gpu_json,
 };
-use crate::score::{RunScore, pooled_score};
-use analysis::units::{fmt_rate, fmt_score};
+use crate::score::{RunScore, pooled_caveats, pooled_score, score_cell};
+use analysis::units::fmt_rate;
 use analysis::{ConfigSeries, ConfigVerdict, Progression, RegressionKind, RegressionParams, Verdict, analyze_progression};
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, HashMap};
@@ -117,6 +117,9 @@ pub struct RegressionReport {
     pub ops_unit: String,
     /// `pooled_score` per progression config, same order and length as `progression.configs`.
     pub config_scores: Vec<Option<f64>>,
+    /// `pooled_caveats` per progression config, same order and length as `config_scores`; empty where the score is
+    /// None.
+    pub config_score_caveats: Vec<Vec<String>>,
 }
 
 impl RegressionInput {
@@ -159,7 +162,7 @@ impl RegressionInput {
             });
         }
         let progression = analyze_progression(&series, params);
-        let config_scores = progression
+        let (config_scores, config_score_caveats): (Vec<_>, Vec<_>) = progression
             .configs
             .iter()
             .map(|c| {
@@ -168,9 +171,15 @@ impl RegressionInput {
                     .iter()
                     .filter_map(|id| self.run_scores.iter().find(|(rid, _)| rid == id).map(|(_, s)| s))
                     .collect();
-                if scores.len() == c.run_ids.len() { pooled_score(scores) } else { None }
+                if scores.len() != c.run_ids.len() {
+                    return (None, Vec::new());
+                }
+                match pooled_score(scores.iter().copied()) {
+                    Some(v) => (Some(v), pooled_caveats(scores)),
+                    None => (None, Vec::new()),
+                }
             })
-            .collect();
+            .unzip();
         RegressionReport {
             workload_id: self.workload_id.clone(),
             params: *params,
@@ -180,6 +189,7 @@ impl RegressionInput {
             mixed: self.mixed.clone(),
             ops_unit: self.ops_unit.clone(),
             config_scores,
+            config_score_caveats,
         }
     }
 }
@@ -581,7 +591,8 @@ pub fn row_cells(r: &RegressionReport, i: usize) -> Vec<String> {
     let c = &r.progression.configs[i];
     let unit = r.ops_unit.as_str();
     let n = c.ops.map_or(0, |o| o.n).to_string();
-    let score = r.config_scores.get(i).copied().flatten().map_or_else(|| "—".to_string(), fmt_score);
+    let caveats = r.config_score_caveats.get(i).map_or(&[][..], Vec::as_slice);
+    let score = r.config_scores.get(i).copied().flatten().map_or_else(|| "—".to_string(), |v| score_cell(v, caveats));
     let ops = match c.ops {
         Some(o) if o.n >= 2 && o.mean != 0.0 => {
             format!("{} ±{:.1}%", fmt_rate(o.mean, unit), o.ci95_half / o.mean.abs() * 100.0)
@@ -1105,7 +1116,7 @@ mod tests {
     }
 
     fn scored_at(v: f64) -> RunScore {
-        RunScore::Scored { score: v, repeat_scores: vec![v; 3], ci95_half: None }
+        RunScore::Scored { score: v, repeat_scores: vec![v; 3], ci95_half: None, caveats: Vec::new() }
     }
 
     #[test]
@@ -1117,10 +1128,12 @@ mod tests {
             notes: Vec::new(),
             mixed: None,
             ops_unit: "FLOP".into(),
-            run_scores: vec![(1, scored_at(10_000.0)), (2, RunScore::NotScored(crate::score::NotScored::Errors))],
+            run_scores: vec![(1, scored_at(10_000.0)), (2, RunScore::NotScored(crate::score::NotScored::NoData))],
         };
         let r = input.report(&RegressionParams::default());
         assert_eq!(r.config_scores, vec![Some(10_000.0), None]);
+        assert_eq!(r.config_score_caveats.len(), r.config_scores.len());
+        assert!(r.config_score_caveats.iter().all(Vec::is_empty));
         let a = row_cells(&r, 0);
         assert_eq!(a.len(), COLUMNS.len() - 1);
         assert_eq!(a[0], "3");
@@ -1130,5 +1143,29 @@ mod tests {
         assert_eq!(b[1], "—");
         assert!(b[2].starts_with("800 MFLOP/s"), "{b:?}");
         assert!(!summary_line(&r).contains("e+"), "{}", summary_line(&r));
+    }
+
+    #[test]
+    fn caveated_config_keeps_its_score_and_is_marked() {
+        let marked = RunScore::Scored {
+            score: 9_000.0,
+            repeat_scores: vec![9_000.0; 3],
+            ci95_half: None,
+            caveats: vec![crate::score::Caveat::Errors],
+        };
+        let input = RegressionInput {
+            workload_id: "w".into(),
+            labels: Vec::new(),
+            runs: vec![points_run(1, "a", [1.0e9, 1.1e9, 0.9e9]), points_run(2, "b", [0.8e9, 0.9e9, 0.7e9])],
+            notes: Vec::new(),
+            mixed: None,
+            ops_unit: "FLOP".into(),
+            run_scores: vec![(1, scored_at(10_000.0)), (2, marked)],
+        };
+        let r = input.report(&RegressionParams::default());
+        assert_eq!(r.config_scores, vec![Some(10_000.0), Some(9_000.0)]);
+        assert_eq!(r.config_score_caveats, vec![Vec::<String>::new(), vec!["errors".to_string()]]);
+        assert_eq!(row_cells(&r, 0)[1], "10,000");
+        assert_eq!(row_cells(&r, 1)[1], "9,000 *");
     }
 }

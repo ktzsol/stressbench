@@ -61,6 +61,28 @@ pub(crate) fn compare_blocks(
     if scored {
         b.push(Block::Para(store::score::reference_note()));
     }
+    let marked = c.groups.iter().any(|g| !g.score_caveats.is_empty())
+        || matches!(reg, Some(Ok(r)) if r.config_score_caveats.iter().any(|v| !v.is_empty()));
+    if marked {
+        b.push(Block::Para(store::score::CAVEAT_LEGEND.to_string()));
+        for g in c.groups.iter().filter(|g| !g.score_caveats.is_empty()) {
+            b.push(Block::Para(format!(
+                "{}: scored with caveats: {}",
+                store::label_text(&g.group.label),
+                g.score_caveats.join(", ")
+            )));
+        }
+        if let Some(Ok(r)) = reg {
+            let flagged = r.progression.configs.iter().zip(&r.config_score_caveats).filter(|(_, v)| !v.is_empty());
+            for (cfg, caveats) in flagged {
+                b.push(Block::Para(format!(
+                    "{}: scored with caveats: {}",
+                    store::label_text(&cfg.label),
+                    caveats.join(", ")
+                )));
+            }
+        }
+    }
     let items: Vec<Bar> = c
         .groups
         .iter()

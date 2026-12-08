@@ -308,6 +308,9 @@ pub(crate) fn run_body(r: &RunReport, system: bool) -> Vec<Block> {
         None => b.push(Block::Para("Run did not finish; no per-repeat data.".into())),
         Some(s) => {
             let score = match &row.score {
+                RunScore::Scored { caveats, .. } if !caveats.is_empty() => {
+                    format!("{} ({})", row.score.text(), row.score.note().unwrap_or_default())
+                }
                 RunScore::Scored { .. } => row.score.text(),
                 RunScore::NotScored(n) => n.detail(),
             };
@@ -332,6 +335,9 @@ pub(crate) fn run_body(r: &RunReport, system: bool) -> Vec<Block> {
             }
             if matches!(row.score, RunScore::Scored { .. }) {
                 b.push(Block::Para(store::score::reference_note()));
+            }
+            if let (RunScore::Scored { .. }, Some(detail)) = (&row.score, row.score.note_detail()) {
+                b.push(Block::Para(detail));
             }
             // A composite run has no reference clock: its clock columns are omitted.
             let mixed = r.detail.row.workload_id.starts_with("sys.");

@@ -607,16 +607,21 @@ fn hw_errors_text(live: &LiveRun) -> String {
     t
 }
 
-/// Score text, the reason it is missing (short) and the hover text.
+/// Score text, the note beside it (the reason it is missing, or the caveats of a scored run; short) and the hover
+/// text.
 pub(crate) fn score_parts(score: &RunScore) -> (String, Option<String>, String) {
     match score {
-        RunScore::Scored { score, ci95_half, .. } => {
-            let mut t = fmt_score(*score);
+        RunScore::Scored { score: value, ci95_half, .. } => {
+            let mut t = fmt_score(*value);
             if let Some(ci) = ci95_half {
                 t.push_str(&format!(" \u{b1} {}", fmt_score(*ci)));
             }
             let (help, reference) = (analysis::score::SCORE_HELP, analysis::score::REFERENCE_SYSTEM);
-            (t, None, format!("{help}\nReference system: {reference}"))
+            let explain = format!("{help}\nReference system: {reference}");
+            match score.note_detail() {
+                Some(detail) => (t, score.note(), format!("{detail}\n\n{explain}")),
+                None => (t, None, explain),
+            }
         }
         RunScore::NotScored(n) => ("\u{2014}".to_string(), Some(n.short()), n.detail()),
     }
@@ -1092,6 +1097,25 @@ mod tests {
 
     fn close(a: f64, b: f64) -> bool {
         (a - b).abs() <= 1e-9 * b.abs().max(1.0)
+    }
+
+    #[test]
+    fn score_parts_caveats_go_in_the_note() {
+        use store::score::Caveat;
+        let scored = |caveats: Vec<Caveat>| RunScore::Scored {
+            score: 10_000.0,
+            repeat_scores: vec![10_000.0],
+            ci95_half: None,
+            caveats,
+        };
+        let (text, reason, hover) = score_parts(&scored(vec![Caveat::Errors]));
+        assert_eq!(text, "10,000");
+        assert_eq!(reason.as_deref(), Some("errors"));
+        assert!(hover.starts_with("Scored with caveats: the run had errors"), "{hover}");
+        assert!(hover.contains(analysis::score::SCORE_HELP), "{hover}");
+        let (text, reason, _) = score_parts(&scored(vec![]));
+        assert_eq!(text, "10,000");
+        assert_eq!(reason, None);
     }
 
     #[test]

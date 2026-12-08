@@ -249,13 +249,18 @@ fn suite_header(ui: &mut egui::Ui, p: &SuiteProgress, export_enabled: bool) -> O
         ui.colored_label(theme::error(ui), e);
     }
     match suite_score(p) {
-        Some(store::score::SuiteScore::Scored { score, steps }) => {
+        Some(store::score::SuiteScore::Scored { score, steps, caveat_steps }) => {
             ui.horizontal(|ui| {
                 ui.label(egui::RichText::new(format!("Suite score {}", fmt_score(score))).size(20.0).strong())
                     .on_hover_text(analysis::score::SCORE_HELP);
                 ui.weak(format!("geomean of {steps} {}", if steps == 1 { "step" } else { "steps" }));
             });
             ui.weak(store::score::reference_note());
+            if !caveat_steps.is_empty() {
+                ui.weak(format!("with caveats: {}", caveat_steps.join(", "))).on_hover_text(
+                    "These steps ran at settings or with results that differ from the reference run",
+                );
+            }
         }
         Some(store::score::SuiteScore::NotScored(reason)) => {
             ui.weak(format!("Suite score \u{2014} ({reason})"));
@@ -285,6 +290,7 @@ fn suite_header(ui: &mut egui::Ui, p: &SuiteProgress, export_enabled: bool) -> O
             match p.step_scores.get(&k) {
                 Some(s) if !matches!(s, store::score::RunScore::NotScored(store::score::NotScored::NotABenchmark)) => {
                     let (text, _, hover) = monitor::score_parts(s);
+                    let text = if s.caveats().is_empty() { text } else { format!("{text} *") };
                     ui.label(text).on_hover_text(hover);
                 }
                 _ => {
@@ -295,6 +301,9 @@ fn suite_header(ui: &mut egui::Ui, p: &SuiteProgress, export_enabled: bool) -> O
             ui.end_row();
         }
     });
+    if p.step_scores.values().any(|s| !s.caveats().is_empty()) {
+        ui.weak(store::score::CAVEAT_LEGEND);
+    }
     for n in &p.notes {
         ui.add(egui::Label::new(egui::RichText::new(n).weak()).wrap());
     }

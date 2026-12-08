@@ -346,6 +346,7 @@ mod tests {
                 vs_baseline: if i == 0 { None } else { welch(&sample_stats(&rows[0].2).unwrap(), &g.stats.unwrap()) },
                 group: g,
                 score: Some(10_000.0 + i as f64 * 500.0),
+                score_caveats: Vec::new(),
             })
             .collect();
         CompareReport {
@@ -360,7 +361,7 @@ mod tests {
     }
 
     fn scored_at(v: f64) -> store::score::RunScore {
-        store::score::RunScore::Scored { score: v, repeat_scores: vec![v; 3], ci95_half: None }
+        store::score::RunScore::Scored { score: v, repeat_scores: vec![v; 3], ci95_half: None, caveats: Vec::new() }
     }
 
     fn point(repeat: u32, ops: f64, mhz: Option<f64>) -> store::RepeatPoint {
@@ -394,6 +395,30 @@ mod tests {
     }
 
     #[test]
+    fn caveated_group_is_starred_with_one_legend() {
+        let mut c = compare_report(None);
+        c.groups[1].score_caveats = vec!["errors".into(), "custom settings".into()];
+        for fmt in [Format::Markdown, Format::Html] {
+            let out = render_compare(&c, None, fmt, &meta());
+            assert!(out.contains("10,500 *"), "{out}");
+            assert_eq!(out.matches(store::score::CAVEAT_LEGEND).count(), 1, "{out}");
+            assert!(out.contains("fast: scored with caveats: errors, custom settings"), "{out}");
+        }
+    }
+
+    #[test]
+    fn caveated_regression_config_is_listed_with_one_legend() {
+        let c = compare_report(None);
+        let mut reg = regression_report();
+        reg.config_score_caveats[1] = vec!["incomplete".into()];
+        for fmt in [Format::Markdown, Format::Html] {
+            let out = render_compare(&c, Some(Ok(&reg)), fmt, &meta());
+            assert_eq!(out.matches(store::score::CAVEAT_LEGEND).count(), 1, "{out}");
+            assert!(out.contains("b: scored with caveats: incomplete"), "{out}");
+        }
+    }
+
+    #[test]
     fn compare_has_title_label_columns_baseline_and_footer() {
         let c = compare_report(None);
         let reg = regression_report();
@@ -418,6 +443,7 @@ mod tests {
             assert!(!out.contains("e2"), "{out}");
         }
         let html = render_compare(&c, None, Format::Html, &meta());
+        assert!(!html.contains(store::score::CAVEAT_LEGEND));
         assert!(html.contains("base&lt;x&gt;") && !html.contains("base<x>"));
         assert!(!html.contains("clock-normalised"));
         assert!(html.contains("<svg"));
@@ -1055,7 +1081,7 @@ mod tests {
             assert!(!out.contains("e11"), "{out}");
         }
         let r = gather_suite(&store, id, true).unwrap();
-        let store::score::SuiteScore::Scored { score, steps } = r.composite else { panic!("{:?}", r.composite) };
+        let store::score::SuiteScore::Scored { score, steps, .. } = r.composite else { panic!("{:?}", r.composite) };
         assert!((score - 20_000.0).abs() < 1e-6 && steps == 2);
         assert!(matches!(r.steps[1].score, Some(store::score::RunScore::Scored { .. })));
         let md = render_suite(&r, Format::Markdown, &meta());

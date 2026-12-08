@@ -413,7 +413,10 @@ fn series_ui(ui: &mut egui::Ui, se: &Series, ordinal: usize, n_series: usize, in
                 se.last_run_age_days
             );
             if let Some(v) = last.score {
-                line.push_str(&format!(" · latest score {}", analysis::units::fmt_score(v)));
+                line.push_str(&format!(" · latest score {}", store::score::score_cell(v, &last.score_caveats)));
+                if !last.score_caveats.is_empty() {
+                    line.push_str(&format!(" ({})", last.score_caveats.join(", ")));
+                }
             }
             ui.label(line);
         }
@@ -533,7 +536,7 @@ mod tests {
             hardware: HardwareKey { cpu: "CPU".into(), bios: None, board: None, memory: None },
             runs: pts
                 .into_iter()
-                .map(|p| SeriesRun { run_id: p.run_id, started_at: "2026-01-01T00:00:00Z".into(), point: p, score: None })
+                .map(|p| SeriesRun { run_id: p.run_id, started_at: "2026-01-01T00:00:00Z".into(), point: p, score: None, score_caveats: Vec::new() })
                 .collect(),
             analysis,
             last_run_age_days: 10.0,

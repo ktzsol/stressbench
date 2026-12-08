@@ -12,8 +12,8 @@ pub const REFERENCE_SYSTEM: &str =
 /// Tooltip / help text, shown next to every score.
 pub const SCORE_HELP: &str = "Score = work done per second relative to a fixed reference system, × 10,000. \
     It is linear in work: twice the throughput gives twice the score. 10,000 = the reference system \
-    at default settings. Only runs at default settings with no errors are scored, \
-    so scores from different runs and systems compare like with like.";
+    at default settings. Runs at other settings, with errors or unfinished are scored too and marked *, \
+    so scores stay comparable and the marked ones can be read with care.";
 
 /// The frozen reference measurement of one (workload, version).
 #[derive(Debug, Clone, Copy)]

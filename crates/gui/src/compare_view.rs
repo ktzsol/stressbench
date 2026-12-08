@@ -321,14 +321,22 @@ fn report_ui(ui: &mut egui::Ui, r: &CompareReport) {
         }
         ui.end_row();
         for i in 0..r.groups.len() {
-            for c in group_cells(r, i) {
-                ui.label(c);
+            let cells = group_cells(r, i);
+            for (j, c) in cells.into_iter().enumerate() {
+                let resp = ui.label(c);
+                // Column 4 is the score; its hover names the caveats of a starred cell.
+                if j == 4 && !r.groups[i].score_caveats.is_empty() {
+                    resp.on_hover_text(format!("with caveats: {}", r.groups[i].score_caveats.join(", ")));
+                }
             }
             ui.end_row();
         }
     });
     if r.groups.iter().any(|g| g.score.is_some()) {
         ui.weak(store::score::reference_note());
+    }
+    if r.groups.iter().any(|g| !g.score_caveats.is_empty()) {
+        ui.weak(store::score::CAVEAT_LEGEND);
     }
     let unit = if r.ops_unit.is_empty() || r.ops_unit == "mixed" { "ops" } else { r.ops_unit.as_str() };
     ui.weak(format!("Throughput per repeat ({unit}/s): samples, mean and 95% CI"));
