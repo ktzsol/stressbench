@@ -227,10 +227,24 @@ pub(crate) fn open_sources(
                         providers.push(p.provider);
                     }
                     Err(e) => {
-                        let hint = e.hint.map(|h| format!(" \u{2014} {h}")).unwrap_or_default();
                         if !auto {
-                            return Err(format!("telemetry: PawnIO unavailable: {e}{hint}"));
+                            return Err(if e.hint.is_some() {
+                                format!(
+                                    "PawnIO driver unavailable: {e} \u{2014} Install PawnIO 2.2.0 or newer from \
+                                     https://pawnio.eu/, or set Telemetry to Auto"
+                                )
+                            } else {
+                                format!(
+                                    "PawnIO telemetry unavailable: {e} \u{2014} Check Advanced \u{203a} PawnIO module \
+                                     folder, or set Telemetry to Auto"
+                                )
+                            });
                         }
+                        let hint = if e.hint.is_some() {
+                            " \u{2014} install PawnIO 2.2.0 or newer from https://pawnio.eu/"
+                        } else {
+                            ""
+                        };
                         notes.push(format!("telemetry: PawnIO unavailable ({e}){hint}"));
                     }
                 }
@@ -244,7 +258,11 @@ pub(crate) fn open_sources(
                         }
                         providers.push(Box::new(p));
                     }
-                    Err(e) if !auto => return Err(format!("telemetry: NVML unavailable: {e}")),
+                    Err(e) if !auto => {
+                        return Err(format!(
+                            "NVIDIA telemetry unavailable: {e} \u{2014} Set Telemetry to Auto to run without it"
+                        ));
+                    }
                     Err(NvmlOpenError::NotInstalled) => {}
                     Err(e) => notes.push(format!("telemetry: NVML unavailable ({e})")),
                 }
@@ -263,7 +281,7 @@ pub(crate) fn open_sources(
         match McaPoller::open(&module_dir) {
             Ok(m) => mca = Some(m),
             Err(e) if opts.hw_errors == HwErrorsChoice::Mca => {
-                return Err(format!("hw-errors: MCA unavailable: {e}"));
+                return Err(format!("MCA polling unavailable: {e} \u{2014} Set Hardware errors to Auto or WHEA"));
             }
             Err(e) => notes.push(format!("hw-errors: MCA polling unavailable ({e})")),
         }
@@ -281,7 +299,7 @@ pub(crate) fn open_sources(
                 hw.push(Box::new(w));
             }
             Err(e) if opts.hw_errors == HwErrorsChoice::Whea => {
-                return Err(format!("hw-errors: WHEA unavailable: {e}"));
+                return Err(format!("WHEA unavailable: {e} \u{2014} Set Hardware errors to Auto or MCA"));
             }
             Err(e) => notes.push(format!("hw-errors: WHEA subscription unavailable ({e})")),
         }
@@ -493,7 +511,7 @@ impl RunController {
                 handle.cancel();
                 // The coordinator is already running; reap it off-thread so the UI does not block.
                 std::thread::spawn(move || drop(handle.join()));
-                return Err(format!("failed to spawn event pump: {e}"));
+                return Err(format!("Cannot start the event pump: {e}"));
             }
         };
         self.handle = Some(handle);
@@ -529,7 +547,7 @@ impl RunController {
             .iter()
             .enumerate()
             .filter_map(|(i, c)| match c {
-                suite::StepCheck::Invalid(m) => Some(format!("step {} ({}): {m}", i + 1, title(i))),
+                suite::StepCheck::Invalid(m) => Some(format!("Step {} ({}): {m}", i + 1, title(i))),
                 _ => None,
             })
             .collect();
@@ -561,9 +579,9 @@ impl RunController {
             match def.effective_abort_detail(i, overlay.as_ref()).resolve(&channels, pre_hw) {
                 Ok((l, warns)) => {
                     limits[i] = Some(l);
-                    notes.extend(warns.into_iter().map(|w| format!("step {}: warning: {w}", i + 1)));
+                    notes.extend(warns.into_iter().map(|w| format!("Step {}: {w}", i + 1)));
                 }
-                Err(m) => bad.push(format!("step {} ({}): abort limits: {m}", i + 1, title(i))),
+                Err(m) => bad.push(format!("Step {} ({}): abort limits: {m}", i + 1, title(i))),
             }
         }
         if !bad.is_empty() {
@@ -640,7 +658,7 @@ impl RunController {
                 if let Some((d, mut st)) = taken {
                     finish_failed(&mut st.store, d.suite_id, &[], 0.0);
                 }
-                Err(format!("failed to spawn suite driver: {e}"))
+                Err(format!("Cannot start the suite: {e}"))
             }
         }
     }
@@ -650,7 +668,7 @@ impl RunController {
         if let Err(p) = a.thread.join() {
             let mut g = lock_suite(&a.progress);
             if g.error.is_none() {
-                g.error = Some(format!("suite driver panicked: {}", panic_text(&*p)));
+                g.error = Some(format!("Suite stopped by an internal error: {}", panic_text(&*p)));
             }
         }
         self.last_suite = Some(a.progress);

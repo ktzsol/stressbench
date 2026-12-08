@@ -209,7 +209,7 @@ pub(crate) fn drive(d: &Driver, st: &mut DriverState) {
             let mut p = lock_suite(&d.progress);
             p.steps = steps;
             p.current = None;
-            p.error = Some(format!("suite driver panicked: {}", panic_text(&*payload)));
+            p.error = Some(format!("Suite stopped by an internal error: {}", panic_text(&*payload)));
         }
         Ok(()) => {
             let status = suite::rollup(&steps.iter().map(|r| r.outcome.clone()).collect::<Vec<_>>());
@@ -221,8 +221,8 @@ pub(crate) fn drive(d: &Driver, st: &mut DriverState) {
                     .and_then(|json| s.finish_suite(id, status, &json).map_err(|e| e.to_string()));
                 note = match finished {
                     Ok(true) => None,
-                    Ok(false) => Some(format!("suite {id} could not be finished in the store: already finished")),
-                    Err(e) => Some(format!("suite {id} could not be finished in the store: {e}")),
+                    Ok(false) => Some(format!("Suite {id} could not be saved as finished: already finished")),
+                    Err(e) => Some(format!("Suite {id} could not be saved as finished: {e}")),
                 };
             }
             let mut p = lock_suite(&d.progress);
@@ -256,7 +256,7 @@ fn run_step(d: &Driver, st: &mut DriverState, k: u32, i: usize) -> StepRun {
                 if let Some(diff) = suite::source_diff(&d.pre_ids, d.pre_hw, &ids, !s.hw.is_empty(), compare) {
                     lock_suite(&d.progress)
                         .notes
-                        .push(format!("step {k}: telemetry/hardware-error sources differ from pre-flight ({diff})"));
+                        .push(format!("Step {k}: sensors differ from the pre-start check ({diff})"));
                 }
                 s
             }

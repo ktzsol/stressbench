@@ -201,7 +201,7 @@ impl FormState {
                     match serde_json::Number::from_f64(*n) {
                         Some(n) => Value::Number(n),
                         None => {
-                            errors.push(format!("{}: value must be finite", f.key));
+                            errors.push(format!("{}: value must be finite", f.label));
                             continue;
                         }
                     }
@@ -213,12 +213,12 @@ impl FormState {
                 (FieldKind::Json, FieldValue::Text(s)) => match serde_json::from_str(s) {
                     Ok(v) => v,
                     Err(e) => {
-                        errors.push(format!("{}: invalid JSON: {e}", f.key));
+                        errors.push(format!("{}: invalid JSON: {e}", f.label));
                         continue;
                     }
                 },
                 _ => {
-                    errors.push(format!("{}: value does not match field kind", f.key));
+                    errors.push(format!("{}: value does not match the field type", f.label));
                     continue;
                 }
             };

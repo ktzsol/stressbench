@@ -195,7 +195,7 @@ fn explicit_pawnio_with_bad_module_dir_errs() {
         module_dir: Some(bad),
     };
     let err = ctrl.start_with(spec(Mode::Stress, 1, None), &opts).unwrap_err();
-    assert!(err.contains("PawnIO unavailable"), "{err}");
+    assert!(err.contains("PawnIO") && err.contains("unavailable"), "{err}");
     assert!(!ctrl.is_running());
 }
 
@@ -383,7 +383,7 @@ fn suite_invalid_preflight_errs_and_stores_nothing() {
     let bad = r#"{"workload": "cpu.int-mix", "pin": "cores", "cores": [100000], "duration": "1s"}"#.to_string();
     let def = suite_def(&[bad, cpu_step(1)]);
     let err = ctrl.start_suite(def, None, None, None, &store_opts(Some(&path))).unwrap_err();
-    assert!(err.contains("step 1"), "{err}");
+    assert!(err.contains("Step 1"), "{err}");
     assert!(!ctrl.is_running() && !ctrl.is_suite_running());
     assert!(ctrl.suite_progress().is_none());
     // Nothing was stored: the database was not even opened, or holds no suite.
@@ -399,7 +399,7 @@ fn suite_overlay_is_strict() {
     let opts = RunOptions { telemetry: TelemetryChoice::None, hw_errors: HwErrorsChoice::None, ..RunOptions::default() };
     let temp = suite::AbortDef { temp_c: Some(90.0), ..Default::default() };
     let err = ctrl.start_suite(suite_def(&[cpu_step(1)]), None, None, Some(temp), &opts).unwrap_err();
-    assert!(err.contains("step 1"), "{err}");
+    assert!(err.contains("Step 1"), "{err}");
     assert!(!ctrl.is_running());
     let stall = suite::AbortDef { stall: Some(Duration::from_secs(30)), ..Default::default() };
     ctrl.start_suite(suite_def(&[cpu_step(1)]), None, None, Some(stall), &opts).unwrap();

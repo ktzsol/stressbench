@@ -99,16 +99,21 @@ pub fn parse_idle_ms(text: &str) -> Result<Vec<u64>, String> {
     for entry in text.split(',') {
         let entry = entry.trim();
         if entry.is_empty() {
-            return Err(if text.trim().is_empty() { "idle: 1 to 16 values" } else { "idle: empty entry (extra comma)" }.into());
+            let msg = if text.trim().is_empty() {
+                "Idle list: 1 to 16 values"
+            } else {
+                "Idle list: empty entry (extra comma)"
+            };
+            return Err(msg.into());
         }
-        let v: u64 = entry.parse().map_err(|_| format!("idle: '{entry}' is not a whole number of ms"))?;
+        let v: u64 = entry.parse().map_err(|_| format!("Idle list: '{entry}' is not a whole number of ms"))?;
         if !(1..=600_000).contains(&v) {
-            return Err(format!("idle: {v} ms is outside 1 to 600000 ms"));
+            return Err(format!("Idle list: {v} ms is outside 1 to 600000 ms"));
         }
         out.push(v);
     }
     if out.len() > 16 {
-        return Err("idle: 1 to 16 values".into());
+        return Err("Idle list: 1 to 16 values".into());
     }
     Ok(out)
 }
@@ -331,11 +336,11 @@ mod tests {
             assert!(parse_idle_ms(bad).is_err(), "{bad:?}");
         }
         let many = vec!["1"; 17].join(",");
-        assert_eq!(parse_idle_ms(&many), Err("idle: 1 to 16 values".into()));
-        assert_eq!(parse_idle_ms("1.5"), Err("idle: '1.5' is not a whole number of ms".into()));
-        assert_eq!(parse_idle_ms("0"), Err("idle: 0 ms is outside 1 to 600000 ms".into()));
-        assert_eq!(parse_idle_ms("2,,3"), Err("idle: empty entry (extra comma)".into()));
-        assert_eq!(parse_idle_ms(" "), Err("idle: 1 to 16 values".into()));
+        assert_eq!(parse_idle_ms(&many), Err("Idle list: 1 to 16 values".into()));
+        assert_eq!(parse_idle_ms("1.5"), Err("Idle list: '1.5' is not a whole number of ms".into()));
+        assert_eq!(parse_idle_ms("0"), Err("Idle list: 0 ms is outside 1 to 600000 ms".into()));
+        assert_eq!(parse_idle_ms("2,,3"), Err("Idle list: empty entry (extra comma)".into()));
+        assert_eq!(parse_idle_ms(" "), Err("Idle list: 1 to 16 values".into()));
         assert_eq!(idle_ms_text(&[2, 20]), "2, 20");
     }
 

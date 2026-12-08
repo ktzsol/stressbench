@@ -23,7 +23,7 @@ fn main() {
                 eprintln!("{e}");
                 std::process::exit(2);
             }
-            let msg = format!("arguments ignored: {}", e.lines().next().unwrap_or_default());
+            let msg = format!("Arguments ignored: {}", e.lines().next().unwrap_or_default());
             eprintln!("{e}");
             notices.push(msg);
             GuiArgs::default()
@@ -83,7 +83,7 @@ fn main() {
                 Ok(None) => (GuiSettings::default(), None),
                 Err(e) => (
                     GuiSettings::default(),
-                    Some(format!("settings ignored ({}): {e}", path.display())),
+                    Some(format!("Settings file unreadable; using defaults\n{}: {e}", path.display())),
                 ),
             };
             theme::apply(&cc.egui_ctx, s.theme);

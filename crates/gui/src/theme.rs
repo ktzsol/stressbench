@@ -59,6 +59,14 @@ pub fn muted(ui: &egui::Ui) -> egui::Color32 {
     ui.visuals().weak_text_color()
 }
 
+/// The primary action button (accent fill, strong text, min 110x30).
+pub fn primary_button(ui: &egui::Ui, text: &str) -> egui::Button<'static> {
+    let v = ui.visuals();
+    egui::Button::new(egui::RichText::new(text).strong().color(v.selection.stroke.color))
+        .fill(v.selection.bg_fill)
+        .min_size(egui::vec2(110.0, 30.0))
+}
+
 /// Fill colour of a per-core grid cell for a verdict.
 pub fn core_verdict(ui: &egui::Ui, v: store::CoreVerdict) -> egui::Color32 {
     let dark = ui.visuals().dark_mode;
