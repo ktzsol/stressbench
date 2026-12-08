@@ -1,12 +1,13 @@
 //! Live run monitor: a header of stat tiles above four pages (Overview, Graphs, Table, Log).
 use crate::app::abandoned_warning;
-use crate::live::{LiveRun, LiveStats, LiveStatus, StoreStatus};
+use crate::live::{LiveRun, LiveStats, LiveStatus, StoreStatus, status_word};
 use crate::settings::WindowChoice;
 use crate::theme;
 use analysis::units::{fmt_rate, fmt_score, fmt_value, group_thousands};
 use eframe::egui::{self, RichText};
 use egui_plot::{Corner, HoverPosition, Legend, Line, LineStyle, Plot, PlotBounds, PlotPoint, PlotPoints};
 use engine::RunStatus;
+use std::borrow::Cow;
 use store::score::RunScore;
 use telemetry::{ChannelDesc, ChannelKind};
 use workload_api::WorkloadClass;
@@ -97,11 +98,42 @@ pub(crate) fn split_relevant(
     groups.into_iter().partition(|g| g.series.first().is_none_or(|&i| list.contains(&provider(descs[i]))))
 }
 
-/// Why the relevant sensors are absent from the monitor; `warn` is set when a telemetry note says the provider failed.
+/// A one-line note about missing sensors; `warn` is set when a telemetry note says the provider failed.
 #[derive(Debug, PartialEq)]
 struct Notice {
     text: String,
     warn: bool,
+    /// The full telemetry note, shown on hover.
+    hover: Option<String>,
+}
+
+/// Separator between a telemetry failure and its hint in a controller note.
+const HINT_SEP: &str = " \u{2014} ";
+
+/// The warning for a provider whose controller `note` ("telemetry: PawnIO unavailable (e) \u{2014} hint") says it
+/// failed: "CPU sensors unavailable \u{2014} hint", or "...: reason" when the note has no hint.
+fn unavailable_notice(label: &str, note: &str) -> Notice {
+    let full = note.strip_prefix("telemetry: ").unwrap_or(note);
+    let text = match full.rfind(HINT_SEP) {
+        Some(i) => {
+            // Only the first clause of the hint is shown; the rest (a URL, installer advice) is in the hover.
+            let hint = &full[i + HINT_SEP.len()..];
+            let hint = hint.strip_prefix("hint: ").unwrap_or(hint);
+            let hint = hint.split_once(": ").map_or(hint, |(first, _)| first);
+            format!("{label} sensors unavailable \u{2014} {hint}")
+        }
+        None => {
+            let after = full.split_once(" unavailable").map_or(full, |(_, r)| r);
+            let reason = after.trim().trim_start_matches(':').trim();
+            let reason = reason.strip_prefix('(').and_then(|r| r.strip_suffix(')')).unwrap_or(reason);
+            if reason.is_empty() {
+                format!("{label} sensors unavailable")
+            } else {
+                format!("{label} sensors unavailable: {reason}")
+            }
+        }
+    };
+    Notice { text, warn: true, hover: Some(full.to_string()) }
 }
 
 /// The notice for a run whose relevant sensors are missing; None when there is nothing to say: all providers are
@@ -122,18 +154,37 @@ fn missing_notice(
         ("CPU", "telemetry: PawnIO unavailable")
     };
     Some(match notes.iter().find(|n| n.starts_with(marker)) {
-        Some(n) => Notice {
-            text: format!("{label} sensors unavailable: {}", n.strip_prefix("telemetry: ").unwrap_or(n)),
-            warn: true,
-        },
-        None => Notice { text: format!("No {label} sensors in this run"), warn: false },
+        Some(n) => unavailable_notice(label, n),
+        None => Notice { text: format!("No {label} sensors in this run"), warn: false, hover: None },
     })
+}
+
+/// One line for a run without any sensor series; None when series exist. `started` is whether the run's `Started`
+/// event arrived: before it only a reason is shown, since "No sensors found" would be premature.
+fn no_sensors_notice(started: bool, has_series: bool, relevant: Option<&[&str]>, notes: &[String]) -> Option<Notice> {
+    if has_series {
+        return None;
+    }
+    if notes.iter().any(|n| n == "telemetry: off") {
+        return Some(Notice { text: "Sensors off".to_string(), warn: false, hover: None });
+    }
+    let markers = [("CPU", "telemetry: PawnIO unavailable"), ("GPU", "telemetry: NVML unavailable")];
+    let ordered = if relevant.is_some_and(|l| l.contains(&"nvml")) { [markers[1], markers[0]] } else { markers };
+    for (label, marker) in ordered {
+        if let Some(n) = notes.iter().find(|n| n.starts_with(marker)) {
+            return Some(unavailable_notice(label, n));
+        }
+    }
+    started.then(|| Notice { text: "No sensors found".to_string(), warn: false, hover: None })
 }
 
 fn notice(ui: &mut egui::Ui, n: &Notice) {
     let text = RichText::new(n.text.as_str());
     let text = if n.warn { text.color(theme::warn(ui)) } else { text.weak() };
-    ui.add(egui::Label::new(text).wrap());
+    let resp = ui.add(egui::Label::new(text).wrap());
+    if let Some(h) = &n.hover {
+        resp.on_hover_text(h.as_str());
+    }
 }
 
 /// Instance prefixes stripped from a channel id's role: "core", "gpu", "ccd" followed by >=1 ASCII digit and '_'.
@@ -161,14 +212,50 @@ fn role_key(role: &str) -> (&str, bool) {
     }
 }
 
-/// Sensor label of a channel name for a group title (see the tests for the forms).
+/// Display form of a channel name without vendor jargon: register and firmware tags dropped, plain words for the
+/// SMU limits and for NVML terms. Only for showing; ids, grouping and the stored name keep the original.
+pub(crate) fn plain_name(name: &str) -> String {
+    if name == "Tctl" {
+        return "CPU temperature".to_string();
+    }
+    let mut s = name.to_string();
+    for tag in [" (thread 0)", " (HW P-state)", " (SMU)", " (Tccd)", " (PERF_STATUS)", " (raw bits)", " (VID)"] {
+        s = s.replace(tag, "");
+    }
+    // Longer phrases first: "memory-controller utilisation" before "utilisation". "requested voltage" and "voltage"
+    // stay as they are.
+    for (from, to) in [
+        ("current ratio clock", "ratio clock"),
+        ("PPT limit", "Power limit"),
+        ("TDC current", "Sustained current"),
+        ("TDC limit", "Sustained current limit"),
+        ("EDC current", "Peak current"),
+        ("EDC limit", "Peak current limit"),
+        ("Cores (PP0) power", "Cores power"),
+        ("memory-controller utilisation", "memory controller usage"),
+        ("utilisation", "usage"),
+        ("NVML sample time", "GPU sample time"),
+    ] {
+        s = s.replace(from, to);
+    }
+    s
+}
+
+/// Sensor label of a channel name for a group title (see the tests for the forms). A leading "GPU{n} " is dropped and
+/// "CCD{n} " becomes "CCD " so the sensors of different dies stay one group.
 fn sensor_label(name: &str) -> String {
     let mut s = name;
+    let ccd;
     for tok in ["GPU", "CCD"] {
         if let Some(after) = s.strip_prefix(tok) {
             let digits = after.bytes().take_while(u8::is_ascii_digit).count();
             if digits > 0 && after[digits..].starts_with(' ') {
-                s = &after[digits + 1..];
+                if tok == "CCD" {
+                    ccd = format!("CCD {}", &after[digits + 1..]);
+                    s = &ccd;
+                } else {
+                    s = &after[digits + 1..];
+                }
                 break;
             }
         }
@@ -198,6 +285,15 @@ fn provider_label(p: &str) -> String {
         "synthetic" => "Synthetic".to_string(),
         other => other.to_string(),
     }
+}
+
+/// `sensor` without a leading "{provider} " (the title already starts with the provider), first letter capitalised.
+fn strip_provider(sensor: &str, provider: &str) -> String {
+    let Some(rest) = sensor.strip_prefix(provider).and_then(|r| r.strip_prefix(' ')).filter(|r| !r.is_empty()) else {
+        return sensor.to_string();
+    };
+    let mut chars = rest.chars();
+    chars.next().map_or_else(String::new, |c| c.to_uppercase().chain(chars).collect())
 }
 
 fn kind_label(kind: ChannelKind, unit: &str) -> String {
@@ -299,7 +395,9 @@ pub(crate) fn chart_groups(descs: &[&ChannelDesc]) -> Vec<ChartGroup> {
                 let title = if role_keys.len() == 1 {
                     bucket_title.clone()
                 } else {
-                    format!("{} \u{b7} {}", provider_label(prov), sensor_label(&descs[measured[0]].name))
+                    let label = provider_label(prov);
+                    let sensor = sensor_label(&plain_name(&descs[measured[0]].name));
+                    format!("{label} \u{b7} {}", strip_provider(&sensor, &label))
                 };
                 groups.push(ChartGroup {
                     id: format!("{bucket}-{key}"),
@@ -379,7 +477,7 @@ impl ValFmt<'_> {
 }
 
 struct PlotLine<'a> {
-    name: &'a str,
+    name: Cow<'a, str>,
     pts: &'a [PlotPoint],
     color: egui::Color32,
     dashed: bool,
@@ -414,7 +512,7 @@ fn draw_plot(ui: &mut egui::Ui, id: &str, x: (f64, f64), y: (f64, f64), vf: ValF
     plot.show(ui, |plot_ui| {
         plot_ui.set_plot_bounds(PlotBounds::from_min_max([x.0, y.0], [x.1, y.1]));
         for l in lines {
-            let mut line = Line::new(l.name, PlotPoints::Borrowed(l.pts)).color(l.color);
+            let mut line = Line::new(l.name.as_ref(), PlotPoints::Borrowed(l.pts)).color(l.color);
             if l.dashed {
                 line = line.style(LineStyle::Dashed { length: 6.0 });
             }
@@ -432,6 +530,8 @@ struct View<'a> {
     other: &'a [ChartGroup],
     /// Set when no relevant group exists.
     missing: Option<&'a Notice>,
+    /// Set when the run has no sensor series at all.
+    no_sensors: Option<&'a Notice>,
     scratch: &'a [Vec<PlotPoint>],
     x: (f64, f64),
     dark: bool,
@@ -496,11 +596,21 @@ fn card_header(ui: &mut egui::Ui, title: &str, value: &str) {
 fn throughput_card(ui: &mut egui::Ui, v: &View<'_>) {
     let live = v.live;
     card(ui, |ui| {
-        let now = live.current_ops_per_sec().map_or_else(|| "\u{2014}".to_string(), |r| fmt_rate(r, &live.ops_unit));
+        let now = match live.current_ops_per_sec() {
+            Some(r) => fmt_rate(r, &live.ops_unit),
+            None if matches!(live.status, LiveStatus::Running) && v.scratch[0].is_empty() => {
+                "Waiting for data\u{2026}".to_string()
+            }
+            None => "\u{2014}".to_string(),
+        };
         card_header(ui, "Throughput", &now);
         let y = y_bounds(None, "", live.throughput_stats.max().unwrap_or(0.0));
-        let lines =
-            [PlotLine { name: "throughput", pts: &v.scratch[0], color: theme::series(0, v.dark), dashed: false }];
+        let lines = [PlotLine {
+            name: Cow::Borrowed("throughput"),
+            pts: &v.scratch[0],
+            color: theme::series(0, v.dark),
+            dashed: false,
+        }];
         draw_plot(ui, "throughput", v.x, y, ValFmt::Rate(&live.ops_unit), &lines);
     });
 }
@@ -518,10 +628,15 @@ fn group_lines<'a>(live: &'a LiveRun, g: &ChartGroup, scratch: &'a [Vec<PlotPoin
         let mut lines: Vec<PlotLine<'_>> = ["highest", "average", "lowest"]
             .iter()
             .enumerate()
-            .map(|(k, name)| PlotLine { name, pts: &scratch[s + k], color: theme::series(k, dark), dashed: false })
+            .map(|(k, name)| PlotLine {
+                name: Cow::Borrowed(*name),
+                pts: &scratch[s + k],
+                color: theme::series(k, dark),
+                dashed: false,
+            })
             .collect();
         lines.extend(extra.iter().map(|&(i, _)| PlotLine {
-            name: "limit",
+            name: Cow::Borrowed("limit"),
             pts: &scratch[i + 1],
             color: theme::limit(dark),
             dashed: true,
@@ -533,7 +648,7 @@ fn group_lines<'a>(live: &'a LiveRun, g: &ChartGroup, scratch: &'a [Vec<PlotPoin
         .iter()
         .enumerate()
         .map(|(k, &i)| PlotLine {
-            name: live.series[i].desc.name.as_str(),
+            name: Cow::Owned(plain_name(&live.series[i].desc.name)),
             pts: &scratch[i + 1],
             color: theme::series(k, dark),
             dashed: false,
@@ -544,7 +659,7 @@ fn group_lines<'a>(live: &'a LiveRun, g: &ChartGroup, scratch: &'a [Vec<PlotPoin
         let color = sensor
             .and_then(|m| g.measured.iter().position(|&x| x == m))
             .map_or_else(|| theme::limit(dark), |k| theme::series(k, dark));
-        let name = if single { live.series[i].desc.name.as_str() } else { "limit" };
+        let name = if single { Cow::Owned(plain_name(&live.series[i].desc.name)) } else { Cow::Borrowed("limit") };
         lines.push(PlotLine { name, pts: &scratch[i + 1], color, dashed: true });
     }
     lines
@@ -560,19 +675,25 @@ fn group_card(ui: &mut egui::Ui, v: &View<'_>, g: &ChartGroup) {
     });
 }
 
-/// A header tile: a small caption above a large value (and an optional note). It is one label, so the wrapped row
-/// moves the whole tile to the next line instead of squeezing it.
+/// Value size of the four big tiles on the first row of the header.
+const HERO_SIZE: f32 = 26.0;
+/// Value size of the other header tiles.
+const TILE_SIZE: f32 = 18.0;
+
+/// A header tile: a small caption above a value of `size` points (and an optional note). It is one label, so the
+/// wrapped row moves the whole tile to the next line instead of squeezing it.
 fn tile(
     ui: &mut egui::Ui,
     caption: &str,
     value: &str,
     color: Option<egui::Color32>,
     note: Option<&str>,
+    size: f32,
 ) -> egui::Response {
     use egui::text::{LayoutJob, TextFormat};
     let small = TextFormat::simple(egui::TextStyle::Small.resolve(ui.style()), ui.visuals().weak_text_color());
     let big = TextFormat::simple(
-        egui::FontId::proportional(18.0),
+        egui::FontId::proportional(size),
         color.unwrap_or_else(|| ui.visuals().strong_text_color()),
     );
     let mut job = LayoutJob::default();
@@ -588,23 +709,114 @@ fn tile(
 /// Run status in words and the colour to show it in, if any.
 fn status_text(ui: &egui::Ui, live: &LiveRun) -> (&'static str, Option<egui::Color32>) {
     match &live.status {
+        LiveStatus::Running if live.spec.is_none() => ("Starting\u{2026}", None),
         LiveStatus::Running => ("Running", None),
-        LiveStatus::Finished(s) => match s.status {
-            RunStatus::Completed => ("Completed", None),
-            RunStatus::CompletedWithErrors => ("Completed with errors", Some(theme::warn(ui))),
-            RunStatus::Cancelled => ("Cancelled", Some(theme::warn(ui))),
-            RunStatus::Aborted => ("Aborted", Some(theme::warn(ui))),
-            RunStatus::Failed => ("Failed", Some(theme::error(ui))),
-        },
+        LiveStatus::Finished(s) => {
+            let color = match s.status {
+                RunStatus::Completed => None,
+                RunStatus::CompletedWithErrors | RunStatus::Failed => Some(theme::error(ui)),
+                RunStatus::Cancelled | RunStatus::Aborted => Some(theme::warn(ui)),
+            };
+            (status_word(s.status), color)
+        }
     }
 }
 
-fn hw_errors_text(live: &LiveRun) -> String {
-    let mut t = live.hw_errors.to_string();
-    if live.hw_detections > live.hw_errors {
-        t.push_str(&format!(" (+{} not counted)", live.hw_detections - live.hw_errors));
+/// What the hardware-error tile shows.
+struct HwTile {
+    value: String,
+    note: Option<String>,
+    hover: String,
+    /// No error source ran, so "0" would read as a pass.
+    unchecked: bool,
+}
+
+/// Errors to show: the summary's once the run is finished, else the live counter.
+fn errors_count(live: &LiveRun) -> u64 {
+    match &live.status {
+        LiveStatus::Finished(s) => s.errors,
+        LiveStatus::Running => live.errors,
     }
-    t
+}
+
+/// Hardware errors to show: the summary's once the run is finished, else the live counter.
+fn hw_count(live: &LiveRun) -> u64 {
+    match &live.status {
+        LiveStatus::Finished(s) => s.hw_errors,
+        LiveStatus::Running => live.hw_errors,
+    }
+}
+
+/// Iterations to show: the summary's once the run is finished, else the live counter.
+fn iterations_count(live: &LiveRun) -> u64 {
+    match &live.status {
+        LiveStatus::Finished(s) => s.iterations,
+        LiveStatus::Running => live.iterations,
+    }
+}
+
+fn hw_tile(live: &LiveRun) -> HwTile {
+    let (sources, checked) = match &live.status {
+        LiveStatus::Finished(s) => (s.hw_sources.join(", "), !s.hw_sources.is_empty()),
+        LiveStatus::Running => {
+            let note = live.notes.iter().find(|n| n.starts_with("hw-errors: whea "));
+            let text = note.and_then(|n| n.strip_prefix("hw-errors: ")).unwrap_or_default();
+            (text.to_string(), note.is_some_and(|n| n != "hw-errors: whea off, mca off"))
+        }
+    };
+    let hw_errors = hw_count(live);
+    let uncounted = live.hw_detections.saturating_sub(hw_errors);
+    let unchecked = !checked && hw_errors == 0 && live.hw_detections == 0;
+    let mut parts = Vec::new();
+    if let LiveStatus::Finished(s) = &live.status
+        && s.hw_memory_errors > 0
+    {
+        parts.push(format!("{} memory", s.hw_memory_errors));
+    }
+    if uncounted > 0 {
+        parts.push(format!("+{uncounted} not counted"));
+    }
+    let mut hover = if unchecked {
+        "No hardware error source ran (WHEA/MCA)".to_string()
+    } else {
+        format!("Checked by: {}", if sources.is_empty() { "unknown" } else { sources.as_str() })
+    };
+    if uncounted > 0 {
+        hover.push_str(&format!("\n{uncounted} more were logged before the run or are not counted"));
+    }
+    HwTile {
+        value: if unchecked { "not checked".to_string() } else { hw_errors.to_string() },
+        note: (!parts.is_empty()).then(|| parts.join(" \u{b7} ")),
+        hover,
+        unchecked,
+    }
+}
+
+/// The "Saved" tile value and whether it is an error: "no", "saving…" (only while running), "run #12" or "failed".
+fn saved_value(store: &StoreStatus, finished: bool) -> (String, bool) {
+    match store {
+        StoreStatus::Off => ("no".to_string(), false),
+        // A run that ended while the store was still pending was not saved.
+        StoreStatus::Pending if finished => ("no".to_string(), false),
+        StoreStatus::Pending => ("saving\u{2026}".to_string(), false),
+        StoreStatus::Stored(id) => (format!("run #{id}"), false),
+        StoreStatus::Failed { .. } => ("failed".to_string(), true),
+    }
+}
+
+/// Fraction and text inside the progress bar, e.g. "0:42 of ~1:00" or "0:42 of ~3:00 \u{b7} repeat 2 of 3"; None for
+/// runs without a planned length.
+fn progress_text(live: &LiveRun) -> Option<(f32, String)> {
+    let planned = live.planned_secs()?;
+    let t = live.latest_t().unwrap_or(0.0);
+    let mut text = format!("{} of ~{}", fmt_clock(t), fmt_clock(planned));
+    if let (Some(spec), Some(r)) = (&live.spec, live.current_repeat)
+        && spec.repeats > 1
+    {
+        // The engine counts repeats from 0; the bar shows an ordinal.
+        text.push_str(&format!(" \u{b7} repeat {} of {}", r + 1, spec.repeats));
+    }
+    Some(((t / planned).clamp(0.0, 1.0) as f32, text))
 }
 
 /// Score text, the note beside it (the reason it is missing, or the caveats of a scored run; short) and the hover
@@ -639,155 +851,137 @@ pub(crate) fn score_line(ui: &mut egui::Ui, score: &RunScore, size: f32) {
 }
 
 fn header(ui: &mut egui::Ui, live: &LiveRun, score: Option<&RunScore>) {
-    let planned = live.planned_secs();
     let running = matches!(live.status, LiveStatus::Running);
-    let dash = || "\u{2014}".to_string();
+    let progress = if running { progress_text(live) } else { None };
+    let hw = hw_tile(live);
     egui::Frame::group(ui.style()).show(ui, |ui| {
         ui.set_width(ui.available_width());
+        let (error, warn) = (theme::error(ui), theme::warn(ui));
         ui.horizontal_wrapped(|ui| {
             ui.spacing_mut().item_spacing = egui::vec2(22.0, 6.0);
             let (status, color) = status_text(ui, live);
-            tile(ui, "Status", status, color, None);
-            tile(ui, "Workload", &live.workload_name, None, None);
-            let mut elapsed = fmt_clock(live.latest_t().unwrap_or(0.0));
-            if let Some(p) = planned {
-                elapsed.push_str(&format!(" of ~{}", fmt_clock(p)));
-            }
-            tile(ui, "Elapsed", &elapsed, None, None);
-            tile(ui, "Iterations", &group_thousands(i64::try_from(live.iterations).unwrap_or(i64::MAX)), None, None);
-            match &live.status {
-                LiveStatus::Running => {
-                    let now = live.current_ops_per_sec().map_or_else(dash, |r| fmt_rate(r, &live.ops_unit));
-                    tile(ui, "Throughput (now)", &now, None, None);
+            let phase = if running { live.phase } else { None };
+            tile(ui, "Status", status, color, phase, HERO_SIZE);
+            match (&live.status, score) {
+                (LiveStatus::Finished(_), Some(sc)) => {
+                    let (mut text, reason, hover) = score_parts(sc);
+                    let caveat = matches!(sc, RunScore::Scored { .. }) && reason.is_some();
+                    if caveat {
+                        text.push_str(" *");
+                    }
+                    let note = reason.map(|r| if caveat { format!("* {r}") } else { r });
+                    tile(ui, "Score", &text, None, note.as_deref(), HERO_SIZE).on_hover_text(hover);
                 }
-                LiveStatus::Finished(s) => {
-                    let rates: Vec<f64> = s.repeats.iter().map(|r| r.ops_per_sec).collect();
-                    let mean = analysis::sample_stats(&rates).map_or_else(dash, |st| fmt_rate(st.mean, &live.ops_unit));
-                    tile(ui, "Throughput (mean)", &mean, None, None);
+                (LiveStatus::Finished(_), None) => {
+                    tile(ui, "Score", "\u{2014}", None, None, HERO_SIZE);
+                }
+                (LiveStatus::Running, _) => {
+                    let now = live
+                        .current_ops_per_sec()
+                        .map_or_else(|| "\u{2014}".to_string(), |r| fmt_rate(r, &live.ops_unit));
+                    tile(ui, "Throughput", &now, None, None, HERO_SIZE);
                 }
             }
-            if let Some(sc) = score {
-                let (text, reason, hover) = score_parts(sc);
-                tile(ui, "Score", &text, None, reason.as_deref()).on_hover_text(hover);
-            }
-            let red = theme::error(ui);
-            tile(ui, "Errors", &live.errors.to_string(), (live.errors > 0).then_some(red), None);
-            tile(ui, "Hardware errors", &hw_errors_text(live), (live.hw_errors > 0).then_some(red), None);
-            match &live.store {
-                StoreStatus::Off => tile(ui, "Saved", "not saved", None, None),
-                StoreStatus::Pending => tile(ui, "Saved", "saving\u{2026}", None, None),
-                StoreStatus::Stored(id) => tile(ui, "Saved", &format!("run #{id}"), None, None),
-                StoreStatus::Failed { error, .. } => {
-                    tile(ui, "Saved", "save error", Some(theme::error(ui)), None).on_hover_text(error)
-                }
+            let errors = errors_count(live);
+            tile(ui, "Errors", &errors.to_string(), (errors > 0).then_some(error), None, HERO_SIZE)
+                .on_hover_text("Failed self-checks and workload errors (see Log)");
+            let hw_color = if hw_count(live) > 0 {
+                Some(error)
+            } else if hw.unchecked {
+                Some(warn)
+            } else {
+                None
             };
+            tile(ui, "Hardware errors", &hw.value, hw_color, hw.note.as_deref(), HERO_SIZE)
+                .on_hover_text(hw.hover.as_str());
         });
-        if let (true, Some(p)) = (running, planned) {
-            let frac = (live.latest_t().unwrap_or(0.0) / p).clamp(0.0, 1.0) as f32;
-            ui.add(egui::ProgressBar::new(frac).desired_width(ui.available_width()));
+        if let LiveStatus::Finished(s) = &live.status {
+            if let Some(f) = &s.failure {
+                ui.colored_label(error, format!("Failure: {f}"));
+            }
+            if let Some(a) = &s.abort {
+                ui.colored_label(warn, format!("Aborted: {}", a.detail));
+            }
+            if s.abandoned_workers > 0 {
+                ui.colored_label(warn, abandoned_warning(s.abandoned_workers));
+            }
+            if let StoreStatus::Failed { id, error: e } = &live.store {
+                let mut t = format!("Not saved: {e}");
+                if let Some(id) = id {
+                    t.push_str(&format!(" (run #{id} partly saved)"));
+                }
+                ui.colored_label(error, t);
+            }
         }
+        if let Some((frac, text)) = &progress {
+            ui.add(egui::ProgressBar::new(*frac).text(text.as_str()).desired_width(ui.available_width()));
+        }
+        ui.horizontal_wrapped(|ui| {
+            ui.spacing_mut().item_spacing = egui::vec2(22.0, 6.0);
+            if !live.workload_name.is_empty() {
+                tile(ui, "Workload", &live.workload_name, None, None, TILE_SIZE);
+            }
+            match &live.status {
+                LiveStatus::Running if progress.is_none() => {
+                    tile(ui, "Elapsed", &fmt_clock(live.latest_t().unwrap_or(0.0)), None, None, TILE_SIZE);
+                }
+                LiveStatus::Running => {}
+                LiveStatus::Finished(s) => {
+                    tile(ui, "Duration", &fmt_clock(s.wall_ns as f64 / 1e9), None, None, TILE_SIZE);
+                }
+            }
+            let iterations = group_thousands(i64::try_from(iterations_count(live)).unwrap_or(i64::MAX));
+            tile(ui, "Iterations", &iterations, None, None, TILE_SIZE);
+            if let LiveStatus::Finished(s) = &live.status {
+                let rates: Vec<f64> = s.repeats.iter().map(|r| r.ops_per_sec).collect();
+                let text = match analysis::sample_stats(&rates) {
+                    Some(st) => {
+                        let mut t = fmt_rate(st.mean, &live.ops_unit);
+                        if st.n >= 2 && st.mean != 0.0 {
+                            t.push_str(&format!(" \u{b1} {:.1}%", st.ci95_half / st.mean.abs() * 100.0));
+                        }
+                        t
+                    }
+                    None => "\u{2014}".to_string(),
+                };
+                tile(ui, "Throughput", &text, None, None, TILE_SIZE);
+            }
+            let (saved, failed) = saved_value(&live.store, !running);
+            let resp = tile(ui, "Saved", &saved, failed.then_some(error), None, TILE_SIZE);
+            if let StoreStatus::Failed { error: e, .. } = &live.store {
+                resp.on_hover_text(e.as_str());
+            }
+        });
     });
 }
 
-fn result_section(ui: &mut egui::Ui, live: &LiveRun, s: &engine::RunSummary, score: Option<&RunScore>) {
+/// The per-repeat table and the drift summary of a finished run with more than one repeat.
+fn repeats_card(ui: &mut egui::Ui, live: &LiveRun, s: &engine::RunSummary, score: Option<&RunScore>) {
     card(ui, |ui| {
-        ui.heading("Result");
-        ui.horizontal(|ui| {
-            ui.label(RichText::new("Score").weak());
-            if let Some(sc) = score {
-                score_line(ui, sc, 28.0);
-            }
-        });
-        let rates: Vec<f64> = s.repeats.iter().map(|r| r.ops_per_sec).collect();
-        egui::Grid::new("result-grid").striped(true).num_columns(2).show(ui, |ui| {
-            ui.strong("Key");
-            ui.strong("Value");
+        ui.strong("Repeats");
+        let scores: &[f64] = match score {
+            Some(RunScore::Scored { repeat_scores, .. }) => repeat_scores,
+            _ => &[],
+        };
+        // `repeat_scores` skips repeats without a usable rate; walk it in step with the repeats.
+        let mut next = 0;
+        egui::Grid::new("repeats-grid").striped(true).num_columns(3).show(ui, |ui| {
+            ui.strong("Repeat");
+            ui.strong("Throughput");
+            ui.strong("Score");
             ui.end_row();
-            ui.label("Throughput");
-            match analysis::sample_stats(&rates) {
-                Some(st) => {
-                    let mut t = fmt_rate(st.mean, &live.ops_unit);
-                    if st.n >= 2 && st.mean != 0.0 {
-                        t.push_str(&format!(" \u{b1} {:.1}%", st.ci95_half / st.mean.abs() * 100.0));
-                    }
-                    ui.label(t);
-                }
-                None => {
+            for r in &s.repeats {
+                ui.label((r.repeat + 1).to_string());
+                ui.label(fmt_rate(r.ops_per_sec, &live.ops_unit));
+                if r.ops_per_sec.is_finite() && r.ops_per_sec > 0.0 {
+                    ui.label(scores.get(next).map_or_else(|| "\u{2014}".to_string(), |v| fmt_score(*v)));
+                    next += 1;
+                } else {
                     ui.label("\u{2014}");
                 }
-            }
-            ui.end_row();
-            ui.label("Wall time");
-            ui.label(fmt_clock(s.wall_ns as f64 / 1e9));
-            ui.end_row();
-            ui.label("Iterations");
-            ui.label(group_thousands(i64::try_from(s.iterations).unwrap_or(i64::MAX)));
-            ui.end_row();
-            ui.label("Errors");
-            ui.label(s.errors.to_string());
-            ui.end_row();
-            let sources = if s.hw_sources.is_empty() { "none".to_string() } else { s.hw_sources.join(", ") };
-            let mem = if s.hw_memory_errors > 0 { format!(" ({} memory)", s.hw_memory_errors) } else { String::new() };
-            ui.label("Hardware errors");
-            ui.label(format!("{}{mem} (sources: {sources})", s.hw_errors));
-            ui.end_row();
-            ui.label("History");
-            match &live.store {
-                StoreStatus::Stored(id) => {
-                    ui.label(format!("stored as run #{id}"));
-                }
-                StoreStatus::Failed { id, error } => {
-                    let mut t = format!("store error: {error}");
-                    if let Some(id) = id {
-                        t.push_str(&format!(" (run #{id} partially stored)"));
-                    }
-                    ui.colored_label(theme::error(ui), t);
-                }
-                StoreStatus::Off | StoreStatus::Pending => {
-                    ui.label("not stored");
-                }
-            }
-            ui.end_row();
-        });
-        if s.repeats.len() > 1 {
-            ui.add_space(6.0);
-            ui.strong("Repeats");
-            let scores: &[f64] = match score {
-                Some(RunScore::Scored { repeat_scores, .. }) => repeat_scores,
-                _ => &[],
-            };
-            // `repeat_scores` skips repeats without a usable rate; walk it in step with the repeats.
-            let mut next = 0;
-            egui::Grid::new("repeats-grid").striped(true).num_columns(3).show(ui, |ui| {
-                ui.strong("Repeat");
-                ui.strong("Throughput");
-                ui.strong("Score");
                 ui.end_row();
-                for r in &s.repeats {
-                    ui.label(r.repeat.to_string());
-                    ui.label(fmt_rate(r.ops_per_sec, &live.ops_unit));
-                    if r.ops_per_sec.is_finite() && r.ops_per_sec > 0.0 {
-                        ui.label(scores.get(next).map_or_else(|| "\u{2014}".to_string(), |v| fmt_score(*v)));
-                        next += 1;
-                    } else {
-                        ui.label("\u{2014}");
-                    }
-                    ui.end_row();
-                }
-            });
-        }
-        if live.late_dropped() > 0 {
-            ui.weak(format!("chart dropped late ops from {} iterations", live.late_dropped()));
-        }
-        if let Some(f) = &s.failure {
-            ui.colored_label(theme::error(ui), format!("Failure: {f}"));
-        }
-        if let Some(a) = &s.abort {
-            ui.colored_label(theme::warn(ui), format!("Aborted: {}", a.detail));
-        }
-        if s.abandoned_workers > 0 {
-            ui.colored_label(theme::warn(ui), abandoned_warning(s.abandoned_workers));
-        }
+            }
+        });
         let d = store::drift::run_drift(&live.workload_id, s, None, &analysis::drift::DriftParams::default());
         if let Some(line) = store::drift::drift_summary(&d, s.repeats.len()) {
             ui.label(line);
@@ -798,21 +992,21 @@ fn result_section(ui: &mut egui::Ui, live: &LiveRun, s: &engine::RunSummary, sco
     });
 }
 
-fn glance_section(ui: &mut egui::Ui, live: &LiveRun, groups: &[ChartGroup], missing: Option<&Notice>) {
+fn glance_section(ui: &mut egui::Ui, live: &LiveRun, groups: &[ChartGroup], notes: [Option<&Notice>; 2]) {
     let graphs: Vec<&ChartGroup> = groups.iter().filter(|g| g.graph).collect();
-    if graphs.is_empty() && missing.is_none() {
+    if graphs.is_empty() && notes.iter().all(Option::is_none) {
         return;
     }
     card(ui, |ui| {
-        ui.heading("Sensors at a glance");
-        if let Some(m) = missing {
-            notice(ui, m);
+        ui.strong("Sensors");
+        for n in notes.into_iter().flatten() {
+            notice(ui, n);
         }
         if graphs.is_empty() {
             return;
         }
         egui::Grid::new("glance-grid").striped(true).num_columns(3).show(ui, |ui| {
-            ui.strong("Sensor group");
+            ui.strong("Sensor");
             ui.strong("Now");
             ui.strong("Peak");
             ui.end_row();
@@ -835,11 +1029,13 @@ fn glance_section(ui: &mut egui::Ui, live: &LiveRun, groups: &[ChartGroup], miss
 }
 
 fn overview(ui: &mut egui::Ui, v: &View<'_>, score: Option<&RunScore>) {
-    if let LiveStatus::Finished(s) = &v.live.status {
-        result_section(ui, v.live, s, score);
+    if let LiveStatus::Finished(s) = &v.live.status
+        && s.repeats.len() > 1
+    {
+        repeats_card(ui, v.live, s, score);
     }
     throughput_card(ui, v);
-    glance_section(ui, v.live, v.groups, v.missing);
+    glance_section(ui, v.live, v.groups, [v.missing, v.no_sensors]);
 }
 
 fn graph_columns(ui: &mut egui::Ui, v: &View<'_>, n: usize, graphs: &[&ChartGroup]) {
@@ -852,7 +1048,9 @@ fn graph_columns(ui: &mut egui::Ui, v: &View<'_>, n: usize, graphs: &[&ChartGrou
 
 fn graphs(ui: &mut egui::Ui, v: &View<'_>, n: usize) {
     if v.live.series.is_empty() {
-        ui.weak("No sensor data (telemetry off or unavailable)");
+        if let Some(n) = v.no_sensors {
+            notice(ui, n);
+        }
         return;
     }
     if let Some(m) = v.missing {
@@ -863,33 +1061,40 @@ fn graphs(ui: &mut egui::Ui, v: &View<'_>, n: usize) {
     if v.groups.is_empty() {
         // Nothing relevant: show what exists rather than a collapsed section under an empty page.
         if other.is_empty() {
-            ui.weak("No graphable sensors (see Table)");
+            ui.weak("Nothing to graph; see Table");
         } else {
             graph_columns(ui, v, n, &other);
         }
         return;
     }
     if graphs.is_empty() {
-        ui.weak("No graphable sensors (see Table)");
+        ui.weak("Nothing to graph; see Table");
     } else {
         graph_columns(ui, v, n, &graphs);
     }
     if !other.is_empty() {
-        egui::CollapsingHeader::new(format!("Other sensors ({})", other.len()))
+        egui::CollapsingHeader::new(format!("Other sensors ({})", sensor_count(&other)))
             .id_salt("monitor-other-graphs")
             .default_open(false)
             .show(ui, |ui| graph_columns(ui, v, n, &other));
     }
 }
 
-fn stat_row(ui: &mut egui::Ui, name: &str, st: &LiveStats, f: impl Fn(f64) -> String) {
+/// Number of sensors (series) in `groups`.
+fn sensor_count(groups: &[&ChartGroup]) -> usize {
+    groups.iter().map(|g| g.series.len()).sum()
+}
+
+/// One table row; returns the response of the name cell.
+fn stat_row(ui: &mut egui::Ui, name: &str, st: &LiveStats, f: impl Fn(f64) -> String) -> egui::Response {
     let cell = |v: Option<f64>| v.map_or_else(|| "\u{2014}".to_string(), &f);
-    ui.label(name);
+    let resp = ui.label(name);
     ui.label(cell(st.last()));
     ui.label(cell(st.min()));
     ui.label(cell(st.avg()));
     ui.label(cell(st.max()));
     ui.end_row();
+    resp
 }
 
 fn stat_header(ui: &mut egui::Ui) {
@@ -899,15 +1104,21 @@ fn stat_header(ui: &mut egui::Ui) {
     ui.end_row();
 }
 
-fn table(ui: &mut egui::Ui, live: &LiveRun, groups: &[ChartGroup], other: &[ChartGroup], missing: Option<&Notice>) {
+fn table(
+    ui: &mut egui::Ui,
+    live: &LiveRun,
+    groups: &[ChartGroup],
+    other: &[ChartGroup],
+    notes: [Option<&Notice>; 2],
+) {
     egui::CollapsingHeader::new("Workload").id_salt("table-workload").default_open(true).show(ui, |ui| {
         egui::Grid::new("table-workload-grid").striped(true).num_columns(5).show(ui, |ui| {
             stat_header(ui);
             stat_row(ui, "Throughput", &live.throughput_stats, |v| fmt_rate(v, &live.ops_unit));
         });
     });
-    if let Some(m) = missing {
-        notice(ui, m);
+    for n in notes.into_iter().flatten() {
+        notice(ui, n);
     }
     if groups.is_empty() {
         table_buckets(ui, live, other);
@@ -915,7 +1126,8 @@ fn table(ui: &mut egui::Ui, live: &LiveRun, groups: &[ChartGroup], other: &[Char
     }
     table_buckets(ui, live, groups);
     if !other.is_empty() {
-        egui::CollapsingHeader::new(format!("Other sensors ({})", other.len()))
+        let refs: Vec<&ChartGroup> = other.iter().collect();
+        egui::CollapsingHeader::new(format!("Other sensors ({})", sensor_count(&refs)))
             .id_salt("monitor-other-table")
             .default_open(false)
             .show(ui, |ui| table_buckets(ui, live, other));
@@ -937,7 +1149,11 @@ fn table_buckets(ui: &mut egui::Ui, live: &LiveRun, groups: &[ChartGroup]) {
                 stat_header(ui);
                 for &i in &rows {
                     let s = &live.series[i];
-                    stat_row(ui, &s.desc.name, &s.stats, |v| fmt_value(v, &s.desc.unit));
+                    let plain = plain_name(&s.desc.name);
+                    let resp = stat_row(ui, &plain, &s.stats, |v| fmt_value(v, &s.desc.unit));
+                    if plain != s.desc.name {
+                        resp.on_hover_text(s.desc.name.as_str());
+                    }
                 }
             });
         });
@@ -1019,7 +1235,7 @@ pub(crate) fn ui(
                 ui.selectable_value(window, WindowChoice::Min15, "15 min");
                 ui.selectable_value(window, WindowChoice::Min5, "5 min");
                 ui.selectable_value(window, WindowChoice::Min1, "1 min");
-                ui.label("Window:");
+                ui.label("Time span:");
             });
         }
     });
@@ -1030,6 +1246,7 @@ pub(crate) fn ui(
     // Aggregates are looked up by group id, so splitting the groups leaves them untouched.
     let (groups, other) = split_relevant(chart_groups(&descs), &descs, relevant);
     let missing = missing_notice(relevant, !groups.is_empty(), !descs.is_empty(), &live.notes);
+    let no_sensors = no_sensors_notice(live.spec.is_some(), !descs.is_empty(), relevant, &live.notes);
     let salt = match *page {
         MonitorPage::Overview => "monitor-overview",
         MonitorPage::Graphs => "monitor-graphs",
@@ -1063,6 +1280,7 @@ pub(crate) fn ui(
                     groups: &groups,
                     other: &other,
                     missing: missing.as_ref(),
+                    no_sensors: no_sensors.as_ref(),
                     scratch,
                     x,
                     dark: ui.visuals().dark_mode,
@@ -1073,9 +1291,45 @@ pub(crate) fn ui(
                     graphs(ui, &v, n);
                 }
             }
-            MonitorPage::Table => table(ui, live, &groups, &other, missing.as_ref()),
+            MonitorPage::Table => table(ui, live, &groups, &other, [missing.as_ref(), no_sensors.as_ref()]),
             MonitorPage::Log => log(ui, live),
         });
+}
+
+/// Rendering helper for the view tests of this crate.
+#[cfg(test)]
+pub(crate) mod test_text {
+    use eframe::egui;
+
+    fn collect(shape: &egui::Shape, out: &mut Vec<String>) {
+        match shape {
+            egui::Shape::Text(t) => out.push(t.galley.text().to_string()),
+            egui::Shape::Vec(v) => v.iter().for_each(|s| collect(s, out)),
+            _ => {}
+        }
+    }
+
+    /// Runs `f` for two frames on a fresh context with a `width` x 4000 px screen and returns the text of every text
+    /// galley painted in the second frame, one entry per galley (a header tile is one galley: "caption\nvalue  note").
+    /// Text outside the clip rect or inside collapsed headers is not painted, so a negative assertion needs a positive
+    /// control from the same render.
+    pub(crate) fn rendered_lines(width: f32, mut f: impl FnMut(&mut egui::Ui)) -> Vec<String> {
+        let ctx = egui::Context::default();
+        let input = egui::RawInput {
+            screen_rect: Some(egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(width, 4000.0))),
+            ..Default::default()
+        };
+        let mut lines = Vec::new();
+        for _ in 0..2 {
+            let out = ctx.run_ui(input.clone(), |u| f(u));
+            lines.clear();
+            for clipped in &out.shapes {
+                collect(&clipped.shape, &mut lines);
+            }
+            out.drop_without_applying_deltas();
+        }
+        lines
+    }
 }
 
 #[cfg(test)]
@@ -1275,10 +1529,10 @@ mod tests {
         let gpu: Option<&[&str]> = Some(&["nvml", "synthetic"]);
         let notes = |n: &[&str]| n.iter().map(|s| s.to_string()).collect::<Vec<_>>();
         let n = missing_notice(cpu, false, true, &notes(&["telemetry: PawnIO unavailable (driver missing)"])).unwrap();
-        assert_eq!(n.text, "CPU sensors unavailable: PawnIO unavailable (driver missing)");
+        assert_eq!(n.text, "CPU sensors unavailable: driver missing");
         assert!(n.warn);
         let n = missing_notice(gpu, false, true, &notes(&["telemetry: NVML unavailable (no dll)"])).unwrap();
-        assert_eq!(n.text, "GPU sensors unavailable: NVML unavailable (no dll)");
+        assert_eq!(n.text, "GPU sensors unavailable: no dll");
         let n = missing_notice(cpu, false, true, &notes(&["telemetry: nvml (RTX)"])).unwrap();
         assert_eq!((n.text.as_str(), n.warn), ("No CPU sensors in this run", false));
         assert_eq!(missing_notice(gpu, false, true, &[]).unwrap().text, "No GPU sensors in this run");
@@ -1323,7 +1577,7 @@ mod tests {
             ("Core 3 active clock (thread 0)", "Core active clock (thread 0)"),
             ("Core 3 power", "Core power"),
             ("Core 2 temperature (P-core)", "Core temperature"),
-            ("CCD1 temperature (Tccd)", "Temperature (Tccd)"),
+            ("CCD1 temperature (Tccd)", "CCD temperature (Tccd)"),
             ("Tctl", "Tctl"),
             ("Package power", "Package power"),
         ] {
@@ -1733,5 +1987,488 @@ mod tests {
         assert_eq!(fmt_clock(59.9), "0:59");
         assert_eq!(fmt_clock(-5.0), "0:00");
         assert_eq!(fmt_clock(f64::NAN), "0:00");
+    }
+
+    #[test]
+    fn plain_name_drops_vendor_jargon() {
+        for (name, want) in [
+            ("Core 3 effective clock (thread 0)", "Core 3 effective clock"),
+            ("Core 3 requested clock (HW P-state)", "Core 3 requested clock"),
+            ("Core 3 requested voltage (VID)", "Core 3 requested voltage"),
+            ("Tctl", "CPU temperature"),
+            ("CCD0 temperature (Tccd)", "CCD0 temperature"),
+            ("PPT limit (SMU)", "Power limit"),
+            ("TDC current (SMU)", "Sustained current"),
+            ("EDC limit (SMU)", "Peak current limit"),
+            ("Cores (PP0) power", "Cores power"),
+            ("Core 2 current ratio clock (PERF_STATUS) (P-core)", "Core 2 ratio clock (P-core)"),
+            ("Core 2 voltage (VID) (E-core)", "Core 2 voltage (E-core)"),
+            ("GPU0 SM clock", "GPU0 SM clock"),
+            ("GPU0 memory-controller utilisation", "GPU0 memory controller usage"),
+            ("GPU0 utilisation", "GPU0 usage"),
+            ("GPU0 clock-limit reasons (raw bits)", "GPU0 clock-limit reasons"),
+            ("NVML sample time", "GPU sample time"),
+            ("Package power", "Package power"),
+            ("TDC limit (SMU)", "Sustained current limit"),
+            ("EDC current (SMU)", "Peak current"),
+            ("Core 1 active clock (P-core)", "Core 1 active clock (P-core)"),
+            ("Tctl is not a whole name here", "Tctl is not a whole name here"),
+        ] {
+            assert_eq!(plain_name(name), want, "{name}");
+        }
+    }
+
+    fn amd_channels() -> Vec<ChannelDesc> {
+        use ChannelKind::*;
+        let mut v = Vec::new();
+        for n in 0..4 {
+            let c = |id: &str, name: &str, unit: &str, kind| {
+                named(&format!("amd.core{n}_{id}"), &format!("Core {n} {name}"), unit, kind)
+            };
+            v.push(c("eff_clock", "effective clock (thread 0)", "MHz", EffectiveClockMhz));
+            v.push(c("active_clock", "active clock (thread 0)", "MHz", ClockMhz));
+            v.push(c("power", "power", "W", PowerW));
+            v.push(c("req_clock", "requested clock (HW P-state)", "MHz", ClockMhz));
+            v.push(c("vid", "requested voltage (VID)", "V", VoltageV));
+        }
+        v.push(named("amd.package_power", "Package power", "W", PowerW));
+        v.push(named("amd.tctl", "Tctl", "C", TemperatureC));
+        for i in 0..2 {
+            v.push(named(&format!("amd.ccd{i}_temp"), &format!("CCD{i} temperature (Tccd)"), "C", TemperatureC));
+        }
+        v.push(named("amd.sample_ms", "Sample time", "ms", Other));
+        for (id, name, unit) in [
+            ("ppt_power_limit", "PPT limit (SMU)", "W"),
+            ("tdc_current", "TDC current (SMU)", "A"),
+            ("tdc_current_limit", "TDC limit (SMU)", "A"),
+            ("edc_current", "EDC current (SMU)", "A"),
+            ("edc_current_limit", "EDC limit (SMU)", "A"),
+        ] {
+            v.push(named(&format!("amd.{id}"), name, unit, Other));
+        }
+        v
+    }
+
+    fn intel_channels() -> Vec<ChannelDesc> {
+        use ChannelKind::*;
+        let mut v = Vec::new();
+        for n in 0..4 {
+            let c = |id: &str, name: &str, unit: &str, kind| {
+                named(&format!("intel.core{n}_{id}"), &format!("Core {n} {name} (P-core)"), unit, kind)
+            };
+            v.push(c("eff_clock", "effective clock", "MHz", EffectiveClockMhz));
+            v.push(c("active_clock", "active clock", "MHz", ClockMhz));
+            v.push(c("ratio_clock", "current ratio clock (PERF_STATUS)", "MHz", ClockMhz));
+            v.push(c("vid", "voltage (VID)", "V", VoltageV));
+            v.push(c("temp", "temperature", "C", TemperatureC));
+        }
+        v.push(named("intel.package_temp", "Package temperature", "C", TemperatureC));
+        v.push(named("intel.package_power", "Package power", "W", PowerW));
+        v.push(named("intel.pp0_power", "Cores (PP0) power", "W", PowerW));
+        v.push(named("intel.sample_ms", "Sample time", "ms", Other));
+        v
+    }
+
+    fn nvml_channels() -> Vec<ChannelDesc> {
+        use ChannelKind::*;
+        let mut v = Vec::new();
+        for i in 0..2 {
+            let c = |id: &str, name: &str, unit: &str, kind| {
+                named(&format!("nvml.gpu{i}_{id}"), &format!("GPU{i} {name}"), unit, kind)
+            };
+            v.push(c("graphics_clock", "graphics clock", "MHz", ClockMhz));
+            v.push(c("sm_clock", "SM clock", "MHz", ClockMhz));
+            v.push(c("mem_clock", "memory clock", "MHz", ClockMhz));
+            v.push(c("power", "power", "W", PowerW));
+            v.push(c("power_limit", "power limit", "W", PowerW));
+            v.push(c("temp", "temperature", "C", TemperatureC));
+            v.push(c("util", "utilisation", "%", Percent));
+            v.push(c("mem_util", "memory-controller utilisation", "%", Percent));
+            v.push(c("vram_used", "VRAM used", "%", Percent));
+            v.push(c("fan", "fan", "%", Percent));
+            v.push(c("pstate", "P-state", "", Other));
+            v.push(c("pcie_replay", "PCIe replays", "count", Counter));
+            v.push(c("clock_reasons", "clock-limit reasons (raw bits)", "bits", Other));
+        }
+        v.push(named("nvml.sample_ms", "NVML sample time", "ms", Other));
+        v
+    }
+
+    #[test]
+    fn real_titles_are_distinct() {
+        let mut both = amd_channels();
+        both.extend(nvml_channels());
+        let runs =
+            [("amd", amd_channels()), ("intel", intel_channels()), ("nvml", nvml_channels()), ("amd+nvml", both)];
+        for (what, run) in runs {
+            let t = titles(&run);
+            let mut sorted = t.clone();
+            sorted.sort();
+            sorted.dedup();
+            assert_eq!(sorted.len(), t.len(), "{what}: duplicate titles in {t:?}");
+            for title in &t {
+                let bad_words =
+                    ["CPU \u{b7} CPU", "GPU \u{b7} GPU", "(thread 0)", "(SMU)", "(VID)", "Tctl", "PPT", "TDC", "EDC"];
+                for bad in bad_words {
+                    assert!(!title.contains(bad), "{what}: {title:?} contains {bad:?}");
+                }
+            }
+        }
+        let t = titles(&amd_channels());
+        assert!(t.contains(&"CPU \u{b7} Temperature".to_string()), "{t:?}");
+        assert!(t.contains(&"CPU \u{b7} CCD temperature".to_string()), "{t:?}");
+        assert!(t.contains(&"CPU \u{b7} Sustained current".to_string()), "{t:?}");
+        let t = titles(&intel_channels());
+        assert!(t.contains(&"CPU \u{b7} Core temperature".to_string()), "{t:?}");
+        assert!(t.contains(&"CPU \u{b7} Package temperature".to_string()), "{t:?}");
+        let t = titles(&nvml_channels());
+        assert!(t.contains(&"GPU \u{b7} SM clock".to_string()), "{t:?}");
+        assert!(t.contains(&"GPU \u{b7} Memory controller usage".to_string()), "{t:?}");
+    }
+
+    #[test]
+    fn strip_provider_only_strips_a_whole_leading_word() {
+        assert_eq!(strip_provider("CPU temperature", "CPU"), "Temperature");
+        assert_eq!(strip_provider("CPUs hot", "CPU"), "CPUs hot");
+        assert_eq!(strip_provider("CCD temperature", "CPU"), "CCD temperature");
+        assert_eq!(strip_provider("CPU ", "CPU"), "CPU ");
+    }
+
+    #[test]
+    fn unavailable_notices_read_short() {
+        let note = "telemetry: PawnIO unavailable (driver not installed) \u{2014} install PawnIO";
+        let n = unavailable_notice("CPU", note);
+        assert_eq!(n.text, "CPU sensors unavailable \u{2014} install PawnIO");
+        assert!(n.warn);
+        assert_eq!(n.hover.as_deref(), Some("PawnIO unavailable (driver not installed) \u{2014} install PawnIO"));
+        // The real PawnIO hint (pawnio/src/lib.rs:81, INSTALL_HINT; the gui crate does not depend on pawnio): the line
+        // shows its first clause, the hover keeps the whole note including the URL.
+        let hint = concat!(
+            "hint: hardware telemetry needs the PawnIO driver (2.2.0 or newer): install it from https://pawnio.eu/ ",
+            "(the Stressbench installer can install it for you; the portable zip cannot)"
+        );
+        let n = unavailable_notice("CPU", &format!("telemetry: PawnIO unavailable (driver missing) \u{2014} {hint}"));
+        assert_eq!(
+            n.text,
+            "CPU sensors unavailable \u{2014} hardware telemetry needs the PawnIO driver (2.2.0 or newer)"
+        );
+        assert!(n.hover.as_deref().is_some_and(|h| h.contains("https://pawnio.eu/")), "{:?}", n.hover);
+        // The controller's real hint starts with "hint: ", which the line drops.
+        let n = unavailable_notice("CPU", "telemetry: PawnIO unavailable (x) \u{2014} hint: install PawnIO");
+        assert_eq!(n.text, "CPU sensors unavailable \u{2014} install PawnIO");
+        assert_eq!(n.hover.as_deref(), Some("PawnIO unavailable (x) \u{2014} hint: install PawnIO"));
+        assert_eq!(
+            unavailable_notice("CPU", "telemetry: PawnIO unavailable: boom").text,
+            "CPU sensors unavailable: boom"
+        );
+        assert_eq!(unavailable_notice("GPU", "telemetry: NVML unavailable").text, "GPU sensors unavailable");
+    }
+
+    #[test]
+    fn no_sensors_notice_outcomes() {
+        let cpu: Option<&[&str]> = Some(&["amd", "intel", "synthetic"]);
+        let gpu: Option<&[&str]> = Some(&["nvml", "synthetic"]);
+        let notes = |n: &[&str]| n.iter().map(|s| s.to_string()).collect::<Vec<_>>();
+        // Series exist: nothing to say.
+        assert!(no_sensors_notice(true, true, cpu, &notes(&["telemetry: off"])).is_none());
+        // Telemetry off.
+        let n = no_sensors_notice(true, false, cpu, &notes(&["telemetry: off"])).unwrap();
+        assert_eq!((n.text.as_str(), n.warn), ("Sensors off", false));
+        // A provider failed: the relevant one first.
+        let both = notes(&["telemetry: NVML unavailable (no dll)", "telemetry: PawnIO unavailable (driver missing)"]);
+        let n = no_sensors_notice(true, false, cpu, &both).unwrap();
+        assert_eq!((n.text.as_str(), n.warn), ("CPU sensors unavailable: driver missing", true));
+        let n = no_sensors_notice(true, false, gpu, &both).unwrap();
+        assert_eq!(n.text, "GPU sensors unavailable: no dll");
+        let n = no_sensors_notice(true, false, None, &notes(&["telemetry: NVML unavailable (no dll)"])).unwrap();
+        assert_eq!(n.text, "GPU sensors unavailable: no dll");
+        // Nothing explains it.
+        let n = no_sensors_notice(true, false, cpu, &notes(&["telemetry: running without telemetry"])).unwrap();
+        assert_eq!((n.text.as_str(), n.warn), ("No sensors found", false));
+        // Before Started only a reason is shown.
+        assert!(no_sensors_notice(false, false, None, &[]).is_none());
+        assert!(no_sensors_notice(false, false, None, &notes(&["telemetry: running without telemetry"])).is_none());
+        assert_eq!(no_sensors_notice(false, false, None, &notes(&["telemetry: off"])).unwrap().text, "Sensors off");
+        assert!(no_sensors_notice(false, false, None, &notes(&["telemetry: PawnIO unavailable (x)"])).is_some());
+    }
+
+    #[test]
+    fn saved_value_words() {
+        assert_eq!(saved_value(&StoreStatus::Off, false), ("no".to_string(), false));
+        assert_eq!(saved_value(&StoreStatus::Pending, false), ("saving\u{2026}".to_string(), false));
+        // A finished run whose store never recorded it was not saved.
+        assert_eq!(saved_value(&StoreStatus::Pending, true), ("no".to_string(), false));
+        assert_eq!(saved_value(&StoreStatus::Stored(12), true), ("run #12".to_string(), false));
+        let failed = StoreStatus::Failed { id: None, error: "x".into() };
+        assert_eq!(saved_value(&failed, true), ("failed".to_string(), true));
+    }
+
+    #[test]
+    fn sensor_count_counts_series_not_groups() {
+        let d = amd_channels();
+        let g = groups(&d);
+        let refs: Vec<&ChartGroup> = g.iter().collect();
+        assert!(refs.len() < d.len());
+        assert_eq!(sensor_count(&refs), d.len());
+        assert_eq!(sensor_count(&[]), 0);
+    }
+
+    fn summary_of(status: RunStatus) -> engine::RunSummary {
+        engine::RunSummary {
+            status,
+            wall_ns: 30_000_000_000,
+            iterations: 1234,
+            errors: 0,
+            repeats: vec![engine::RepeatSummary {
+                repeat: 0,
+                wall_ns: 30_000_000_000,
+                busy_ns: 30_000_000_000,
+                ops: 0,
+                bytes: 0,
+                ops_per_sec: 1.0e9,
+                iterations: 1234,
+                errors: 0,
+            }],
+            failure: None,
+            hw_errors: 0,
+            hw_memory_errors: 0,
+            hw_sources: Vec::new(),
+            abort: None,
+            abandoned_workers: 0,
+        }
+    }
+
+    /// A run without channels that is finished with a summary adjusted by `f`.
+    fn finished_run(status: RunStatus, f: impl FnOnce(&mut engine::RunSummary)) -> LiveRun {
+        let mut live = run_with(Vec::new(), false);
+        let mut s = summary_of(status);
+        f(&mut s);
+        live.apply(&engine::RunEvent::Finished(s));
+        live
+    }
+
+    #[test]
+    fn hw_tile_wording() {
+        let mut live = run_with(Vec::new(), false);
+        let t = hw_tile(&live);
+        assert_eq!((t.value.as_str(), t.unchecked, t.note), ("not checked", true, None));
+        assert_eq!(t.hover, "No hardware error source ran (WHEA/MCA)");
+        live.notes = vec!["hw-errors: whea off, mca off".into()];
+        assert!(hw_tile(&live).unchecked);
+        live.notes = vec!["hw-errors: whea on, mca off".into()];
+        let t = hw_tile(&live);
+        assert_eq!((t.value.as_str(), t.unchecked), ("0", false));
+        assert_eq!(t.hover, "Checked by: whea on, mca off");
+        // A finished run with sources, a memory error and uncounted detections.
+        let mut live = finished_run(RunStatus::Completed, |s| {
+            s.hw_sources = vec!["whea".into(), "mca".into()];
+            s.hw_memory_errors = 1;
+            s.hw_errors = 1;
+        });
+        // The summary's count wins over the live counter once the run is finished.
+        live.hw_errors = 7;
+        live.hw_detections = 3;
+        let t = hw_tile(&live);
+        assert_eq!((t.value.as_str(), t.unchecked), ("1", false));
+        assert_eq!(t.note.as_deref(), Some("1 memory \u{b7} +2 not counted"));
+        assert_eq!(
+            t.hover,
+            "Checked by: whea, mca\n2 more were logged before the run or are not counted"
+        );
+        // No sources recorded but an error counted: not "unchecked".
+        let mut live = finished_run(RunStatus::Completed, |s| s.hw_errors = 1);
+        live.hw_errors = 0;
+        live.hw_detections = 1;
+        let t = hw_tile(&live);
+        assert_eq!((t.value.as_str(), t.unchecked, t.note), ("1", false, None));
+        assert_eq!(t.hover, "Checked by: unknown");
+        // A finished run whose sources are empty and nothing was detected.
+        assert!(hw_tile(&finished_run(RunStatus::Completed, |_| {})).unchecked);
+    }
+
+    #[test]
+    fn progress_text_shows_time_and_repeat() {
+        assert_eq!(progress_text(&LiveRun::new()), None);
+        let mut live = populated(false);
+        let (frac, text) = progress_text(&live).unwrap();
+        assert_eq!(text, "0:04 of ~0:30");
+        assert!((frac - 4.0 / 30.0).abs() < 1e-6);
+        // Three repeats: the bar counts ordinals while the engine counts from 0.
+        live.spec.as_mut().unwrap().repeats = 3;
+        assert_eq!(progress_text(&live).unwrap().1, "0:04 of ~1:30");
+        live.apply(&engine::RunEvent::RepeatStarted { repeat: 1, t_ns: 0 });
+        assert_eq!(live.current_repeat, Some(1));
+        assert_eq!(progress_text(&live).unwrap().1, "0:04 of ~1:30 \u{b7} repeat 2 of 3");
+        // Iteration-bounded runs have no bar.
+        live.spec.as_mut().unwrap().max_iterations = Some(10);
+        assert_eq!(progress_text(&live), None);
+    }
+
+    fn page_lines(live: &LiveRun, page: MonitorPage, width: f32) -> Vec<String> {
+        let (mut scratch, mut window, mut page) = (Vec::new(), WindowChoice::All, page);
+        test_text::rendered_lines(width, |u| ui(u, live, &mut page, &mut window, &mut scratch))
+    }
+
+    fn has(lines: &[String], text: &str) -> bool {
+        lines.iter().any(|l| l == text)
+    }
+
+    /// A header tile with this caption whose text contains `value`.
+    fn tile_has(lines: &[String], caption: &str, value: &str) -> bool {
+        lines.iter().any(|l| l.starts_with(&format!("{caption}\n")) && l.contains(value))
+    }
+
+    /// Words of the old layout that must not appear on any page.
+    fn assert_old_words_gone(lines: &[String]) {
+        for old in ["Key", "Value", "Wall time", "Sensors at a glance", "Window:"] {
+            assert!(!has(lines, old), "{old:?} is still shown: {lines:?}");
+        }
+        // Old tiles are one galley each ("caption\nvalue").
+        for old in ["Throughput (now)\n", "Throughput (mean)\n", "Result"] {
+            assert!(!lines.iter().any(|l| l.starts_with(old)), "{old:?} is still shown: {lines:?}");
+        }
+    }
+
+    #[test]
+    fn starting_run_says_starting_and_shows_no_sensor_verdict() {
+        let live = LiveRun::new();
+        for page in [MonitorPage::Overview, MonitorPage::Graphs, MonitorPage::Table] {
+            let lines = page_lines(&live, page, 1200.0);
+            assert!(tile_has(&lines, "Status", "Starting\u{2026}"), "{lines:?}");
+            assert!(!tile_has(&lines, "Status", "Running"), "{lines:?}");
+            assert!(!lines.iter().any(|l| l.starts_with("Workload\n")), "{lines:?}");
+            assert!(!lines.iter().any(|l| l.contains("No sensors found")), "{lines:?}");
+            assert_old_words_gone(&lines);
+        }
+        let lines = page_lines(&live, MonitorPage::Overview, 1200.0);
+        assert!(has(&lines, "Waiting for data\u{2026}"), "{lines:?}");
+        assert!(lines.iter().any(|l| l.starts_with("Elapsed\n")), "{lines:?}");
+        assert!(tile_has(&lines, "Hardware errors", "not checked"), "{lines:?}");
+    }
+
+    #[test]
+    fn running_run_shows_the_four_questions() {
+        let live = populated(false);
+        let lines = page_lines(&live, MonitorPage::Overview, 1200.0);
+        assert!(tile_has(&lines, "Status", "Running"), "{lines:?}");
+        assert!(tile_has(&lines, "Workload", "Int mix"), "{lines:?}");
+        assert!(tile_has(&lines, "Throughput", "\u{2014}"), "{lines:?}");
+        assert!(has(&lines, "Errors\n0"), "{lines:?}");
+        assert!(has(&lines, "Saved\nno"), "{lines:?}");
+        // The bar carries the elapsed time, so there is no Elapsed tile.
+        assert!(lines.iter().any(|l| l.contains("of ~0:30")), "{lines:?}");
+        assert!(!lines.iter().any(|l| l.starts_with("Elapsed\n")), "{lines:?}");
+        assert!(has(&lines, "Sensors") && has(&lines, "Sensor"), "{lines:?}");
+        assert_old_words_gone(&lines);
+        // The page selector reads "Time span:".
+        assert!(has(&lines, "Time span:"), "{lines:?}");
+        for finish in [false, true] {
+            let live = populated(finish);
+            for page in [MonitorPage::Overview, MonitorPage::Graphs, MonitorPage::Table, MonitorPage::Log] {
+                let lines = page_lines(&live, page, 1200.0);
+                assert!(lines.iter().any(|l| l.starts_with("Status\n")), "{page:?}: {lines:?}");
+                assert_old_words_gone(&lines);
+            }
+        }
+    }
+
+    #[test]
+    fn soak_phase_shows_in_the_status_tile() {
+        let mut live = run_with(Vec::new(), false);
+        live.apply(&engine::RunEvent::SoakPhase { t_ns: 0, phase: engine::SoakPhase::IdleBaseline, planned_ms: 5000 });
+        let lines = page_lines(&live, MonitorPage::Overview, 1200.0);
+        assert!(tile_has(&lines, "Status", "Running") && tile_has(&lines, "Status", "idle baseline"), "{lines:?}");
+        live.apply(&engine::RunEvent::SoakPhase { t_ns: 0, phase: engine::SoakPhase::Load, planned_ms: 0 });
+        let lines = page_lines(&live, MonitorPage::Overview, 1200.0);
+        assert!(tile_has(&lines, "Status", "Running") && !tile_has(&lines, "Status", "idle baseline"), "{lines:?}");
+    }
+
+    #[test]
+    fn finished_run_leads_with_the_outcome() {
+        let live = populated(true);
+        let lines = page_lines(&live, MonitorPage::Overview, 1200.0);
+        assert!(has(&lines, "Status\nCompleted"), "{lines:?}");
+        assert!(lines.iter().any(|l| l.starts_with("Score\n")), "{lines:?}");
+        assert!(tile_has(&lines, "Duration", "0:30"), "{lines:?}");
+        // The summary's iteration count (the fixture's 1234), not the live counter (0 here).
+        assert!(has(&lines, "Iterations\n1,234"), "{lines:?}");
+        assert!(lines.iter().any(|l| l.starts_with("Throughput\n") && l.contains('\u{b1}')), "{lines:?}");
+        assert!(!lines.iter().any(|l| l.starts_with("Elapsed\n")), "{lines:?}");
+        assert!(!lines.iter().any(|l| l == "Result"), "{lines:?}");
+        // Three repeats: the repeat table and the drift line are on the Overview page.
+        assert!(has(&lines, "Repeats") && has(&lines, "Repeat"), "{lines:?}");
+        assert!(lines.iter().any(|l| l.starts_with("Drift")), "{lines:?}");
+        // Repeats are numbered from 1 here: the first cell of each data row is 1, 2, 3 (rows are 3 cells wide).
+        let head = lines.iter().position(|l| l == "Repeat").expect("repeats grid");
+        let cells: Vec<&str> = [4, 7, 10].iter().map(|k| lines[head + k - 1].as_str()).collect();
+        assert_eq!(cells, ["1", "2", "3"], "{lines:?}");
+        assert_old_words_gone(&lines);
+        // One repeat: no Repeats card.
+        let live = finished_run(RunStatus::Completed, |_| {});
+        let lines = page_lines(&live, MonitorPage::Overview, 1200.0);
+        assert!(has(&lines, "Status\nCompleted"), "{lines:?}");
+        assert!(!has(&lines, "Repeats"), "{lines:?}");
+    }
+
+    #[test]
+    fn failure_cancel_and_store_error_are_in_the_header() {
+        let err = workload_api::WlError::new(workload_api::ErrorKind::Resource, "no memory");
+        let live = finished_run(RunStatus::Failed, |s| s.failure = Some(err.clone()));
+        let lines = page_lines(&live, MonitorPage::Overview, 1200.0);
+        assert!(has(&lines, "Status\nFailed"), "{lines:?}");
+        assert!(lines.iter().any(|l| l.starts_with("Failure: ") && l.contains("no memory")), "{lines:?}");
+        let live = finished_run(RunStatus::Cancelled, |_| {});
+        let lines = page_lines(&live, MonitorPage::Overview, 1200.0);
+        assert!(has(&lines, "Status\nCancelled"), "{lines:?}");
+        assert!(!lines.iter().any(|l| l.starts_with("Failure: ")), "{lines:?}");
+        // The summary's error count wins over the live counter (0 here).
+        let mut live = finished_run(RunStatus::CompletedWithErrors, |s| s.errors = 2);
+        live.store = StoreStatus::Failed { id: Some(7), error: "disk full".into() };
+        let lines = page_lines(&live, MonitorPage::Overview, 1200.0);
+        assert!(has(&lines, "Status\nCompleted with errors"), "{lines:?}");
+        assert!(has(&lines, "Errors\n2"), "{lines:?}");
+        assert!(has(&lines, "Saved\nfailed"), "{lines:?}");
+        assert!(has(&lines, "Not saved: disk full (run #7 partly saved)"), "{lines:?}");
+        live.store = StoreStatus::Stored(7);
+        let lines = page_lines(&live, MonitorPage::Overview, 1200.0);
+        assert!(tile_has(&lines, "Saved", "run #7") && !lines.iter().any(|l| l.starts_with("Not saved")), "{lines:?}");
+    }
+
+    #[test]
+    fn no_sensor_runs_say_why_on_every_page() {
+        let mut live = run_with(Vec::new(), false);
+        live.notes = vec!["telemetry: off".into()];
+        for page in [MonitorPage::Overview, MonitorPage::Graphs, MonitorPage::Table] {
+            let lines = page_lines(&live, page, 1200.0);
+            assert!(has(&lines, "Sensors off"), "{page:?}: {lines:?}");
+            let stale = |l: &String| l.contains("No sensors found") || l.contains("telemetry off or unavailable");
+            assert!(!lines.iter().any(stale), "{lines:?}");
+            assert!(tile_has(&lines, "Status", "Running"), "{lines:?}");
+        }
+        live.notes = vec!["telemetry: PawnIO unavailable (driver not installed) \u{2014} install PawnIO".into()];
+        for page in [MonitorPage::Overview, MonitorPage::Graphs, MonitorPage::Table] {
+            let lines = page_lines(&live, page, 1200.0);
+            assert!(has(&lines, "CPU sensors unavailable \u{2014} install PawnIO"), "{page:?}: {lines:?}");
+            assert!(!lines.iter().any(|l| l.contains("PawnIO unavailable (")), "{lines:?}");
+        }
+        live.notes = vec!["telemetry: running without telemetry".into()];
+        for page in [MonitorPage::Overview, MonitorPage::Graphs, MonitorPage::Table] {
+            assert!(has(&page_lines(&live, page, 1200.0), "No sensors found"), "{page:?}");
+        }
+    }
+
+    #[test]
+    fn sensor_names_are_plain_on_graphs_and_table() {
+        let mut channels = amd_channels();
+        channels.truncate(5);
+        channels.push(named("amd.tctl", "Tctl", "C", ChannelKind::TemperatureC));
+        let live = run_with(channels, false);
+        let table = page_lines(&live, MonitorPage::Table, 1200.0);
+        assert!(has(&table, "Core 0 effective clock"), "{table:?}");
+        assert!(has(&table, "CPU temperature"), "{table:?}");
+        assert!(!table.iter().any(|l| l.contains("(thread 0)") || l == "Tctl" || l.contains("(VID)")), "{table:?}");
+        let graphs = page_lines(&live, MonitorPage::Graphs, 1200.0);
+        assert!(graphs.iter().any(|l| l.starts_with("CPU \u{b7}")), "{graphs:?}");
+        assert!(!graphs.iter().any(|l| l.contains("Tctl") || l.contains("(thread 0)")), "{graphs:?}");
     }
 }

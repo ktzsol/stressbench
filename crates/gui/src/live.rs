@@ -1,5 +1,6 @@
 //! Live-run model: folds the engine's event stream into bounded series, counters and a log.
 use crate::ring::RingSeries;
+use analysis::units::fmt_rate;
 use engine::{RunEvent, RunSummary};
 use std::collections::{BTreeMap, HashMap, VecDeque};
 use telemetry::ChannelDesc;
@@ -96,6 +97,17 @@ pub enum LiveStatus {
     Finished(RunSummary),
 }
 
+/// The run status as a word for the user.
+pub(crate) fn status_word(s: engine::RunStatus) -> &'static str {
+    match s {
+        engine::RunStatus::Completed => "Completed",
+        engine::RunStatus::CompletedWithErrors => "Completed with errors",
+        engine::RunStatus::Cancelled => "Cancelled",
+        engine::RunStatus::Aborted => "Aborted",
+        engine::RunStatus::Failed => "Failed",
+    }
+}
+
 /// Persistence state of the run.
 #[derive(Debug, Clone, PartialEq, Eq, Default)]
 pub enum StoreStatus {
@@ -153,6 +165,10 @@ pub struct LiveRun {
     pub store: StoreStatus,
     /// A large-page note was already logged (set by the controller; survives `Started`).
     pub lp_noted: bool,
+    /// Repeat in progress, in engine numbering (0-based); `None` before the first `RepeatStarted`. Reset by `Started`.
+    pub current_repeat: Option<u32>,
+    /// Soak phase in progress ("idle baseline", "cooldown"); `None` during the load. Reset by `Started`.
+    pub(crate) phase: Option<&'static str>,
     /// Event log, oldest first, capped at [`LOG_CAP`].
     pub log: VecDeque<String>,
     /// Run status.
@@ -210,6 +226,8 @@ impl LiveRun {
             notes: Vec::new(),
             store: StoreStatus::Off,
             lp_noted: false,
+            current_repeat: None,
+            phase: None,
             mem_auto_pages: false,
             log: VecDeque::new(),
             status: LiveStatus::Running,
@@ -360,7 +378,7 @@ impl LiveRun {
                         ms(ls.load_ms),
                         idles.join(", ")
                     ));
-                    self.push_log("live ops/s includes the idle time and reads below the summary figure".into());
+                    self.push_log("live throughput includes idle time and reads below the result".into());
                 }
                 if let Some(s) = &spec.soak {
                     let mut parts = Vec::new();
@@ -377,6 +395,11 @@ impl LiveRun {
                 }
             }
             RunEvent::SoakPhase { phase, planned_ms, .. } => {
+                self.phase = match phase {
+                    engine::SoakPhase::IdleBaseline => Some("idle baseline"),
+                    engine::SoakPhase::Load => None,
+                    engine::SoakPhase::Cooldown => Some("cooldown"),
+                };
                 let line = match phase {
                     engine::SoakPhase::IdleBaseline => format!("idle baseline {} (telemetry only)…", ms(*planned_ms)),
                     engine::SoakPhase::Load => "load…".to_string(),
@@ -511,20 +534,21 @@ impl LiveRun {
                 self.push_log(format!("abort: {}", abort.detail));
             }
             RunEvent::RepeatStarted { repeat, .. } => {
-                self.push_log(format!("repeat {repeat} started"))
+                self.current_repeat = Some(*repeat);
+                self.push_log(format!("repeat {} started", repeat + 1))
             }
             RunEvent::RepeatFinished(r) => {
-                let line = format!(
-                    "repeat {}: {:.2} {}/s",
-                    r.repeat, r.ops_per_sec, self.ops_unit
-                );
+                let line = format!("repeat {}: {}", r.repeat + 1, fmt_rate(r.ops_per_sec, &self.ops_unit));
                 self.push_log(line);
             }
             RunEvent::Finished(summary) => {
                 if let Some(&top) = self.pending.keys().next_back() {
                     self.flush_below(top + 1);
                 }
-                let mut line = format!("finished: {:?}", summary.status);
+                if self.late_dropped > 0 {
+                    self.push_log(format!("chart dropped late work from {} iterations", self.late_dropped));
+                }
+                let mut line = format!("finished: {}", status_word(summary.status).to_lowercase());
                 if let Some(f) = &summary.failure {
                     line.push_str(&format!(" ({f})"));
                 }
@@ -897,7 +921,7 @@ mod tests {
         l.apply(&ev);
         let line = "load schedule: load 250 ms, then all workers idle 2 ms, 20 ms, 200 ms, 2 s in turn";
         assert!(l.log.iter().any(|s| s == line));
-        assert!(l.log.iter().any(|s| s == "live ops/s includes the idle time and reads below the summary figure"));
+        assert!(l.log.iter().any(|s| s == "live throughput includes idle time and reads below the result"));
         let mut l = LiveRun::new();
         l.apply(&started(&[]));
         assert!(!l.log.iter().any(|s| s.starts_with("load schedule")));
@@ -953,6 +977,105 @@ mod tests {
         assert_eq!(l.series.len(), 2);
         assert!(l.series[0].ring.is_empty());
         assert_eq!(l.log.len(), 1);
+    }
+
+    #[test]
+    fn current_repeat_follows_repeat_started_and_resets() {
+        let mut l = LiveRun::new();
+        l.apply(&started(&[]));
+        assert_eq!(l.current_repeat, None);
+        l.apply(&RunEvent::RepeatStarted { repeat: 0, t_ns: 0 });
+        assert_eq!(l.current_repeat, Some(0));
+        l.apply(&RunEvent::RepeatStarted { repeat: 2, t_ns: 0 });
+        assert_eq!(l.current_repeat, Some(2));
+        assert!(l.log.iter().any(|s| s == "repeat 3 started"));
+        l.apply(&started(&[]));
+        assert_eq!(l.current_repeat, None);
+    }
+
+    #[test]
+    fn soak_phase_is_tracked_and_reset_by_started() {
+        let ev = |phase| RunEvent::SoakPhase { t_ns: 0, phase, planned_ms: 1000 };
+        let mut l = LiveRun::new();
+        l.apply(&started(&[]));
+        assert_eq!(l.phase, None);
+        l.apply(&ev(engine::SoakPhase::IdleBaseline));
+        assert_eq!(l.phase, Some("idle baseline"));
+        l.apply(&ev(engine::SoakPhase::Load));
+        assert_eq!(l.phase, None);
+        l.apply(&ev(engine::SoakPhase::Cooldown));
+        assert_eq!(l.phase, Some("cooldown"));
+        l.apply(&started(&[]));
+        assert_eq!(l.phase, None);
+        assert!(l.log.iter().all(|s| !s.starts_with("cooldown")));
+    }
+
+    #[test]
+    fn status_words_are_the_header_words() {
+        let words: Vec<&str> = [
+            RunStatus::Completed,
+            RunStatus::CompletedWithErrors,
+            RunStatus::Cancelled,
+            RunStatus::Aborted,
+            RunStatus::Failed,
+        ]
+        .into_iter()
+        .map(status_word)
+        .collect();
+        assert_eq!(words, ["Completed", "Completed with errors", "Cancelled", "Aborted", "Failed"]);
+    }
+
+    #[test]
+    fn finished_log_line_uses_plain_words() {
+        let mut l = LiveRun::new();
+        l.apply(&started(&[]));
+        let mut s = summary();
+        s.status = RunStatus::CompletedWithErrors;
+        l.apply(&RunEvent::Finished(s));
+        assert_eq!(l.log.back().map(String::as_str), Some("finished: completed with errors"));
+        let mut s = summary();
+        s.status = RunStatus::Failed;
+        s.failure = Some(workload_api::WlError::new(workload_api::ErrorKind::Resource, "boom"));
+        let mut l = LiveRun::new();
+        l.apply(&started(&[]));
+        l.apply(&RunEvent::Finished(s));
+        assert_eq!(l.log.back().map(String::as_str), Some("finished: failed (Resource: boom)"));
+    }
+
+    #[test]
+    fn late_drops_are_logged_at_the_end_of_the_run() {
+        let mut l = LiveRun::new();
+        l.apply(&started(&[]));
+        l.apply(&iter_ev(1, 7));
+        l.apply(&iter_ev(2, 1));
+        l.apply(&iter_ev(1, 3)); // bucket 1 already flushed: dropped
+        assert_eq!(l.late_dropped(), 1);
+        l.apply(&RunEvent::Finished(summary()));
+        let n = l.log.len();
+        assert_eq!(l.log[n - 2], "chart dropped late work from 1 iterations");
+        assert_eq!(l.log[n - 1], "finished: completed");
+        let mut l = LiveRun::new();
+        l.apply(&started(&[]));
+        l.apply(&RunEvent::Finished(summary()));
+        assert!(!l.log.iter().any(|s| s.starts_with("chart dropped")));
+    }
+
+    #[test]
+    fn repeat_log_uses_the_rate_formatter() {
+        let mut l = LiveRun::new();
+        l.apply(&started(&[]));
+        let r = engine::RepeatSummary {
+            repeat: 1,
+            wall_ns: 1_000_000_000,
+            busy_ns: 1_000_000_000,
+            ops: 1_234_567,
+            bytes: 0,
+            ops_per_sec: 1_234_567.0,
+            iterations: 3,
+            errors: 0,
+        };
+        l.apply(&RunEvent::RepeatFinished(r));
+        assert_eq!(l.log.back().map(String::as_str), Some("repeat 2: 1.23 M op/s"));
     }
 
     #[test]
