@@ -10,6 +10,7 @@ mod eventlog;
 mod gpu;
 mod memory;
 mod mutex;
+pub mod nvapi;
 #[cfg(windows)]
 pub mod nvme;
 #[cfg(windows)]
