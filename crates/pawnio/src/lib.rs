@@ -79,7 +79,7 @@ pub const MIN_LIB_VERSION: Version = Version { major: 2, minor: 0, patch: 0 };
 
 /// One line shown with every "PawnIO unavailable" message.
 pub const INSTALL_HINT: &str =
-    "hint: hardware telemetry needs the PawnIO driver (2.2.0 or newer): install it from https://pawnio.eu/ or re-run the Stressbench installer";
+    "hint: hardware telemetry needs the PawnIO driver (2.2.0 or newer): install it from https://pawnio.eu/ (the Stressbench installer can install it for you; the portable zip cannot)";
 
 /// Errors from PawnIO.
 #[derive(Debug, thiserror::Error)]
