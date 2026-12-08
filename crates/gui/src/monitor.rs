@@ -706,6 +706,11 @@ fn tile(
     ui.add(egui::Label::new(job).wrap_mode(egui::TextWrapMode::Extend))
 }
 
+/// A finished run with no errors whose hardware-error detection ran and found nothing (the pass colour).
+fn passed(live: &LiveRun) -> bool {
+    matches!(&live.status, LiveStatus::Finished(s) if crate::live::clean_pass(s))
+}
+
 /// Run status in words and the colour to show it in, if any.
 fn status_text(ui: &egui::Ui, live: &LiveRun) -> (&'static str, Option<egui::Color32>) {
     match &live.status {
@@ -713,7 +718,7 @@ fn status_text(ui: &egui::Ui, live: &LiveRun) -> (&'static str, Option<egui::Col
         LiveStatus::Running => ("Running", None),
         LiveStatus::Finished(s) => {
             let color = match s.status {
-                RunStatus::Completed => None,
+                RunStatus::Completed => passed(live).then(|| theme::pass(ui)),
                 RunStatus::CompletedWithErrors | RunStatus::Failed => Some(theme::error(ui)),
                 RunStatus::Cancelled | RunStatus::Aborted => Some(theme::warn(ui)),
             };
@@ -841,7 +846,12 @@ pub(crate) fn score_parts(score: &RunScore) -> (String, Option<String>, String) 
 
 /// The score as a line of text of the given size, with the explanation on hover.
 pub(crate) fn score_line(ui: &mut egui::Ui, score: &RunScore, size: f32) {
-    let (text, reason, hover) = score_parts(score);
+    let (mut text, reason, hover) = score_parts(score);
+    let caveat = matches!(score, RunScore::Scored { .. }) && reason.is_some();
+    if caveat {
+        text.push_str(" *");
+    }
+    let reason = reason.map(|r| if caveat { format!("* {r}") } else { r });
     ui.horizontal(|ui| {
         ui.label(RichText::new(text).size(size).strong()).on_hover_text(hover.as_str());
         if let Some(r) = reason {
@@ -857,6 +867,7 @@ fn header(ui: &mut egui::Ui, live: &LiveRun, score: Option<&RunScore>) {
     egui::Frame::group(ui.style()).show(ui, |ui| {
         ui.set_width(ui.available_width());
         let (error, warn) = (theme::error(ui), theme::warn(ui));
+        let pass = passed(live).then(|| theme::pass(ui));
         ui.horizontal_wrapped(|ui| {
             ui.spacing_mut().item_spacing = egui::vec2(22.0, 6.0);
             let (status, color) = status_text(ui, live);
@@ -883,14 +894,15 @@ fn header(ui: &mut egui::Ui, live: &LiveRun, score: Option<&RunScore>) {
                 }
             }
             let errors = errors_count(live);
-            tile(ui, "Errors", &errors.to_string(), (errors > 0).then_some(error), None, HERO_SIZE)
+            let errors_color = if errors > 0 { Some(error) } else { pass };
+            tile(ui, "Errors", &errors.to_string(), errors_color, None, HERO_SIZE)
                 .on_hover_text("Failed self-checks and workload errors (see Log)");
             let hw_color = if hw_count(live) > 0 {
                 Some(error)
             } else if hw.unchecked {
                 Some(warn)
             } else {
-                None
+                pass
             };
             tile(ui, "Hardware errors", &hw.value, hw_color, hw.note.as_deref(), HERO_SIZE)
                 .on_hover_text(hw.hover.as_str());
@@ -1061,14 +1073,14 @@ fn graphs(ui: &mut egui::Ui, v: &View<'_>, n: usize) {
     if v.groups.is_empty() {
         // Nothing relevant: show what exists rather than a collapsed section under an empty page.
         if other.is_empty() {
-            ui.weak("Nothing to graph; see Table");
+            ui.weak("Nothing to graph. See Table.");
         } else {
             graph_columns(ui, v, n, &other);
         }
         return;
     }
     if graphs.is_empty() {
-        ui.weak("Nothing to graph; see Table");
+        ui.weak("Nothing to graph. See Table.");
     } else {
         graph_columns(ui, v, n, &graphs);
     }
@@ -1235,7 +1247,7 @@ pub(crate) fn ui(
                 ui.selectable_value(window, WindowChoice::Min15, "15 min");
                 ui.selectable_value(window, WindowChoice::Min5, "5 min");
                 ui.selectable_value(window, WindowChoice::Min1, "1 min");
-                ui.label("Time span:");
+                ui.label("Time span");
             });
         }
     });
@@ -2287,6 +2299,19 @@ mod tests {
     }
 
     #[test]
+    fn passed_needs_a_finished_clean_run_with_hardware_detection() {
+        assert!(!passed(&run_with(Vec::new(), false)), "still running");
+        let checked = |s: &mut engine::RunSummary| s.hw_sources = vec!["whea".into()];
+        assert!(passed(&finished_run(RunStatus::Completed, checked)));
+        assert!(!passed(&finished_run(RunStatus::Completed, |_| {})), "no hardware error source ran");
+        assert!(!passed(&finished_run(RunStatus::CompletedWithErrors, checked)));
+        assert!(!passed(&finished_run(RunStatus::Completed, |s| {
+            checked(s);
+            s.errors = 2;
+        })));
+    }
+
+    #[test]
     fn progress_text_shows_time_and_repeat() {
         assert_eq!(progress_text(&LiveRun::new()), None);
         let mut live = populated(false);
@@ -2360,8 +2385,8 @@ mod tests {
         assert!(!lines.iter().any(|l| l.starts_with("Elapsed\n")), "{lines:?}");
         assert!(has(&lines, "Sensors") && has(&lines, "Sensor"), "{lines:?}");
         assert_old_words_gone(&lines);
-        // The page selector reads "Time span:".
-        assert!(has(&lines, "Time span:"), "{lines:?}");
+        // The page selector reads "Time span".
+        assert!(has(&lines, "Time span"), "{lines:?}");
         for finish in [false, true] {
             let live = populated(finish);
             for page in [MonitorPage::Overview, MonitorPage::Graphs, MonitorPage::Table, MonitorPage::Log] {

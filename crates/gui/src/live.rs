@@ -108,6 +108,15 @@ pub(crate) fn status_word(s: engine::RunStatus) -> &'static str {
     }
 }
 
+/// A completed run with no errors whose hardware-error detection ran (`hw_sources` non-empty) and found nothing.
+pub(crate) fn clean_pass(s: &RunSummary) -> bool {
+    s.status == engine::RunStatus::Completed
+        && s.errors == 0
+        && !s.hw_sources.is_empty()
+        && s.hw_errors == 0
+        && s.hw_memory_errors == 0
+}
+
 /// Persistence state of the run.
 #[derive(Debug, Clone, PartialEq, Eq, Default)]
 pub enum StoreStatus {
@@ -1008,6 +1017,30 @@ mod tests {
         l.apply(&started(&[]));
         assert_eq!(l.phase, None);
         assert!(l.log.iter().all(|s| !s.starts_with("cooldown")));
+    }
+
+    #[test]
+    fn clean_pass_needs_a_clean_completed_run_with_hw_detection() {
+        let mut s = summary();
+        s.hw_sources = vec!["whea".to_string()];
+        assert!(clean_pass(&s));
+        let mut t = s.clone();
+        t.hw_sources.clear();
+        assert!(!clean_pass(&t), "detection did not run");
+        let mut t = s.clone();
+        t.errors = 1;
+        assert!(!clean_pass(&t));
+        let mut t = s.clone();
+        t.hw_errors = 1;
+        assert!(!clean_pass(&t));
+        let mut t = s.clone();
+        t.hw_memory_errors = 1;
+        assert!(!clean_pass(&t));
+        for st in [RunStatus::CompletedWithErrors, RunStatus::Cancelled, RunStatus::Aborted, RunStatus::Failed] {
+            let mut t = s.clone();
+            t.status = st;
+            assert!(!clean_pass(&t), "{st:?}");
+        }
     }
 
     #[test]

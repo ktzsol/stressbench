@@ -1,4 +1,5 @@
 //! Track view: longitudinal baseline series (the GUI side of `stressbench track`) and the nav-bar overdue reminder.
+use crate::app::{workload_hover, workload_name};
 use crate::theme;
 use analysis::longitudinal::{LongParams, LongVerdict, Metric, long_verdict_text};
 use chrono::{DateTime, Utc};
@@ -225,7 +226,13 @@ impl TrackView {
     }
 
     /// Draws the tab. The nav reminder is never written here; only a committed "Remind after" is reported.
-    pub fn ui(&mut self, ui: &mut egui::Ui, db: &Path, max_age_days: &mut f64, workloads: &[String]) -> TrackAction {
+    pub fn ui(
+        &mut self,
+        ui: &mut egui::Ui,
+        db: &Path,
+        max_age_days: &mut f64,
+        workloads: &[(String, String)],
+    ) -> TrackAction {
         let mut action = TrackAction::default();
         if self.stale {
             self.recompute(db, *max_age_days, Utc::now());
@@ -239,17 +246,17 @@ impl TrackView {
             ui.label("Workload");
             let current = self.workload.clone();
             egui::ComboBox::from_id_salt("track-workload")
-                .selected_text(current.as_deref().unwrap_or("All"))
+                .selected_text(current.as_deref().map_or("Any workload", |id| workload_name(workloads, id)))
                 .show_ui(ui, |ui| {
-                    if ui.selectable_label(current.is_none(), "All").clicked() && current.is_some() {
+                    if ui.selectable_label(current.is_none(), "Any workload").clicked() && current.is_some() {
                         self.workload = None;
                         self.stale = true;
                     }
-                    for w in workloads {
-                        if ui.selectable_label(current.as_deref() == Some(w.as_str()), w).clicked()
-                            && current.as_deref() != Some(w.as_str())
+                    for (id, name) in workloads {
+                        if ui.selectable_label(current.as_deref() == Some(id.as_str()), name).clicked()
+                            && current.as_deref() != Some(id.as_str())
                         {
-                            self.workload = Some(w.clone());
+                            self.workload = Some(id.clone());
                             self.stale = true;
                         }
                     }
@@ -313,13 +320,13 @@ impl TrackView {
             Some(Err(e)) => {
                 ui.colored_label(theme::error(ui), e);
             }
-            Some(Ok(report)) => show_report(ui, report, self.queried_max_age),
+            Some(Ok(report)) => show_report(ui, report, self.queried_max_age, workloads),
         });
         action
     }
 }
 
-fn show_report(ui: &mut egui::Ui, report: &TrackReport, interval_days: f64) {
+fn show_report(ui: &mut egui::Ui, report: &TrackReport, interval_days: f64, workloads: &[(String, String)]) {
     for note in &report.notes {
         let note: &CompareNote = note;
         ui.colored_label(theme::warn(ui), crate::compare_view::note_text(note));
@@ -341,7 +348,10 @@ fn show_report(ui: &mut egui::Ui, report: &TrackReport, interval_days: f64) {
         seen.push((se, ordinal));
     }
     for (se, ordinal) in seen {
-        series_ui(ui, se, ordinal, n, interval_days);
+        series_ui(ui, se, ordinal, n, interval_days, workloads);
+    }
+    if report.series.iter().any(latest_score_starred) {
+        ui.weak(store::score::CAVEAT_LEGEND);
     }
     if !report.skipped.is_empty() {
         egui::CollapsingHeader::new(format!("Skipped runs ({})", report.skipped.len())).default_open(false).show(ui, |ui| {
@@ -352,7 +362,19 @@ fn show_report(ui: &mut egui::Ui, report: &TrackReport, interval_days: f64) {
     }
 }
 
-fn series_ui(ui: &mut egui::Ui, se: &Series, ordinal: usize, n_series: usize, interval_days: f64) {
+/// Whether the series' latest score carries caveats (its cell then ends with " *").
+fn latest_score_starred(se: &Series) -> bool {
+    se.runs.last().is_some_and(|l| l.score.is_some() && !l.score_caveats.is_empty())
+}
+
+fn series_ui(
+    ui: &mut egui::Ui,
+    se: &Series,
+    ordinal: usize,
+    n_series: usize,
+    interval_days: f64,
+    workloads: &[(String, String)],
+) {
     let hw = &se.hardware;
     let sid = egui::Id::unique((
         "track-series",
@@ -367,9 +389,11 @@ fn series_ui(ui: &mut egui::Ui, se: &Series, ordinal: usize, n_series: usize, in
     ));
     let a = &se.analysis;
     let mut header = match &se.role {
-        None => format!("{} · {}", se.workload_id, se.config),
+        None => format!("{} · {}", workload_name(workloads, &se.workload_id), se.config),
         Some(r) => {
-            format!("{} [{}: {}, {}/s] · {}", se.workload_id, r.role, r.workload, r.ops_unit, se.config)
+            let name = workload_name(workloads, &se.workload_id);
+            let role_workload = workload_name(workloads, &r.workload);
+            format!("{name} [{}: {role_workload}, {}/s] · {}", r.role, r.ops_unit, se.config)
         }
     };
     if !a.verdicts.is_empty() {
@@ -388,7 +412,8 @@ fn series_ui(ui: &mut egui::Ui, se: &Series, ordinal: usize, n_series: usize, in
         header.push_str(if a.verdicts.is_empty() { " — " } else { "; " });
         header.push_str(&flagged.join("; "));
     }
-    egui::CollapsingHeader::new(header).id_salt(sid).default_open(default_open(se, n_series)).show(ui, |ui| {
+    let collapsing = egui::CollapsingHeader::new(header).id_salt(sid).default_open(default_open(se, n_series));
+    let section = collapsing.show(ui, |ui| {
         let mut parts = vec![hw.cpu.clone()];
         parts.extend(hw.bios.as_ref().map(|b| format!("BIOS {b}")));
         parts.extend(hw.board.as_ref().map(|b| format!("Board {b}")));
@@ -406,7 +431,7 @@ fn series_ui(ui: &mut egui::Ui, se: &Series, ordinal: usize, n_series: usize, in
             if let Some(v) = last.score {
                 let line = ui.label(format!("Latest score {}", store::score::score_cell(v, &last.score_caveats)));
                 if !last.score_caveats.is_empty() {
-                    line.on_hover_text(last.score_caveats.join(", "));
+                    line.on_hover_text(format!("Caveats: {}", last.score_caveats.join(", ")));
                 }
             }
         }
@@ -416,7 +441,7 @@ fn series_ui(ui: &mut egui::Ui, se: &Series, ordinal: usize, n_series: usize, in
             }
             ui.end_row();
             let rows: [(&str, &Metric, &str, bool); 4] = [
-                ("Ops/s", &a.ops, "%", false),
+                ("Throughput", &a.ops, "%", false),
                 ("Clock (MHz)", &a.clock, "%", false),
                 ("Ops/MHz", &a.ops_per_mhz, "%", false),
                 ("Stretch", &a.stretch, "pp", true),
@@ -447,7 +472,12 @@ fn series_ui(ui: &mut egui::Ui, se: &Series, ordinal: usize, n_series: usize, in
             if t.excluded > 0 {
                 ui.colored_label(
                     theme::muted(ui),
-                    format!("{}: {} run(s) without a steady idle baseline", t.subject, t.excluded),
+                    format!(
+                        "{}: {} {} without a steady idle baseline",
+                        t.subject,
+                        t.excluded,
+                        if t.excluded == 1 { "run" } else { "runs" }
+                    ),
                 );
             }
         }
@@ -467,6 +497,7 @@ fn series_ui(ui: &mut egui::Ui, se: &Series, ordinal: usize, n_series: usize, in
             chart(ui, se, sid);
         }
     });
+    section.header_response.on_hover_text(workload_hover(workloads, &se.workload_id));
 }
 
 fn chart(ui: &mut egui::Ui, se: &Series, sid: egui::Id) {
@@ -485,7 +516,7 @@ fn chart(ui: &mut egui::Ui, se: &Series, sid: egui::Id) {
         .y_axis_label("% of first run")
         .show(ui, |plot_ui| {
             plot_ui.hline(HLine::new("100 %", 100.0).color(muted));
-            let named = [("Ops/s", lines.ops), ("Clock (MHz)", lines.clock), ("Ops/MHz", lines.ops_per_mhz)];
+            let named = [("Throughput", lines.ops), ("Clock (MHz)", lines.clock), ("Ops/MHz", lines.ops_per_mhz)];
             for (k, (name, pts)) in named.into_iter().enumerate() {
                 if pts.is_empty() {
                     continue;
@@ -668,8 +699,9 @@ mod tests {
             screen_rect: Some(egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(1200.0, 800.0))),
             ..Default::default()
         };
+        let workloads = [("cpu.x".to_string(), "Mixed integer".to_string())];
         for _ in 0..2 {
-            ctx.run_ui(input.clone(), |ui| show_report(ui, r, 7.0)).drop_without_applying_deltas();
+            ctx.run_ui(input.clone(), |ui| show_report(ui, r, 7.0, &workloads)).drop_without_applying_deltas();
         }
     }
 
@@ -683,6 +715,17 @@ mod tests {
         let mut r = report(vec![se]);
         r.skipped = vec!["run 9: unfinished".into()];
         draw(&r);
+    }
+
+    #[test]
+    fn latest_score_starred_follows_the_last_run_caveats() {
+        let mut se = two("cpu.x", false);
+        assert!(!latest_score_starred(&se));
+        let last = se.runs.last_mut().unwrap();
+        last.score = Some(1.5);
+        assert!(!latest_score_starred(&se));
+        se.runs.last_mut().unwrap().score_caveats = vec!["errors".into()];
+        assert!(latest_score_starred(&se));
     }
 
     #[test]

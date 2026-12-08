@@ -155,20 +155,20 @@ fn compare_empty_selection_does_not_touch_the_store() {
 #[test]
 fn views_render_one_frame() {
     let fx = fixture();
-    let workloads = vec!["cpu.int-mix".to_string()];
+    let workloads = vec![("cpu.int-mix".to_string(), "Integer mix".to_string())];
     let mut h = HistoryView::new();
     frame(&mut |ui| {
         h.ui(ui, &fx.path, &workloads);
     });
     assert_eq!(h.rows().len(), 4);
     let mut c = CompareView::new();
-    frame(&mut |ui| c.ui(ui, &fx.path)); // empty selection
+    frame(&mut |ui| c.ui(ui, &fx.path, &workloads)); // empty selection
     c.set_runs(vec![fx.a1, fx.a2, fx.b, fx.cancelled]);
-    frame(&mut |ui| c.ui(ui, &fx.path));
+    frame(&mut |ui| c.ui(ui, &fx.path, &workloads));
     assert!(c.result().unwrap().is_ok());
     assert!(matches!(c.regression(), Some(Ok(r)) if r.progression.configs.len() == 2));
     c.set_runs(vec![fx.a1, 9999]);
-    frame(&mut |ui| c.ui(ui, &fx.path));
+    frame(&mut |ui| c.ui(ui, &fx.path, &workloads));
     assert!(c.result().unwrap().is_err());
     assert!(c.regression().is_none());
 }
@@ -230,13 +230,13 @@ fn regression_view_renders_clock_columns() {
     assert_eq!(report.progression.first_regression, Some(1));
     assert_eq!(report.progression.peak_before_regression, Some(0));
     assert_eq!(report.progression.configs[1].verdict, Verdict::Regression(RegressionKind::SameClock));
-    frame(&mut |ui| regression_view::ui(ui, &report));
+    frame(&mut |ui| regression_view::ui(ui, &report, false));
 }
 
 #[test]
 fn history_empty_hints() {
     let fx = fixture();
-    let workloads = vec!["cpu.int-mix".to_string()];
+    let workloads = vec![("cpu.int-mix".to_string(), "Integer mix".to_string())];
     let mut h = HistoryView::new();
     h.refresh(&fx.path);
     assert_eq!(h.empty_hint(), None);
@@ -263,7 +263,7 @@ fn history_empty_hints() {
 #[test]
 fn views_render_narrow() {
     let fx = fixture();
-    let workloads = vec!["cpu.int-mix".to_string()];
+    let workloads = vec![("cpu.int-mix".to_string(), "Integer mix".to_string())];
     let size = egui::vec2(960.0, 600.0);
     let mut h = HistoryView::new();
     frame_sized(size, &mut |ui| {
@@ -272,7 +272,7 @@ fn views_render_narrow() {
     assert_eq!(h.rows().len(), 4);
     let mut c = CompareView::new();
     c.set_runs(vec![fx.a1, fx.a2, fx.b, fx.cancelled]);
-    frame_sized(size, &mut |ui| c.ui(ui, &fx.path));
+    frame_sized(size, &mut |ui| c.ui(ui, &fx.path, &workloads));
     assert!(c.result().unwrap().is_ok());
     remove_db(&fx.path);
 }
@@ -280,13 +280,14 @@ fn views_render_narrow() {
 #[test]
 fn one_config_hint_for_single_label() {
     let fx = fixture();
+    let workloads: Vec<(String, String)> = Vec::new();
     let mut c = CompareView::new();
     c.set_runs(vec![fx.a1, fx.a2]);
-    frame(&mut |ui| c.ui(ui, &fx.path));
+    frame(&mut |ui| c.ui(ui, &fx.path, &workloads));
     let r = c.regression().expect("regression").as_ref().expect("single-config compare is ok");
     assert!(regression_view::one_config_hint(r).is_some());
     c.set_runs(vec![fx.a1, fx.a2, fx.b]);
-    frame(&mut |ui| c.ui(ui, &fx.path));
+    frame(&mut |ui| c.ui(ui, &fx.path, &workloads));
     let r = c.regression().expect("regression").as_ref().expect("ok");
     assert!(regression_view::one_config_hint(r).is_none());
     remove_db(&fx.path);
@@ -314,7 +315,7 @@ fn history_save_and_import_bundle() {
     h2.import_paths(&fresh, std::slice::from_ref(&path));
     assert_eq!(h2.import_results().len(), 1);
     let ok = h2.import_results()[0].clone().unwrap();
-    assert!(ok.contains("imported 2 run(s) as #"), "{ok}");
+    assert!(ok.contains("imported 2 runs as #"), "{ok}");
     frame(&mut |ui| {
         h2.ui(ui, &fresh, &[]);
     });
@@ -408,7 +409,7 @@ fn empty_views_render_one_line() {
     assert!(h.error().is_none());
     assert_eq!(h.empty_hint(), Some(gui::history::EMPTY_DB_HINT));
     let mut c = CompareView::new();
-    frame(&mut |ui| c.ui(ui, &db)); // empty selection
+    frame(&mut |ui| c.ui(ui, &db, &[])); // empty selection
     assert!(c.result().is_none());
     let mut track = gui::track_view::TrackView::new();
     let mut days = 7.0;
@@ -462,13 +463,13 @@ fn compare_mixed_refusal_offers_compare_anyway() {
     assert!(err.starts_with("Can't compare: runs differ in"), "{err}");
     assert!(err.contains("threads"), "{err}");
     assert!(c.mixed_refusal().is_some());
-    frame(&mut |ui| c.ui(ui, &path));
+    frame(&mut |ui| c.ui(ui, &path, &[]));
     c.set_allow_mixed(true);
     c.recompute(&path);
     let r = c.result().expect("result").as_ref().expect("allowed");
     assert!(r.mixed.is_some());
     assert!(c.mixed_refusal().is_none());
-    frame(&mut |ui| c.ui(ui, &path));
+    frame(&mut |ui| c.ui(ui, &path, &[]));
     remove_db(&path);
 }
 
@@ -487,7 +488,7 @@ fn history_detail_renders() {
     assert_eq!(h.detail_id(), Some(fx.a1));
     assert_eq!(h.error(), None);
     frame_sized(egui::vec2(1200.0, 800.0), &mut |ui| {
-        h.ui(ui, &fx.path, &["cpu.int-mix".to_string()]);
+        h.ui(ui, &fx.path, &[("cpu.int-mix".to_string(), "Integer mix".to_string())]);
     });
     assert_eq!(h.detail_id(), Some(fx.a1));
     remove_db(&fx.path);

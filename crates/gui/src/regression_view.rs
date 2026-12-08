@@ -8,22 +8,30 @@ pub const ONE_CONFIG_HINT: &str = "Peak needs two or more labels.";
 
 /// Table headers (the store's originals are the hovers).
 pub const HEADERS: [&str; 9] =
-    ["Config", "Repeats", "Score", "Throughput", "Clock (MHz)", "Ops/MHz", "Vs peak", "Clock change", "Verdict"];
+    ["Label", "Repeats", "Score", "Throughput", "Clock (MHz)", "Ops/MHz", "Vs peak", "Clock change", "Verdict"];
 
 /// The hint for a single-config selection, `None` otherwise.
 pub fn one_config_hint(r: &store::RegressionReport) -> Option<&'static str> {
     (r.progression.configs.len() < 2).then_some(ONE_CONFIG_HINT)
 }
 
+/// The repeats advice, or `None` when the compare section already showed one (`repeats_hint_shown`) or the selection
+/// has fewer than two labels (the one-label hint covers that).
+pub fn repeats_hint(r: &RegressionReport, repeats_hint_shown: bool) -> Option<&'static str> {
+    (!repeats_hint_shown && one_config_hint(r).is_none() && store::needs_more_repeats(r))
+        .then_some("Each label needs 2+ repeats (Bench mode or more runs).")
+}
+
 /// Draws the summary line, the progression table and the per-run missing-clock lines of `r`.
-pub fn ui(ui: &mut egui::Ui, r: &RegressionReport) {
+/// `repeats_hint_shown`: the compare section above already advised on repeats.
+pub fn ui(ui: &mut egui::Ui, r: &RegressionReport, repeats_hint_shown: bool) {
     let p = &r.progression;
     ui.label(store::summary_line(r));
     if let Some(h) = one_config_hint(r) {
         ui.weak(h);
     }
-    if store::needs_more_repeats(r) {
-        ui.weak("Each config needs 2+ repeats in total (Bench mode, or more runs).");
+    if let Some(h) = repeats_hint(r, repeats_hint_shown) {
+        ui.weak(h);
     }
     egui::Grid::new("regression-table").striped(true).show(ui, |ui| {
         for (h, full) in HEADERS.into_iter().zip(store::COLUMNS) {
@@ -65,5 +73,49 @@ pub fn ui(ui: &mut egui::Ui, r: &RegressionReport) {
         if let Some(line) = store::missing_clock_line(run) {
             ui.weak(line);
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use analysis::RegressionParams;
+    use store::{ClockStats, RegressionInput, RepeatPoint, RunPoints};
+
+    fn report(labels: &[&str], repeats: usize) -> RegressionReport {
+        let point = |ops: f64| RepeatPoint {
+            repeat: 0,
+            ops_per_sec: ops,
+            clock: Ok(ClockStats { mean_mhz: 4000.0, min_mhz: 3990.0, max_mhz: 4010.0, samples: 9 }),
+            ops_per_mhz: Some(ops / 4000.0),
+        };
+        let runs = labels
+            .iter()
+            .enumerate()
+            .map(|(i, l)| RunPoints {
+                run_id: i as i64 + 1,
+                label: Some((*l).to_string()),
+                repeats: (0..repeats).map(|k| point(100.0 + k as f64)).collect(),
+            })
+            .collect();
+        RegressionInput {
+            workload_id: "w".into(),
+            labels: Vec::new(),
+            runs,
+            notes: Vec::new(),
+            mixed: None,
+            ops_unit: "ops".into(),
+            run_scores: Vec::new(),
+        }
+        .report(&RegressionParams::default())
+    }
+
+    #[test]
+    fn repeats_hint_only_when_not_shown_and_two_labels_need_repeats() {
+        let two = report(&["a", "b"], 1);
+        assert!(repeats_hint(&two, false).is_some());
+        assert_eq!(repeats_hint(&two, true), None, "the compare section already advised");
+        assert_eq!(repeats_hint(&report(&["a"], 1), false), None, "one label: the one-label hint covers it");
+        assert_eq!(repeats_hint(&report(&["a", "b"], 3), false), None, "enough repeats");
     }
 }

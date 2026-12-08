@@ -92,7 +92,8 @@ pub fn import_into(db: &Path, path: &Path) -> Result<String, String> {
         return Err(format!("{file}: not a .{BUNDLE_EXTENSION} bundle"));
     }
     let out = Store::open(db).and_then(|mut s| s.import_bundle(path)).map_err(|e| format!("{file}: {e}"))?;
-    let mut text = format!("{file}: imported {} run(s)", out.imported.len());
+    let n = out.imported.len();
+    let mut text = format!("{file}: imported {n} {}", if n == 1 { "run" } else { "runs" });
     if !out.imported.is_empty() {
         let ids: Vec<String> = out.imported.iter().map(|(_, id)| format!("#{id}")).collect();
         text.push_str(&format!(" as {}", ids.join(", ")));

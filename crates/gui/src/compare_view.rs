@@ -1,4 +1,5 @@
 //! Compare view: labelled run groups with mean, CI, Welch significance and a chart.
+use crate::app::{workload_hover, workload_name};
 use crate::{export, theme};
 use analysis::RegressionParams;
 use analysis::units::fmt_compact;
@@ -16,11 +17,11 @@ const CAP_HALF_WIDTH: f64 = 0.1;
 const JITTER_SPAN: f64 = 0.16;
 
 /// Shown instead of the view while no runs are selected.
-pub const EMPTY_HINT: &str = "Compares runs side by side. Tick runs in History, then press Compare.";
+pub const EMPTY_HINT: &str = "Tick runs in History, then press Compare.";
 
 /// GUI table headers, same length and order as [`GROUP_COLUMNS`] (which are the CLI's and stay in the hovers' source).
 pub const GROUP_HEADERS: [&str; 11] =
-    ["Label", "Runs", "Repeats", "Errors", "Score", "Mean", "±CI95", "CV", "Min", "Max", "Vs baseline"];
+    ["Label", "Runs", "Repeats", "Errors", "Score", "Mean", "95% CI", "CV", "Min", "Max", "Vs baseline"];
 
 /// GUI thermal table headers, same length and order as [`THERMAL_COLUMNS`] (shown as the hovers).
 pub const THERMAL_HEADERS: [&str; 11] = [
@@ -84,8 +85,8 @@ pub fn vs_text(w: Option<&analysis::Welch>) -> String {
 /// A compare note as one sentence-case line.
 pub(crate) fn note_text(n: &CompareNote) -> String {
     match n {
-        CompareNote::DroppedStatus { run_id, status } => format!("Run {run_id} left out ({status})"),
-        CompareNote::Unfinished(id) => format!("Run {id} left out (unfinished)"),
+        CompareNote::DroppedStatus { run_id, status } => format!("Run #{run_id} left out ({status})"),
+        CompareNote::Unfinished(id) => format!("Run #{id} left out (unfinished)"),
         other => {
             let t = other.to_string();
             let mut c = t.chars();
@@ -130,6 +131,9 @@ pub struct CompareView {
     export_result: Option<Result<PathBuf, String>>,
     /// Full description of the last mixed-configuration refusal (the error line itself is short).
     mixed_refusal: Option<String>,
+    /// The last frame's compare section already showed the "error bars" advice (the regression section then skips its
+    /// own repeats advice).
+    repeats_hint_shown: bool,
 }
 
 impl Default for CompareView {
@@ -154,6 +158,7 @@ impl CompareView {
             regression: None,
             export_result: None,
             mixed_refusal: None,
+            repeats_hint_shown: false,
         }
     }
 
@@ -278,7 +283,7 @@ impl CompareView {
     }
 
     fn header(&mut self, ui: &mut egui::Ui) {
-        let ids = self.run_ids.iter().map(i64::to_string).collect::<Vec<_>>().join(", ");
+        let ids = self.run_ids.iter().map(|i| format!("#{i}")).collect::<Vec<_>>().join(", ");
         ui.label(format!("Runs: {ids}"));
         // The store resolves "no baseline" to the first group, so that entry is shown under the first group's label.
         let (first, others): (String, Vec<String>) = match &self.result {
@@ -343,7 +348,7 @@ impl CompareView {
                 Some(Err(e)) => {
                     ui.colored_label(theme::error(ui), e);
                 }
-                Some(Ok(r)) => crate::regression_view::ui(ui, r),
+                Some(Ok(r)) => crate::regression_view::ui(ui, r, self.repeats_hint_shown),
             }
         });
         section.header_response.on_hover_text("Clock-normalised: finds the best config before throughput drops");
@@ -363,12 +368,12 @@ impl CompareView {
     }
 
     /// Draws the view; recomputes first when stale.
-    pub fn ui(&mut self, ui: &mut egui::Ui, db: &Path) {
+    pub fn ui(&mut self, ui: &mut egui::Ui, db: &Path, workloads: &[(String, String)]) {
         if self.stale {
             self.recompute(db);
         }
         if self.run_ids.is_empty() {
-            ui.label(EMPTY_HINT);
+            ui.weak(EMPTY_HINT);
             return;
         }
         self.header(ui);
@@ -381,6 +386,7 @@ impl CompareView {
             self.recompute(db);
         }
         let mut compare_anyway = false;
+        self.repeats_hint_shown = false;
         egui::ScrollArea::both().id_salt("compare-scroll").show(ui, |ui| {
             self.notes_ui(ui);
             match &self.result {
@@ -398,7 +404,7 @@ impl CompareView {
                         ui.colored_label(theme::error(ui), e);
                     }
                 },
-                Some(Ok(r)) => report_ui(ui, r),
+                Some(Ok(r)) => self.repeats_hint_shown = report_ui(ui, r, workloads),
             }
             self.regression_ui(ui);
         });
@@ -408,15 +414,18 @@ impl CompareView {
     }
 }
 
-fn report_ui(ui: &mut egui::Ui, r: &CompareReport) {
+/// Draws the comparison; returns whether it showed the "error bars" repeats advice.
+fn report_ui(ui: &mut egui::Ui, r: &CompareReport, workloads: &[(String, String)]) -> bool {
     if r.groups.len() == 1 {
-        ui.weak("Runs with one label are pooled into one row. Give runs different labels to compare them.");
+        ui.weak("All runs share one label. To compare, give runs different labels (Label on the Run tab).");
     }
     if let Some(d) = &r.mixed {
         ui.colored_label(theme::warn(ui), format!("Mixed configurations: {}", mixed_fields(d))).on_hover_text(d);
     }
-    ui.label(format!("Workload: {}", r.workload_id));
-    if r.groups.iter().all(|g| g.group.stats.is_none_or(|s| s.n < 2)) {
+    ui.label(format!("Workload: {}", workload_name(workloads, &r.workload_id)))
+        .on_hover_text(workload_hover(workloads, &r.workload_id));
+    let repeats_hint = r.groups.iter().all(|g| g.group.stats.is_none_or(|s| s.n < 2));
+    if repeats_hint {
         ui.weak("For error bars, use Bench mode or several runs per label.");
     }
     egui::Grid::new("compare-table").striped(true).show(ui, |ui| {
@@ -481,6 +490,7 @@ fn report_ui(ui: &mut egui::Ui, r: &CompareReport) {
             }
         });
     }
+    repeats_hint
 }
 
 fn chart(ui: &mut egui::Ui, r: &CompareReport) {
@@ -571,8 +581,8 @@ mod tests {
     #[test]
     fn note_text_is_sentence_case() {
         let dropped = CompareNote::DroppedStatus { run_id: 4, status: "cancelled".into() };
-        assert_eq!(note_text(&dropped), "Run 4 left out (cancelled)");
-        assert_eq!(note_text(&CompareNote::Unfinished(7)), "Run 7 left out (unfinished)");
+        assert_eq!(note_text(&dropped), "Run #4 left out (cancelled)");
+        assert_eq!(note_text(&CompareNote::Unfinished(7)), "Run #7 left out (unfinished)");
         assert_eq!(note_text(&CompareNote::NoRunsForLabel("x".into())), "No runs for label x");
     }
 

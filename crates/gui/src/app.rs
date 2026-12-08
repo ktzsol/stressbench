@@ -81,7 +81,47 @@ pub(crate) fn cycle_shortfall(duration_s: f64, dwell_s: f64, n_cores: usize) -> 
 
 /// Warning shown when workers had to be abandoned after a run stopped.
 pub(crate) fn abandoned_warning(n: u32) -> String {
-    format!("{n} worker(s) did not stop; restart Stressbench before the next run")
+    let workers = if n == 1 { "worker" } else { "workers" };
+    format!("{n} {workers} did not stop; restart Stressbench before the next run")
+}
+
+/// (id, display name) of every registered workload; plugin workloads carry the picker's " (plugin)" suffix.
+pub(crate) fn workload_names(
+    descriptors: &[Descriptor],
+    plugin_labels: &BTreeMap<String, String>,
+) -> Vec<(String, String)> {
+    descriptors.iter().map(|d| (d.id.clone(), display_name(d, plugin_labels))).collect()
+}
+
+/// Display name of `id`, or `id` itself when unknown (for example a plugin that is not loaded).
+pub(crate) fn workload_name<'a>(workloads: &'a [(String, String)], id: &'a str) -> &'a str {
+    workloads.iter().find(|(i, _)| i == id).map_or(id, |(_, n)| n.as_str())
+}
+
+/// Hover text for a workload shown by name: "{name} ({id})", or just the id when it has no known name.
+pub(crate) fn workload_hover(workloads: &[(String, String)], id: &str) -> String {
+    let name = workload_name(workloads, id);
+    if name == id { id.to_string() } else { format!("{name} ({id})") }
+}
+
+/// Picker name of a workload: plugin workloads get a " (plugin)" suffix.
+fn display_name(d: &Descriptor, plugin_labels: &BTreeMap<String, String>) -> String {
+    if plugin_labels.contains_key(&d.id) { format!("{} (plugin)", d.name) } else { d.name.clone() }
+}
+
+/// Display word of a suite step outcome (the live monitor's words).
+pub(crate) fn step_outcome_text(o: &suite::StepOutcome) -> String {
+    use suite::StepOutcome as O;
+    match o {
+        O::Completed => "Completed".to_string(),
+        O::CompletedWithErrors => "Completed with errors".to_string(),
+        O::Failed => "Failed".to_string(),
+        O::Aborted => "Aborted".to_string(),
+        O::Cancelled => "Cancelled".to_string(),
+        O::Skipped(m) => format!("Skipped: {m}"),
+        O::NotRun => "Not run".to_string(),
+        O::StartFailed(m) => format!("Start failed: {m}"),
+    }
 }
 
 /// Splits a start error "<cause> — <action>" into the cause (cut at 90 characters) and the action; an error without
@@ -273,14 +313,31 @@ fn export_suite(db: &std::path::Path, id: i64, fmt: reportgen::Format) -> Result
         })
 }
 
+/// How a suite step outcome is drawn (the monitor's colours; steps carry no hardware-check info, so no pass colour).
+enum StepTone {
+    Colour(egui::Color32),
+    Weak,
+    Plain,
+}
+
+fn step_outcome_colour(ui: &egui::Ui, o: &suite::StepOutcome) -> StepTone {
+    use suite::StepOutcome as O;
+    match o {
+        O::CompletedWithErrors | O::Failed | O::StartFailed(_) => StepTone::Colour(theme::error(ui)),
+        O::Aborted | O::Cancelled => StepTone::Colour(theme::warn(ui)),
+        O::Skipped(_) | O::NotRun => StepTone::Weak,
+        O::Completed => StepTone::Plain,
+    }
+}
+
 /// The suite header of the Run tab: title line, per-step grid, notes. Returns the clicked export format (only offered
 /// once a stored suite has ended). Reads `p` only; the caller holds the lock for the duration of the call.
 fn suite_header(ui: &mut egui::Ui, p: &SuiteProgress, export_enabled: bool) -> Option<reportgen::Format> {
     let finished = p.summary.is_some() || p.error.is_some();
     if let Some(s) = &p.summary {
         let wall = fmt_secs(s.wall_s.max(0.0).round() as u64);
-        let stored = p.suite_id.map_or_else(|| "(not saved)".to_string(), |id| format!("(suite id {id})"));
-        ui.heading(format!("Suite {}: {} in {wall} {stored}", p.name, suite::status_text(s.status)));
+        let stored = p.suite_id.map_or_else(|| "(not saved)".to_string(), |id| format!("(suite #{id})"));
+        ui.heading(format!("Suite {}: {} in {wall} {stored}", p.name, crate::live::status_word(s.status)));
     } else if let Some((k, title)) = &p.current {
         ui.heading(format!("Suite {} \u{2014} step {k}/{}: {title}", p.name, p.planned));
     } else if p.error.is_some() {
@@ -318,7 +375,12 @@ fn suite_header(ui: &mut egui::Ui, p: &SuiteProgress, export_enabled: bool) -> O
             let rec = p.steps.iter().find(|r| r.step == k);
             match (rec, &p.current, p.checks.get(i)) {
                 (Some(r), _, _) => {
-                    ui.label(suite::outcome_text(&r.outcome));
+                    let text = step_outcome_text(&r.outcome);
+                    match step_outcome_colour(ui, &r.outcome) {
+                        StepTone::Colour(c) => ui.colored_label(c, text),
+                        StepTone::Weak => ui.weak(text),
+                        StepTone::Plain => ui.label(text),
+                    };
                 }
                 (None, Some((c, _)), _) if *c == k => {
                     ui.label("Running\u{2026}");
@@ -509,11 +571,7 @@ impl GuiApp {
 
     /// Name shown in the workload picker: plugin workloads get a " (plugin)" suffix.
     fn workload_label(&self, d: &Descriptor) -> String {
-        if self.plugin_labels.contains_key(&d.id) {
-            format!("{} (plugin)", d.name)
-        } else {
-            d.name.clone()
-        }
+        display_name(d, &self.plugin_labels)
     }
 
     fn settings_snapshot(&self) -> GuiSettings {
@@ -757,7 +815,7 @@ impl GuiApp {
             let progress = self.ctrl.suite_progress();
             let live = self.ctrl.live();
             if progress.is_none() && live.is_none() {
-                ui.label("Choose what to run and press Start.");
+                ui.weak("Choose what to run and press Start.");
                 return;
             }
             if let Some(p) = &progress {
@@ -1051,9 +1109,9 @@ impl GuiApp {
         let base = if for_suite { "Extra abort limits" } else { "Abort limits" };
         let title = if n > 0 { format!("{base} ({n} on)") } else { base.to_string() };
         let sustain_hover = if for_suite {
-            "Consecutive telemetry samples at or over a temperature/power limit needed to stop the run. 1 = keep the suite's own sustain; above 1 replaces it for all temperature/power/channel limits."
+            "Consecutive sensor samples at or over a temperature/power limit needed to stop the run. 1 = keep the suite's own sustain; above 1 replaces it for all temperature/power/channel limits."
         } else {
-            "Consecutive telemetry samples at or over a temperature/power limit needed to stop the run."
+            "Consecutive sensor samples at or over a temperature/power limit needed to stop the run."
         };
         let shown = egui::CollapsingHeader::new(title)
             .id_salt(if for_suite { "suite-abort-limits" } else { "abort-limits" })
@@ -1061,7 +1119,7 @@ impl GuiApp {
             .show(ui, |ui| {
                 ui.horizontal(|ui| {
                     ui.checkbox(&mut a.temp_on, "Temperature ≥").on_hover_text(
-                        "Stop the run when any temperature channel reaches this value. Needs telemetry.",
+                        "Stop the run when any temperature sensor reaches this value. Needs sensors.",
                     );
                     ui.add_enabled(
                         a.temp_on,
@@ -1069,16 +1127,16 @@ impl GuiApp {
                     );
                 });
                 if a.temp_on && needs_tele {
-                    ui.colored_label(theme::warn(ui), "Needs telemetry");
+                    ui.colored_label(theme::warn(ui), "Needs sensors");
                 }
                 ui.horizontal(|ui| {
                     ui.checkbox(&mut a.power_on, "Power ≥").on_hover_text(
-                        "Stop the run when any measured power channel (CPU package, per-core, GPU board) reaches this value. Needs telemetry.",
+                        "Stop the run when any measured power sensor (CPU package, per-core, GPU board) reaches this value. Needs sensors.",
                     );
                     ui.add_enabled(a.power_on, egui::DragValue::new(&mut a.power_w).range(1.0..=5000.0).suffix(" W"));
                 });
                 if a.power_on && needs_tele {
-                    ui.colored_label(theme::warn(ui), "Needs telemetry");
+                    ui.colored_label(theme::warn(ui), "Needs sensors");
                 }
                 ui.horizontal(|ui| {
                     ui.checkbox(&mut a.hw_on, "Hardware errors ≥").on_hover_text(
@@ -1106,7 +1164,7 @@ impl GuiApp {
         if for_suite {
             shown.header_response.on_hover_text(concat!(
                 "Apply to every step on top of the suite's own limits; a value set here replaces the suite's. ",
-                "Start fails if a needed telemetry or hardware-error source is missing."
+                "Start fails if a needed sensor or hardware-error source is missing."
             ));
         }
     }
@@ -1280,7 +1338,7 @@ impl GuiApp {
     fn sources_section(&mut self, ui: &mut egui::Ui) {
         ui.strong("Sources");
         ui.horizontal(|ui| {
-            ui.label("Telemetry");
+            ui.label("Sensors");
             egui::ComboBox::from_id_salt("telemetry")
                 .selected_text(match self.telemetry {
                     TelemetryChoice::Auto => "Auto",
@@ -1379,7 +1437,7 @@ impl GuiApp {
             "Alternate load and idle: all workers run for the load window, then idle together for the next ",
             "idle length.\n",
             "Faults of an undervolt or Curve Optimizer setting often show at the load step after an idle.\n",
-            "Live ops/s includes the idle time."
+            "Live throughput includes the idle time."
         ));
         if self.pinning != Pinning::None {
             transitions_tip.push_str(
@@ -1406,7 +1464,7 @@ impl GuiApp {
             Err(_) => {}
         }
         ui.checkbox(&mut self.soak, "Soak phases").on_hover_text(concat!(
-            "Idle baseline before the load and a cooldown after it, with telemetry running. ",
+            "Idle baseline before the load and a cooldown after it, with sensors running. ",
             "°C/W needs the idle baseline; the cooldown measures recovery."
         ));
         if self.soak {
@@ -1700,7 +1758,7 @@ impl eframe::App for GuiApp {
         match self.view {
             View::Run => self.run_view(ui),
             View::History => {
-                let workloads: Vec<String> = self.descriptors.iter().map(|d| d.id.clone()).collect();
+                let workloads = workload_names(&self.descriptors, &self.plugin_labels);
                 egui::CentralPanel::default().show(ui, |ui| {
                     if let HistoryAction::Compare(ids) = self.history.ui(ui, &self.db_path, &workloads) {
                         self.compare.set_runs(ids);
@@ -1709,10 +1767,11 @@ impl eframe::App for GuiApp {
                 });
             }
             View::Compare => {
-                egui::CentralPanel::default().show(ui, |ui| self.compare.ui(ui, &self.db_path));
+                let workloads = workload_names(&self.descriptors, &self.plugin_labels);
+                egui::CentralPanel::default().show(ui, |ui| self.compare.ui(ui, &self.db_path, &workloads));
             }
             View::Track => {
-                let workloads: Vec<String> = self.descriptors.iter().map(|d| d.id.clone()).collect();
+                let workloads = workload_names(&self.descriptors, &self.plugin_labels);
                 let act = egui::CentralPanel::default()
                     .show(ui, |ui| self.track.ui(ui, &self.db_path, &mut self.track_reminder_days, &workloads))
                     .inner;
@@ -1736,7 +1795,10 @@ impl eframe::App for GuiApp {
 
 #[cfg(test)]
 mod tests {
-    use super::{GuiApp, SETTINGS_ERROR_CHARS, cycle_shortfall, ellipsize, selected_core_ids};
+    use super::{
+        GuiApp, SETTINGS_ERROR_CHARS, abandoned_warning, cycle_shortfall, ellipsize, selected_core_ids,
+        step_outcome_text, workload_hover, workload_name, workload_names,
+    };
     use crate::controller::{RunController, default_registry};
     use crate::settings::{GuiSettings, RunKind};
     use eframe::egui;
@@ -1874,6 +1936,50 @@ mod tests {
         assert_eq!(a.workload_label(&desc(&t, "cpu.v.x", "X")), "X (plugin)");
         assert_eq!(a.workload_label(&desc(&t, "cpu.fp32", "Fp")), "Fp");
         a.ctrl.shutdown();
+    }
+
+    #[test]
+    fn workload_names_resolve_ids_and_fall_back_to_the_id() {
+        let mut labels = BTreeMap::new();
+        labels.insert("cpu.v.x".to_string(), "plugin p 1, C:/p.dll".to_string());
+        let a = app().with_plugins(Vec::new(), labels);
+        let t = a.descriptors[0].clone();
+        let ds = [desc(&t, "cpu.v.x", "X"), desc(&t, "cpu.fp32", "Fp")];
+        let names = workload_names(&ds, &a.plugin_labels);
+        let want = vec![
+            ("cpu.v.x".to_string(), "X (plugin)".to_string()),
+            ("cpu.fp32".to_string(), "Fp".to_string()),
+        ];
+        assert_eq!(names, want);
+        assert_eq!(workload_name(&names, "cpu.fp32"), "Fp");
+        assert_eq!(workload_name(&names, "gone.plugin"), "gone.plugin");
+        assert_eq!(workload_hover(&names, "cpu.fp32"), "Fp (cpu.fp32)");
+        assert_eq!(workload_hover(&names, "gone.plugin"), "gone.plugin");
+        let mut a = a;
+        a.ctrl.shutdown();
+    }
+
+    #[test]
+    fn abandoned_warning_is_singular_or_plural() {
+        assert_eq!(abandoned_warning(1), "1 worker did not stop; restart Stressbench before the next run");
+        assert_eq!(abandoned_warning(3), "3 workers did not stop; restart Stressbench before the next run");
+    }
+
+    #[test]
+    fn step_outcome_words_are_the_monitor_words() {
+        use suite::StepOutcome as O;
+        for (o, want) in [
+            (O::Completed, "Completed"),
+            (O::CompletedWithErrors, "Completed with errors"),
+            (O::Failed, "Failed"),
+            (O::Aborted, "Aborted"),
+            (O::Cancelled, "Cancelled"),
+            (O::Skipped("no GPU".into()), "Skipped: no GPU"),
+            (O::NotRun, "Not run"),
+            (O::StartFailed("busy".into()), "Start failed: busy"),
+        ] {
+            assert_eq!(step_outcome_text(&o), want);
+        }
     }
 
     fn render(a: &mut GuiApp, size: egui::Vec2) {

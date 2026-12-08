@@ -1,4 +1,5 @@
 //! History view: filtered run table with mean ±CI, multi-select for Compare, and a run detail panel.
+use crate::app::{workload_hover, workload_name};
 use crate::{bundles, core_grid, export, theme};
 use analysis::units::{fmt_rate, fmt_score};
 use analysis::sample_stats;
@@ -36,13 +37,15 @@ pub enum StatusTone {
     Warn,
     /// No final status.
     Muted,
+    /// A verified-clean run (see `row_passed`).
+    Pass,
 }
 
 /// Display word and tone of a stored status (`None` = unfinished); the words are the live monitor's.
 pub fn status_text(status: Option<&str>) -> (String, StatusTone) {
     let (word, tone) = match status {
         Some("completed") => ("Completed", StatusTone::Normal),
-        Some("completed_with_errors") => ("Completed with errors", StatusTone::Warn),
+        Some("completed_with_errors") => ("Completed with errors", StatusTone::Bad),
         Some("cancelled") => ("Cancelled", StatusTone::Warn),
         Some("aborted") => ("Aborted", StatusTone::Warn),
         Some("failed") => ("Failed", StatusTone::Bad),
@@ -51,6 +54,14 @@ pub fn status_text(status: Option<&str>) -> (String, StatusTone) {
         Some(other) => return (other.to_string(), StatusTone::Normal),
     };
     (word.to_string(), tone)
+}
+
+/// Whether a stored run is a verified pass: completed with zero errors, and its summary passes
+/// `live::clean_pass` (hardware-error detection ran and found nothing). `None` summary -> false.
+pub fn row_passed(row: &RunRow, summary: Option<&engine::RunSummary>) -> bool {
+    row.status.as_deref() == Some("completed")
+        && row.errors == Some(0)
+        && summary.is_some_and(crate::live::clean_pass)
 }
 
 /// "YYYY-MM-DD HH:MM" in local time from an RFC 3339 string; falls back to the first 16 characters with 'T' as ' '.
@@ -96,10 +107,13 @@ struct RowText {
     id: i64,
     id_text: String,
     started: String,
+    /// Workload id (resolved to a display name at draw time).
     workload: String,
     mode: String,
     status: String,
     status_tone: StatusTone,
+    /// Verified pass (see `row_passed`): the status and errors cells use the pass colour.
+    passed: bool,
     score: String,
     score_hover: String,
     ops: String,
@@ -108,8 +122,11 @@ struct RowText {
 }
 
 impl RowText {
-    fn new(r: &RunRow) -> Self {
-        let (status, status_tone) = status_text(r.status.as_deref());
+    fn new(r: &RunRow, passed: bool) -> Self {
+        let (status, mut status_tone) = status_text(r.status.as_deref());
+        if passed {
+            status_tone = StatusTone::Pass;
+        }
         Self {
             id: r.id,
             id_text: r.id.to_string(),
@@ -118,6 +135,7 @@ impl RowText {
             mode: mode_text(&r.mode),
             status,
             status_tone,
+            passed,
             score: r.score.cell(),
             score_hover: crate::monitor::score_parts(&r.score).2,
             ops: ops_ci_text(r),
@@ -129,7 +147,12 @@ impl RowText {
 
 /// Loaded detail of one run.
 struct Detail {
-    header: String,
+    run_id: i64,
+    workload_id: String,
+    mode: String,
+    status: String,
+    status_tone: StatusTone,
+    label: Option<String>,
     stats: String,
     /// Neutral within-run drift line (the warning, if any, is in `warnings`).
     drift: Option<String>,
@@ -155,6 +178,10 @@ struct Detail {
     hw: Option<String>,
     /// Hover of the hardware-errors line (the monitored sources).
     hw_hover: Option<String>,
+    /// The run is a verified pass: the hardware-errors line uses the pass colour.
+    hw_pass: bool,
+    /// No hardware error source ran: the line uses the warning colour.
+    hw_unchecked: bool,
     failure: Option<String>,
     warnings: Vec<String>,
     /// Per-core quality map of a pinned `cpu.*` run, or of the CPU role's workers of a pinned sys.* run.
@@ -166,6 +193,26 @@ struct Detail {
     params: String,
     spec: String,
     system: String,
+}
+
+/// The detail header: "Run #id · workload · mode · status[ · label]" with the status in its tone colour.
+fn detail_header(ui: &mut egui::Ui, d: &Detail, workloads: &[(String, String)]) {
+    let name = workload_name(workloads, &d.workload_id);
+    let mut job = egui::text::LayoutJob::default();
+    let mut add = |text: String, colour: Option<egui::Color32>| {
+        let rich = egui::RichText::new(text).strong();
+        let rich = match colour {
+            Some(c) => rich.color(c),
+            None => rich,
+        };
+        rich.append_to(&mut job, ui.style(), egui::FontSelection::Default, egui::Align::Center);
+    };
+    add(format!("Run #{} \u{b7} {name} \u{b7} {} \u{b7} ", d.run_id, d.mode), None);
+    add(d.status.clone(), tone_colour(ui, d.status_tone));
+    if let Some(l) = &d.label {
+        add(format!(" \u{b7} {l}"), None);
+    }
+    ui.label(job).on_hover_text(workload_hover(workloads, &d.workload_id));
 }
 
 fn pretty(s: &str) -> String {
@@ -180,19 +227,15 @@ fn load_detail(db: &Path, id: i64) -> Result<Detail, store::StoreError> {
     let summary = store.summary(id)?;
     let has_summary = summary.is_some();
     let r = &d.row;
-    let mut header = format!(
-        "Run {} · {} · {} · {}",
-        r.id,
-        r.workload_id,
-        mode_text(&r.mode),
-        status_text(r.status.as_deref()).0
-    );
-    if let Some(l) = r.label.as_deref().filter(|l| !l.is_empty()) {
-        header.push_str(&format!(" · {l}"));
+    let hw_pass = row_passed(r, summary.as_ref());
+    let (status, mut status_tone) = status_text(r.status.as_deref());
+    if hw_pass {
+        status_tone = StatusTone::Pass;
     }
+    let label = r.label.clone().filter(|l| !l.is_empty());
     let stats = match sample_stats(&r.repeat_ops_per_sec) {
         Some(st) if st.n >= 2 && st.mean > 0.0 => format!(
-            "Mean {} ±{:.2}% (95% CI) · CV {:.2}% · {} repeats",
+            "Mean {} ±{:.1}% (95% CI) · CV {:.2}% · {} repeats",
             fmt_rate(st.mean, r.unit()),
             st.ci95_half / st.mean * 100.0,
             st.cv_pct,
@@ -216,6 +259,7 @@ fn load_detail(db: &Path, id: i64) -> Result<Detail, store::StoreError> {
             None
         }
     };
+    let mut hw_unchecked = false;
     let (repeats, hw, hw_hover) = match summary {
         Some(s) => {
             // Load the per-repeat clock only when a confirmed drop has to be classified.
@@ -258,9 +302,13 @@ fn load_detail(db: &Path, id: i64) -> Result<Detail, store::StoreError> {
             }
             failure = s.failure.as_ref().map(ToString::to_string);
             let (hw, hover) = if monitored {
-                (format!("Hardware errors: {}{mem}", s.hw_errors), Some(format!("Sources: {sources}")))
+                (format!("Hardware errors: {}{mem}", s.hw_errors), Some(format!("Checked by: {sources}")))
             } else {
-                ("Hardware errors: not monitored".to_string(), None)
+                hw_unchecked = true;
+                (
+                    "Hardware errors: not checked".to_string(),
+                    Some("No hardware error source ran (WHEA/MCA)".to_string()),
+                )
             };
             (s.repeats, Some(hw), hover)
         }
@@ -282,8 +330,9 @@ fn load_detail(db: &Path, id: i64) -> Result<Detail, store::StoreError> {
     let mut thermal = Vec::new();
     match store.thermal(id) {
         Ok(Some(ts)) => {
+            let channels: Vec<telemetry::ChannelDesc> = serde_json::from_str(&d.channels_json).unwrap_or_default();
             for t in &ts {
-                thermal.push(t.summary_line());
+                thermal.push(plain_subject(t, &channels).summary_line());
                 warnings.extend(t.warning());
             }
         }
@@ -332,7 +381,12 @@ fn load_detail(db: &Path, id: i64) -> Result<Detail, store::StoreError> {
     let repeat_scores = repeat_score_cells(r, &repeat_ops);
     let core_unit = if r.workload_id.starts_with("sys.") { "ops".to_string() } else { r.unit().to_string() };
     Ok(Detail {
-        header,
+        run_id: r.id,
+        workload_id: r.workload_id.clone(),
+        mode: mode_text(&r.mode),
+        status,
+        status_tone,
+        label,
         stats,
         drift,
         role_drift,
@@ -347,6 +401,8 @@ fn load_detail(db: &Path, id: i64) -> Result<Detail, store::StoreError> {
         roles,
         hw,
         hw_hover,
+        hw_pass,
+        hw_unchecked,
         failure,
         warnings,
         core_map,
@@ -356,6 +412,16 @@ fn load_detail(db: &Path, id: i64) -> Result<Detail, store::StoreError> {
         spec: pretty(&d.spec_json),
         system: d.system_json.as_deref().map(pretty).unwrap_or_else(|| "Not recorded".to_string()),
     })
+}
+
+/// The subject with its temperature channel id replaced by the channel's plain display name (the id when the channel
+/// is unknown). For showing only; the stored subject is not changed.
+fn plain_subject(t: &store::ThermalSubject, channels: &[telemetry::ChannelDesc]) -> store::ThermalSubject {
+    let mut t = t.clone();
+    if let Some(c) = channels.iter().find(|c| c.id == t.temp_channel) {
+        t.temp_channel = crate::monitor::plain_name(&c.name);
+    }
+    t
 }
 
 /// Per-repeat score cells aligned with `ops`: the repeat's score when the run is scored and the workload has a
@@ -423,14 +489,36 @@ fn link_cell(ui: &mut egui::Ui, w: f32, text: &str, open: bool) -> bool {
     .inner
 }
 
-/// Status word in its tone colour (truncated; the full word is the hover).
-fn status_cell(ui: &mut egui::Ui, w: f32, text: &str, tone: StatusTone) {
-    let colour = match tone {
+/// Colour of a status tone (`None` = default text colour).
+fn tone_colour(ui: &egui::Ui, tone: StatusTone) -> Option<egui::Color32> {
+    match tone {
         StatusTone::Normal => None,
         StatusTone::Bad => Some(theme::error(ui)),
         StatusTone::Warn => Some(theme::warn(ui)),
         StatusTone::Muted => Some(theme::muted(ui)),
-    };
+        StatusTone::Pass => Some(theme::pass(ui)),
+    }
+}
+
+/// Text in the given colour (default colour for `None`) in a fixed-width cell.
+fn tinted_cell(ui: &mut egui::Ui, w: f32, text: &str, colour: Option<egui::Color32>) {
+    ui.allocate_ui_with_layout(
+        egui::vec2(w, ui.spacing().interact_size.y),
+        egui::Layout::left_to_right(egui::Align::Center),
+        |ui| {
+            ui.set_min_width(w);
+            let rich = match colour {
+                Some(c) => egui::RichText::new(text).color(c),
+                None => egui::RichText::new(text),
+            };
+            ui.add(egui::Label::new(rich).truncate());
+        },
+    );
+}
+
+/// Status word in its tone colour (truncated; the full word is the hover).
+fn status_cell(ui: &mut egui::Ui, w: f32, text: &str, tone: StatusTone) {
+    let colour = tone_colour(ui, tone);
     ui.allocate_ui_with_layout(
         egui::vec2(w, ui.spacing().interact_size.y),
         egui::Layout::left_to_right(egui::Align::Center),
@@ -545,9 +633,22 @@ impl HistoryView {
             finished_only: false,
             limit: self.limit,
         };
-        match Store::open(db).and_then(|s| s.list_runs_filtered(&filter)) {
-            Ok(rows) => {
-                self.texts = rows.iter().map(RowText::new).collect();
+        let listed = Store::open(db).and_then(|s| {
+            let rows = s.list_runs_filtered(&filter)?;
+            // Only a completed zero-error run can pass; the summary of any other row is not read.
+            let passed: Vec<bool> = rows
+                .iter()
+                .map(|r| {
+                    r.status.as_deref() == Some("completed")
+                        && r.errors == Some(0)
+                        && row_passed(r, s.summary(r.id).ok().flatten().as_ref())
+                })
+                .collect();
+            Ok((rows, passed))
+        });
+        match listed {
+            Ok((rows, passed)) => {
+                self.texts = rows.iter().zip(passed).map(|(r, p)| RowText::new(r, p)).collect();
                 self.rows = rows;
                 self.filtered = filter.label.is_some() || filter.workload_id.is_some() || filter.mode.is_some();
                 let visible: BTreeSet<i64> = self.rows.iter().map(|r| r.id).collect();
@@ -635,7 +736,7 @@ impl HistoryView {
         self.detail.as_ref().map(|d| d.0)
     }
 
-    fn filter_row(&mut self, ui: &mut egui::Ui, workloads: &[String]) -> bool {
+    fn filter_row(&mut self, ui: &mut egui::Ui, workloads: &[(String, String)]) -> bool {
         let mut refresh = false;
         let (workload_before, mode_before) = (self.workload.clone(), self.mode);
         ui.horizontal_wrapped(|ui| {
@@ -647,11 +748,11 @@ impl HistoryView {
                 refresh = true;
             }
             egui::ComboBox::from_id_salt("history-workload")
-                .selected_text(self.workload.as_deref().unwrap_or("Any workload"))
+                .selected_text(self.workload.as_deref().map_or("Any workload", |id| workload_name(workloads, id)))
                 .show_ui(ui, |ui| {
                     ui.selectable_value(&mut self.workload, None, "Any workload");
-                    for w in workloads {
-                        ui.selectable_value(&mut self.workload, Some(w.clone()), w);
+                    for (id, name) in workloads {
+                        ui.selectable_value(&mut self.workload, Some(id.clone()), name);
                     }
                 });
             egui::ComboBox::from_id_salt("history-mode")
@@ -665,7 +766,7 @@ impl HistoryView {
                     ui.selectable_value(&mut self.mode, Some(Mode::Stress), "Stress");
                     ui.selectable_value(&mut self.mode, Some(Mode::Bench), "Bench");
                 });
-            ui.label("Limit");
+            ui.label("Last");
             ui.add(egui::DragValue::new(&mut self.limit).range(10..=5000)).on_hover_text("Newest runs to show");
             if ui.button("Refresh").clicked() {
                 refresh = true;
@@ -677,7 +778,7 @@ impl HistoryView {
         refresh
     }
 
-    fn table(&mut self, ui: &mut egui::Ui) -> Option<i64> {
+    fn table(&mut self, ui: &mut egui::Ui, workloads: &[(String, String)]) -> Option<i64> {
         let mut clicked = None;
         let h = ui.spacing().interact_size.y;
         ui.horizontal(|ui| {
@@ -731,12 +832,17 @@ impl HistoryView {
                             clicked = Some(t.id);
                         }
                         cell(ui, COL_STARTED, &t.started);
-                        cell(ui, COL_WORKLOAD, &t.workload);
+                        hover_cell(
+                            ui,
+                            COL_WORKLOAD,
+                            workload_name(workloads, &t.workload),
+                            &workload_hover(workloads, &t.workload),
+                        );
                         cell(ui, COL_MODE, &t.mode);
                         status_cell(ui, COL_STATUS, &t.status, t.status_tone);
                         hover_cell(ui, COL_SCORE, &t.score, &t.score_hover);
                         cell(ui, COL_OPS, &t.ops);
-                        cell(ui, COL_ERRORS, &t.errors);
+                        tinted_cell(ui, COL_ERRORS, &t.errors, t.passed.then(|| theme::pass(ui)));
                         if clickable_cell(ui, ui.available_width().max(60.0), &t.label, sel) {
                             clicked = Some(t.id);
                         }
@@ -750,10 +856,10 @@ impl HistoryView {
     }
 
     /// Draws the detail panel; returns which buttons were clicked.
-    fn detail_ui(&self, ui: &mut egui::Ui) -> DetailClicks {
+    fn detail_ui(&self, ui: &mut egui::Ui, workloads: &[(String, String)]) -> DetailClicks {
         let Some((_, d)) = self.detail.as_ref() else { return DetailClicks::default() };
         ui.separator();
-        ui.strong(&d.header);
+        detail_header(ui, d, workloads);
         crate::monitor::score_line(ui, &d.score, 20.0);
         if matches!(d.score, store::score::RunScore::Scored { .. }) {
             ui.weak(store::score::reference_note());
@@ -825,7 +931,17 @@ impl HistoryView {
             });
         }
         if let Some(hw) = &d.hw {
-            let resp = ui.label(hw);
+            let colour = if d.hw_unchecked {
+                Some(theme::warn(ui))
+            } else if d.hw_pass {
+                Some(theme::pass(ui))
+            } else {
+                None
+            };
+            let resp = match colour {
+                Some(c) => ui.colored_label(c, hw),
+                None => ui.label(hw),
+            };
             if let Some(h) = &d.hw_hover {
                 resp.on_hover_text(h);
             }
@@ -884,7 +1000,7 @@ impl HistoryView {
     }
 
     /// Draws the view; refreshes first if stale. Store reads happen only on refresh and on detail clicks.
-    pub fn ui(&mut self, ui: &mut egui::Ui, db: &Path, workloads: &[String]) -> HistoryAction {
+    pub fn ui(&mut self, ui: &mut egui::Ui, db: &Path, workloads: &[(String, String)]) -> HistoryAction {
         let mut action = HistoryAction::None;
         if self.stale {
             self.refresh(db);
@@ -892,7 +1008,7 @@ impl HistoryView {
         // Nothing saved yet: filters, count and table would only be noise.
         let empty_db = self.error.is_none() && self.rows.is_empty() && !self.filtered;
         if empty_db {
-            ui.label(EMPTY_DB_HINT);
+            ui.weak(EMPTY_DB_HINT);
             self.import_section(ui, db);
             export::bundle_result_ui(ui, &self.bundle_result);
             return action;
@@ -914,7 +1030,7 @@ impl HistoryView {
         if let Some(h) = self.empty_hint() {
             ui.weak(h);
         } else {
-            if let Some(id) = self.table(ui) {
+            if let Some(id) = self.table(ui, workloads) {
                 self.open_detail(db, id);
             }
             ui.horizontal(|ui| {
@@ -938,12 +1054,18 @@ impl HistoryView {
                 if save.clicked() {
                     save_ids = Some(self.checked.iter().copied().collect());
                 }
+                if n == 0 {
+                    ui.weak("Tick runs first");
+                }
             });
         }
         if let Some(ids) = save_ids {
             self.save_bundle(db, &ids);
         }
-        let clicks = egui::ScrollArea::vertical().id_salt("history-detail-scroll").show(ui, |ui| self.detail_ui(ui)).inner;
+        let clicks = egui::ScrollArea::vertical()
+            .id_salt("history-detail-scroll")
+            .show(ui, |ui| self.detail_ui(ui, workloads))
+            .inner;
         if let Some(fmt) = clicks.export {
             self.export_run(db, fmt);
         }
@@ -1095,7 +1217,7 @@ mod tests {
         use StatusTone::*;
         for (raw, word, tone) in [
             (Some("completed"), "Completed", Normal),
-            (Some("completed_with_errors"), "Completed with errors", Warn),
+            (Some("completed_with_errors"), "Completed with errors", Bad),
             (Some("cancelled"), "Cancelled", Warn),
             (Some("aborted"), "Aborted", Warn),
             (Some("failed"), "Failed", Bad),
@@ -1148,12 +1270,131 @@ mod tests {
         }
     }
 
+    fn summary(hw_sources: &[&str]) -> engine::RunSummary {
+        engine::RunSummary {
+            status: engine::RunStatus::Completed,
+            wall_ns: 1,
+            iterations: 1,
+            errors: 0,
+            repeats: Vec::new(),
+            failure: None,
+            hw_errors: 0,
+            hw_memory_errors: 0,
+            hw_sources: hw_sources.iter().map(|s| (*s).to_string()).collect(),
+            abort: None,
+            abandoned_workers: 0,
+        }
+    }
+
+    #[test]
+    fn row_passed_needs_a_clean_checked_run() {
+        let mut r = row(&[]);
+        r.errors = Some(0);
+        assert!(!row_passed(&r, None));
+        assert!(!row_passed(&r, Some(&summary(&[]))), "no hardware error source ran");
+        assert!(row_passed(&r, Some(&summary(&["whea"]))));
+        let mut bad = row(&[]);
+        bad.errors = Some(1);
+        assert!(!row_passed(&bad, Some(&summary(&["whea"]))));
+        let mut hw = summary(&["whea"]);
+        hw.hw_errors = 1;
+        assert!(!row_passed(&r, Some(&hw)));
+        let mut unfinished = r.clone();
+        unfinished.status = None;
+        assert!(!row_passed(&unfinished, Some(&summary(&["whea"]))));
+    }
+
+    #[test]
+    fn refresh_marks_only_checked_clean_runs_as_pass() {
+        let db = temp_db();
+        record_with(&db, "cpu.mock", engine::Pinning::None, true, &[]);
+        record_with(&db, "cpu.mock", engine::Pinning::None, true, &["whea"]);
+        let mut h = HistoryView::new();
+        h.refresh(&db);
+        let _ = std::fs::remove_file(&db);
+        assert!(h.error().is_none(), "{:?}", h.error());
+        let by_id = |id: i64| h.rows.iter().position(|r| r.id == id).map(|i| h.texts[i].status_tone).unwrap();
+        // Ids ascend in recording order: the first run had no hardware error source, the second had WHEA.
+        let mut ids: Vec<i64> = h.rows.iter().map(|r| r.id).collect();
+        ids.sort_unstable();
+        assert_eq!(by_id(ids[0]), StatusTone::Normal);
+        assert_eq!(by_id(ids[1]), StatusTone::Pass);
+    }
+
+    #[test]
+    fn plain_subject_maps_the_channel_id_to_its_plain_name() {
+        let fit = analysis::thermal::ThermalFit {
+            baseline_kind: analysis::thermal::BaselineKind::Idle,
+            baseline_temp_c: 40.0,
+            baseline_power_w: None,
+            load_s: 60.0,
+            peak_temp_c: 80.0,
+            steady_window_s: 30.0,
+            steady_temp_c: 78.0,
+            steady_power_w: None,
+            rise_c: 38.0,
+            slope_c_per_min: None,
+            steady: true,
+            time_to_steady_s: None,
+            c_per_w: None,
+            cooldown: None,
+            ambient_c: None,
+            over_ambient_c: None,
+        };
+        let subject = store::ThermalSubject {
+            label: "CPU package".into(),
+            temp_channel: "amd.tctl".into(),
+            power_channel: None,
+            fit,
+        };
+        let channels = vec![telemetry::ChannelDesc {
+            id: "amd.tctl".into(),
+            name: "Tctl".into(),
+            unit: "C".into(),
+            kind: telemetry::ChannelKind::TemperatureC,
+        }];
+        let plain = plain_subject(&subject, &channels);
+        assert_eq!(plain.temp_channel, crate::monitor::plain_name("Tctl"));
+        assert_ne!(plain.temp_channel, "amd.tctl");
+        // The stored subject is untouched, an unknown channel keeps its id.
+        assert_eq!(subject.temp_channel, "amd.tctl");
+        assert_eq!(plain_subject(&subject, &[]).temp_channel, "amd.tctl");
+    }
+
+    #[test]
+    fn scored_with_caveats_shows_the_star_and_the_legend() {
+        let mut r = row(&[]);
+        r.score = store::score::RunScore::Scored {
+            score: 12345.0,
+            repeat_scores: Vec::new(),
+            ci95_half: None,
+            caveats: vec![store::score::Caveat::Errors],
+        };
+        let mut h = HistoryView::new();
+        h.texts = vec![RowText::new(&r, false)];
+        h.rows = vec![r];
+        h.stale = false;
+        let db = temp_db();
+        let workloads = [("w".to_string(), "Workload".to_string())];
+        let lines = crate::monitor::test_text::rendered_lines(1600.0, |ui| {
+            h.ui(ui, &db, &workloads);
+        });
+        let _ = std::fs::remove_file(&db);
+        assert!(lines.iter().any(|l| l.ends_with(" *")), "{lines:?}");
+        assert!(lines.iter().any(|l| l.starts_with("* after a score")), "{lines:?}");
+    }
+
     fn temp_db() -> PathBuf {
         std::env::temp_dir().join(format!("stressbench-gui-{}.db", uuid::Uuid::new_v4()))
     }
 
     /// Records a run with an optional Finished event; returns its id.
     fn record(db: &Path, workload: &str, pinning: engine::Pinning, finish: bool) -> i64 {
+        record_with(db, workload, pinning, finish, &[])
+    }
+
+    /// Like `record`, with the hardware-error sources the finished run reports.
+    fn record_with(db: &Path, workload: &str, pinning: engine::Pinning, finish: bool, hw_sources: &[&str]) -> i64 {
         use engine::{RunEvent, RunSpec, RunStatus, RunSummary};
         use serde_json::json;
         let mut store = Store::open(db).unwrap();
@@ -1200,7 +1441,7 @@ mod tests {
                 failure: None,
                 hw_errors: 0,
                 hw_memory_errors: 0,
-                hw_sources: Vec::new(),
+                hw_sources: hw_sources.iter().map(|s| (*s).to_string()).collect(),
                 abort: None,
                 abandoned_workers: 0,
             }))

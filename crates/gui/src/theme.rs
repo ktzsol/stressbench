@@ -54,6 +54,16 @@ pub fn warn(ui: &egui::Ui) -> egui::Color32 {
     ui.visuals().warn_fg_color
 }
 
+/// Pass colour: a finished run with zero errors whose hardware-error check ran. Readable on both themes.
+pub fn pass(ui: &egui::Ui) -> egui::Color32 {
+    pass_colour(ui.visuals().dark_mode)
+}
+
+/// The pass colour for a dark or light background.
+pub fn pass_colour(dark_mode: bool) -> egui::Color32 {
+    if dark_mode { egui::Color32::from_rgb(110, 200, 120) } else { egui::Color32::from_rgb(25, 120, 50) }
+}
+
 /// De-emphasised colour.
 pub fn muted(ui: &egui::Ui) -> egui::Color32 {
     ui.visuals().weak_text_color()
@@ -140,6 +150,34 @@ mod tests {
             for i in 0..SERIES_LEN {
                 assert_eq!(series(i + SERIES_LEN, d), series(i, d));
             }
+        }
+    }
+
+    /// WCAG relative luminance of an sRGB colour.
+    fn luminance(c: egui::Color32) -> f64 {
+        let lin = |v: u8| {
+            let v = f64::from(v) / 255.0;
+            if v <= 0.03928 { v / 12.92 } else { ((v + 0.055) / 1.055).powf(2.4) }
+        };
+        0.2126 * lin(c.r()) + 0.7152 * lin(c.g()) + 0.0722 * lin(c.b())
+    }
+
+    fn contrast(a: egui::Color32, b: egui::Color32) -> f64 {
+        let (la, lb) = (luminance(a), luminance(b));
+        (la.max(lb) + 0.05) / (la.min(lb) + 0.05)
+    }
+
+    #[test]
+    fn pass_is_readable_on_both_themes() {
+        assert!(contrast(pass_colour(true), egui::Visuals::dark().panel_fill) >= 4.5);
+        assert!(contrast(pass_colour(false), egui::Visuals::light().panel_fill) >= 4.5);
+    }
+
+    #[test]
+    fn pass_differs_from_error_and_warn() {
+        for (dark, v) in [(true, egui::Visuals::dark()), (false, egui::Visuals::light())] {
+            assert_ne!(pass_colour(dark), v.error_fg_color);
+            assert_ne!(pass_colour(dark), v.warn_fg_color);
         }
     }
 
