@@ -256,7 +256,7 @@ fn history_empty_hints() {
     let mut e = HistoryView::new();
     e.refresh(&fresh);
     assert!(e.error().is_none());
-    assert!(e.empty_hint().is_some_and(|m| m.starts_with("No runs saved yet")));
+    assert_eq!(e.empty_hint(), Some(gui::history::EMPTY_DB_HINT));
     remove_db(&fresh);
 }
 
@@ -395,4 +395,100 @@ fn dropped_paths_feeds_import() {
     assert!(got.is_empty());
     remove_db(&fresh);
     let _ = std::fs::remove_dir_all(&tmp);
+}
+
+#[test]
+fn empty_views_render_one_line() {
+    let db = std::env::temp_dir().join(format!("sb-gui-empty-views-{}.db", uuid::Uuid::new_v4()));
+    let mut h = HistoryView::new();
+    frame(&mut |ui| {
+        h.ui(ui, &db, &[]);
+    });
+    assert!(h.rows().is_empty());
+    assert!(h.error().is_none());
+    assert_eq!(h.empty_hint(), Some(gui::history::EMPTY_DB_HINT));
+    let mut c = CompareView::new();
+    frame(&mut |ui| c.ui(ui, &db)); // empty selection
+    assert!(c.result().is_none());
+    let mut track = gui::track_view::TrackView::new();
+    let mut days = 7.0;
+    frame(&mut |ui| {
+        track.ui(ui, &db, &mut days, &[]);
+    });
+    let report = track.result().expect("recomputed").as_ref().expect("an empty database is not an error");
+    assert!(report.series.is_empty());
+    assert!(gui::track_view::empty_text(report).starts_with("Tracks runs labelled"));
+    remove_db(&db);
+}
+
+/// Like `record` (one finished 1 s run) with `threads` worker threads; never cancelled.
+fn record_threads(path: &Path, label: &str, threads: u32) -> i64 {
+    let mut ctrl = RunController::new(default_registry().unwrap());
+    let opts = RunOptions {
+        telemetry: TelemetryChoice::Synthetic,
+        hw_errors: HwErrorsChoice::None,
+        store_path: Some(path.to_path_buf()),
+        module_dir: None,
+    };
+    let mut spec = engine::RunSpec::new("cpu.int-mix", Mode::Stress);
+    spec.duration = Duration::from_secs(1);
+    spec.threads = threads;
+    spec.params = serde_json::json!({"steps": 100000});
+    spec.telemetry_interval = Duration::from_millis(100);
+    spec.label = Some(label.to_string());
+    ctrl.start_with(spec, &opts).unwrap();
+    let t0 = Instant::now();
+    while ctrl.is_running() {
+        assert!(t0.elapsed() < Duration::from_secs(30), "run did not finish");
+        ctrl.poll();
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    let live = ctrl.live().unwrap();
+    let st = lock_live(&live).store.clone();
+    let StoreStatus::Stored(id) = st else { panic!("expected Stored, got {st:?}") };
+    id
+}
+
+#[test]
+fn compare_mixed_refusal_offers_compare_anyway() {
+    let path = std::env::temp_dir().join(format!("sb-gui-mixed-{}.db", uuid::Uuid::new_v4()));
+    let x1 = record_threads(&path, "x", 2);
+    let x2 = record_threads(&path, "x", 2);
+    let y = record_threads(&path, "y", 4);
+    let mut c = CompareView::new();
+    c.set_runs(vec![x1, x2, y]);
+    c.recompute(&path);
+    let err = c.result().expect("result").as_ref().expect_err("the store refuses mixed configurations");
+    assert!(err.starts_with("Can't compare: runs differ in"), "{err}");
+    assert!(err.contains("threads"), "{err}");
+    assert!(c.mixed_refusal().is_some());
+    frame(&mut |ui| c.ui(ui, &path));
+    c.set_allow_mixed(true);
+    c.recompute(&path);
+    let r = c.result().expect("result").as_ref().expect("allowed");
+    assert!(r.mixed.is_some());
+    assert!(c.mixed_refusal().is_none());
+    frame(&mut |ui| c.ui(ui, &path));
+    remove_db(&path);
+}
+
+#[test]
+fn history_detail_renders() {
+    let fx = fixture();
+    let mut h = HistoryView::new();
+    h.refresh(&fx.path);
+    let status_of = |h: &HistoryView, id: i64| {
+        let row = h.rows().iter().find(|r| r.id == id).expect("row");
+        gui::history::status_text(row.status.as_deref()).0
+    };
+    assert_eq!(status_of(&h, fx.a1), "Completed");
+    assert_eq!(status_of(&h, fx.cancelled), "Cancelled");
+    h.open_detail(&fx.path, fx.a1);
+    assert_eq!(h.detail_id(), Some(fx.a1));
+    assert_eq!(h.error(), None);
+    frame_sized(egui::vec2(1200.0, 800.0), &mut |ui| {
+        h.ui(ui, &fx.path, &["cpu.int-mix".to_string()]);
+    });
+    assert_eq!(h.detail_id(), Some(fx.a1));
+    remove_db(&fx.path);
 }

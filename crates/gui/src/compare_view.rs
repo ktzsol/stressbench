@@ -6,25 +6,99 @@ use eframe::egui;
 use egui_plot::{GridMark, HLine, Line, Plot, PlotPoints, Points};
 use std::path::{Path, PathBuf};
 use store::compare::{
-    BASELINE_NOT_FOUND, CompareNote, CompareReport, CompareRequest, GROUP_COLUMNS, MULTIPLE_WORKLOADS,
-    THERMAL_COLUMNS, THERMAL_COMPARE_NOTE, group_cells, thermal_cells,
+    BASELINE_NOT_FOUND, CompareNote, CompareReport, CompareRequest, GROUP_COLUMNS, MULTIPLE_WORKLOADS, THERMAL_COLUMNS,
+    group_cells, thermal_cells,
 };
 use store::{RegressionInput, RegressionReport, Store, StoreError};
 
 const CHART_HEIGHT: f32 = 260.0;
 const CAP_HALF_WIDTH: f64 = 0.1;
 const JITTER_SPAN: f64 = 0.16;
-const CAVEAT: &str = store::compare::CAVEAT;
+
+/// Shown instead of the view while no runs are selected.
+pub const EMPTY_HINT: &str = "Compares runs side by side. Tick runs in History, then press Compare.";
+
+/// GUI table headers, same length and order as [`GROUP_COLUMNS`] (which are the CLI's and stay in the hovers' source).
+pub const GROUP_HEADERS: [&str; 11] =
+    ["Label", "Runs", "Repeats", "Errors", "Score", "Mean", "±CI95", "CV", "Min", "Max", "Vs baseline"];
+
+/// GUI thermal table headers, same length and order as [`THERMAL_COLUMNS`] (shown as the hovers).
+pub const THERMAL_HEADERS: [&str; 11] = [
+    "Label",
+    "Run",
+    "Sensor",
+    "Start temp",
+    "Steady",
+    "Rise",
+    "Over ambient",
+    "Time to steady",
+    "°C/W",
+    "Vs baseline",
+    "Cooldown",
+];
+
+const CI_HOVER: &str = "95% confidence interval of the mean. Repeats are pooled across runs; repeats within one run are \
+    correlated, so the interval is optimistic when a label has several runs.";
 
 fn label_str(l: &Option<String>) -> &str {
     l.as_deref().unwrap_or("(unlabelled)")
 }
 
+/// Short list of what differs, from a `StoreError::MixedConfigs` description.
+pub fn mixed_fields(desc: &str) -> String {
+    let mut fields: Vec<String> = Vec::new();
+    for line in desc.lines() {
+        let Some((_, rest)) = line.split_once("differs in ") else { continue };
+        let list = rest.split(" (").next().unwrap_or(rest);
+        for f in list.split(", ").map(str::trim).filter(|f| !f.is_empty()) {
+            if !fields.iter().any(|x| x == f) {
+                fields.push(f.to_string());
+            }
+        }
+    }
+    if fields.is_empty() {
+        fields.push("configuration".to_string());
+    }
+    if desc.contains("unresolved") {
+        match fields.iter_mut().find(|f| f.as_str() == "stressed GPU") {
+            Some(f) => *f = "stressed GPU (not recorded for some runs)".to_string(),
+            None => fields.push("GPU (not recorded for some runs)".to_string()),
+        }
+    }
+    fields.join(", ")
+}
+
+/// GUI vs-baseline cell of a non-baseline group.
+pub fn vs_text(w: Option<&analysis::Welch>) -> String {
+    let Some(w) = w else { return "needs 2+ repeats".to_string() };
+    if !w.diff_pct.is_finite() {
+        return "-".to_string();
+    }
+    let mut t = format!("{:+.2}% {}", w.diff_pct, if w.diff_pct >= 0.0 { "faster" } else { "slower" });
+    if !w.significant_95 {
+        t.push_str(" (within noise)");
+    }
+    t
+}
+
+/// A compare note as one sentence-case line.
+pub(crate) fn note_text(n: &CompareNote) -> String {
+    match n {
+        CompareNote::DroppedStatus { run_id, status } => format!("Run {run_id} left out ({status})"),
+        CompareNote::Unfinished(id) => format!("Run {id} left out (unfinished)"),
+        other => {
+            let t = other.to_string();
+            let mut c = t.chars();
+            c.next().map_or(t.clone(), |f| f.to_uppercase().chain(c).collect())
+        }
+    }
+}
+
 fn user_error(e: &StoreError) -> String {
     match e {
-        StoreError::MixedConfigs(d) => format!("{d}\ntick 'Allow mixed configs' to compare anyway"),
+        StoreError::MixedConfigs(d) => format!("Can't compare: runs differ in {}.", mixed_fields(d)),
         StoreError::Compare(m) if m.starts_with(MULTIPLE_WORKLOADS) => {
-            "Selected runs span several workloads — filter History by workload".to_string()
+            "Runs are from different workloads. Tick runs of one workload in History.".to_string()
         }
         other => other.to_string(),
     }
@@ -54,6 +128,8 @@ pub struct CompareView {
     regression: Option<Result<RegressionReport, String>>,
     /// Outcome of the last report export.
     export_result: Option<Result<PathBuf, String>>,
+    /// Full description of the last mixed-configuration refusal (the error line itself is short).
+    mixed_refusal: Option<String>,
 }
 
 impl Default for CompareView {
@@ -77,6 +153,7 @@ impl CompareView {
             reg_input: None,
             regression: None,
             export_result: None,
+            mixed_refusal: None,
         }
     }
 
@@ -101,7 +178,8 @@ impl CompareView {
         self.stale = true;
     }
 
-    fn run_once(&self, store: &Store) -> (Result<CompareReport, String>, Vec<CompareNote>, bool) {
+    /// Result, notes, whether the requested baseline was not found, and the description of a mixed-config refusal.
+    fn run_once(&self, store: &Store) -> (Result<CompareReport, String>, Vec<CompareNote>, bool, Option<String>) {
         let req = CompareRequest {
             run_ids: self.run_ids.clone(),
             baseline: self.baseline.clone(),
@@ -112,11 +190,12 @@ impl CompareView {
         match store.compare(&req) {
             Ok(r) => {
                 let notes = r.notes.clone();
-                (Ok(r), notes, false)
+                (Ok(r), notes, false, None)
             }
             Err(e) => {
                 let baseline_missing = matches!(&e.error, StoreError::Compare(m) if m.starts_with(BASELINE_NOT_FOUND));
-                (Err(user_error(&e.error)), e.notes, baseline_missing)
+                let mixed = if let StoreError::MixedConfigs(d) = &e.error { Some(d.clone()) } else { None };
+                (Err(user_error(&e.error)), e.notes, baseline_missing, mixed)
             }
         }
     }
@@ -127,6 +206,7 @@ impl CompareView {
         self.notes.clear();
         self.regression = None;
         self.export_result = None;
+        self.mixed_refusal = None;
         if self.run_ids.is_empty() {
             self.result = None;
             return;
@@ -138,14 +218,15 @@ impl CompareView {
                 return;
             }
         };
-        let (mut res, mut notes, missing) = self.run_once(&store);
+        let (mut res, mut notes, missing, mut mixed) = self.run_once(&store);
         if missing && self.baseline.is_some() {
             self.baseline = None;
-            (res, notes, _) = self.run_once(&store);
+            (res, notes, _, mixed) = self.run_once(&store);
         }
         let compared = res.is_ok();
         self.result = Some(res);
         self.notes = notes;
+        self.mixed_refusal = mixed;
         if compared {
             let key: RegKey = (self.run_ids.clone(), self.include_failed, self.allow_mixed);
             if self.reg_input.as_ref().is_none_or(|(k, _)| *k != key) {
@@ -191,28 +272,41 @@ impl CompareView {
         &self.notes
     }
 
+    /// Full description of the last mixed-configuration refusal; `None` when the last recompute was not refused.
+    pub fn mixed_refusal(&self) -> Option<&str> {
+        self.mixed_refusal.as_deref()
+    }
+
     fn header(&mut self, ui: &mut egui::Ui) {
         let ids = self.run_ids.iter().map(i64::to_string).collect::<Vec<_>>().join(", ");
         ui.label(format!("Runs: {ids}"));
-        let labels: Vec<String> = match &self.result {
-            Some(Ok(r)) => r.groups.iter().filter_map(|g| g.group.label.clone()).collect(),
-            _ => Vec::new(),
+        // The store resolves "no baseline" to the first group, so that entry is shown under the first group's label.
+        let (first, others): (String, Vec<String>) = match &self.result {
+            Some(Ok(r)) => (
+                r.groups.first().map_or("First", |g| label_str(&g.group.label)).to_string(),
+                r.groups.iter().skip(1).filter_map(|g| g.group.label.clone()).collect(),
+            ),
+            _ => ("First".to_string(), Vec::new()),
         };
         ui.horizontal_wrapped(|ui| {
             ui.label("Baseline");
             let before = self.baseline.clone();
             egui::ComboBox::from_id_salt("compare-baseline")
-                .selected_text(self.baseline.as_deref().unwrap_or("(first)"))
+                .selected_text(self.baseline.as_deref().unwrap_or(first.as_str()))
                 .show_ui(ui, |ui| {
-                    ui.selectable_value(&mut self.baseline, None, "(first)");
-                    for l in &labels {
+                    ui.selectable_value(&mut self.baseline, None, &first);
+                    for l in &others {
                         ui.selectable_value(&mut self.baseline, Some(l.clone()), l);
                     }
                 });
             if self.baseline != before {
                 self.stale = true;
             }
-            if ui.checkbox(&mut self.include_failed, "Include failed/cancelled/aborted").changed() {
+            if ui
+                .checkbox(&mut self.include_failed, "Include failed")
+                .on_hover_text("Keep failed, cancelled and aborted runs")
+                .changed()
+            {
                 self.stale = true;
             }
             if ui.checkbox(&mut self.allow_mixed, "Allow mixed configs").changed() {
@@ -223,11 +317,7 @@ impl CompareView {
 
     fn notes_ui(&self, ui: &mut egui::Ui) {
         for n in &self.notes {
-            let mut t = format!("note: {n}");
-            if matches!(n, CompareNote::DroppedStatus { .. }) {
-                t.push_str(" — tick 'Include failed/cancelled/aborted' to keep it");
-            }
-            ui.weak(t);
+            ui.weak(note_text(n));
         }
     }
 
@@ -235,13 +325,15 @@ impl CompareView {
         if !matches!(self.result, Some(Ok(_))) {
             return;
         }
-        egui::CollapsingHeader::new("Peak before regression (clock-normalised)").default_open(true).show(ui, |ui| {
+        let section = egui::CollapsingHeader::new("Peak before regression").default_open(true).show(ui, |ui| {
             let mut p = self.params;
             ui.horizontal_wrapped(|ui| {
-                ui.label("Regression if ops/s drops ≥");
-                ui.add(egui::DragValue::new(&mut p.drop_pct).range(0.1..=50.0).speed(0.1).suffix(" %"));
-                ui.label("Clock held within");
-                ui.add(egui::DragValue::new(&mut p.clock_tol_pct).range(0.0..=50.0).speed(0.1).suffix(" %"));
+                ui.label("Drop");
+                ui.add(egui::DragValue::new(&mut p.drop_pct).range(0.1..=50.0).speed(0.1).suffix(" %"))
+                    .on_hover_text("Throughput drop that counts as a regression");
+                ui.label("Clock tolerance");
+                ui.add(egui::DragValue::new(&mut p.clock_tol_pct).range(0.0..=50.0).speed(0.1).suffix(" %"))
+                    .on_hover_text("Clock change allowed between configs");
             });
             if p != self.params {
                 self.set_regression_params(p);
@@ -254,6 +346,7 @@ impl CompareView {
                 Some(Ok(r)) => crate::regression_view::ui(ui, r),
             }
         });
+        section.header_response.on_hover_text("Clock-normalised: finds the best config before throughput drops");
     }
 
     /// Exports the current comparison (and its regression section, if any); blocking, on the UI thread.
@@ -275,7 +368,7 @@ impl CompareView {
             self.recompute(db);
         }
         if self.run_ids.is_empty() {
-            ui.label("No runs selected. Tick runs in History, then press Compare selected.");
+            ui.label(EMPTY_HINT);
             return;
         }
         self.header(ui);
@@ -287,46 +380,74 @@ impl CompareView {
         if self.stale {
             self.recompute(db);
         }
+        let mut compare_anyway = false;
         egui::ScrollArea::both().id_salt("compare-scroll").show(ui, |ui| {
             self.notes_ui(ui);
             match &self.result {
                 None => {}
-                Some(Err(e)) => {
-                    ui.colored_label(theme::error(ui), e);
-                }
+                Some(Err(e)) => match &self.mixed_refusal {
+                    Some(full) => {
+                        ui.horizontal_wrapped(|ui| {
+                            ui.colored_label(theme::error(ui), e).on_hover_text(full);
+                            if ui.button("Compare anyway").on_hover_text("Results may not be comparable").clicked() {
+                                compare_anyway = true;
+                            }
+                        });
+                    }
+                    None => {
+                        ui.colored_label(theme::error(ui), e);
+                    }
+                },
                 Some(Ok(r)) => report_ui(ui, r),
             }
             self.regression_ui(ui);
         });
+        if compare_anyway {
+            self.set_allow_mixed(true);
+        }
     }
 }
 
 fn report_ui(ui: &mut egui::Ui, r: &CompareReport) {
-    if let Some(d) = &r.mixed {
-        ui.colored_label(theme::warn(ui), format!("warning: {d}"));
-    }
-    ui.label(format!("workload: {}  baseline: {}", r.workload_id, label_str(&r.groups[r.baseline].group.label)));
     if r.groups.len() == 1 {
-        ui.weak("All selected runs share one label — set a Label in the Run setup to compare configurations.");
+        ui.weak("Runs with one label are pooled into one row. Give runs different labels to compare them.");
     }
+    if let Some(d) = &r.mixed {
+        ui.colored_label(theme::warn(ui), format!("Mixed configurations: {}", mixed_fields(d))).on_hover_text(d);
+    }
+    ui.label(format!("Workload: {}", r.workload_id));
     if r.groups.iter().all(|g| g.group.stats.is_none_or(|s| s.n < 2)) {
-        ui.weak("Use Bench mode with ≥2 repeats, or several runs per label, to get confidence intervals.");
+        ui.weak("For error bars, use Bench mode or several runs per label.");
     }
     egui::Grid::new("compare-table").striped(true).show(ui, |ui| {
-        for h in GROUP_COLUMNS {
+        debug_assert_eq!(GROUP_HEADERS.len(), GROUP_COLUMNS.len());
+        for (j, h) in GROUP_HEADERS.into_iter().enumerate() {
             let resp = ui.strong(h);
-            if h == "score" {
-                resp.on_hover_text(analysis::score::SCORE_HELP);
+            match j {
+                4 => {
+                    resp.on_hover_text(analysis::score::SCORE_HELP);
+                }
+                6 => {
+                    resp.on_hover_text(CI_HOVER);
+                }
+                10 => {
+                    resp.on_hover_text("Mean throughput vs the baseline label. Within noise: not significant at 95%");
+                }
+                _ => {}
             }
         }
         ui.end_row();
         for i in 0..r.groups.len() {
             let cells = group_cells(r, i);
             for (j, c) in cells.into_iter().enumerate() {
-                let resp = ui.label(c);
+                let resp = match j {
+                    0 if i == r.baseline => ui.label(egui::RichText::new(c).strong()),
+                    10 if i != r.baseline => ui.label(vs_text(r.groups[i].vs_baseline.as_ref())),
+                    _ => ui.label(c),
+                };
                 // Column 4 is the score; its hover names the caveats of a starred cell.
                 if j == 4 && !r.groups[i].score_caveats.is_empty() {
-                    resp.on_hover_text(format!("with caveats: {}", r.groups[i].score_caveats.join(", ")));
+                    resp.on_hover_text(format!("Caveats: {}", r.groups[i].score_caveats.join(", ")));
                 }
             }
             ui.end_row();
@@ -339,14 +460,17 @@ fn report_ui(ui: &mut egui::Ui, r: &CompareReport) {
         ui.weak(store::score::CAVEAT_LEGEND);
     }
     let unit = if r.ops_unit.is_empty() || r.ops_unit == "mixed" { "ops" } else { r.ops_unit.as_str() };
-    ui.weak(format!("Throughput per repeat ({unit}/s): samples, mean and 95% CI"));
+    ui.weak(format!("Throughput per repeat ({unit}/s), higher is better"))
+        .on_hover_text("Dots: repeats. Large dot: mean. Bars: 95% CI.");
     chart(ui, r);
-    ui.weak(CAVEAT);
     if !r.thermal.is_empty() {
-        ui.strong("Thermal");
+        ui.strong("Thermal").on_hover_text(
+            "°C/W needs an idle baseline. Compare runs that started from the same idle state, fans and room \
+             temperature.",
+        );
         egui::Grid::new("compare-thermal").striped(true).show(ui, |ui| {
-            for h in THERMAL_COLUMNS {
-                ui.strong(h);
+            for (h, full) in THERMAL_HEADERS.into_iter().zip(THERMAL_COLUMNS) {
+                ui.strong(h).on_hover_text(full);
             }
             ui.end_row();
             for i in 0..r.thermal.len() {
@@ -356,7 +480,6 @@ fn report_ui(ui: &mut egui::Ui, r: &CompareReport) {
                 ui.end_row();
             }
         });
-        ui.weak(THERMAL_COMPARE_NOTE);
     }
 }
 
@@ -385,14 +508,14 @@ fn chart(ui: &mut egui::Ui, r: &CompareReport) {
         })
         .show(ui, |plot_ui| {
             if let Some(st) = r.groups[r.baseline].group.stats {
-                plot_ui.hline(HLine::new("baseline mean", st.mean).color(muted));
+                plot_ui.hline(HLine::new("Baseline mean", st.mean).color(muted));
             }
             for (i, g) in r.groups.iter().enumerate() {
                 let color = theme::series(i, dark);
                 let name = label_str(&g.group.label).to_string();
                 let x = i as f64;
                 let pts: Vec<[f64; 2]> = g.group.samples.iter().enumerate().map(|(k, y)| [x + jitter(k), *y]).collect();
-                plot_ui.points(Points::new(format!("{name} samples"), PlotPoints::new(pts)).color(color).radius(2.5));
+                plot_ui.points(Points::new(format!("{name}: samples"), PlotPoints::new(pts)).color(color).radius(2.5));
                 let Some(st) = g.group.stats else { continue };
                 if st.n >= 2 {
                     let (lo, hi) = (st.ci95_low, st.ci95_high);
@@ -402,10 +525,11 @@ fn chart(ui: &mut egui::Ui, r: &CompareReport) {
                         vec![[x - CAP_HALF_WIDTH, hi], [x + CAP_HALF_WIDTH, hi]],
                     ];
                     for s in segs {
-                        plot_ui.line(Line::new(format!("{name} 95% CI"), PlotPoints::new(s)).color(color).width(2.0));
+                        plot_ui.line(Line::new(format!("{name}: 95% CI"), PlotPoints::new(s)).color(color).width(2.0));
                     }
                 }
-                plot_ui.points(Points::new(format!("{name} mean"), PlotPoints::new(vec![[x, st.mean]])).color(color).radius(5.0));
+                let mean = Points::new(format!("{name}: mean"), PlotPoints::new(vec![[x, st.mean]]));
+                plot_ui.points(mean.color(color).radius(5.0));
             }
         });
 }
@@ -414,6 +538,49 @@ fn chart(ui: &mut egui::Ui, r: &CompareReport) {
 mod tests {
     use super::*;
     use std::path::PathBuf;
+
+    const MIXED: &str = "runs have differing configurations:\n  runs 1: first configuration\n  \
+         runs 2: differs in threads\n  runs 3: differs in stressed GPU (gpu: unresolved (device param 3))";
+
+    #[test]
+    fn mixed_fields_lists_what_differs() {
+        assert_eq!(mixed_fields(MIXED), "threads, stressed GPU (not recorded for some runs)");
+        assert_eq!(mixed_fields("runs have differing configurations:\n  runs 1: first configuration"), "configuration");
+        // Deduplicated in first-seen order; trailing suffixes are dropped.
+        let d = "x:\n  runs 2: differs in threads, pinning (pages: 4k)\n  runs 3: differs in pinning, params";
+        assert_eq!(mixed_fields(d), "threads, pinning, params");
+        // An unresolved GPU without a reported GPU difference is still named.
+        assert_eq!(
+            mixed_fields("x:\n  runs 2: differs in threads (gpu: unresolved (device param absent))"),
+            "threads, GPU (not recorded for some runs)"
+        );
+    }
+
+    fn welch(diff_pct: f64, significant_95: bool) -> analysis::Welch {
+        analysis::Welch { diff: 1.0, diff_pct, t: 2.0, df: 4.0, significant_95 }
+    }
+
+    #[test]
+    fn vs_text_cases() {
+        assert_eq!(vs_text(None), "needs 2+ repeats");
+        assert_eq!(vs_text(Some(&welch(3.2, true))), "+3.20% faster");
+        assert_eq!(vs_text(Some(&welch(-1.1, false))), "-1.10% slower (within noise)");
+        assert_eq!(vs_text(Some(&welch(f64::NAN, true))), "-");
+    }
+
+    #[test]
+    fn note_text_is_sentence_case() {
+        let dropped = CompareNote::DroppedStatus { run_id: 4, status: "cancelled".into() };
+        assert_eq!(note_text(&dropped), "Run 4 left out (cancelled)");
+        assert_eq!(note_text(&CompareNote::Unfinished(7)), "Run 7 left out (unfinished)");
+        assert_eq!(note_text(&CompareNote::NoRunsForLabel("x".into())), "No runs for label x");
+    }
+
+    #[test]
+    fn headers_match_store_columns() {
+        assert_eq!(GROUP_HEADERS.len(), GROUP_COLUMNS.len());
+        assert_eq!(THERMAL_HEADERS.len(), THERMAL_COLUMNS.len());
+    }
 
     #[test]
     fn changing_params_clears_export_line() {
