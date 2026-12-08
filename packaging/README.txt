@@ -1,7 +1,7 @@
 Stressbench
 ===========
 
-Stressbench is a Windows CPU, memory, GPU and storage stress and benchmark tool with hardware telemetry.
+Stressbench is a Windows CPU, memory, GPU and storage stress and benchmark tool with hardware sensors.
 
 Requirements
   - Windows 11 x64 and administrator rights.
