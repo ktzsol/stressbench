@@ -1,6 +1,6 @@
 //! Per-core quality heat grid of the History run detail: cores grouped by L3, coloured by verdict.
 use crate::theme;
-use analysis::units::fmt_rate;
+use analysis::units::{fmt_rate, fmt_value};
 use eframe::egui;
 use std::collections::BTreeMap;
 use store::CoreVerdict;
@@ -54,9 +54,15 @@ pub(crate) fn text_on(fill: egui::Color32) -> egui::Color32 {
     if lum > 140.0 { egui::Color32::BLACK } else { egui::Color32::WHITE }
 }
 
-fn stats_text(s: &Option<store::ChannelStats>, prec: usize, unit: &str) -> String {
+/// "mean (min lo – max hi)" of a channel in `unit`, formatted like every other telemetry value.
+fn stats_text(s: &Option<store::ChannelStats>, unit: &str) -> String {
     match s {
-        Some(s) => format!("{:.p$} (min {:.p$} – max {:.p$}) {unit}", s.mean, s.min, s.max, p = prec),
+        Some(s) => format!(
+            "{} (min {} – max {})",
+            fmt_value(s.mean, unit),
+            fmt_value(s.min, unit),
+            fmt_value(s.max, unit)
+        ),
         None => "n/a".to_string(),
     }
 }
@@ -68,13 +74,13 @@ pub(crate) fn tooltip(c: &store::CoreQuality, unit: &str) -> String {
     let cnt = |n: u64| if c.tested() || n > 0 { n.to_string() } else { "-".into() };
     if c.tested() {
         let ops = c.ops_per_sec.map_or("n/a".to_string(), |v| fmt_rate(v, unit));
-        t.push_str(&format!("\niterations {} · busy {:.1} s · {ops}", c.iterations, c.busy_ns as f64 / 1e9));
+        t.push_str(&format!("\n{} iterations · busy {:.1} s · {ops}", c.iterations, c.busy_ns as f64 / 1e9));
     } else {
-        t.push_str("\nno iterations on this core");
+        t.push_str("\nNo iterations on this core");
     }
     if c.tested() || c.verify_errors + c.verify_failures + c.workload_errors + c.hw_errors > 0 {
         t.push_str(&format!(
-            "\nverify {} errors / {} failures · workload err {} · hw err {}",
+            "\nVerify errors {} · failed checks {} · workload errors {} · hardware errors {}",
             cnt(c.verify_errors),
             cnt(c.verify_failures),
             cnt(c.workload_errors),
@@ -84,11 +90,11 @@ pub(crate) fn tooltip(c: &store::CoreQuality, unit: &str) -> String {
     if c.tested() {
         let stretch = c.stretch_pct.map_or("n/a".to_string(), |v| format!("{v:+.1} %"));
         t.push_str(&format!(
-            "\nactive {}\nrequested {}\nstretch {stretch}\nVID {}\npower {}\nsamples {}",
-            stats_text(&c.active_clock, 0, "MHz"),
-            stats_text(&c.req_clock, 0, "MHz"),
-            stats_text(&c.vid, 3, "V"),
-            stats_text(&c.power, 1, "W"),
+            "\nActive clock {}\nRequested clock {}\nStretch {stretch}\nRequested voltage {}\nPower {}\nSamples {}",
+            stats_text(&c.active_clock, "MHz"),
+            stats_text(&c.req_clock, "MHz"),
+            stats_text(&c.vid, "V"),
+            stats_text(&c.power, "W"),
             c.active_clock.as_ref().map_or("n/a".to_string(), |s| s.samples.to_string())
         ));
     }
@@ -105,28 +111,17 @@ pub(crate) fn notes(m: &store::CoreMap) -> Vec<(Note, String)> {
         out.push((Note::Plain, format!("{} error events could not be read and are not counted", m.skipped_events)));
     }
     let u = &m.unattributed;
-    if u.verify_errors + u.workload_errors + u.hw_errors > 0 {
-        out.push((
-            Note::Plain,
-            format!(
-                "unattributed: verify {} · workload {} · hardware {} (memory/uncore or no core)",
-                u.verify_errors, u.workload_errors, u.hw_errors
-            ),
-        ));
+    let parts: Vec<String> = [(u.verify_errors, "verify"), (u.workload_errors, "workload"), (u.hw_errors, "hardware")]
+        .into_iter()
+        .filter(|(n, _)| *n > 0)
+        .map(|(n, what)| format!("{n} {what}"))
+        .collect();
+    if !parts.is_empty() {
+        out.push((Note::Plain, format!("Not tied to a core: {}", parts.join(", "))));
     }
     if !m.has_req_clock {
-        out.push((
-            Note::Plain,
-            "stretch n/a: no requested-clock telemetry (needs AMD Ryzen/EPYC (Zen or later) telemetry through PawnIO; Intel exposes no requested clock)".to_string(),
-        ));
+        out.push((Note::Weak, "Clock stretch not measured on this CPU".to_string()));
     }
-    out.push((
-        Note::Weak,
-        format!(
-            "stretch = active clock below the requested (HW P-state) clock; flagged at >= {:.1} %",
-            store::STRETCH_FLAG_PCT
-        ),
-    ));
     out
 }
 
@@ -146,7 +141,10 @@ fn paint_box(ui: &egui::Ui, rect: egui::Rect, v: CoreVerdict) -> egui::Color32 {
 /// Header, grid, legend and notes.
 pub(crate) fn ui(ui: &mut egui::Ui, m: &store::CoreMap, unit: &str) {
     let tested = m.cores.iter().filter(|c| c.tested()).count();
-    let mut head = format!("{tested}/{} cores tested · pinning {}", m.cores.len(), m.pinning.as_deref().unwrap_or("?"));
+    let mut head = format!("{tested}/{} cores tested", m.cores.len());
+    if let Some(p) = &m.pinning {
+        head.push_str(&format!(" · pinning {p}"));
+    }
     if m.interrupted {
         head.push_str(" · interrupted");
     }
@@ -184,7 +182,13 @@ pub(crate) fn ui(ui: &mut egui::Ui, m: &store::CoreMap, unit: &str) {
         for v in VERDICTS {
             let (rect, _) = ui.allocate_exact_size(egui::vec2(SWATCH, SWATCH), egui::Sense::hover());
             paint_box(ui, rect, v);
-            ui.label(store::core_verdict_text(v));
+            let label = ui.label(format!("{} ({})", store::core_verdict_text(v), verdict_short(v)));
+            if v == CoreVerdict::Stretched {
+                label.on_hover_text(format!(
+                    "Active clock at least {:.1} % below the requested clock",
+                    store::STRETCH_FLAG_PCT
+                ));
+            }
             ui.add_space(6.0);
         }
     });
@@ -258,7 +262,7 @@ mod tests {
         let mut c = q(4, Some(0), 0);
         c.suspect = true;
         let t = tooltip(&c, "ops");
-        assert!(t.contains("suspect") && t.contains("no iterations"), "{t}");
+        assert!(t.contains("suspect") && t.contains("No iterations"), "{t}");
         assert!(!t.contains("MHz"), "{t}");
     }
 
@@ -272,8 +276,13 @@ mod tests {
         c.power = Some(st(11.0, 9));
         let t = tooltip(&c, "ops");
         assert!(t.contains("Core 7") && t.contains("L3 1") && t.contains("stretched"), "{t}");
-        assert!(t.contains("4800") && t.contains("5000") && t.contains("+4.0 %"), "{t}");
-        assert!(t.contains("1.350") && t.contains("11.0") && t.contains("samples 9"), "{t}");
+        assert!(t.contains(&format!("Active clock {}", fmt_value(4800.0, "MHz"))), "{t}");
+        assert!(t.contains("Active clock 4.80 GHz (min 4.80 GHz – max 4.80 GHz)"), "{t}");
+        assert!(t.contains("Requested clock 5.00 GHz") && t.contains("Stretch +4.0 %"), "{t}");
+        assert!(t.contains("Requested voltage 1.350 V (min 0.350 V – max 2.350 V)"), "{t}");
+        assert!(t.contains("Power 11.0 W") && t.contains("Samples 9"), "{t}");
+        assert!(t.contains("Verify errors 0 · failed checks 0 · workload errors 0 · hardware errors 0"), "{t}");
+        assert!(t.contains("100 iterations · busy 1.0 s"), "{t}");
         assert!(t.contains(&fmt_rate(100.0, "ops")), "{t}");
     }
 
@@ -286,16 +295,36 @@ mod tests {
         m.skipped_events = 1;
         let n = notes(&m);
         assert_eq!(n[0], (Note::Warn, store::core_suspect_text(&[3]).unwrap()));
-        assert!(n.iter().any(|(k, s)| *k == Note::Plain && s.starts_with("unattributed:")));
-        assert!(n.iter().any(|(k, s)| *k == Note::Plain && s.starts_with("stretch n/a")));
+        assert!(n.contains(&(Note::Plain, "Not tied to a core: 2 hardware".to_string())), "{n:?}");
+        assert!(n.contains(&(Note::Weak, "Clock stretch not measured on this CPU".to_string())), "{n:?}");
         assert!(n.iter().any(|(_, s)| s.contains("could not be read")));
-        let (k, s) = n.last().unwrap();
-        assert!(*k == Note::Weak && s.starts_with("stretch = active clock"), "{s}");
+        assert_eq!(n.len(), 4);
 
-        let n = notes(&map(vec![q(0, None, 1)]));
-        assert_eq!(n.len(), 1);
-        assert_eq!(n[0].0, Note::Weak);
+        m.unattributed.verify_errors = 1;
+        m.unattributed.workload_errors = 3;
+        let n = notes(&m);
+        assert!(n.contains(&(Note::Plain, "Not tied to a core: 1 verify, 3 workload, 2 hardware".to_string())));
+
+        // Nothing to say for a clean run on a CPU with a requested clock.
+        assert!(notes(&map(vec![q(0, None, 1)])).is_empty());
     }
+
+    #[test]
+    fn render_explains_the_codes_and_hides_unknown_pinning() {
+        let mut stretched = q(1, Some(0), 100);
+        stretched.stretch_pct = Some(4.0);
+        let mut m = map(vec![q(0, Some(0), 100), stretched]);
+        m.pinning = None;
+        let lines = crate::monitor::test_text::rendered_lines(800.0, |u| super::ui(u, &m, "ops"));
+        assert!(lines.iter().any(|l| l == "2/2 cores tested"), "{lines:?}");
+        assert!(lines.iter().any(|l| l == "errors (ERR)"), "{lines:?}");
+        assert!(lines.iter().any(|l| l == "stretched (STR)"), "{lines:?}");
+        assert!(!lines.iter().any(|l| l.contains("pinning")), "{lines:?}");
+        m.pinning = Some("core_cycle".into());
+        let lines = crate::monitor::test_text::rendered_lines(800.0, |u| super::ui(u, &m, "ops"));
+        assert!(lines.iter().any(|l| l == "2/2 cores tested · pinning core_cycle"), "{lines:?}");
+    }
+
 
     #[test]
     fn verdict_short_distinct() {
