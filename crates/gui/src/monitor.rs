@@ -116,8 +116,11 @@ fn unavailable_notice(label: &str, note: &str) -> Notice {
     let full = note.strip_prefix("telemetry: ").unwrap_or(note);
     let text = match full.rfind(HINT_SEP) {
         Some(i) => {
+            // Only the first clause of the hint is shown; the rest (a URL, installer advice) is in the hover.
             let hint = &full[i + HINT_SEP.len()..];
-            format!("{label} sensors unavailable \u{2014} {}", hint.strip_prefix("hint: ").unwrap_or(hint))
+            let hint = hint.strip_prefix("hint: ").unwrap_or(hint);
+            let hint = hint.split_once(": ").map_or(hint, |(first, _)| first);
+            format!("{label} sensors unavailable \u{2014} {hint}")
         }
         None => {
             let after = full.split_once(" unavailable").map_or(full, |(_, r)| r);
@@ -728,6 +731,30 @@ struct HwTile {
     unchecked: bool,
 }
 
+/// Errors to show: the summary's once the run is finished, else the live counter.
+fn errors_count(live: &LiveRun) -> u64 {
+    match &live.status {
+        LiveStatus::Finished(s) => s.errors,
+        LiveStatus::Running => live.errors,
+    }
+}
+
+/// Hardware errors to show: the summary's once the run is finished, else the live counter.
+fn hw_count(live: &LiveRun) -> u64 {
+    match &live.status {
+        LiveStatus::Finished(s) => s.hw_errors,
+        LiveStatus::Running => live.hw_errors,
+    }
+}
+
+/// Iterations to show: the summary's once the run is finished, else the live counter.
+fn iterations_count(live: &LiveRun) -> u64 {
+    match &live.status {
+        LiveStatus::Finished(s) => s.iterations,
+        LiveStatus::Running => live.iterations,
+    }
+}
+
 fn hw_tile(live: &LiveRun) -> HwTile {
     let (sources, checked) = match &live.status {
         LiveStatus::Finished(s) => (s.hw_sources.join(", "), !s.hw_sources.is_empty()),
@@ -737,8 +764,9 @@ fn hw_tile(live: &LiveRun) -> HwTile {
             (text.to_string(), note.is_some_and(|n| n != "hw-errors: whea off, mca off"))
         }
     };
-    let uncounted = live.hw_detections.saturating_sub(live.hw_errors);
-    let unchecked = !checked && live.hw_errors == 0 && live.hw_detections == 0;
+    let hw_errors = hw_count(live);
+    let uncounted = live.hw_detections.saturating_sub(hw_errors);
+    let unchecked = !checked && hw_errors == 0 && live.hw_detections == 0;
     let mut parts = Vec::new();
     if let LiveStatus::Finished(s) = &live.status
         && s.hw_memory_errors > 0
@@ -757,17 +785,19 @@ fn hw_tile(live: &LiveRun) -> HwTile {
         hover.push_str(&format!("\n{uncounted} more were logged before the run or are not counted"));
     }
     HwTile {
-        value: if unchecked { "not checked".to_string() } else { live.hw_errors.to_string() },
+        value: if unchecked { "not checked".to_string() } else { hw_errors.to_string() },
         note: (!parts.is_empty()).then(|| parts.join(" \u{b7} ")),
         hover,
         unchecked,
     }
 }
 
-/// The "Saved" tile value and whether it is an error: "no", "saving…", "run #12" or "failed".
-fn saved_value(store: &StoreStatus) -> (String, bool) {
+/// The "Saved" tile value and whether it is an error: "no", "saving…" (only while running), "run #12" or "failed".
+fn saved_value(store: &StoreStatus, finished: bool) -> (String, bool) {
     match store {
         StoreStatus::Off => ("no".to_string(), false),
+        // A run that ended while the store was still pending was not saved.
+        StoreStatus::Pending if finished => ("no".to_string(), false),
         StoreStatus::Pending => ("saving\u{2026}".to_string(), false),
         StoreStatus::Stored(id) => (format!("run #{id}"), false),
         StoreStatus::Failed { .. } => ("failed".to_string(), true),
@@ -852,9 +882,10 @@ fn header(ui: &mut egui::Ui, live: &LiveRun, score: Option<&RunScore>) {
                     tile(ui, "Throughput", &now, None, None, HERO_SIZE);
                 }
             }
-            tile(ui, "Errors", &live.errors.to_string(), (live.errors > 0).then_some(error), None, HERO_SIZE)
+            let errors = errors_count(live);
+            tile(ui, "Errors", &errors.to_string(), (errors > 0).then_some(error), None, HERO_SIZE)
                 .on_hover_text("Failed self-checks and workload errors (see Log)");
-            let hw_color = if live.hw_errors > 0 {
+            let hw_color = if hw_count(live) > 0 {
                 Some(error)
             } else if hw.unchecked {
                 Some(warn)
@@ -899,7 +930,7 @@ fn header(ui: &mut egui::Ui, live: &LiveRun, score: Option<&RunScore>) {
                     tile(ui, "Duration", &fmt_clock(s.wall_ns as f64 / 1e9), None, None, TILE_SIZE);
                 }
             }
-            let iterations = group_thousands(i64::try_from(live.iterations).unwrap_or(i64::MAX));
+            let iterations = group_thousands(i64::try_from(iterations_count(live)).unwrap_or(i64::MAX));
             tile(ui, "Iterations", &iterations, None, None, TILE_SIZE);
             if let LiveStatus::Finished(s) = &live.status {
                 let rates: Vec<f64> = s.repeats.iter().map(|r| r.ops_per_sec).collect();
@@ -915,7 +946,7 @@ fn header(ui: &mut egui::Ui, live: &LiveRun, score: Option<&RunScore>) {
                 };
                 tile(ui, "Throughput", &text, None, None, TILE_SIZE);
             }
-            let (saved, failed) = saved_value(&live.store);
+            let (saved, failed) = saved_value(&live.store, !running);
             let resp = tile(ui, "Saved", &saved, failed.then_some(error), None, TILE_SIZE);
             if let StoreStatus::Failed { error: e, .. } = &live.store {
                 resp.on_hover_text(e.as_str());
@@ -2110,6 +2141,18 @@ mod tests {
         assert_eq!(n.text, "CPU sensors unavailable \u{2014} install PawnIO");
         assert!(n.warn);
         assert_eq!(n.hover.as_deref(), Some("PawnIO unavailable (driver not installed) \u{2014} install PawnIO"));
+        // The real PawnIO hint (pawnio/src/lib.rs:81, INSTALL_HINT; the gui crate does not depend on pawnio): the line
+        // shows its first clause, the hover keeps the whole note including the URL.
+        let hint = concat!(
+            "hint: hardware telemetry needs the PawnIO driver (2.2.0 or newer): install it from https://pawnio.eu/ ",
+            "(the Stressbench installer can install it for you; the portable zip cannot)"
+        );
+        let n = unavailable_notice("CPU", &format!("telemetry: PawnIO unavailable (driver missing) \u{2014} {hint}"));
+        assert_eq!(
+            n.text,
+            "CPU sensors unavailable \u{2014} hardware telemetry needs the PawnIO driver (2.2.0 or newer)"
+        );
+        assert!(n.hover.as_deref().is_some_and(|h| h.contains("https://pawnio.eu/")), "{:?}", n.hover);
         // The controller's real hint starts with "hint: ", which the line drops.
         let n = unavailable_notice("CPU", "telemetry: PawnIO unavailable (x) \u{2014} hint: install PawnIO");
         assert_eq!(n.text, "CPU sensors unavailable \u{2014} install PawnIO");
@@ -2151,10 +2194,13 @@ mod tests {
 
     #[test]
     fn saved_value_words() {
-        assert_eq!(saved_value(&StoreStatus::Off), ("no".to_string(), false));
-        assert_eq!(saved_value(&StoreStatus::Pending), ("saving\u{2026}".to_string(), false));
-        assert_eq!(saved_value(&StoreStatus::Stored(12)), ("run #12".to_string(), false));
-        assert_eq!(saved_value(&StoreStatus::Failed { id: None, error: "x".into() }), ("failed".to_string(), true));
+        assert_eq!(saved_value(&StoreStatus::Off, false), ("no".to_string(), false));
+        assert_eq!(saved_value(&StoreStatus::Pending, false), ("saving\u{2026}".to_string(), false));
+        // A finished run whose store never recorded it was not saved.
+        assert_eq!(saved_value(&StoreStatus::Pending, true), ("no".to_string(), false));
+        assert_eq!(saved_value(&StoreStatus::Stored(12), true), ("run #12".to_string(), false));
+        let failed = StoreStatus::Failed { id: None, error: "x".into() };
+        assert_eq!(saved_value(&failed, true), ("failed".to_string(), true));
     }
 
     #[test]
@@ -2219,7 +2265,8 @@ mod tests {
             s.hw_memory_errors = 1;
             s.hw_errors = 1;
         });
-        live.hw_errors = 1;
+        // The summary's count wins over the live counter once the run is finished.
+        live.hw_errors = 7;
         live.hw_detections = 3;
         let t = hw_tile(&live);
         assert_eq!((t.value.as_str(), t.unchecked), ("1", false));
@@ -2230,7 +2277,7 @@ mod tests {
         );
         // No sources recorded but an error counted: not "unchecked".
         let mut live = finished_run(RunStatus::Completed, |s| s.hw_errors = 1);
-        live.hw_errors = 1;
+        live.hw_errors = 0;
         live.hw_detections = 1;
         let t = hw_tile(&live);
         assert_eq!((t.value.as_str(), t.unchecked, t.note), ("1", false, None));
@@ -2306,10 +2353,8 @@ mod tests {
         assert!(tile_has(&lines, "Status", "Running"), "{lines:?}");
         assert!(tile_has(&lines, "Workload", "Int mix"), "{lines:?}");
         assert!(tile_has(&lines, "Throughput", "\u{2014}"), "{lines:?}");
-        assert!(has(&lines, "Errors
-0"), "{lines:?}");
-        assert!(has(&lines, "Saved
-no"), "{lines:?}");
+        assert!(has(&lines, "Errors\n0"), "{lines:?}");
+        assert!(has(&lines, "Saved\nno"), "{lines:?}");
         // The bar carries the elapsed time, so there is no Elapsed tile.
         assert!(lines.iter().any(|l| l.contains("of ~0:30")), "{lines:?}");
         assert!(!lines.iter().any(|l| l.starts_with("Elapsed\n")), "{lines:?}");
@@ -2321,8 +2366,7 @@ no"), "{lines:?}");
             let live = populated(finish);
             for page in [MonitorPage::Overview, MonitorPage::Graphs, MonitorPage::Table, MonitorPage::Log] {
                 let lines = page_lines(&live, page, 1200.0);
-                assert!(lines.iter().any(|l| l.starts_with("Status
-")), "{page:?}: {lines:?}");
+                assert!(lines.iter().any(|l| l.starts_with("Status\n")), "{page:?}: {lines:?}");
                 assert_old_words_gone(&lines);
             }
         }
@@ -2343,12 +2387,11 @@ no"), "{lines:?}");
     fn finished_run_leads_with_the_outcome() {
         let live = populated(true);
         let lines = page_lines(&live, MonitorPage::Overview, 1200.0);
-        assert!(has(&lines, "Status
-Completed"), "{lines:?}");
+        assert!(has(&lines, "Status\nCompleted"), "{lines:?}");
         assert!(lines.iter().any(|l| l.starts_with("Score\n")), "{lines:?}");
         assert!(tile_has(&lines, "Duration", "0:30"), "{lines:?}");
-        assert!(lines.iter().any(|l| l.starts_with("Iterations
-")), "{lines:?}");
+        // The summary's iteration count (the fixture's 1234), not the live counter (0 here).
+        assert!(has(&lines, "Iterations\n1,234"), "{lines:?}");
         assert!(lines.iter().any(|l| l.starts_with("Throughput\n") && l.contains('\u{b1}')), "{lines:?}");
         assert!(!lines.iter().any(|l| l.starts_with("Elapsed\n")), "{lines:?}");
         assert!(!lines.iter().any(|l| l == "Result"), "{lines:?}");
@@ -2363,8 +2406,7 @@ Completed"), "{lines:?}");
         // One repeat: no Repeats card.
         let live = finished_run(RunStatus::Completed, |_| {});
         let lines = page_lines(&live, MonitorPage::Overview, 1200.0);
-        assert!(has(&lines, "Status
-Completed"), "{lines:?}");
+        assert!(has(&lines, "Status\nCompleted"), "{lines:?}");
         assert!(!has(&lines, "Repeats"), "{lines:?}");
     }
 
@@ -2373,24 +2415,19 @@ Completed"), "{lines:?}");
         let err = workload_api::WlError::new(workload_api::ErrorKind::Resource, "no memory");
         let live = finished_run(RunStatus::Failed, |s| s.failure = Some(err.clone()));
         let lines = page_lines(&live, MonitorPage::Overview, 1200.0);
-        assert!(has(&lines, "Status
-Failed"), "{lines:?}");
+        assert!(has(&lines, "Status\nFailed"), "{lines:?}");
         assert!(lines.iter().any(|l| l.starts_with("Failure: ") && l.contains("no memory")), "{lines:?}");
         let live = finished_run(RunStatus::Cancelled, |_| {});
         let lines = page_lines(&live, MonitorPage::Overview, 1200.0);
-        assert!(has(&lines, "Status
-Cancelled"), "{lines:?}");
+        assert!(has(&lines, "Status\nCancelled"), "{lines:?}");
         assert!(!lines.iter().any(|l| l.starts_with("Failure: ")), "{lines:?}");
+        // The summary's error count wins over the live counter (0 here).
         let mut live = finished_run(RunStatus::CompletedWithErrors, |s| s.errors = 2);
-        live.errors = 2;
         live.store = StoreStatus::Failed { id: Some(7), error: "disk full".into() };
         let lines = page_lines(&live, MonitorPage::Overview, 1200.0);
-        assert!(has(&lines, "Status
-Completed with errors"), "{lines:?}");
-        assert!(has(&lines, "Errors
-2"), "{lines:?}");
-        assert!(has(&lines, "Saved
-failed"), "{lines:?}");
+        assert!(has(&lines, "Status\nCompleted with errors"), "{lines:?}");
+        assert!(has(&lines, "Errors\n2"), "{lines:?}");
+        assert!(has(&lines, "Saved\nfailed"), "{lines:?}");
         assert!(has(&lines, "Not saved: disk full (run #7 partly saved)"), "{lines:?}");
         live.store = StoreStatus::Stored(7);
         let lines = page_lines(&live, MonitorPage::Overview, 1200.0);

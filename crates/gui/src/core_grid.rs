@@ -101,7 +101,7 @@ pub(crate) fn tooltip(c: &store::CoreQuality, unit: &str) -> String {
     t
 }
 
-/// Notes under the grid: same content as the CLI/report, suspect first.
+/// Notes under the grid (shorter than the CLI/report wording), suspect first.
 pub(crate) fn notes(m: &store::CoreMap) -> Vec<(Note, String)> {
     let mut out = Vec::new();
     if let Some(t) = store::core_suspect_text(&m.suspect_cores) {
