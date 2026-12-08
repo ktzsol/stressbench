@@ -91,7 +91,10 @@ pub(crate) struct SchemaSpec {
 /// Builds the params schema and defaults; `order` is the workload's `x-order` (every key of its properties once).
 pub(crate) fn schema(s: &SchemaSpec, extra: Value, order: &[&str]) -> (Value, Value) {
     let mut props = json!({
-        "dir": { "type": "string", "default": "", "description": "directory for the test file; empty = the temp directory" },
+        "dir": {
+            "type": "string", "default": "", "x-widget": "volume",
+            "description": "directory for the test file; empty = the temp directory"
+        },
         "file_mib": {
             "type": "integer", "minimum": 8, "maximum": MAX_FILE_MIB, "default": s.file_mib_default,
             "description": "test file size per worker in MiB"

@@ -38,7 +38,9 @@ pub use process::{
 };
 pub use smbios::parse_smbios;
 #[cfg(windows)]
-pub use storage::{IoFile, IoKind, IoQueue, IoReq, IoStats, OpenOpts, StorageError, VolumeInfo, volume_info};
+pub use storage::{
+    IoFile, IoKind, IoQueue, IoReq, IoStats, OpenOpts, StorageError, VolumeEntry, VolumeInfo, list_volumes, volume_info,
+};
 pub use sysinfo::{CpuInfo, FirmwareInfo, GpuInfo, MemoryDevice, OsInfo, SystemInfo, cached, decode_family_model};
 pub use topology::{CacheDomain, CacheKind, Core, GroupInfo, RawRecord, Topology, build_topology};
 

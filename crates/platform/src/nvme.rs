@@ -92,6 +92,31 @@ impl DriveInfo {
     }
 }
 
+/// Short name of a STORAGE_BUS_TYPE value, e.g. 17 -> "NVMe", 11 -> "SATA", 7 -> "USB"; "other" for unknown.
+pub fn bus_label(bus_type: u32) -> &'static str {
+    match bus_type {
+        1 => "SCSI",
+        2 => "ATAPI",
+        3 => "ATA",
+        4 => "1394",
+        6 => "Fibre",
+        7 => "USB",
+        8 => "RAID",
+        9 => "iSCSI",
+        10 => "SAS",
+        11 => "SATA",
+        12 => "SD",
+        13 => "MMC",
+        14 => "Virtual",
+        15 => "VHD",
+        16 => "Storage Spaces",
+        BUS_TYPE_NVME => "NVMe",
+        18 => "SCM",
+        19 => "UFS",
+        _ => "other",
+    }
+}
+
 /// Decoded SMART / Health Information log.
 #[derive(Debug, Clone, PartialEq)]
 pub struct NvmeHealth {
@@ -497,6 +522,46 @@ mod tests {
         assert_eq!(BUS_TYPE_NVME, BusTypeNvme.0 as u32);
         assert_eq!(NVME_LOG_PAGE_HEALTH_INFO, 0x02);
         assert_eq!((SPECIFIC_DATA_LEN, DATA_DESCRIPTOR_LEN, QUERY_LEN), (40, 48, 560));
+    }
+
+    #[test]
+    fn bus_label_names() {
+        assert_eq!(bus_label(17), "NVMe");
+        assert_eq!(bus_label(BUS_TYPE_NVME), "NVMe");
+        assert_eq!(bus_label(11), "SATA");
+        assert_eq!(bus_label(7), "USB");
+        assert_eq!(bus_label(999), "other");
+    }
+
+    #[test]
+    fn bus_label_constants_match_windows_crate() {
+        use windows::Win32::Storage::FileSystem::{
+            BusType1394, BusTypeAta, BusTypeAtapi, BusTypeFibre, BusTypeFileBackedVirtual, BusTypeMmc, BusTypeRAID,
+            BusTypeSCM, BusTypeSas, BusTypeSata, BusTypeScsi, BusTypeSd, BusTypeSpaces, BusTypeUfs, BusTypeUsb,
+            BusTypeVirtual, BusTypeiScsi,
+        };
+        let expect = [
+            (BusTypeScsi.0, "SCSI"),
+            (BusTypeAtapi.0, "ATAPI"),
+            (BusTypeAta.0, "ATA"),
+            (BusType1394.0, "1394"),
+            (BusTypeFibre.0, "Fibre"),
+            (BusTypeUsb.0, "USB"),
+            (BusTypeRAID.0, "RAID"),
+            (BusTypeiScsi.0, "iSCSI"),
+            (BusTypeSas.0, "SAS"),
+            (BusTypeSata.0, "SATA"),
+            (BusTypeSd.0, "SD"),
+            (BusTypeMmc.0, "MMC"),
+            (BusTypeVirtual.0, "Virtual"),
+            (BusTypeFileBackedVirtual.0, "VHD"),
+            (BusTypeSpaces.0, "Storage Spaces"),
+            (BusTypeSCM.0, "SCM"),
+            (BusTypeUfs.0, "UFS"),
+        ];
+        for (n, label) in expect {
+            assert_eq!(bus_label(n as u32), label, "bus type {n}");
+        }
     }
 
     #[test]

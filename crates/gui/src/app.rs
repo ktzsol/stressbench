@@ -3,6 +3,7 @@ use crate::compare_view::CompareView;
 use crate::controller::{
     HwErrorsChoice, RunController, RunOptions, TelemetryChoice, default_db_path, lock_live,
 };
+use crate::drives;
 use crate::export;
 use crate::form::{FieldKind, FieldValue, FormState, selected_option_hints};
 use crate::history::{HistoryAction, HistoryView};
@@ -143,6 +144,8 @@ pub struct GuiApp {
     track_reminder: Option<String>,
     reminder_dismissed: bool,
     reminder_checked: bool,
+    /// Drive letters offered by the "Drive to test" picker; None until the first storage form is shown.
+    volumes: Option<Vec<platform::VolumeEntry>>,
     was_running: bool,
     settings_path: Option<std::path::PathBuf>,
     saved: Option<GuiSettings>,
@@ -390,6 +393,7 @@ impl GuiApp {
             track_reminder: None,
             reminder_dismissed: false,
             reminder_checked: false,
+            volumes: None,
             was_running: false,
             settings_path: None,
             saved: None,
@@ -1366,6 +1370,12 @@ impl GuiApp {
         ui.heading("Parameters");
         if let Some(form) = self.forms.get_mut(&cur.id) {
             for f in &mut form.fields {
+                if let (Some("volume"), FieldKind::Text, FieldValue::Text(dir)) =
+                    (f.widget.as_deref(), &f.kind, &mut f.value)
+                {
+                    volume_picker(ui, &mut self.volumes, dir, f.help.as_deref());
+                    continue;
+                }
                 ui.horizontal(|ui| {
                     ui.label(&f.label);
                     let resp = match (&f.kind, &mut f.value) {
@@ -1417,6 +1427,43 @@ impl GuiApp {
             );
         }
     }
+}
+
+/// The "Drive to test" picker for a storage `dir` field: one selectable line per drive letter, the effective test
+/// folder, and a free-text folder for anything else. Lines wrap in the narrow setup panel.
+fn volume_picker(
+    ui: &mut egui::Ui,
+    volumes: &mut Option<Vec<platform::VolumeEntry>>,
+    dir: &mut String,
+    help: Option<&str>,
+) {
+    let vols = volumes.get_or_insert_with(platform::list_volumes);
+    let temp = std::env::temp_dir().to_string_lossy().into_owned();
+    let windows_drive = drives::drive_letter(&std::env::var("SystemDrive").unwrap_or_else(|_| "C:".into()));
+    ui.label("Drive to test").on_hover_text(concat!(
+        "The test writes a temporary file (file_mib per worker) to the chosen drive and deletes it afterwards. ",
+        "The drive holding the temp folder uses the temp folder."
+    ));
+    if vols.is_empty() {
+        ui.weak("No drives found");
+    }
+    for v in vols.iter() {
+        let text = drives::volume_text(v, windows_drive, &temp);
+        if ui.selectable_label(drives::is_selected(v, dir, &temp), text).clicked() {
+            *dir = drives::button_value(v, &temp);
+        }
+    }
+    ui.weak(format!("Test file goes to: {}", drives::effective_folder(dir, &temp)));
+    if ui.small_button("Refresh drives").clicked() {
+        *volumes = Some(platform::list_volumes());
+    }
+    ui.horizontal(|ui| {
+        ui.label("Folder");
+        let resp = ui.text_edit_singleline(dir);
+        if let Some(h) = help {
+            resp.on_hover_text(h);
+        }
+    });
 }
 
 impl eframe::App for GuiApp {

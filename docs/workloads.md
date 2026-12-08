@@ -503,6 +503,9 @@ stressbench run sys.combined -p gpu_workload=none --threads 8 --duration 60s
 
 Storage workloads create a test file in the directory given by the `dir` parameter. The default (empty) uses the
 temp directory, so the drive that holds it is the one tested. Point `dir` at a folder on the drive you want to test.
+In the GUI, pick the drive under "Drive to test" (it shows each drive letter's physical drive, bus and free space; the
+drive holding the temp folder uses the temp folder, other drives get the test file in their root folder); `dir` still
+accepts any folder.
 The file is deleted when the workload closes. `file_mib` is per worker, and the engine defaults storage workloads to
 one worker. Write kernels consume drive endurance. Make sure the drive has enough free space for `file_mib`.
 

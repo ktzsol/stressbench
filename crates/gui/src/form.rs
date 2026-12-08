@@ -54,6 +54,8 @@ pub struct Field {
     /// Per-option hint, parallel to the `FieldKind::Enum` options; empty when the schema gives none or the list
     /// does not match the options one-to-one.
     pub option_help: Vec<String>,
+    /// Special widget requested by the schema's "x-widget" string (e.g. "volume"); None = the default widget.
+    pub widget: Option<String>,
     /// Widget kind.
     pub kind: FieldKind,
     /// Default JSON value.
@@ -158,6 +160,7 @@ pub fn fields_from_schema(schema: &Value, defaults: &Value) -> Vec<Field> {
                     .and_then(Value::as_str)
                     .map(String::from),
                 option_help,
+                widget: p.get("x-widget").and_then(Value::as_str).map(String::from),
                 kind,
                 default,
                 value,
@@ -411,6 +414,23 @@ mod tests {
             "b":{"type":"string","enumDescriptions":["no enum"]},
             "c":{"type":"string","enum":["x","y"],"enumDescriptions":["h",1]}}}));
         assert!(form.fields.iter().all(|f| f.option_help.is_empty()));
+    }
+
+    #[test]
+    fn x_widget_is_read_from_the_schema() {
+        let form = form_for(json!({"type":"object","properties":{
+            "a":{"type":"string","x-widget":"volume"},"b":{"type":"string"}}}));
+        let widget = |k: &str| form.fields.iter().find(|f| f.key == k).unwrap().widget.clone();
+        assert_eq!(widget("a").as_deref(), Some("volume"));
+        assert_eq!(widget("b"), None);
+        let d = workloads_storage::factories()
+            .into_iter()
+            .map(|f| f.descriptor())
+            .find(|d| d.id == "storage.random")
+            .unwrap();
+        let storage = FormState::from_descriptor(&d).unwrap();
+        let dir = storage.fields.iter().find(|f| f.key == "dir").unwrap();
+        assert_eq!(dir.widget.as_deref(), Some("volume"));
     }
 
     #[test]

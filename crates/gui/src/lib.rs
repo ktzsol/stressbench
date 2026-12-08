@@ -7,6 +7,7 @@ pub mod bundles;
 pub mod compare_view;
 pub mod controller;
 pub mod core_grid;
+pub(crate) mod drives;
 pub mod export;
 pub mod fonts;
 pub mod form;

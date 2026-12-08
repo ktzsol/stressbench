@@ -8,8 +8,8 @@ use windows::Win32::Storage::FileSystem::{
     BY_HANDLE_FILE_INFORMATION, CREATE_ALWAYS, CreateFileW, FILE_ALLOCATION_INFO, FILE_END_OF_FILE_INFO,
     FILE_FLAG_DELETE_ON_CLOSE, FILE_FLAG_NO_BUFFERING, FILE_FLAG_OVERLAPPED, FILE_FLAG_WRITE_THROUGH, FILE_FLAGS_AND_ATTRIBUTES,
     FILE_SHARE_NONE, FILE_STORAGE_INFO, FileAllocationInfo, FileEndOfFileInfo, FileStorageInfo, GetDiskFreeSpaceExW,
-    GetFileInformationByHandle, GetFileInformationByHandleEx, GetVolumeInformationW, GetVolumePathNameW, ReadFile,
-    SetFileInformationByHandle, SetFileValidData, WriteFile,
+    GetDriveTypeW, GetFileInformationByHandle, GetFileInformationByHandleEx, GetLogicalDrives, GetVolumeInformationW,
+    GetVolumePathNameW, ReadFile, SetFileInformationByHandle, SetFileValidData, WriteFile,
 };
 use windows::Win32::System::IO::{CancelIoEx, CreateIoCompletionPort, GetQueuedCompletionStatusEx, OVERLAPPED, OVERLAPPED_ENTRY};
 use windows::core::{HRESULT, PCWSTR};
@@ -597,6 +597,68 @@ pub fn volume_info(dir: &Path) -> Result<VolumeInfo, StorageError> {
     Ok(VolumeInfo { free_bytes: free, total_bytes: total, fs_name: from_wide(&fs), volume_root: from_wide(&root) })
 }
 
+// GetDriveTypeW results; the crate keeps these under Win32_System_WindowsProgramming (feature not enabled).
+const DRIVE_REMOVABLE: u32 = 2;
+const DRIVE_FIXED: u32 = 3;
+
+/// A drive letter that can hold a storage test file.
+pub struct VolumeEntry {
+    /// Root path, e.g. `D:\`.
+    pub root: String,
+    /// Volume label ("" when none).
+    pub label: String,
+    /// File system name, e.g. "NTFS".
+    pub fs_name: String,
+    /// Bytes available to the caller.
+    pub free_bytes: u64,
+    /// Total volume size in bytes.
+    pub total_bytes: u64,
+    /// GetDriveTypeW == DRIVE_REMOVABLE.
+    pub removable: bool,
+    /// Physical drives backing the volume (several for spanned/Storage Spaces volumes); empty when the mapping
+    /// failed.
+    pub disks: Vec<crate::nvme::DriveInfo>,
+}
+
+fn volume_entry(letter: char) -> Option<VolumeEntry> {
+    let root = format!("{letter}:\\");
+    let w: Vec<u16> = root.encode_utf16().chain(std::iter::once(0)).collect();
+    // SAFETY: `w` is a NUL-terminated wide string that outlives the call.
+    let kind = unsafe { GetDriveTypeW(PCWSTR(w.as_ptr())) };
+    if kind != DRIVE_FIXED && kind != DRIVE_REMOVABLE {
+        return None;
+    }
+    let (mut free, mut total) = (0u64, 0u64);
+    // SAFETY: `w` is NUL-terminated; out pointers are valid. Fails for a letter without media.
+    unsafe { GetDiskFreeSpaceExW(PCWSTR(w.as_ptr()), Some(&mut free), Some(&mut total), None) }.ok()?;
+    let (mut label, mut fs) = ([0u16; 64], [0u16; 64]);
+    // SAFETY: `w` is NUL-terminated; both buffers are writable and their lengths are passed with the slices.
+    unsafe { GetVolumeInformationW(PCWSTR(w.as_ptr()), Some(&mut label), None, None, None, Some(&mut fs)) }.ok()?;
+    let disks = crate::nvme::disks_for_volume(&root)
+        .map(|ix| ix.into_iter().filter_map(|i| crate::nvme::drive_info(i).ok()).collect())
+        .unwrap_or_default();
+    Some(VolumeEntry {
+        root,
+        label: from_wide(&label),
+        fs_name: from_wide(&fs),
+        free_bytes: free,
+        total_bytes: total,
+        removable: kind == DRIVE_REMOVABLE,
+        disks,
+    })
+}
+
+/// Fixed and removable drive letters with media, A..Z order; network, optical and RAM disks are skipped, as is any
+/// letter whose free-space or volume query fails. Read-only queries.
+pub fn list_volumes() -> Vec<VolumeEntry> {
+    // SAFETY: no arguments; returns a bitmask of the logical drives.
+    let mask = unsafe { GetLogicalDrives() };
+    (0..26u8)
+        .filter(|bit| mask & (1 << bit) != 0)
+        .filter_map(|bit| volume_entry(char::from(b'A' + bit)))
+        .collect()
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -605,6 +667,20 @@ mod tests {
 
     const FILE: u64 = 8 << 20;
     const BLK: u32 = 64 << 10;
+
+    #[test]
+    fn list_volumes_contains_the_temp_volume() {
+        let t = std::env::temp_dir();
+        let letter = t.to_string_lossy().chars().next().expect("temp dir path").to_ascii_uppercase();
+        let vols = list_volumes();
+        let roots: Vec<&String> = vols.iter().map(|v| &v.root).collect();
+        let v = vols.iter().find(|v| v.root.starts_with(letter)).unwrap_or_else(|| panic!("no {letter}: in {roots:?}"));
+        assert!(v.total_bytes > 0 && v.free_bytes <= v.total_bytes);
+        assert!(!v.fs_name.is_empty());
+        assert!(!v.disks.is_empty(), "no disks for {}: {:?}", v.root, crate::nvme::disks_for_volume(&v.root).err());
+        assert!(!v.disks[0].model.is_empty(), "empty disk model for {}", v.root);
+        assert!(vols.windows(2).all(|w| w[0].root < w[1].root), "A..Z order");
+    }
 
     fn temp(name: &str) -> PathBuf {
         std::env::temp_dir().join(format!("stressbench-platform-{}-{name}.tmp", std::process::id()))
