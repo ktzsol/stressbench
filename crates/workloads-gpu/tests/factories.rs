@@ -55,6 +55,7 @@ fn fp32_descriptor_unchanged() {
             "$schema": "https://json-schema.org/draft/2020-12/schema",
             "type": "object",
             "additionalProperties": false,
+            "x-order": ["elements", "inner_iters", "device", "target_ms"],
             "properties": {
                 "elements": {
                     "type": "integer", "minimum": 4096u64, "maximum": 33_554_432u64, "default": 4_194_304u64,

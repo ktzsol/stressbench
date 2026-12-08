@@ -35,6 +35,7 @@ impl WorkloadFactory for BandwidthFactory {
                 "$schema": "https://json-schema.org/draft/2020-12/schema",
                 "type": "object",
                 "additionalProperties": false,
+                "x-order": ["kernel", "size_mib", "passes", "pages", "numa"],
                 "properties": {
                     "kernel": { "type": "string", "enum": ["read", "write", "copy", "write_nt", "copy_nt"], "default": "read" },
                     "size_mib": { "type": "integer", "minimum": 1, "maximum": MAX_SIZE_MIB, "default": DEFAULT_SIZE_MIB },

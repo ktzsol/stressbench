@@ -35,6 +35,7 @@ impl WorkloadFactory for LatencyFactory {
                 "$schema": "https://json-schema.org/draft/2020-12/schema",
                 "type": "object",
                 "additionalProperties": false,
+                "x-order": ["size_mib", "hops", "pages", "numa"],
                 "properties": {
                     "size_mib": { "type": "integer", "minimum": 1, "maximum": MAX_SIZE_MIB, "default": DEFAULT_SIZE_MIB },
                     "hops": { "type": "integer", "minimum": 1, "maximum": MAX_HOPS, "default": DEFAULT_HOPS },

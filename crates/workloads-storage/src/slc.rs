@@ -36,7 +36,10 @@ pub struct SlcFactory;
 
 impl WorkloadFactory for SlcFactory {
     fn descriptor(&self) -> Descriptor {
-        let (params_schema, default_params) = schema(&SPEC, extra_schema());
+        let order = [
+            "dir", "file_mib", "kernel", "block_kib", "qd", "window_mib", "drop_pct", "confirm", "check", "write_through",
+        ];
+        let (params_schema, default_params) = schema(&SPEC, extra_schema(), &order);
         Descriptor {
             id: "storage.slc".into(),
             version: "0.1.0".into(),

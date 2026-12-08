@@ -27,6 +27,7 @@ impl WorkloadFactory for IntMixFactory {
                 "$schema": "https://json-schema.org/draft/2020-12/schema",
                 "type": "object",
                 "additionalProperties": false,
+                "x-order": ["steps"],
                 "properties": {
                     "steps": { "type": "integer", "minimum": 1, "maximum": MAX_STEPS, "default": DEFAULT_STEPS }
                 }

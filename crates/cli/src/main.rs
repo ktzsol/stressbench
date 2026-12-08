@@ -2089,6 +2089,37 @@ mod tests {
                 doc[start..end].contains(&format!("Stresses: {}.", d.stresses.join(" · "))),
                 "docs/workloads.md entry for `{id}` lacks its Stresses line"
             );
+            let section = &doc[start..end];
+            let mut last = 0;
+            for key in builtin_x_order(&d) {
+                let at = section.find(&format!("| `{key}` |")).unwrap_or_else(|| panic!("`{id}` docs lack a row for `{key}`"));
+                assert!(at > last, "`{id}` docs: row `{key}` is out of x-order");
+                last = at;
+            }
+        }
+    }
+
+    fn builtin_x_order(d: &workload_api::Descriptor) -> Vec<String> {
+        let order = d.params_schema["x-order"].as_array().unwrap_or_else(|| panic!("`{}` has no x-order", d.id));
+        order.iter().map(|k| k.as_str().unwrap_or_else(|| panic!("`{}` x-order has a non-string", d.id)).to_string()).collect()
+    }
+
+    /// The GUI form orders parameters by `x-order`, so it must list every property exactly once.
+    #[test]
+    fn every_builtin_schema_has_x_order() {
+        let all = workloads_cpu::factories()
+            .into_iter()
+            .chain(workloads_mem::factories())
+            .chain(workloads_gpu::factories())
+            .chain(workloads_storage::factories())
+            .chain(workloads_sys::factories());
+        for f in all {
+            let d = f.descriptor();
+            let mut order = builtin_x_order(&d);
+            order.sort();
+            let mut props: Vec<String> = d.params_schema["properties"].as_object().unwrap().keys().cloned().collect();
+            props.sort();
+            assert_eq!(order, props, "`{}`: x-order must be a permutation of the properties", d.id);
         }
     }
 

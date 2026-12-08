@@ -113,6 +113,10 @@ fn build_descriptor(cpu: &Candidates, mem: &Candidates, gpu: &Candidates) -> Des
         "$schema": "https://json-schema.org/draft/2020-12/schema",
         "type": "object",
         "additionalProperties": false,
+        "x-order": [
+            "cpu_workload", "mem_workload", "gpu_workload", "mem_threads", "gpu_device", "cpu_params", "mem_params",
+            "gpu_params"
+        ],
         "properties": {
             "cpu_workload": {
                 "type": "string", "enum": ids(&cd), "default": cpu_default,

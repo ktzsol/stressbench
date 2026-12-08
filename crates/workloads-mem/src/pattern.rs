@@ -33,6 +33,7 @@ impl WorkloadFactory for PatternFactory {
                 "$schema": "https://json-schema.org/draft/2020-12/schema",
                 "type": "object",
                 "additionalProperties": false,
+                "x-order": ["test", "memory_pct", "size_mib", "pages", "numa"],
                 "properties": {
                     "test": { "type": "string", "enum": ["cycle", "moving_inversions", "random", "address"], "default": "cycle" },
                     "memory_pct": {

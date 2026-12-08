@@ -41,6 +41,7 @@ impl WorkloadFactory for PcieFactory {
                 "$schema": "https://json-schema.org/draft/2020-12/schema",
                 "type": "object",
                 "additionalProperties": false,
+                "x-order": ["size_mib", "reps", "device"],
                 "properties": {
                     "size_mib": {
                         "type": "integer", "minimum": MIN_SIZE_MIB, "maximum": MAX_SIZE_MIB, "default": DEFAULT_SIZE_MIB,

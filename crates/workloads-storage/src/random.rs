@@ -31,7 +31,8 @@ impl WorkloadFactory for RandomFactory {
                 "description": "percentage of reads for kernel=mixed"
             }
         });
-        let (params_schema, default_params) = schema(&SPEC, extra);
+        let order = ["dir", "kernel", "read_pct", "block_kib", "qd", "file_mib", "ops", "check", "write_through"];
+        let (params_schema, default_params) = schema(&SPEC, extra, &order);
         Descriptor {
             id: "storage.random".into(),
             version: "0.1.0".into(),

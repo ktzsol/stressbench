@@ -61,6 +61,7 @@ impl WorkloadFactory for ChainFactory {
                 "$schema": "https://json-schema.org/draft/2020-12/schema",
                 "type": "object",
                 "additionalProperties": false,
+                "x-order": ["elements", "inner_iters", "device", "target_ms"],
                 "properties": {
                     "elements": {
                         "type": "integer", "minimum": k.min_elements, "maximum": k.max_elements,

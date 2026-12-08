@@ -82,6 +82,7 @@ fn raster_descriptor(id: &str, name: &str, description: &str, device_text: &str)
             "$schema": "https://json-schema.org/draft/2020-12/schema",
             "type": "object",
             "additionalProperties": false,
+            "x-order": ["width", "height", "objects", "detail", "shade_iters", "device", "target_ms"],
             "properties": {
                 "width": {
                     "type": "integer", "minimum": MIN_WIDTH, "maximum": MAX_WIDTH, "default": DEFAULT_WIDTH,

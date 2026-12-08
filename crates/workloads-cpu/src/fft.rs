@@ -30,6 +30,7 @@ impl WorkloadFactory for FftFactory {
                 "$schema": "https://json-schema.org/draft/2020-12/schema",
                 "type": "object",
                 "additionalProperties": false,
+                "x-order": ["isa", "size_log2", "rounds"],
                 "properties": {
                     "size_log2": { "type": "integer", "minimum": 4, "maximum": 22, "default": DEFAULT_SIZE_LOG2 },
                     "rounds": { "type": "integer", "minimum": 1, "maximum": MAX_ROUNDS, "default": DEFAULT_ROUNDS },

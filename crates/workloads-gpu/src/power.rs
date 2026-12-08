@@ -57,6 +57,7 @@ impl WorkloadFactory for PowerFactory {
                 "$schema": "https://json-schema.org/draft/2020-12/schema",
                 "type": "object",
                 "additionalProperties": false,
+                "x-order": ["vram_mib", "lanes", "alu_steps", "inner_iters", "device", "target_ms"],
                 "properties": {
                     "lanes": {
                         "type": "integer", "minimum": MIN_LANES, "maximum": MAX_LANES, "default": DEFAULT_LANES,

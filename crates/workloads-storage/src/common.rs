@@ -88,7 +88,8 @@ pub(crate) struct SchemaSpec {
     pub file_mib_default: u64,
 }
 
-pub(crate) fn schema(s: &SchemaSpec, extra: Value) -> (Value, Value) {
+/// Builds the params schema and defaults; `order` is the workload's `x-order` (every key of its properties once).
+pub(crate) fn schema(s: &SchemaSpec, extra: Value, order: &[&str]) -> (Value, Value) {
     let mut props = json!({
         "dir": { "type": "string", "default": "", "description": "directory for the test file; empty = the temp directory" },
         "file_mib": {
@@ -123,6 +124,7 @@ pub(crate) fn schema(s: &SchemaSpec, extra: Value) -> (Value, Value) {
         "$schema": "https://json-schema.org/draft/2020-12/schema",
         "type": "object",
         "additionalProperties": false,
+        "x-order": order,
         "properties": props
     });
     (schema, defaults)

@@ -28,6 +28,7 @@ impl WorkloadFactory for SortFactory {
                 "$schema": "https://json-schema.org/draft/2020-12/schema",
                 "type": "object",
                 "additionalProperties": false,
+                "x-order": ["elements", "rounds"],
                 "properties": {
                     "elements": { "type": "integer", "minimum": 16, "maximum": MAX_ELEMENTS, "default": DEFAULT_ELEMENTS },
                     "rounds": { "type": "integer", "minimum": 1, "maximum": MAX_ROUNDS, "default": DEFAULT_ROUNDS }

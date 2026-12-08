@@ -1355,8 +1355,11 @@ impl GuiApp {
                             egui::ComboBox::from_id_salt(&f.key)
                                 .selected_text(s.as_str())
                                 .show_ui(ui, |ui| {
-                                    for o in opts {
-                                        ui.selectable_value(s, o.clone(), o);
+                                    for (i, o) in opts.iter().enumerate() {
+                                        let r = ui.selectable_value(s, o.clone(), o);
+                                        if let Some(h) = f.option_help.get(i) {
+                                            r.on_hover_text(h);
+                                        }
                                     }
                                 })
                                 .response
@@ -1374,6 +1377,12 @@ impl GuiApp {
                         resp.on_hover_text(h);
                     }
                 });
+                if let (FieldKind::Enum(opts), FieldValue::Text(s)) = (&f.kind, &f.value) {
+                    let hint = opts.iter().position(|o| o == s).and_then(|i| f.option_help.get(i));
+                    if let Some(hint) = hint {
+                        ui.label(egui::RichText::new(hint).weak().small());
+                    }
+                }
             }
             if ui.button("Reset to defaults").clicked() {
                 form.reset();

@@ -17,7 +17,8 @@ pub struct SeqFactory;
 
 impl WorkloadFactory for SeqFactory {
     fn descriptor(&self) -> Descriptor {
-        let (params_schema, default_params) = schema(&SPEC, Value::Null);
+        let order = ["dir", "kernel", "block_kib", "qd", "file_mib", "check", "write_through"];
+        let (params_schema, default_params) = schema(&SPEC, Value::Null, &order);
         Descriptor {
             id: "storage.seq".into(),
             version: "0.1.0".into(),

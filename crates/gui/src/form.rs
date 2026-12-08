@@ -51,6 +51,9 @@ pub struct Field {
     pub label: String,
     /// Help text.
     pub help: Option<String>,
+    /// Per-option hint, parallel to the `FieldKind::Enum` options; empty when the schema gives none or the list
+    /// does not match the options one-to-one.
+    pub option_help: Vec<String>,
     /// Widget kind.
     pub kind: FieldKind,
     /// Default JSON value.
@@ -95,12 +98,19 @@ fn value_from_default(kind: &FieldKind, default: &Value) -> FieldValue {
     }
 }
 
-/// Builds the field list from a JSON Schema `properties` object, in map order.
+/// Builds the field list from a JSON Schema `properties` object. Fields follow the schema's `x-order` array when
+/// present (keys it does not list come last); otherwise, and within equal rank, alphabetical.
 pub fn fields_from_schema(schema: &Value, defaults: &Value) -> Vec<Field> {
     let Some(props) = schema.get("properties").and_then(Value::as_object) else {
         return Vec::new();
     };
-    props
+    let order: Vec<&str> = schema
+        .get("x-order")
+        .and_then(Value::as_array)
+        .map(|a| a.iter().filter_map(Value::as_str).collect())
+        .unwrap_or_default();
+    let rank = |key: &str| order.iter().position(|k| *k == key).unwrap_or(usize::MAX);
+    let mut fields: Vec<Field> = props
         .iter()
         .map(|(key, p)| {
             let kind = match p.get("type").and_then(Value::as_str) {
@@ -129,6 +139,13 @@ pub fn fields_from_schema(schema: &Value, defaults: &Value) -> Vec<Field> {
                 .cloned()
                 .unwrap_or_else(|| kind_zero(&kind));
             let value = value_from_default(&kind, &default);
+            let option_help = match (&kind, p.get("enumDescriptions").and_then(Value::as_array)) {
+                (FieldKind::Enum(opts), Some(a)) if a.len() == opts.len() && a.iter().all(Value::is_string) => a
+                    .iter()
+                    .filter_map(|v| v.as_str().map(String::from))
+                    .collect(),
+                _ => Vec::new(),
+            };
             Field {
                 key: key.clone(),
                 label: p
@@ -140,12 +157,15 @@ pub fn fields_from_schema(schema: &Value, defaults: &Value) -> Vec<Field> {
                     .get("description")
                     .and_then(Value::as_str)
                     .map(String::from),
+                option_help,
                 kind,
                 default,
                 value,
             }
         })
-        .collect()
+        .collect();
+    fields.sort_by(|a, b| (rank(&a.key), &a.key).cmp(&(rank(&b.key), &b.key)));
+    fields
 }
 
 impl FormState {
@@ -318,5 +338,54 @@ mod tests {
         assert_ne!(form.build_params().unwrap(), before);
         form.reset();
         assert_eq!(form.build_params().unwrap(), before);
+    }
+
+    fn form_for(schema: Value) -> FormState {
+        let d = Descriptor {
+            id: "x".into(),
+            version: "1".into(),
+            class: workload_api::WorkloadClass::Cpu,
+            name: "x".into(),
+            description: String::new(),
+            stresses: Vec::new(),
+            params_schema: schema,
+            default_params: json!({}),
+            ops_unit: "op".into(),
+            requirements: Default::default(),
+            contract_version: workload_api::CONTRACT_VERSION,
+        };
+        FormState::from_descriptor(&d).unwrap()
+    }
+
+    fn keys(form: &FormState) -> Vec<&str> {
+        form.fields.iter().map(|f| f.key.as_str()).collect()
+    }
+
+    #[test]
+    fn x_order_and_enum_descriptions() {
+        let form = form_for(json!({"$schema":"https://json-schema.org/draft/2020-12/schema","type":"object",
+            "additionalProperties":false,"x-order":["b","a"],
+            "properties":{"a":{"type":"string","enum":["x","y"],"enumDescriptions":["hx","hy"]},
+                "b":{"type":"integer"},"c":{"type":"boolean"}}}));
+        assert_eq!(keys(&form), ["b", "a", "c"]);
+        let a = form.fields.iter().find(|f| f.key == "a").unwrap();
+        assert_eq!(a.option_help, ["hx", "hy"]);
+        assert!(form.build_params().is_ok());
+    }
+
+    #[test]
+    fn mismatched_or_misplaced_enum_descriptions_are_dropped() {
+        let form = form_for(json!({"type":"object","properties":{
+            "a":{"type":"string","enum":["x","y"],"enumDescriptions":["only one"]},
+            "b":{"type":"string","enumDescriptions":["no enum"]},
+            "c":{"type":"string","enum":["x","y"],"enumDescriptions":["h",1]}}}));
+        assert!(form.fields.iter().all(|f| f.option_help.is_empty()));
+    }
+
+    #[test]
+    fn no_x_order_is_alphabetical() {
+        let form = form_for(json!({"type":"object","properties":{
+            "c":{"type":"integer"},"a":{"type":"integer"},"b":{"type":"integer"}}}));
+        assert_eq!(keys(&form), ["a", "b", "c"]);
     }
 }
