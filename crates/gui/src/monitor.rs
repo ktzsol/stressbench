@@ -9,6 +9,7 @@ use egui_plot::{Corner, HoverPosition, Legend, Line, LineStyle, Plot, PlotBounds
 use engine::RunStatus;
 use store::score::RunScore;
 use telemetry::{ChannelDesc, ChannelKind};
+use workload_api::WorkloadClass;
 
 /// Groups with more series than this plot only the highest, average and lowest value.
 pub(crate) const AGG_THRESHOLD: usize = 6;
@@ -69,6 +70,70 @@ pub(crate) struct ChartGroup {
 
 fn provider(d: &ChannelDesc) -> &str {
     d.id.split_once('.').map_or(d.id.as_str(), |(p, _)| p)
+}
+
+/// Providers whose sensors matter for a workload class; None = all providers relevant.
+/// Memory and storage workloads have no sensors of their own (no DIMM or drive telemetry exists; storage I/O load
+/// shows on the CPU), so they follow the CPU. The combined system workload loads everything. Synthetic telemetry is
+/// always relevant so the dev/smoke path shows data.
+pub(crate) fn relevant_providers(class: Option<WorkloadClass>, workload_id: &str) -> Option<&'static [&'static str]> {
+    if workload_id == "sys.combined" {
+        return None;
+    }
+    match class? {
+        WorkloadClass::Cpu | WorkloadClass::Memory | WorkloadClass::Storage => Some(&["amd", "intel", "synthetic"]),
+        WorkloadClass::Gpu => Some(&["nvml", "synthetic"]),
+    }
+}
+
+/// Splits `groups` into (relevant, other), keeping the order within each half. A group is relevant iff the provider of
+/// its first series is in `relevant`; None = everything is relevant.
+pub(crate) fn split_relevant(
+    groups: Vec<ChartGroup>,
+    descs: &[&ChannelDesc],
+    relevant: Option<&[&str]>,
+) -> (Vec<ChartGroup>, Vec<ChartGroup>) {
+    let Some(list) = relevant else { return (groups, Vec::new()) };
+    groups.into_iter().partition(|g| g.series.first().is_none_or(|&i| list.contains(&provider(descs[i]))))
+}
+
+/// Why the relevant sensors are absent from the monitor; `warn` is set when a telemetry note says the provider failed.
+#[derive(Debug, PartialEq)]
+struct Notice {
+    text: String,
+    warn: bool,
+}
+
+/// The notice for a run whose relevant sensors are missing; None when there is nothing to say: all providers are
+/// relevant, a relevant group exists, the run has no telemetry channels, or telemetry was switched off.
+fn missing_notice(
+    relevant: Option<&[&str]>,
+    have_relevant: bool,
+    has_series: bool,
+    notes: &[String],
+) -> Option<Notice> {
+    let list = relevant?;
+    if have_relevant || !has_series || notes.iter().any(|n| n == "telemetry: off") {
+        return None;
+    }
+    let (label, marker) = if list.contains(&"nvml") {
+        ("GPU", "telemetry: NVML unavailable")
+    } else {
+        ("CPU", "telemetry: PawnIO unavailable")
+    };
+    Some(match notes.iter().find(|n| n.starts_with(marker)) {
+        Some(n) => Notice {
+            text: format!("{label} sensors unavailable: {}", n.strip_prefix("telemetry: ").unwrap_or(n)),
+            warn: true,
+        },
+        None => Notice { text: format!("No {label} sensors in this run"), warn: false },
+    })
+}
+
+fn notice(ui: &mut egui::Ui, n: &Notice) {
+    let text = RichText::new(n.text.as_str());
+    let text = if n.warn { text.color(theme::warn(ui)) } else { text.weak() };
+    ui.add(egui::Label::new(text).wrap());
 }
 
 /// Instance prefixes stripped from a channel id's role: "core", "gpu", "ccd" followed by >=1 ASCII digit and '_'.
@@ -361,7 +426,12 @@ fn draw_plot(ui: &mut egui::Ui, id: &str, x: (f64, f64), y: (f64, f64), vf: ValF
 /// Shared inputs of the plotting pages.
 struct View<'a> {
     live: &'a LiveRun,
+    /// Groups of the sensors relevant to the running workload.
     groups: &'a [ChartGroup],
+    /// The remaining groups, shown under "Other sensors".
+    other: &'a [ChartGroup],
+    /// Set when no relevant group exists.
+    missing: Option<&'a Notice>,
     scratch: &'a [Vec<PlotPoint>],
     x: (f64, f64),
     dark: bool,
@@ -723,13 +793,19 @@ fn result_section(ui: &mut egui::Ui, live: &LiveRun, s: &engine::RunSummary, sco
     });
 }
 
-fn glance_section(ui: &mut egui::Ui, live: &LiveRun, groups: &[ChartGroup]) {
+fn glance_section(ui: &mut egui::Ui, live: &LiveRun, groups: &[ChartGroup], missing: Option<&Notice>) {
     let graphs: Vec<&ChartGroup> = groups.iter().filter(|g| g.graph).collect();
-    if graphs.is_empty() {
+    if graphs.is_empty() && missing.is_none() {
         return;
     }
     card(ui, |ui| {
         ui.heading("Sensors at a glance");
+        if let Some(m) = missing {
+            notice(ui, m);
+        }
+        if graphs.is_empty() {
+            return;
+        }
         egui::Grid::new("glance-grid").striped(true).num_columns(3).show(ui, |ui| {
             ui.strong("Sensor group");
             ui.strong("Now");
@@ -758,7 +834,15 @@ fn overview(ui: &mut egui::Ui, v: &View<'_>, score: Option<&RunScore>) {
         result_section(ui, v.live, s, score);
     }
     throughput_card(ui, v);
-    glance_section(ui, v.live, v.groups);
+    glance_section(ui, v.live, v.groups, v.missing);
+}
+
+fn graph_columns(ui: &mut egui::Ui, v: &View<'_>, n: usize, graphs: &[&ChartGroup]) {
+    ui.columns(n, |cols| {
+        for (k, g) in graphs.iter().enumerate() {
+            group_card(&mut cols[k % n], v, g);
+        }
+    });
 }
 
 fn graphs(ui: &mut egui::Ui, v: &View<'_>, n: usize) {
@@ -766,16 +850,31 @@ fn graphs(ui: &mut egui::Ui, v: &View<'_>, n: usize) {
         ui.weak("No sensor data (telemetry off or unavailable)");
         return;
     }
+    if let Some(m) = v.missing {
+        notice(ui, m);
+    }
     let graphs: Vec<&ChartGroup> = v.groups.iter().filter(|g| g.graph).collect();
-    if graphs.is_empty() {
-        ui.weak("No graphable sensors (see Table)");
+    let other: Vec<&ChartGroup> = v.other.iter().filter(|g| g.graph).collect();
+    if v.groups.is_empty() {
+        // Nothing relevant: show what exists rather than a collapsed section under an empty page.
+        if other.is_empty() {
+            ui.weak("No graphable sensors (see Table)");
+        } else {
+            graph_columns(ui, v, n, &other);
+        }
         return;
     }
-    ui.columns(n, |cols| {
-        for (k, g) in graphs.into_iter().enumerate() {
-            group_card(&mut cols[k % n], v, g);
-        }
-    });
+    if graphs.is_empty() {
+        ui.weak("No graphable sensors (see Table)");
+    } else {
+        graph_columns(ui, v, n, &graphs);
+    }
+    if !other.is_empty() {
+        egui::CollapsingHeader::new(format!("Other sensors ({})", other.len()))
+            .id_salt("monitor-other-graphs")
+            .default_open(false)
+            .show(ui, |ui| graph_columns(ui, v, n, &other));
+    }
 }
 
 fn stat_row(ui: &mut egui::Ui, name: &str, st: &LiveStats, f: impl Fn(f64) -> String) {
@@ -795,13 +894,31 @@ fn stat_header(ui: &mut egui::Ui) {
     ui.end_row();
 }
 
-fn table(ui: &mut egui::Ui, live: &LiveRun, groups: &[ChartGroup]) {
+fn table(ui: &mut egui::Ui, live: &LiveRun, groups: &[ChartGroup], other: &[ChartGroup], missing: Option<&Notice>) {
     egui::CollapsingHeader::new("Workload").id_salt("table-workload").default_open(true).show(ui, |ui| {
         egui::Grid::new("table-workload-grid").striped(true).num_columns(5).show(ui, |ui| {
             stat_header(ui);
             stat_row(ui, "Throughput", &live.throughput_stats, |v| fmt_rate(v, &live.ops_unit));
         });
     });
+    if let Some(m) = missing {
+        notice(ui, m);
+    }
+    if groups.is_empty() {
+        table_buckets(ui, live, other);
+        return;
+    }
+    table_buckets(ui, live, groups);
+    if !other.is_empty() {
+        egui::CollapsingHeader::new(format!("Other sensors ({})", other.len()))
+            .id_salt("monitor-other-table")
+            .default_open(false)
+            .show(ui, |ui| table_buckets(ui, live, other));
+    }
+}
+
+/// One collapsible section per (kind, provider, unit) bucket of `groups`.
+fn table_buckets(ui: &mut egui::Ui, live: &LiveRun, groups: &[ChartGroup]) {
     for (n, g) in groups.iter().enumerate() {
         if groups[..n].iter().any(|o| o.bucket == g.bucket) {
             continue;
@@ -833,6 +950,7 @@ fn fill_scratch(
     scratch: &mut Vec<Vec<PlotPoint>>,
     live: &LiveRun,
     groups: &[ChartGroup],
+    other: &[ChartGroup],
     page: MonitorPage,
     x: (f64, f64),
     columns: usize,
@@ -849,7 +967,7 @@ fn fill_scratch(
             live.throughput.decimate(x.0, x.1, columns, |t, v| scratch[0].push(PlotPoint::new(t, v)));
         }
         MonitorPage::Graphs => {
-            for g in groups.iter().filter(|g| g.graph) {
+            for g in groups.iter().chain(other).filter(|g| g.graph) {
                 if let Some(a) = agg_index(live, g) {
                     let s = agg_slot(live, a);
                     let agg = &live.aggs[a];
@@ -903,7 +1021,10 @@ pub(crate) fn ui(
     ui.separator();
 
     let descs: Vec<&ChannelDesc> = live.series.iter().map(|s| &s.desc).collect();
-    let groups = chart_groups(&descs);
+    let relevant = relevant_providers(live.workload_class, &live.workload_id);
+    // Aggregates are looked up by group id, so splitting the groups leaves them untouched.
+    let (groups, other) = split_relevant(chart_groups(&descs), &descs, relevant);
+    let missing = missing_notice(relevant, !groups.is_empty(), !descs.is_empty(), &live.notes);
     let salt = match *page {
         MonitorPage::Overview => "monitor-overview",
         MonitorPage::Graphs => "monitor-graphs",
@@ -931,15 +1052,23 @@ pub(crate) fn ui(
                 };
                 let ppp = ui.ctx().pixels_per_point();
                 let columns = ((ui.available_width() / n as f32 * ppp) as usize).max(1);
-                fill_scratch(scratch, live, &groups, page, x, columns);
-                let v = View { live, groups: &groups, scratch, x, dark: ui.visuals().dark_mode };
+                fill_scratch(scratch, live, &groups, &other, page, x, columns);
+                let v = View {
+                    live,
+                    groups: &groups,
+                    other: &other,
+                    missing: missing.as_ref(),
+                    scratch,
+                    x,
+                    dark: ui.visuals().dark_mode,
+                };
                 if page == MonitorPage::Overview {
                     overview(ui, &v, score.as_ref());
                 } else {
                     graphs(ui, &v, n);
                 }
             }
-            MonitorPage::Table => table(ui, live, &groups),
+            MonitorPage::Table => table(ui, live, &groups, &other, missing.as_ref()),
             MonitorPage::Log => log(ui, live),
         });
 }
@@ -1065,6 +1194,90 @@ mod tests {
     #[test]
     fn chart_groups_empty() {
         assert!(chart_groups(&[]).is_empty());
+    }
+
+    #[test]
+    fn relevant_providers_by_class() {
+        let cpu: &[&str] = &["amd", "intel", "synthetic"];
+        for c in [WorkloadClass::Cpu, WorkloadClass::Memory, WorkloadClass::Storage] {
+            assert_eq!(relevant_providers(Some(c), "x.y"), Some(cpu));
+        }
+        assert_eq!(relevant_providers(Some(WorkloadClass::Gpu), "gpu.rt"), Some(&["nvml", "synthetic"][..]));
+        assert_eq!(relevant_providers(None, "cpu.fft"), None);
+        // The combined workload is class Cpu but loads everything.
+        assert_eq!(relevant_providers(Some(WorkloadClass::Cpu), "sys.combined"), None);
+    }
+
+    fn split_titles(d: &[ChannelDesc], relevant: Option<&[&str]>) -> (Vec<String>, Vec<String>) {
+        let refs: Vec<&ChannelDesc> = d.iter().collect();
+        let (a, b) = split_relevant(chart_groups(&refs), &refs, relevant);
+        (a.into_iter().map(|g| g.title).collect(), b.into_iter().map(|g| g.title).collect())
+    }
+
+    #[test]
+    fn split_relevant_keeps_order_and_provider() {
+        let d = [
+            ch("nvml.gpu0_power", "W", ChannelKind::PowerW),
+            ch("amd.tctl", "C", ChannelKind::TemperatureC),
+            ch("nvml.gpu0_temp", "C", ChannelKind::TemperatureC),
+            ch("amd.package_power", "W", ChannelKind::PowerW),
+            ch("synthetic.sine", "", ChannelKind::Percent),
+        ];
+        // chart_groups orders by sensor kind; the split must keep that order within each half.
+        let all = titles(&d);
+        assert_eq!(all.len(), 5);
+        let keep = |wanted: &[&str]| -> Vec<String> {
+            all.iter().filter(|t| wanted.iter().any(|w| t.starts_with(w))).cloned().collect()
+        };
+        let (rel, other) = split_titles(&d, Some(&["amd", "intel", "synthetic"]));
+        assert_eq!(rel, keep(&["CPU", "Synthetic"]));
+        assert_eq!(other, keep(&["GPU"]));
+        assert_eq!((rel.len(), other.len()), (3, 2));
+        let (rel, other) = split_titles(&d, Some(&["nvml", "synthetic"]));
+        assert_eq!(rel, keep(&["GPU", "Synthetic"]));
+        assert_eq!(other, keep(&["CPU"]));
+        let (rel, other) = split_titles(&d, None);
+        assert_eq!(rel, all);
+        assert!(other.is_empty());
+        let only_gpu = [ch("nvml.gpu0_power", "W", ChannelKind::PowerW)];
+        let (rel, other) = split_titles(&only_gpu, Some(&["amd", "intel", "synthetic"]));
+        assert!(rel.is_empty());
+        assert_eq!(other, ["GPU \u{b7} Power"]);
+    }
+
+    #[test]
+    fn missing_notice_wording_and_silence() {
+        let cpu: Option<&[&str]> = Some(&["amd", "intel", "synthetic"]);
+        let gpu: Option<&[&str]> = Some(&["nvml", "synthetic"]);
+        let notes = |n: &[&str]| n.iter().map(|s| s.to_string()).collect::<Vec<_>>();
+        let n = missing_notice(cpu, false, true, &notes(&["telemetry: PawnIO unavailable (driver missing)"])).unwrap();
+        assert_eq!(n.text, "CPU sensors unavailable: PawnIO unavailable (driver missing)");
+        assert!(n.warn);
+        let n = missing_notice(gpu, false, true, &notes(&["telemetry: NVML unavailable (no dll)"])).unwrap();
+        assert_eq!(n.text, "GPU sensors unavailable: NVML unavailable (no dll)");
+        let n = missing_notice(cpu, false, true, &notes(&["telemetry: nvml (RTX)"])).unwrap();
+        assert_eq!((n.text.as_str(), n.warn), ("No CPU sensors in this run", false));
+        assert_eq!(missing_notice(gpu, false, true, &[]).unwrap().text, "No GPU sensors in this run");
+        // Nothing to say: all relevant, a relevant group exists, no channels, telemetry off.
+        assert!(missing_notice(None, false, true, &[]).is_none());
+        assert!(missing_notice(cpu, true, true, &[]).is_none());
+        assert!(missing_notice(cpu, false, false, &[]).is_none());
+        assert!(missing_notice(cpu, false, true, &notes(&["telemetry: off"])).is_none());
+    }
+
+    #[test]
+    fn other_group_reads_its_own_aggregate() {
+        let live = populated(false);
+        let descs: Vec<&ChannelDesc> = live.series.iter().map(|s| &s.desc).collect();
+        let cpu = relevant_providers(Some(WorkloadClass::Cpu), "x");
+        let (rel, other) = split_relevant(chart_groups(&descs), &descs, cpu);
+        let agg_titles = |gs: &[ChartGroup]| -> Vec<String> {
+            gs.iter().filter(|g| agg_index(&live, g).is_some()).map(|g| g.title.clone()).collect()
+        };
+        assert_eq!(agg_titles(&rel), ["CPU \u{b7} Clock"]);
+        assert_eq!(agg_titles(&other), ["GPU \u{b7} Power"]);
+        let g = other.iter().find(|g| g.title == "GPU \u{b7} Power").unwrap();
+        assert_eq!(live.aggs[agg_index(&live, g).unwrap()].group_id, g.id);
     }
 
     #[test]

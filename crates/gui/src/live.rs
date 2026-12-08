@@ -121,6 +121,8 @@ pub struct LiveRun {
     pub workload_name: String,
     /// Workload id of the run (for drift classification).
     pub workload_id: String,
+    /// Class of the running workload; None before `Started`.
+    pub(crate) workload_class: Option<workload_api::WorkloadClass>,
     /// Unit of `ops`.
     pub ops_unit: String,
     /// Telemetry series, in `Started.channels` order.
@@ -192,6 +194,7 @@ impl LiveRun {
         Self {
             workload_name: String::new(),
             workload_id: String::new(),
+            workload_class: None,
             ops_unit: String::new(),
             series: Vec::new(),
             throughput: RingSeries::new(RETENTION_SECS as usize),
@@ -294,6 +297,7 @@ impl LiveRun {
                 self.workers = vec![0; *threads as usize];
                 self.workload_name = descriptor.name.clone();
                 self.workload_id = spec.workload_id.clone();
+                self.workload_class = Some(descriptor.class);
                 self.workload_version = descriptor.version.clone();
                 self.spec = Some(spec.clone());
                 self.resolved_params = resolved_params.clone();

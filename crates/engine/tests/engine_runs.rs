@@ -1022,6 +1022,25 @@ fn gpu_class_runs_one_worker_for_any_thread_count() {
 }
 
 #[test]
+fn threads_auto_marks_engine_resolved_counts() {
+    let started_auto = |h: RunHandle| match collect(h, |_, _| {}).0.remove(0) {
+        RunEvent::Started { spec, .. } => (spec.threads, spec.threads_auto),
+        _ => panic!("first event is not Started"),
+    };
+    let mut s = spec(Mode::Stress, 0);
+    s.max_iterations = Some(1);
+    let (threads, auto) = started_auto(engine(B::Ok).start(s, vec![]).expect("start"));
+    assert!(auto && threads >= 1, "{threads} {auto}");
+    let mut s = spec(Mode::Stress, 2);
+    s.max_iterations = Some(1);
+    s.threads_auto = true; // a caller-supplied value is overwritten
+    assert_eq!(started_auto(engine(B::Ok).start(s, vec![]).expect("start")), (2, false));
+    // GPU under Pinning::None always runs one worker whatever was asked: automatic.
+    let (threads, auto) = started_auto(gpu_engine().start(gpu_spec(4), vec![]).expect("start"));
+    assert_eq!((threads, auto), (1, true));
+}
+
+#[test]
 fn gpu_class_rejects_pinning() {
     let mut s = gpu_spec(0);
     s.pinning = Pinning::Cores;

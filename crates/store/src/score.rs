@@ -272,9 +272,10 @@ pub fn evaluate_json(
 
 /// What makes the run differ from the reference run, user-readable; empty when the run is at reference settings.
 /// Mode, duration, repeats, soak, seed, verify_every, label, ambient and abort do not count: the score is a rate.
+/// A thread count the engine resolved from automatic (`threads_auto`) is the reference setting, not a custom one.
 pub fn custom_settings(r: &Reference, spec: &RunSpec, resolved: &Value) -> Vec<String> {
     let mut out = Vec::new();
-    if spec.threads != 0 {
+    if spec.threads != 0 && !spec.threads_auto {
         out.push(format!("threads {} (reference: auto)", spec.threads));
     }
     if spec.pinning != Pinning::None {
@@ -432,6 +433,33 @@ mod tests {
         assert!(list.iter().any(|l| l.contains("threads 8")), "{list:?}");
         assert_eq!(s.cell(), "—");
         assert_eq!(s.value(), None);
+    }
+
+    #[test]
+    fn engine_resolved_threads_stay_at_reference() {
+        let mut sp = spec("cpu.fft");
+        sp.threads = 32;
+        sp.threads_auto = true;
+        assert!(custom_settings(refr("cpu.fft"), &sp, &ref_params("cpu.fft")).is_empty());
+        let json = serde_json::to_string(&sp).unwrap();
+        let params = refr("cpu.fft").params_json;
+        let sum = serde_json::to_string(&ok_summary("cpu.fft", 1)).unwrap();
+        let s = evaluate_json("cpu.fft", "1.0.0", Some(&json), Some(params), Some(&sum));
+        assert!((scored(&s).0 - 10_000.0).abs() < 1e-6);
+        sp.threads_auto = false;
+        sp.threads = 8;
+        let list = custom_settings(refr("cpu.fft"), &sp, &ref_params("cpu.fft"));
+        assert!(list.iter().any(|l| l.contains("threads 8")), "{list:?}");
+    }
+
+    #[test]
+    fn spec_json_without_threads_auto_reads_false() {
+        let mut v = serde_json::to_value(spec("cpu.fft")).unwrap();
+        assert!(v.get("threads_auto").is_none());
+        v["threads"] = json!(8);
+        let sp: RunSpec = serde_json::from_value(v).unwrap();
+        assert!(!sp.threads_auto);
+        assert_eq!(sp.threads, 8);
     }
 
     #[test]
@@ -658,7 +686,7 @@ mod tests {
         ] {
             assert!(n.detail().starts_with("Not scored: "), "{n:?}");
         }
-        assert!(SCORE_SCALE > 0.0);
+        const { assert!(SCORE_SCALE > 0.0) };
     }
 
     /// The reference box persisted these exact params strings; replaying them must score as the reference.

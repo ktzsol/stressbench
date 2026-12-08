@@ -324,6 +324,8 @@ impl Engine {
         }
         let sys = platform::cached().clone();
         let (threads, affinity, cycle) = plan_threads(&spec, &descriptor, &sys.topology)?;
+        spec.threads_auto =
+            spec.threads == 0 || (descriptor.class == WorkloadClass::Gpu && spec.pinning == Pinning::None);
         spec.threads = threads;
 
         let run_id = uuid::Uuid::new_v4();

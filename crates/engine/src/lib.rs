@@ -153,6 +153,10 @@ pub struct RunSpec {
     /// entered.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub ambient_c: Option<f64>,
+    /// True when `threads` was resolved from 0 (automatic) by `Engine::start`; set by the engine, any caller value is
+    /// overwritten.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub threads_auto: bool,
 }
 
 /// Lowest accepted room temperature, °C.
@@ -264,6 +268,7 @@ impl RunSpec {
             load_schedule: None,
             soak: None,
             ambient_c: None,
+            threads_auto: false,
         }
     }
 }
