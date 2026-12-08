@@ -26,9 +26,9 @@ use telemetry::synthetic::SyntheticProvider;
 use workload_api::{Mode, WorkloadClass};
 
 #[derive(Parser)]
-#[command(name = "stressbench", version, about = "Stress and benchmark harness")]
+#[command(name = "stressbench", version, about = "Stress test and benchmark PC hardware; every workload checks its own results")]
 struct Cli {
-    /// Path of the SQLite database.
+    /// Results database file.
     #[arg(long, global = true)]
     db: Option<PathBuf>,
     #[command(subcommand)]
@@ -40,15 +40,15 @@ struct Cli {
 enum Cmd {
     /// List workloads.
     List {
-        /// Load a workload plugin DLL (absolute path; repeatable).
+        /// Load a plugin DLL (absolute path; repeatable).
         #[arg(long = "plugin", value_name = "PATH")]
         plugins: Vec<PathBuf>,
     },
-    /// Describe a workload as JSON.
+    /// Show a workload's details and parameters (JSON).
     Describe {
         /// Workload id.
         id: String,
-        /// Load a workload plugin DLL (absolute path; repeatable).
+        /// Load a plugin DLL (absolute path; repeatable).
         #[arg(long = "plugin", value_name = "PATH")]
         plugins: Vec<PathBuf>,
     },
@@ -72,21 +72,21 @@ enum Cmd {
         #[arg(long)]
         json: bool,
     },
-    /// Compare labelled configurations (mean, 95% CI, change vs baseline, significance).
+    /// Compare labelled runs against a baseline.
     Compare(report::CompareArgs),
-    /// Find the peak before a throughput regression across labelled configurations, normalised by reference clock.
+    /// Find where throughput started dropping across labelled runs.
     Regress(report::RegressArgs),
-    /// Track labelled baseline runs across days: per-series drift of throughput, clock, ops/MHz and clock stretch.
+    /// Show how baseline runs drift over days.
     Track(report::TrackArgs),
     /// Export stored runs as JSON or CSV.
     Export(report::ExportArgs),
-    /// Write an HTML or Markdown report of a run or a comparison.
+    /// Write an HTML or Markdown report.
     #[command(subcommand)]
     Report(report_cmd::ReportCmd),
-    /// Export, import or inspect portable run bundles (.sbrun).
+    /// Export, import or inspect run bundles (.sbrun).
     #[command(subcommand)]
     Bundle(bundle_cmd::BundleCmd),
-    /// Named workload sequences (suites): list, show, validate, run.
+    /// List, show, check or run suites (workload sequences).
     #[command(subcommand)]
     Suite(suite_cmd::SuiteCmd),
     /// Print system information as JSON.
@@ -96,12 +96,12 @@ enum Cmd {
         /// Run id.
         run_id: i64,
     },
-    /// Per-core quality map of a stored pinned cpu.* run (errors, WHEA/MCA, clock stretch, VID).
+    /// Per-core errors and clocks of a pinned CPU run.
     Cores {
         /// Run id.
         run_id: i64,
     },
-    /// Sample the hardware sensors (AMD or Intel via PawnIO, NVIDIA via NVML) a few times and print them.
+    /// Print hardware sensor readings.
     Sensors {
         /// Directory holding the PawnIO module blobs.
         #[arg(long)]
@@ -113,45 +113,46 @@ enum Cmd {
         #[arg(long, default_value_t = 3)]
         count: u32,
     },
-    /// Print recent WHEA-Logger events (or Kernel-WHEA entries, or MCA bank kinds) (no run).
+    /// List recent hardware errors (WHEA) logged by Windows.
     HwErrors {
         /// Maximum number of events.
         #[arg(long, default_value_t = 20)]
         max: usize,
-        /// List the MCA bank kinds (IPID) instead of WHEA events (needs PawnIO and elevation).
+        /// List MCA bank types instead (needs PawnIO).
         #[arg(long)]
         banks: bool,
-        /// List Kernel-WHEA/Operational event 42 entries (decoded WHEA event log entries) instead of WHEA-Logger events.
+        /// List Kernel-WHEA event 42 entries instead.
         #[arg(long, conflicts_with = "banks")]
         kernel: bool,
         /// Directory with the PawnIO modules (with --banks).
         #[arg(long)]
         pawnio_modules: Option<PathBuf>,
     },
-    /// Read and decode DIMM SPD over SMBus (read-only; needs PawnIO and elevation).
+    // Only allow-listed page-select writes are issued (SPD5118 MR11, EE1004 page 0/1) and page 0 is always restored.
+    // The PIIX4 port is never switched unless --port is given. Interrupting the command (Ctrl+C) mid-scan can leave
+    // an SPD5118 on a non-zero page; this command then refuses to touch it (MR0/MR1 read 0) until a power cycle.
+    // The whole scan takes about 1-2 s.
+    /// Read memory module (SPD) data (read-only; needs PawnIO).
     ///
-    /// Only allow-listed page-select writes are issued (SPD5118 MR11, EE1004 page 0/1) and page 0 is always restored.
-    /// The PIIX4 port is never switched unless --port is given. Interrupting the command (Ctrl+C) mid-scan can leave
-    /// an SPD5118 on a non-zero page; this command then refuses to touch it (MR0/MR1 read 0) until a power cycle.
-    /// The whole scan takes about 1-2 s.
+    /// Do not interrupt: Ctrl+C mid-scan can leave a module unreadable until a power cycle.
     Spd {
         /// Directory holding the PawnIO module blobs.
         #[arg(long)]
         pawnio_modules: Option<PathBuf>,
-        /// Select this PIIX4 SMBus port (0..=2) for the scan; restored afterwards. Default: leave the port alone.
+        /// Use this PIIX4 SMBus port (0-2), then restore it.
         #[arg(long, value_parser = clap::value_parser!(u8).range(0..=2))]
         port: Option<u8>,
         /// Print JSON instead of text.
         #[arg(long)]
         json: bool,
-        /// Include a hex dump of the raw image (serial bytes masked unless --serial).
+        /// Add a hex dump (serial masked unless --serial).
         #[arg(long)]
         raw: bool,
         /// Show the DIMM serial number.
         #[arg(long)]
         serial: bool,
     },
-    /// Show NVMe SMART / health for every physical drive (read-only).
+    /// Show NVMe drive health (read-only).
     Nvme {
         /// Print JSON instead of text.
         #[arg(long)]
@@ -209,12 +210,12 @@ enum PinArg {
 struct RunArgs {
     /// Workload id.
     id: String,
-    /// Load a workload plugin DLL (absolute path; repeatable).
+    /// Load a plugin DLL (absolute path; repeatable).
     #[arg(long = "plugin", value_name = "PATH")]
     plugins: Vec<PathBuf>,
     #[arg(long, value_enum, default_value = "stress")]
     mode: ModeArg,
-    /// Duration per repeat, e.g. 60s.
+    /// Time per repeat, e.g. 60s.
     #[arg(long, default_value = "60s", value_parser = humantime::parse_duration)]
     duration: Duration,
     /// Iteration cap per worker per repeat.
@@ -226,19 +227,19 @@ struct RunArgs {
     /// Worker threads (0 = all).
     #[arg(long, default_value_t = 0)]
     threads: u32,
-    /// Parameter override key=value (repeatable).
+    /// Set a parameter, key=value (repeatable).
     #[arg(short = 'p', long = "param", value_parser = params::parse_kv)]
     params: Vec<(String, Value)>,
-    /// JSON file with a params object.
+    /// JSON file of parameters.
     #[arg(long)]
     params_file: Option<PathBuf>,
-    /// Configuration label.
+    /// Label for this run, used by compare and track.
     #[arg(long)]
     label: Option<String>,
-    /// Seed.
+    /// Random seed.
     #[arg(long, default_value_t = 0x5EED)]
     seed: u64,
-    /// Verify after every Nth iteration.
+    /// Check results every Nth iteration.
     #[arg(long, default_value_t = 1)]
     verify_every: u32,
     /// Stop on first error (default: true in stress mode, false in bench mode).
@@ -247,31 +248,31 @@ struct RunArgs {
     /// Telemetry sampling interval.
     #[arg(long, default_value = "500ms", value_parser = humantime::parse_duration)]
     telemetry_interval: Duration,
-    /// Thread pinning policy: none, physical-first, cores, core-cycle.
+    /// Pin worker threads to cores.
     #[arg(long, value_enum, default_value = "none")]
     pin: PinArg,
-    /// Core ids for --pin cores / core-cycle, comma-separated (default: all cores). Single-core: --pin cores --cores N.
+    /// Core ids for --pin cores or core-cycle, comma-separated (default: all).
     #[arg(long, value_delimiter = ',')]
     cores: Vec<u32>,
     /// Time per core with --pin core-cycle.
     #[arg(long, default_value = "30s", value_parser = humantime::parse_duration)]
     dwell: Duration,
-    /// Idle↔load transition schedule: load 250ms, then all workers idle 2ms, 20ms, 200ms, 2s in turn.
+    /// Alternate load and short idle gaps to expose unstable clock changes.
     #[arg(long)]
     transitions: bool,
-    /// Load window per cycle (implies --transitions).
+    /// Load time per cycle (default 250ms; implies --transitions).
     #[arg(long, value_parser = humantime::parse_duration)]
     load: Option<Duration>,
-    /// Idle lengths cycled after each load window, comma-separated (implies --transitions).
+    /// Idle times to cycle, comma-separated (default 2ms,20ms,200ms,2s; implies --transitions).
     #[arg(long, value_delimiter = ',', value_parser = humantime::parse_duration)]
     idle: Vec<Duration>,
-    /// Idle before the load with telemetry recording, a humantime duration (e.g. 2m); enables the soak phases.
+    /// Record idle sensors this long before the load, e.g. 2m.
     #[arg(long, value_parser = humantime::parse_duration)]
     idle_before: Option<Duration>,
-    /// Idle after the load with telemetry recording, a humantime duration; enables the soak phases.
+    /// Record sensors this long after the load.
     #[arg(long, value_parser = humantime::parse_duration)]
     cooldown: Option<Duration>,
-    /// Room temperature in °C (optional; thermal results also show the steady temperature over it).
+    /// Room temperature in °C, to show temperature over ambient.
     #[arg(long, value_name = "°C", allow_negative_numbers = true, value_parser = parse_ambient)]
     ambient: Option<f64>,
     /// Do not store the run.
@@ -305,8 +306,7 @@ fn load_schedule_of(a: &RunArgs) -> Option<LoadSchedule> {
 // Telemetry and hardware-error source options shared by `run` and `suite run`.
 #[derive(Args, Clone)]
 struct SourceArgs {
-    /// Telemetry source: auto (PawnIO and NVML, each best-effort), pawnio (AMD Zen or Intel CPU), nvml (NVIDIA only),
-    /// synthetic (fake data), none.
+    /// Sensor source (synthetic = fake data).
     #[arg(long, value_enum, default_value = "auto")]
     telemetry: TelemetryArg,
     /// Directory holding the PawnIO module blobs.
@@ -315,7 +315,7 @@ struct SourceArgs {
     /// Disable telemetry (same as --telemetry none).
     #[arg(long)]
     no_telemetry: bool,
-    /// Hardware error detection: auto (WHEA + MCA, each if available), whea, mca, none.
+    /// Hardware error detection.
     #[arg(long, value_enum, default_value = "auto")]
     hw_errors: HwErrorsArg,
 }
@@ -323,23 +323,22 @@ struct SourceArgs {
 // `--abort-*` options shared by `run` and `suite run`.
 #[derive(Args, Clone)]
 struct AbortArgs {
-    /// Abort the run when any temperature channel reaches this many °C.
+    /// Abort at this temperature (°C) on any sensor.
     #[arg(long, value_name = "C")]
     abort_temp: Option<f64>,
-    /// Abort the run when any measured power channel reaches this many W (applies to every measured power channel, CPU
-    /// and GPU alike; use --abort-channel to target one).
+    /// Abort at this power (W) on any measured CPU or GPU channel.
     #[arg(long, value_name = "W")]
     abort_power: Option<f64>,
-    /// Abort the run when the named telemetry channel reaches MAX, e.g. nvml.gpu0_temp=85 (repeatable).
+    /// Abort when a sensor reaches MAX, e.g. nvml.gpu0_temp=85 (repeatable).
     #[arg(long, value_name = "ID=MAX")]
     abort_channel: Vec<String>,
-    /// Abort the run once this many hardware errors were detected (replaces stop-on-first-hardware-error).
+    /// Abort after N hardware errors (instead of stopping at the first).
     #[arg(long, value_name = "N")]
     abort_hw_errors: Option<u64>,
-    /// Abort the run when one iteration of a worker runs longer than this (watchdog for a single iteration), e.g. 30s.
+    /// Abort if one iteration runs longer than this, e.g. 30s.
     #[arg(long, value_name = "DURATION", value_parser = humantime::parse_duration)]
     abort_stall: Option<Duration>,
-    /// Consecutive telemetry samples at/over a limit needed to abort (default 1).
+    /// Samples over a limit needed to abort (default 1).
     #[arg(long, value_name = "N")]
     abort_sustain: Option<u32>,
 }
@@ -662,8 +661,8 @@ fn cmd_cores(db: &std::path::Path, id: i64) -> Result<u8, String> {
             print!("{}", report::core_map_text(&m, unit.as_deref().unwrap_or("ops")));
         }
         None => println!(
-            "run {id}: no per-core map (needs a stored cpu.* run pinned with --pin cores or --pin core-cycle, or a sys.* run with a CPU \
-             role pinned with --pin physical-first or --pin cores, that stored pinned iterations)"
+            "run {id}: no per-core map; needs a stored cpu.* or sys.* run with pinned CPU workers \
+             (--pin cores, or core-cycle for cpu.*)"
         ),
     }
     Ok(0)
@@ -788,7 +787,7 @@ fn cmd_hw_banks(pawnio_modules: Option<&Path>) -> Result<u8, String> {
     };
     if poller.virtualized() {
         println!(
-            "note: hypervisor present (e.g. Hyper-V/VBS): MCA banks are virtualized; reads are likely all zero. WHEA is the reliable error source here."
+            "note: a hypervisor (Hyper-V/VBS) is running, so MCA reads are likely zero; rely on WHEA."
         );
     }
     let kinds = poller.bank_kinds();
@@ -1165,7 +1164,7 @@ fn pcie_row_lines(row: &PcieRow) -> Vec<String> {
     if pcie_below((row.cur_gen, row.cur_width), best) {
         let tail = if row.kind == "nvme" { " (the slot may be the limit)" } else { "" };
         out.push(format!(
-            "  note: below {label} \u{2014} links drop speed at idle to save power; recheck under load (any gpu.* / storage.* run records the loaded link){tail}"
+            "  note: below {label}; links slow down when idle (a gpu.* or storage.* run records the loaded link){tail}"
         ));
     }
     if row.has_slot && pcie_below((row.slot_max_gen, row.slot_max_width), dev_max) {
@@ -1487,7 +1486,7 @@ fn open_telemetry(
                 }
             }
             if providers.is_empty() && !quiet {
-                eprintln!("telemetry: running without telemetry (--telemetry synthetic for fake data)");
+                eprintln!("telemetry: running without telemetry");
             }
         }
     }
@@ -1822,11 +1821,11 @@ impl Live {
             RunEvent::VerifyFailed { repeat, worker, index, errors, detail, lp, .. } => {
                 self.errors += errors;
                 let on = lp.map(|l| format!(" on cpu {}:{}", l.group, l.number)).unwrap_or_default();
-                eprintln!("VERIFY FAILED rep {repeat} worker {worker} iter {index}: {errors} error(s): {detail}{on}");
+                eprintln!("VERIFY FAILED rep {} worker {worker} iter {index}: {errors} error(s): {detail}{on}", repeat + 1);
             }
             RunEvent::WorkloadError { repeat, worker, error, lp, .. } => {
                 let on = lp.map(|l| format!(" on cpu {}:{}", l.group, l.number)).unwrap_or_default();
-                eprintln!("WORKLOAD ERROR rep {repeat} worker {worker}: {error}{on}");
+                eprintln!("WORKLOAD ERROR rep {} worker {worker}: {error}{on}", repeat + 1);
             }
             RunEvent::AbortLimit { abort, .. } => eprintln!("ABORT: {}", abort.detail),
             RunEvent::HardwareError { error, .. } => {
@@ -2503,7 +2502,7 @@ mod tests {
         };
         let l = pcie_row_lines(&r);
         assert_eq!(l[0], "RTX  current Gen1 x16  device max Gen5 x16  slot max Gen4 x16");
-        assert!(l[1].contains("below the best link this slot allows") && l[1].contains("recheck under load"), "{l:?}");
+        assert!(l[1].contains("below the best link this slot allows") && l[1].contains("links slow down when idle"), "{l:?}");
         assert_eq!(l[2], "  note: the slot/host limits this GPU to Gen4 x16");
         r.cur_gen = Some(4);
         r.slot_max_gen = Some(5);
@@ -2529,7 +2528,7 @@ mod tests {
         let l = pcie_row_lines(&r);
         assert_eq!(l.len(), 2, "{l:?}");
         assert_eq!(l[1], "  note: the slot/host limits this GPU to Gen4 x16");
-        assert!(!l.iter().any(|s| s.contains("recheck under load")));
+        assert!(!l.iter().any(|s| s.contains("links slow down when idle")));
     }
 
     #[test]

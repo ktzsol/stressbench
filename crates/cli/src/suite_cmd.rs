@@ -26,7 +26,7 @@ pub enum SuiteCmd {
         #[arg(long)]
         json: bool,
     },
-    /// Print one suite's definition as JSON (pretty).
+    /// Print a suite as JSON.
     #[command(group = ArgGroup::new("target").required(true).multiple(false).args(["name", "file"]))]
     Show {
         /// Suite name.
@@ -35,7 +35,7 @@ pub enum SuiteCmd {
         #[arg(long)]
         file: Option<PathBuf>,
     },
-    /// Validate a suite against the installed workloads without running it.
+    /// Check a suite without running it.
     #[command(group = ArgGroup::new("target").required(true).multiple(false).args(["name", "file"]))]
     Validate {
         /// Suite name.
@@ -43,11 +43,11 @@ pub enum SuiteCmd {
         /// Read the suite from this file instead.
         #[arg(long)]
         file: Option<PathBuf>,
-        /// Load a workload plugin DLL (absolute path; repeatable).
+        /// Load a plugin DLL (absolute path; repeatable).
         #[arg(long = "plugin", value_name = "PATH")]
         plugins: Vec<PathBuf>,
     },
-    /// Run a suite: pre-flight every step on this machine, then run the steps in order.
+    /// Check every step, then run them in order.
     #[command(group = ArgGroup::new("target").required(true).multiple(false).args(["name", "file"]))]
     Run(SuiteRunArgs),
 }
@@ -60,13 +60,13 @@ pub struct SuiteRunArgs {
     /// Read the suite from this file instead.
     #[arg(long)]
     file: Option<PathBuf>,
-    /// Load a workload plugin DLL (absolute path; repeatable).
+    /// Load a plugin DLL (absolute path; repeatable).
     #[arg(long = "plugin", value_name = "PATH")]
     plugins: Vec<PathBuf>,
-    /// Configuration label for every run of the suite (overrides the suite's own label).
+    /// Label for every run (overrides the suite's).
     #[arg(long)]
     label: Option<String>,
-    /// Room temperature in °C (optional; thermal results also show the steady temperature over it).
+    /// Room temperature in °C, to show temperature over ambient.
     #[arg(long, value_name = "°C", allow_negative_numbers = true, value_parser = crate::parse_ambient)]
     ambient: Option<f64>,
     /// Do not store the suite or its runs.

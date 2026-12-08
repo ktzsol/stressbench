@@ -24,7 +24,7 @@ impl WorkloadFactory for FftFactory {
             version: "1.0.0".into(),
             class: WorkloadClass::Cpu,
             name: "FFT (FP SIMD)".into(),
-            description: "Heavy floating-point math on every CPU core (the kind used in audio and signal processing), checked for errors.".into(),
+            description: "Heavy floating-point math on every core. The hottest CPU stability test.".into(),
             stresses: vec!["CPU cores".to_string(), "floating-point SIMD (SSE2/AVX2/AVX-512)".to_string(), "L2 cache".to_string(), "maximum heat".to_string()],
             params_schema: json!({
                 "$schema": "https://json-schema.org/draft/2020-12/schema",

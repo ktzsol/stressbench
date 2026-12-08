@@ -1,6 +1,6 @@
 {
   "name": "baseline",
-  "description": "Short fixed benchmark set for longitudinal tracking (Track tab).",
+  "description": "Short benchmarks to repeat over time and follow on the Track tab.",
   "label": "baseline",
   "on_failure": "continue",
   "abort": { "stall": "5m" },

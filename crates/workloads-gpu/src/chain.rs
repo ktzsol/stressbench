@@ -73,11 +73,11 @@ impl WorkloadFactory for ChainFactory {
                     },
                     "target_ms": {
                         "type": "integer", "minimum": 10, "maximum": 250, "default": DEFAULT_TARGET_MS,
-                        "description": "GPU time per submit, set by calibration"
+                        "description": "Target GPU time per batch, in ms"
                     },
                     "device": {
                         "type": "integer", "minimum": -1, "maximum": 15, "default": -1,
-                        "description": "Vulkan device index in enumeration order (-1 = auto: first discrete GPU, else the first usable device)"
+                        "description": "GPU to use, in Vulkan order (-1 = first discrete GPU, else first usable)"
                     }
                 }
             }),

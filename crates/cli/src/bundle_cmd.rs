@@ -7,15 +7,14 @@ use store::{BundleOptions, StoreError};
 /// Subcommands of `bundle`.
 #[derive(Subcommand)]
 pub enum BundleCmd {
-    /// Write stored runs to a portable .sbrun bundle (redacted by default).
+    // Redaction strips the storage "dir" parameter, the PawnIO library path and the user-profile part of paths in
+    // text; the label, GPU PCI/LUID and memory part numbers are kept. Without --out the bundle goes to a new file in
+    // %LOCALAPPDATA%\Stressbench\bundles and its path is printed.
+    // Compare keeps the full resolved parameters of a run, so a redacted storage run (dir = "<redacted>") is reported
+    // as a mixed configuration against local storage runs; imported storage runs compare fine among themselves.
+    /// Save runs to a .sbrun file (paths redacted by default).
     ///
-    /// Redaction strips the storage "dir" parameter, the PawnIO library path and the user-profile part of paths in
-    /// text; the label, GPU PCI/LUID and memory part numbers are kept. Without --out the bundle goes to a new file in
-    /// %LOCALAPPDATA%\Stressbench\bundles and its path is printed.
-    ///
-    /// Known limitation: compare keeps the full resolved parameters of a run, so a redacted storage run (dir =
-    /// "<redacted>") is reported as a mixed configuration against local storage runs. Compare imported storage runs
-    /// among themselves, use --allow-mixed, or export with --no-redact.
+    /// Known limitation: redacted storage runs compare as mixed (use --allow-mixed or --no-redact).
     Export {
         /// Ids of the runs to export.
         #[arg(required = true, num_args = 1..)]
@@ -23,7 +22,7 @@ pub enum BundleCmd {
         /// Output file (must not exist). Default: a new file in the bundles folder.
         #[arg(short, long)]
         out: Option<PathBuf>,
-        /// Keep paths and other redacted fields as stored.
+        /// Keep paths and other redacted fields.
         #[arg(long)]
         no_redact: bool,
     },

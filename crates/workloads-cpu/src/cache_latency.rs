@@ -28,7 +28,7 @@ impl WorkloadFactory for CacheLatencyFactory {
             version: "1.0.0".into(),
             class: WorkloadClass::Cpu,
             name: "Cache/memory load latency".into(),
-            description: "Measures how quickly the CPU can fetch data from its caches, and checks every result for errors.".into(),
+            description: "Times how fast the CPU reads from its caches and RAM. A light load that can expose unstable undervolts.".into(),
             stresses: vec!["L3 cache".to_string(), "RAM latency".to_string(), "high clocks".to_string(), "moderate heat".to_string()],
             params_schema: json!({
                 "$schema": "https://json-schema.org/draft/2020-12/schema",

@@ -59,10 +59,10 @@ const SPACING: f64 = 3.0;
 const INSTANCE_SEED: u64 = 0x5EED_7007;
 
 const VK_DEVICE_TEXT: &str =
-    "Vulkan device index in enumeration order (-1 = auto: first discrete GPU, else the first usable device)";
-const RT_DESCRIPTION: &str = "Renders a ray-traced 3D scene off-screen using Vulkan to load the GPU's ray-tracing hardware, checked for errors.";
+    "GPU to use, in Vulkan order (-1 = first discrete GPU, else first usable)";
+const RT_DESCRIPTION: &str = "Renders a ray-traced scene off-screen with Vulkan. Tests the ray-tracing hardware.";
 #[cfg(windows)]
-const RT_D3D12_DESCRIPTION: &str = "Renders a ray-traced 3D scene off-screen using DirectX 12 to load the GPU's ray-tracing hardware, checked for errors.";
+const RT_D3D12_DESCRIPTION: &str = "Renders a ray-traced scene off-screen with DirectX 12. Tests the ray-tracing hardware.";
 
 /// The shared descriptor body; only id, name, description and the `device` parameter text differ per backend.
 fn rt_descriptor(id: &str, name: &str, description: &str, device_text: &str) -> Descriptor {
@@ -81,7 +81,7 @@ fn rt_descriptor(id: &str, name: &str, description: &str, device_text: &str) -> 
             "properties": {
                 "width": {
                     "type": "integer", "minimum": MIN_WIDTH, "maximum": MAX_WIDTH, "default": DEFAULT_WIDTH,
-                    "description": "Image width in pixels (one thread per pixel)"
+                    "description": "Image width in pixels"
                 },
                 "height": {
                     "type": "integer", "minimum": MIN_HEIGHT, "maximum": MAX_HEIGHT, "default": DEFAULT_HEIGHT,
@@ -89,19 +89,19 @@ fn rt_descriptor(id: &str, name: &str, description: &str, device_text: &str) -> 
                 },
                 "objects": {
                     "type": "integer", "minimum": 1, "maximum": MAX_OBJECTS, "default": DEFAULT_OBJECTS,
-                    "description": "Torus instances on a square grid"
+                    "description": "Objects in the scene"
                 },
                 "detail": {
                     "type": "integer", "minimum": MIN_DETAIL, "maximum": MAX_DETAIL, "default": DEFAULT_DETAIL,
-                    "description": "Torus tessellation: detail x detail quads (2 * detail^2 triangles per torus)"
+                    "description": "Mesh detail (2 × detail² triangles per object)"
                 },
                 "rays": {
                     "type": "integer", "minimum": 1, "maximum": MAX_RAYS, "default": DEFAULT_RAYS,
-                    "description": "Rays per pixel per frame, including the primary ray"
+                    "description": "Rays per pixel per frame"
                 },
                 "target_ms": {
                     "type": "integer", "minimum": 10, "maximum": MAX_TARGET_MS, "default": DEFAULT_TARGET_MS,
-                    "description": "GPU time per submit, set by calibration"
+                    "description": "Target GPU time per batch, in ms"
                 },
                 "device": {
                     "type": "integer", "minimum": -1, "maximum": 15, "default": -1,

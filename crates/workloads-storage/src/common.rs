@@ -93,21 +93,21 @@ pub(crate) fn schema(s: &SchemaSpec, extra: Value, order: &[&str]) -> (Value, Va
     let mut props = json!({
         "dir": {
             "type": "string", "default": "", "x-widget": "volume",
-            "description": "directory for the test file; empty = the temp directory"
+            "description": "Folder for the test file; empty = temp folder"
         },
         "file_mib": {
             "type": "integer", "minimum": 8, "maximum": MAX_FILE_MIB, "default": s.file_mib_default,
-            "description": "test file size per worker in MiB"
+            "description": "Test file size per worker in MiB"
         },
         "block_kib": { "type": "integer", "minimum": 4, "maximum": s.block_max, "default": s.block_default },
-        "qd": { "type": "integer", "minimum": 1, "maximum": 256, "default": s.qd_default, "description": "queue depth" },
+        "qd": { "type": "integer", "minimum": 1, "maximum": 256, "default": s.qd_default, "description": "Queue depth (requests in flight)" },
         "write_through": {
             "type": "boolean", "default": false,
-            "description": "forced unit access on writes (slower on drives with volatile caches)"
+            "description": "Force writes to the media (slower on drives with a write cache)"
         },
         "check": {
             "type": "string", "enum": ["full", "header"], "default": "full",
-            "description": "read verification: every payload word, or only the per-4 KiB headers"
+            "description": "Verify every word (full) or only each 4 KiB header"
         },
         "kernel": { "type": "string", "enum": s.kernels, "default": "read" }
     });

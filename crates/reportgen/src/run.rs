@@ -370,7 +370,7 @@ pub(crate) fn run_body(r: &RunReport, system: bool) -> Vec<Block> {
                     RunScore::NotScored(_) => None,
                 };
                 let mut cells = vec![
-                    rep.repeat.to_string(),
+                    (rep.repeat + 1).to_string(),
                     fmt_rate(rep.ops_per_sec, row.unit()),
                     rep_score.map_or_else(String::new, fmt_score),
                     rep.ops.to_string(),
@@ -383,7 +383,7 @@ pub(crate) fn run_body(r: &RunReport, system: bool) -> Vec<Block> {
                     cells.push(per_mhz);
                 }
                 rows.push(cells);
-                bars.push(Bar { label: format!("repeat {}", rep.repeat), value: rep.ops_per_sec, ci: None });
+                bars.push(Bar { label: format!("repeat {}", rep.repeat + 1), value: rep.ops_per_sec, ci: None });
             }
             if rows.is_empty() {
                 b.push(Block::Para("The run recorded no repeats.".into()));
@@ -523,11 +523,11 @@ fn core_quality_blocks(m: &store::CoreMap, ops_unit: &str) -> Vec<Block> {
     }
     if !m.has_req_clock {
         b.push(Block::Para(
-            "stretch n/a: no requested-clock telemetry (needs AMD Ryzen/EPYC (Zen or later) telemetry through PawnIO; Intel exposes no requested clock)".into(),
+            "stretch n/a: needs requested-clock telemetry (AMD Zen through PawnIO)".into(),
         ));
     }
     b.push(Block::Para(format!(
-        "stretch = active clock below the requested (HW P-state) clock; flagged at >= {:.1} %",
+        "stretch = active clock below the requested clock; flagged at >= {:.1} %",
         store::STRETCH_FLAG_PCT
     )));
     b

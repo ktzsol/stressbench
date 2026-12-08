@@ -22,7 +22,7 @@ impl WorkloadFactory for SortFactory {
             version: "1.0.0".into(),
             class: WorkloadClass::Cpu,
             name: "Integer sort".into(),
-            description: "Sorts large lists of numbers over and over, like everyday apps do, checked for errors.".into(),
+            description: "Sorts large lists over and over. A stability test closer to everyday apps.".into(),
             stresses: vec!["CPU cores".to_string(), "branch prediction".to_string(), "L2 cache".to_string(), "high heat".to_string()],
             params_schema: json!({
                 "$schema": "https://json-schema.org/draft/2020-12/schema",

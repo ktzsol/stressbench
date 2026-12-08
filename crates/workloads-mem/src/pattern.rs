@@ -27,7 +27,7 @@ impl WorkloadFactory for PatternFactory {
             version: "1.0.0".into(),
             class: WorkloadClass::Memory,
             name: "Memory pattern test".into(),
-            description: "Writes test patterns to RAM and reads them back to find memory errors. Use it to check RAM stability, for example after overclocking.".into(),
+            description: "Writes patterns to RAM and reads them back to find errors. Use it after tuning memory.".into(),
             stresses: vec!["RAM stability".to_string(), "memory controller".to_string(), "Infinity Fabric / uncore".to_string(), "moderate heat".to_string()],
             params_schema: json!({
                 "$schema": "https://json-schema.org/draft/2020-12/schema",
@@ -37,36 +37,36 @@ impl WorkloadFactory for PatternFactory {
                 "properties": {
                     "test": { "type": "string", "enum": ["cycle", "moving_inversions", "random", "address"], "default": "cycle",
                         "enumDescriptions": [
-                            "Moving inversions, random and address in turn. Default: the general check, for a short run or a long soak.",
-                            "One bit pattern per round (zeros, alternating, stripes, then a walking bit), written, checked and inverted going up and down memory. Finds stuck bits and neighbouring bits that disturb each other; all 71 patterns take 71 rounds.",
-                            "Fresh random data every round, checked and then inverted. Closest to real use; best for hunting rare errors from memory overclocks or tight timings.",
-                            "Each word holds its own offset, inverted on alternate rounds. Finds addressing faults (data landing in the wrong place)."
+                            "Default. Moving inversions, random and address in turn; the general check.",
+                            "Fixed patterns, then inverted. Finds stuck or interfering bits; 71 rounds for all.",
+                            "Fresh random data each round. Best for rare errors from overclocks or tight timings.",
+                            "Each word holds its own offset. Finds data landing in the wrong place."
                         ] },
                     "memory_pct": {
                         "type": "integer",
                         "minimum": 1,
                         "maximum": MAX_MEMORY_PCT,
                         "default": DEFAULT_MEMORY_PCT,
-                        "description": "share of physical memory tested across all workers; ignored when size_mib > 0"
+                        "description": "Share of RAM to test, all workers together; ignored if size_mib > 0"
                     },
                     "size_mib": {
                         "type": "integer",
                         "minimum": 0,
                         "maximum": MAX_SIZE_MIB,
                         "default": 0,
-                        "description": "per-worker buffer; 0 = derive from memory_pct"
+                        "description": "Buffer per worker in MiB; 0 = use memory_pct"
                     },
                     "pages": {
                         "type": "string",
                         "enum": ["auto", "large", "normal"],
                         "default": "auto",
-                        "description": "auto falls back to normal pages; large requires the Lock pages in memory right and a re-logon"
+                        "description": "Page size; large needs the \"Lock pages in memory\" right and a new sign-in"
                     },
                     "numa": {
                         "type": "string",
                         "enum": ["auto", "local", "remote"],
                         "default": "auto",
-                        "description": "auto = OS first-touch placement; local/remote prefer the worker CPU's NUMA node or the next node"
+                        "description": "RAM placement: auto, the worker's NUMA node (local) or the next one (remote)"
                     }
                 }
             }),

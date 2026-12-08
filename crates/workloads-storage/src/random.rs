@@ -28,7 +28,7 @@ impl WorkloadFactory for RandomFactory {
             "ops": { "type": "integer", "minimum": 1, "maximum": MAX_OPS, "default": DEFAULT_OPS, "description": "I/Os per iteration" },
             "read_pct": {
                 "type": "integer", "minimum": 0, "maximum": 100, "default": DEFAULT_READ_PCT,
-                "description": "percentage of reads for kernel=mixed"
+                "description": "Read percentage when kernel = mixed"
             }
         });
         let order = ["dir", "kernel", "read_pct", "block_kib", "qd", "file_mib", "ops", "check", "write_through"];
@@ -38,7 +38,7 @@ impl WorkloadFactory for RandomFactory {
             version: "0.1.0".into(),
             class: WorkloadClass::Storage,
             name: "Random storage I/O".into(),
-            description: "Reads or writes small blocks at random places in a test file, like everyday app and Windows use, and checks the data.".into(),
+            description: "Small reads and writes at random places in a test file. Measures everyday responsiveness.".into(),
             stresses: vec!["SSD random access (IOPS)".to_string(), "drive controller".to_string(), "moderate drive heat".to_string()],
             params_schema,
             default_params,

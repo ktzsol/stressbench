@@ -46,7 +46,7 @@ Source: "{#StageDir}\*"; DestDir: "{app}"; Flags: recursesubdirs ignoreversion
 
 [Tasks]
 Name: "desktopicon"; Description: "{cm:CreateDesktopIcon}"; GroupDescription: "{cm:AdditionalIcons}"; Flags: unchecked
-Name: "pawnio"; Description: "Download and install the PawnIO driver 2.2.0 (required for hardware telemetry)"; GroupDescription: "Hardware telemetry:"; Check: PawnIONeeded
+Name: "pawnio"; Description: "Download and install the PawnIO driver 2.2.0 (required for hardware sensors)"; GroupDescription: "Hardware sensors:"; Check: PawnIONeeded
 
 [Icons]
 Name: "{autoprograms}\Stressbench"; Filename: "{app}\stressbench-gui.exe"
@@ -116,8 +116,8 @@ begin
         Downloaded := False;
         Log('PawnIO download failed: ' + GetExceptionMessage);
         SuppressibleMsgBox('The PawnIO driver could not be downloaded or verified (' + GetExceptionMessage + ').' + #13#10 + #13#10 +
-          'Stressbench will still be installed, but PawnIO was not installed. Install it later from ' + PawnIOHome +
-          ' to enable hardware telemetry.', mbError, MB_OK, IDOK);
+          'Stressbench will be installed without hardware sensors. Install PawnIO later from ' + PawnIOHome +
+          '.', mbError, MB_OK, IDOK);
       end;
     finally
       DownloadPage.Hide;
@@ -138,12 +138,12 @@ begin
       if Code = 3010 then
         RebootNeeded := True
       else if Code <> 0 then
-        SuppressibleMsgBox('PawnIO setup failed (code ' + IntToStr(Code) + '). Stressbench was installed without hardware telemetry; ' +
+        SuppressibleMsgBox('PawnIO setup failed (code ' + IntToStr(Code) + '). Stressbench was installed without hardware sensors; ' +
           'install PawnIO from ' + PawnIOHome + '.', mbError, MB_OK, IDOK);
     end else begin
       Log('PawnIO Exec: not started, error ' + IntToStr(Code) + ' ' + SysErrorMessage(Code));
       SuppressibleMsgBox('PawnIO setup could not be started (' + SysErrorMessage(Code) + '). Stressbench was installed without ' +
-        'hardware telemetry; install PawnIO from ' + PawnIOHome + '.', mbError, MB_OK, IDOK);
+        'hardware sensors; install PawnIO from ' + PawnIOHome + '.', mbError, MB_OK, IDOK);
     end;
 #endif
   end;
