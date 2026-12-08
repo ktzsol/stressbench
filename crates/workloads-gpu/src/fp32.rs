@@ -13,7 +13,7 @@ pub(crate) static FP32: ChainKind = ChainKind {
     id: "gpu.fp32",
     version: "0.2.0",
     name: "GPU FP32 FMA",
-    description: "Chaotic logistic-map FP32 multiply/FMA chains on the GPU (Vulkan compute). The result of every iteration is read back and compared bit-for-bit with a golden captured at prepare, which also checks that two identical runs agree. GPU workloads always run one worker.",
+    description: "Heavy floating-point math on the GPU, checked for errors.",
     ops_unit: "FLOP",
     spirv: SPIRV,
     min_elements: 4096,

@@ -11,7 +11,7 @@ pub(crate) static FP16: ChainKind = ChainKind {
     id: "gpu.fp16",
     version: "0.1.0",
     name: "GPU FP16 FMA",
-    description: "Coupled logistic-map FP16 (packed half2) multiply/FMA chains on the GPU (Vulkan compute, needs shaderFloat16). Every iteration's result is read back and compared bit-for-bit with a golden captured at prepare, which also checks that two identical runs agree. GPU workloads always run one worker.",
+    description: "Heavy lower-precision math on the GPU (common in AI workloads), checked for errors.",
     ops_unit: "FLOP",
     spirv: SPIRV,
     min_elements: 8192,

@@ -22,7 +22,7 @@ impl WorkloadFactory for IntegerHashFactory {
             version: "1.0.0".into(),
             class: WorkloadClass::Cpu,
             name: "Integer hash".into(),
-            description: "Serial integer multiply/xor hash over a per-worker buffer; the result is compared with a golden value to detect faults.".into(),
+            description: "Fast, simple integer math on every CPU core, checked for calculation errors.".into(),
             params_schema: json!({
                 "$schema": "https://json-schema.org/draft/2020-12/schema",
                 "type": "object",

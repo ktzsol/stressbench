@@ -46,7 +46,7 @@ impl WorkloadFactory for VramFactory {
             version: "0.1.0".into(),
             class: WorkloadClass::Gpu,
             name: "GPU VRAM pattern test".into(),
-            description: "Clean-room VRAM pattern test (Vulkan compute); no compatibility or score parity with other GPU memory testers is claimed. Fills most of the free VRAM budget with solid, checkerboard, walking-one, random and own-address patterns, each followed by its inversion. Every word is checked on the GPU against its computed expected value in the same pass that writes the next pattern, so each pass reads and writes all tested VRAM once; one iteration sweeps about 50 ms worth of VRAM chunks of the current pass. Errors report the offset in the tested VRAM (not a physical address), expected/got and the flipped bits. Only errors that escape the memory's own ECC/EDC and retry are visible. Close other GPU applications first: VRAM used by others shrinks the budget, and Windows can page an over-committed allocation to system memory. GPU workloads always run one worker.".into(),
+            description: "Writes test patterns to the graphics card's memory and reads them back to find VRAM errors.".into(),
             params_schema: json!({
                 "$schema": "https://json-schema.org/draft/2020-12/schema",
                 "type": "object",

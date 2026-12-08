@@ -24,7 +24,7 @@ impl WorkloadFactory for FftFactory {
             version: "1.0.0".into(),
             class: WorkloadClass::Cpu,
             name: "FFT (FP SIMD)".into(),
-            description: "Forward/inverse radix-2 FFT round-trips in f64 with runtime SSE2/AVX2/AVX-512 dispatch; the output is compared bit-for-bit with a golden result.".into(),
+            description: "Heavy floating-point math on every CPU core (the kind used in audio and signal processing), checked for errors.".into(),
             params_schema: json!({
                 "$schema": "https://json-schema.org/draft/2020-12/schema",
                 "type": "object",

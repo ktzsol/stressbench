@@ -51,7 +51,7 @@ impl WorkloadFactory for PowerFactory {
             version: "0.1.0".into(),
             class: WorkloadClass::Gpu,
             name: "GPU power virus".into(),
-            description: "Sustained maximum-power GPU load (Vulkan compute): FP32 FMA chains, INT32 hash steps and random reads from a large VRAM buffer of random data, all in one kernel. The full state is compared with a golden held in GPU memory by a check pass after every iteration; only a small error report is read back. GPU workloads always run one worker.".into(),
+            description: "Pushes the GPU to its maximum power draw to test cooling and power delivery.".into(),
             params_schema: json!({
                 "$schema": "https://json-schema.org/draft/2020-12/schema",
                 "type": "object",

@@ -27,7 +27,7 @@ impl WorkloadFactory for PatternFactory {
             version: "1.0.0".into(),
             class: WorkloadClass::Memory,
             name: "Memory pattern test".into(),
-            description: "Clean-room pattern tester in the TM5/Karhu class; no compatibility or score parity with those tools is claimed. Tests: moving inversions over fixed and walking-one 64-bit patterns, random data from a per-round seed, and own-address. Every word is checked inline; all writes use non-temporal stores and the buffers are far larger than the caches, so the test exercises DRAM rather than cache. Errors report buffer offsets (not physical addresses), expected/got values and the flipped-bit mask, plus the worker CPU in the verify event. One iteration sweeps one phase over at most 512 MiB of the buffer (a full cycle is 10 phases per buffer), so under all-core load an iteration can take about 0.1-1 s. The default tests 50% of RAM, so close other applications, and prefer large pages (normal 4 KiB pages can be paged out under memory pressure).".into(),
+            description: "Writes test patterns to RAM and reads them back to find memory errors. Use it to check RAM stability, for example after overclocking.".into(),
             params_schema: json!({
                 "$schema": "https://json-schema.org/draft/2020-12/schema",
                 "type": "object",

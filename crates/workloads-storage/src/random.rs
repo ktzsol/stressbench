@@ -37,18 +37,7 @@ impl WorkloadFactory for RandomFactory {
             version: "0.1.0".into(),
             class: WorkloadClass::Storage,
             name: "Random storage I/O".into(),
-            description: format!(
-                "File-based unbuffered random I/O: each iteration issues ops block-sized reads and/or writes at random aligned \
-                 offsets of the test file at queue depth qd (kernel read, write or mixed with read_pct). Every 4 KiB chunk carries \
-                 a header (file offset + write generation + seed) so misdirected, lost and stale writes are detected, plus a \
-                 payload checked unless check=header. To keep results race-free an iteration draws its writes first and reads only \
-                 from blocks not written in that iteration (a read that cannot find such a block in 8 draws is dropped, so the \
-                 reported op count can be lower than ops in mixed mode). The prefill writes the whole file at the start of every \
-                 bench repeat (prepare runs per repeat). file_mib (default {DEFAULT_FILE_MIB}) is PER WORKER: threads > 1 multiplies \
-                 disk use and writes (the engine defaults storage to 1 worker). Writes consume drive endurance. The test file is \
-                 deleted on close. Write verification re-reads the blocks written since the last verify; the read-back may be \
-                 served from the drive's own cache."
-            ),
+            description: "Reads or writes small blocks at random places in a test file, like everyday app and Windows use, and checks the data.".into(),
             params_schema,
             default_params,
             ops_unit: "IO".into(),

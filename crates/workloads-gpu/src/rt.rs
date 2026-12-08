@@ -60,7 +60,9 @@ const INSTANCE_SEED: u64 = 0x5EED_7007;
 
 const VK_DEVICE_TEXT: &str =
     "Vulkan device index in enumeration order (-1 = auto: first discrete GPU, else the first usable device)";
-const RT_DESCRIPTION: &str = "Ray-tracing load (VK_KHR_ray_query in a compute shader, no window): a device-built acceleration structure of instanced, procedurally generated tori is traced with an orthographic camera, one thread per pixel, with several data-dependent rays per pixel per frame; every hit is folded into a per-pixel hash. The result of each iteration is compared with a golden held in GPU memory by a check pass and only a small error report is read back. Throughput is reported in rays. GPU workloads always run one worker.";
+const RT_DESCRIPTION: &str = "Renders a ray-traced 3D scene off-screen using Vulkan to load the GPU's ray-tracing hardware, checked for errors.";
+#[cfg(windows)]
+const RT_D3D12_DESCRIPTION: &str = "Renders a ray-traced 3D scene off-screen using DirectX 12 to load the GPU's ray-tracing hardware, checked for errors.";
 
 /// The shared descriptor body; only id, name, description and the `device` parameter text differ per backend.
 fn rt_descriptor(id: &str, name: &str, description: &str, device_text: &str) -> Descriptor {
@@ -143,11 +145,7 @@ pub(crate) struct RtD3d12Factory;
 #[cfg(windows)]
 impl WorkloadFactory for RtD3d12Factory {
     fn descriptor(&self) -> Descriptor {
-        let description = RT_DESCRIPTION.replace(
-            "(VK_KHR_ray_query in a compute shader, no window)",
-            "(DXR 1.1 inline ray queries in a compute shader, no window)",
-        );
-        rt_descriptor("gpu.rt.d3d12", "GPU ray query (D3D12)", &description, crate::d3d12::D3D12_DEVICE_TEXT)
+        rt_descriptor("gpu.rt.d3d12", "GPU ray query (D3D12)", RT_D3D12_DESCRIPTION, crate::d3d12::D3D12_DEVICE_TEXT)
     }
 
     fn create(&self) -> Box<dyn Workload> {

@@ -175,14 +175,7 @@ fn build_descriptor(cpu: &Candidates, mem: &Candidates, gpu: &Candidates) -> Des
         version: "1.0.0".into(),
         class: WorkloadClass::Cpu,
         name: "Combined load (CPU + memory + GPU)".into(),
-        description: "Loads the CPU, the memory and the GPU at the same time, to provoke power-delivery transients that \
-                      single-component tests miss. Every engine worker gets a role: worker 0 hosts the GPU workload when \
-                      gpu_workload is not none, the next mem_threads workers run the memory workload, and all remaining \
-                      workers run the CPU workload. The run needs at least GPU + mem_threads + 1 workers. Each role \
-                      delegates to an existing built-in workload with its own params and verification. Throughput is in \
-                      mixed units: a role's throughput is the ops of its workers; the worker-to-role map, units and \
-                      resolved sub-params are in the run's workload info (roles[])."
-            .into(),
+        description: "Loads the CPU, memory and GPU at the same time to test whole-system power delivery and stability.".into(),
         params_schema,
         default_params,
         ops_unit: "mixed".into(),

@@ -29,7 +29,7 @@ impl WorkloadFactory for LatencyFactory {
             version: "1.1.0".into(),
             class: WorkloadClass::Memory,
             name: "Memory latency".into(),
-            description: "Dependent pointer chase around one random cycle through every 64-byte line of a per-worker buffer (large pages by default to keep TLB misses out). The walk continues across iterations so the whole buffer is covered, and each line stores its rank in the cycle so every iteration's end point is checked. numa places the buffer on the worker CPU's NUMA node (local) or the next node (remote); the numa_node, numa_local_pct and bad_pages metrics come from sampled page residency via QueryWorkingSetEx (buffer offsets, not physical addresses).".into(),
+            description: "Measures how long the CPU waits for each read from RAM.".into(),
             params_schema: json!({
                 "$schema": "https://json-schema.org/draft/2020-12/schema",
                 "type": "object",

@@ -22,7 +22,7 @@ impl WorkloadFactory for SortFactory {
             version: "1.0.0".into(),
             class: WorkloadClass::Cpu,
             name: "Integer sort".into(),
-            description: "Repeatedly sorts a per-worker array of random u32 values (branch-heavy); the folded sorted output is compared with a golden value.".into(),
+            description: "Sorts large lists of numbers over and over, like everyday apps do, checked for errors.".into(),
             params_schema: json!({
                 "$schema": "https://json-schema.org/draft/2020-12/schema",
                 "type": "object",

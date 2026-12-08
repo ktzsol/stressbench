@@ -21,7 +21,7 @@ impl WorkloadFactory for IntMixFactory {
             version: "1.0.0".into(),
             class: WorkloadClass::Cpu,
             name: "Integer mix".into(),
-            description: "Eight-lane integer multiply/rotate/popcount/divide mix; the folded lane state is compared with a golden value to detect faults.".into(),
+            description: "A mix of integer math on every CPU core, checked for calculation errors.".into(),
             params_schema: json!({
                 "$schema": "https://json-schema.org/draft/2020-12/schema",
                 "type": "object",

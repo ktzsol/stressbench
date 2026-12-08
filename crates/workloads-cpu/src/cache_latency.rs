@@ -28,7 +28,7 @@ impl WorkloadFactory for CacheLatencyFactory {
             version: "1.0.0".into(),
             class: WorkloadClass::Cpu,
             name: "Cache/memory load latency".into(),
-            description: "Dependent pointer chase through a random single-cycle permutation, one slot per cache line; the final index is compared with a golden value.".into(),
+            description: "Measures how quickly the CPU can fetch data from its caches, and checks every result for errors.".into(),
             params_schema: json!({
                 "$schema": "https://json-schema.org/draft/2020-12/schema",
                 "type": "object",

@@ -7,7 +7,7 @@ pub(crate) static INT: ChainKind = ChainKind {
     id: "gpu.int",
     version: "0.1.0",
     name: "GPU INT32 hash",
-    description: "Bijective 32-bit integer hash chains (shift/xor/multiply) on the GPU (Vulkan compute). Every iteration's result is read back and compared bit-for-bit with a golden captured at prepare, which also checks that two identical runs agree. GPU workloads always run one worker.",
+    description: "Integer math on the GPU, checked for errors.",
     ops_unit: "IOP",
     spirv: SPIRV,
     min_elements: 4096,

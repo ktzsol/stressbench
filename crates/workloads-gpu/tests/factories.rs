@@ -47,7 +47,7 @@ fn fp32_descriptor_unchanged() {
     assert_eq!(d.ops_unit, "FLOP");
     assert_eq!(
         d.description,
-        "Chaotic logistic-map FP32 multiply/FMA chains on the GPU (Vulkan compute). The result of every iteration is read back and compared bit-for-bit with a golden captured at prepare, which also checks that two identical runs agree. GPU workloads always run one worker."
+        "Heavy floating-point math on the GPU, checked for errors."
     );
     assert_eq!(
         d.params_schema,
@@ -186,8 +186,7 @@ fn raster_d3d12_schema() {
     assert_ne!(dev_d, dev_v);
     assert!(dev_d.as_str().unwrap().starts_with("D3D12 adapter index"));
     assert_eq!(dp, vp, "schema must match gpu.raster apart from the device description");
-    assert!(d.description.contains("(Direct3D 12 graphics pipeline)"));
-    assert!(d.description.contains("R8G8B8A8_UINT"));
+    assert!(d.description.contains("DirectX 12"));
     let validator = jsonschema::validator_for(&d.params_schema).expect("schema");
     assert!(validator.is_valid(&d.default_params));
 }
@@ -277,8 +276,8 @@ fn rt_d3d12_schema() {
     assert_ne!(dev_d, dev_v);
     assert!(dev_d.as_str().unwrap().starts_with("D3D12 adapter index"));
     assert_eq!(dp, vp, "schema must match gpu.rt apart from the device description");
-    assert!(d.description.contains("(DXR 1.1 inline ray queries in a compute shader, no window)"));
-    assert!(!d.description.contains("VK_KHR_ray_query"));
+    assert!(d.description.contains("DirectX 12"));
+    assert!(!d.description.contains("Vulkan"));
     let validator = jsonschema::validator_for(&d.params_schema).expect("schema");
     assert!(validator.is_valid(&d.default_params));
 }

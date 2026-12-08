@@ -23,15 +23,7 @@ impl WorkloadFactory for SeqFactory {
             version: "0.1.0".into(),
             class: WorkloadClass::Storage,
             name: "Sequential storage I/O".into(),
-            description: format!(
-                "File-based unbuffered sequential I/O: each iteration is one pass over the whole test file in block_kib blocks at \
-                 queue depth qd, read or write. Every 4 KiB chunk carries a header (file offset + write generation + seed) so \
-                 misdirected, lost and stale writes are detected, plus a payload checked unless check=header. The prefill writes \
-                 the whole file at the start of every bench repeat (prepare runs per repeat). file_mib (default {DEFAULT_FILE_MIB}) \
-                 is PER WORKER: threads > 1 multiplies disk use and writes (the engine defaults storage to 1 worker). Writes consume \
-                 drive endurance (file_mib per pass). The test file is deleted on close. Write verification re-reads the blocks \
-                 written since the last verify; the read-back may be served from the drive's own cache."
-            ),
+            description: "Reads or writes one large test file from start to end to measure top transfer speed, and checks the data.".into(),
             params_schema,
             default_params,
             ops_unit: "MiB".into(),

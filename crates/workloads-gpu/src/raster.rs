@@ -128,7 +128,7 @@ impl WorkloadFactory for RasterFactory {
         raster_descriptor(
             "gpu.raster",
             "GPU raster scene",
-            "Offscreen rasterization load (Vulkan 1.3 dynamic rendering): an animated grid of procedurally generated tori with depth testing and a Blinn-Phong pixel shader with extra procedural ALU work, rendered frame after frame without a window. The color logic op is XOR, so the final image accumulates every fragment of every frame; it is compared with a golden held in GPU memory by a check pass after every iteration and only a small error report is read back. GPU workloads always run one worker.",
+            "Renders a game-like 3D scene off-screen using Vulkan, checked for errors.",
             VULKAN_DEVICE_TEXT,
         )
     }
@@ -144,7 +144,7 @@ impl WorkloadFactory for RasterD3d12Factory {
         raster_descriptor(
             "gpu.raster.d3d12",
             "GPU raster scene (D3D12)",
-            "Offscreen rasterization load (Direct3D 12 graphics pipeline): an animated grid of procedurally generated tori with depth testing and a Blinn-Phong pixel shader with extra procedural ALU work, rendered frame after frame without a window. The XOR logic op runs on an R8G8B8A8_UINT render target. The color logic op is XOR, so the final image accumulates every fragment of every frame; it is compared with a golden held in GPU memory by a check pass after every iteration and only a small error report is read back. GPU workloads always run one worker.",
+            "Renders a game-like 3D scene off-screen using DirectX 12, checked for errors.",
             crate::d3d12::D3D12_DEVICE_TEXT,
         )
     }

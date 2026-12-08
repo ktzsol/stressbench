@@ -29,7 +29,7 @@ impl WorkloadFactory for BandwidthFactory {
             version: "1.1.0".into(),
             class: WorkloadClass::Memory,
             name: "Memory bandwidth".into(),
-            description: "Streaming memory bandwidth over a per-worker buffer. read: 64-bit loads summed and checked against a golden checksum. write: slice fill with regular stores (write-allocate, so DRAM traffic can exceed the reported bytes). copy: the platform memcpy, whose store type (regular or non-temporal) is not controlled. write_nt / copy_nt use explicit 128-bit non-temporal stores (no write-allocate, so DRAM traffic matches the reported bytes). Write verification only checks the most recent pass's pattern. numa places the buffer on the worker CPU's NUMA node (local) or the next node (remote); the numa_node, numa_local_pct and bad_pages metrics come from sampled page residency via QueryWorkingSetEx (buffer offsets, not physical addresses).".into(),
+            description: "Moves as much data as possible to and from RAM to measure memory speed, and checks that it arrives intact.".into(),
             params_schema: json!({
                 "$schema": "https://json-schema.org/draft/2020-12/schema",
                 "type": "object",

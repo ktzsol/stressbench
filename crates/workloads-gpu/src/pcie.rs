@@ -35,7 +35,7 @@ impl WorkloadFactory for PcieFactory {
             version: "0.1.0".into(),
             class: WorkloadClass::Gpu,
             name: "PCIe copy bandwidth".into(),
-            description: "Vulkan copies between system-memory staging buffers and VRAM: host to device, device to host, and both directions in one submission (copy engines may serialize them). Each iteration runs `reps` timed rounds, then checks the content of one sixteenth of the final contents of each copy path (rotating slice). The headline MiB/s is the whole-iteration rate including the check; the per-direction GB/s are in the iteration metrics. GPU workloads always run one worker.".into(),
+            description: "Copies data back and forth between system RAM and the graphics card to measure how fast data moves between them.".into(),
             params_schema: json!({
                 "$schema": "https://json-schema.org/draft/2020-12/schema",
                 "type": "object",
