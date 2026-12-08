@@ -1240,6 +1240,7 @@ mod tests {
             class: WorkloadClass::Cpu,
             name: "x".into(),
             description: "x".into(),
+            stresses: Vec::new(),
             params_schema: json!({"type": "object"}),
             default_params: json!({}),
             ops_unit: "op".into(),

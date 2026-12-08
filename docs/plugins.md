@@ -95,8 +95,9 @@ The wording in `lib.rs` is authoritative. In summary (letters match the list the
   having run. Instances of workers that were abandoned because they got stuck are never torn down or destroyed (i, l).
   `describe` is called only after a successful `prepare`. `create` returning null is reported as a resource error (l).
 - **Descriptor.** `descriptor_json` is a JSON object with the workload descriptor fields (`id`, `version`, `class`,
-  `name`, `description`, `params_schema`, `default_params`, `ops_unit`, `requirements`) and without
-  `contract_version`: the host adds it (k). Run `stressbench describe` on a built-in workload to see the shape.
+  `name`, `description`, `stresses` (optional list of short strings; empty if omitted), `params_schema`,
+  `default_params`, `ops_unit`, `requirements`) and without `contract_version`: the host adds it (k). Run
+  `stressbench describe` on a built-in workload to see the shape.
 - **Describe output.** The JSON a plugin returns from `describe` is stored with the run. The key `plugin` is reserved,
   because the host overwrites it. For class `gpu` it should contain `"kind": "gpu"`, a non-empty `name` and either
   `pci_bus_id` (`DDDD:BB:DD.F` in hex) or `api` (`vulkan` or `d3d12`) with `vulkan_index` or `d3d12_index`. Without

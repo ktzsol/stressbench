@@ -28,6 +28,7 @@ impl WorkloadFactory for PatternFactory {
             class: WorkloadClass::Memory,
             name: "Memory pattern test".into(),
             description: "Writes test patterns to RAM and reads them back to find memory errors. Use it to check RAM stability, for example after overclocking.".into(),
+            stresses: vec!["RAM stability".to_string(), "memory controller".to_string(), "Infinity Fabric / uncore".to_string(), "moderate heat".to_string()],
             params_schema: json!({
                 "$schema": "https://json-schema.org/draft/2020-12/schema",
                 "type": "object",

@@ -13,6 +13,15 @@ A mismatch is a verification failure. It is reported as an error, not as a slowe
 Each workload reports throughput in its own unit (the `ops_unit` field of `describe`). Throughput values from
 different workloads are not comparable with each other.
 
+## What each workload stresses
+
+Each entry has a **Stresses** line: the parts of the PC the workload loads hardest, most important first, then a rough
+heat level (light, moderate, high or maximum). CPU heat levels compare CPU workloads, GPU heat levels compare GPU
+workloads, and drive heat compares storage workloads. They come from the code and, where available, from test runs on
+a Ryzen 9 9950X3D with an RTX 5080, so your hardware may rank them differently. "High clocks" means the load is light
+enough per core that the CPU runs near its top boost clock, which is where unstable undervolts and Curve Optimizer
+settings tend to fail. `stressbench describe <id>` prints the same tags in its `stresses` field.
+
 ## Setting parameters
 
 Every workload has parameters with defaults. Override them with `-p key=value` (repeatable) or load a JSON object
@@ -32,6 +41,8 @@ of each parameter, as reported by `stressbench describe`.
 Dependent pointer chase through a random single-cycle permutation, one slot per cache line; the final index is
 compared with a golden value.
 
+Stresses: L3 cache · RAM latency · high clocks · moderate heat.
+
 Throughput unit: `loads`.
 
 | Parameter | Type | Default | Allowed values | Description |
@@ -43,6 +54,8 @@ Throughput unit: `loads`.
 
 Forward/inverse radix-2 FFT round-trips in f64 with runtime SSE2/AVX2/AVX-512 dispatch; the output is compared bit-
 for-bit with a golden result.
+
+Stresses: CPU cores · floating-point SIMD (SSE2/AVX2/AVX-512) · L2 cache · maximum heat.
 
 Throughput unit: `flop`.
 
@@ -57,6 +70,8 @@ Throughput unit: `flop`.
 Eight-lane integer multiply/rotate/popcount/divide mix; the folded lane state is compared with a golden value to
 detect faults.
 
+Stresses: CPU cores · integer math and division · high heat.
+
 Throughput unit: `lane-steps`.
 
 | Parameter | Type | Default | Allowed values | Description |
@@ -67,6 +82,8 @@ Throughput unit: `lane-steps`.
 
 Serial integer multiply/xor hash over a per-worker buffer; the result is compared with a golden value to detect
 faults.
+
+Stresses: CPU cores · integer math · L2 cache · high heat.
 
 Throughput unit: `words`.
 
@@ -79,6 +96,8 @@ Throughput unit: `words`.
 
 Repeatedly sorts a per-worker array of random u32 values (branch-heavy); the folded sorted output is compared with a
 golden value.
+
+Stresses: CPU cores · branch prediction · L2 cache · high heat.
 
 Throughput unit: `elements`.
 
@@ -103,6 +122,8 @@ the most recent pass's pattern. numa places the buffer on the worker CPU's NUMA 
 (remote); the numa_node, numa_local_pct and bad_pages metrics come from sampled page residency via QueryWorkingSetEx
 (buffer offsets, not physical addresses).
 
+Stresses: RAM bandwidth · memory controller · Infinity Fabric / uncore · moderate heat.
+
 Throughput unit: `MiB`.
 
 | Parameter | Type | Default | Allowed values | Description |
@@ -120,6 +141,8 @@ default to keep TLB misses out). The walk continues across iterations so the who
 stores its rank in the cycle so every iteration's end point is checked. numa places the buffer on the worker CPU's
 NUMA node (local) or the next node (remote); the numa_node, numa_local_pct and bad_pages metrics come from sampled
 page residency via QueryWorkingSetEx (buffer offsets, not physical addresses).
+
+Stresses: RAM latency · memory controller · Infinity Fabric / uncore · high clocks · moderate heat.
 
 Throughput unit: `loads`.
 
@@ -140,6 +163,8 @@ and the flipped-bit mask, plus the worker CPU in the verify event. One iteration
 of the buffer (a full cycle is 10 phases per buffer), so under all-core load an iteration can take about 0.1-1 s. The
 default tests 50% of RAM, so close other applications, and prefer large pages (normal 4 KiB pages can be paged out
 under memory pressure).
+
+Stresses: RAM stability · memory controller · Infinity Fabric / uncore · moderate heat.
 
 Throughput unit: `MiB`.
 
@@ -166,6 +191,8 @@ Coupled logistic-map FP16 (packed half2) multiply/FMA chains on the GPU (Vulkan 
 iteration's result is read back and compared bit-for-bit with a golden captured at prepare, which also checks that two
 identical runs agree. GPU workloads always run one worker.
 
+Stresses: GPU shader cores · FP16 math · moderate GPU heat.
+
 Throughput unit: `FLOP`.
 
 | Parameter | Type | Default | Allowed values | Description |
@@ -180,6 +207,8 @@ Throughput unit: `FLOP`.
 Chaotic logistic-map FP32 multiply/FMA chains on the GPU (Vulkan compute). The result of every iteration is read back
 and compared bit-for-bit with a golden captured at prepare, which also checks that two identical runs agree. GPU
 workloads always run one worker.
+
+Stresses: GPU shader cores · FP32 math · moderate GPU heat.
 
 Throughput unit: `FLOP`.
 
@@ -196,6 +225,8 @@ Bijective 32-bit integer hash chains (shift/xor/multiply) on the GPU (Vulkan com
 read back and compared bit-for-bit with a golden captured at prepare, which also checks that two identical runs agree.
 GPU workloads always run one worker.
 
+Stresses: GPU shader cores · integer math · moderate GPU heat.
+
 Throughput unit: `IOP`.
 
 | Parameter | Type | Default | Allowed values | Description |
@@ -210,6 +241,8 @@ Throughput unit: `IOP`.
 Sustained maximum-power GPU load (Vulkan compute): FP32 FMA chains, INT32 hash steps and random reads from a large
 VRAM buffer of random data, all in one kernel. The full state is compared with a golden held in GPU memory by a check
 pass after every iteration; only a small error report is read back. GPU workloads always run one worker.
+
+Stresses: GPU power delivery · GPU cooling · GPU shader cores · maximum GPU heat.
 
 Throughput unit: `FLOP`.
 
@@ -234,6 +267,8 @@ Each iteration also records the GPU time of every frame as a frame-time histogra
 `ft_max_ms`, `ft_first_ms`, `ft_hist_<i>`; log buckets, 8 per octave from 1 µs) when the GPU supports
 timestamps; frames are rendered offscreen back to back, so this is GPU render time per frame, not display frame
 pacing.
+
+Stresses: GPU 3D pipeline · GPU shader cores · game-like load · high GPU heat.
 
 Throughput unit: `pixel`.
 
@@ -260,6 +295,8 @@ Each iteration also records the GPU time of every frame as a frame-time histogra
 timestamps; frames are rendered offscreen back to back, so this is GPU render time per frame, not display frame
 pacing.
 
+Stresses: GPU 3D pipeline · GPU shader cores · game-like load · high GPU heat.
+
 Throughput unit: `pixel`.
 
 | Parameter | Type | Default | Allowed values | Description |
@@ -284,6 +321,8 @@ Each iteration also records the GPU time of every frame as a frame-time histogra
 `ft_max_ms`, `ft_first_ms`, `ft_hist_<i>`; log buckets, 8 per octave from 1 µs) when the GPU supports
 timestamps; frames are rendered offscreen back to back, so this is GPU render time per frame, not display frame
 pacing.
+
+Stresses: GPU ray-tracing units · VRAM access · high GPU heat.
 
 Throughput unit: `ray`.
 
@@ -310,6 +349,8 @@ Each iteration also records the GPU time of every frame as a frame-time histogra
 timestamps; frames are rendered offscreen back to back, so this is GPU render time per frame, not display frame
 pacing.
 
+Stresses: GPU ray-tracing units · VRAM access · high GPU heat.
+
 Throughput unit: `ray`.
 
 | Parameter | Type | Default | Allowed values | Description |
@@ -333,6 +374,8 @@ expected/got and the flipped bits. Only errors that escape the memory's own ECC/
 GPU applications first: VRAM used by others shrinks the budget, and Windows can page an over-committed allocation to
 system memory. GPU workloads always run one worker.
 
+Stresses: VRAM stability · GPU memory controller · moderate GPU heat.
+
 Throughput unit: `MiB`.
 
 | Parameter | Type | Default | Allowed values | Description |
@@ -354,6 +397,8 @@ exact per-direction rates are in the iteration metrics `result.h2d_gbs`, `result
 (GB/s). The check validates the final contents of each copy path, one sixteenth of the buffer per iteration
 (rotating slice), not every rep. To read the current link state use `stressbench pcie`. GPU workloads always run one
 worker.
+
+Stresses: PCIe link · RAM to VRAM copies · light heat.
 
 Throughput unit: `MiB`.
 
@@ -382,6 +427,8 @@ The sub-workload parameters go into `cpu_params`, `mem_params` and `gpu_params`.
 sub-workload's schema (see its section above); omitted keys use the sub-workload's defaults. The parameters are given
 as JSON objects, so a params file is easier than `-p` when quoting (PowerShell): the examples below use both.
 The GPU device is set with `gpu_device` (passed to the GPU sub-workload as its `device` parameter; its meaning depends on the backend, see that workload), not with `gpu_params.device` (which is rejected).
+
+Stresses: CPU cores · RAM · GPU · power supply (PSU) · maximum heat.
 
 Throughput unit: `mixed`.
 
@@ -455,6 +502,8 @@ repeat). file_mib (default 1024) is PER WORKER: threads > 1 multiplies disk use 
 storage to 1 worker). Writes consume drive endurance. The test file is deleted on close. Write verification re-reads
 the blocks written since the last verify; the read-back may be served from the drive's own cache.
 
+Stresses: SSD random access (IOPS) · drive controller · moderate drive heat.
+
 Throughput unit: `IO`.
 
 | Parameter | Type | Default | Allowed values | Description |
@@ -478,6 +527,8 @@ the start of every bench repeat (prepare runs per repeat). file_mib (default 102
 multiplies disk use and writes (the engine defaults storage to 1 worker). Writes consume drive endurance (file_mib per
 pass). The test file is deleted on close. Write verification re-reads the blocks written since the last verify; the
 read-back may be served from the drive's own cache.
+
+Stresses: SSD sequential speed · drive controller · moderate drive heat.
 
 Throughput unit: `MiB`.
 
@@ -511,6 +562,8 @@ never reads a block it did not write and the file is deleted on close, but after
 the temp directory (user-ACL'd) with that stale data in its unwritten tail. result.valid_data_preset = 1 confirms the
 preset was applied; 0 means it was not (not elevated, or the file system refused), which can roughly halve the
 measured write speed, so plateau and cliff results are then not representative.
+
+Stresses: SSD write cache (SLC) · sustained writes · high drive heat.
 
 Throughput unit: `MiB`.
 

@@ -297,6 +297,7 @@ mod tests {
             class: workload_api::WorkloadClass::Cpu,
             name: "x".into(),
             description: String::new(),
+            stresses: Vec::new(),
             params_schema: schema,
             default_params: json!({}),
             ops_unit: "op".into(),

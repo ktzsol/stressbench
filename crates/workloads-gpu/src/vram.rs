@@ -47,6 +47,7 @@ impl WorkloadFactory for VramFactory {
             class: WorkloadClass::Gpu,
             name: "GPU VRAM pattern test".into(),
             description: "Writes test patterns to the graphics card's memory and reads them back to find VRAM errors.".into(),
+            stresses: vec!["VRAM stability".to_string(), "GPU memory controller".to_string(), "moderate GPU heat".to_string()],
             params_schema: json!({
                 "$schema": "https://json-schema.org/draft/2020-12/schema",
                 "type": "object",

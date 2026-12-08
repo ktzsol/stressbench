@@ -22,6 +22,7 @@ pub(crate) fn descriptor_json() -> String {
         "class": "cpu",
         "name": "Sample xorshift (plugin)",
         "description": "Reference plugin workload: fills a buffer with an xorshift64 sequence, then recomputes and compares it.",
+        "stresses": ["CPU cores", "integer math"],
         "params_schema": {
             "$schema": "https://json-schema.org/draft/2020-12/schema",
             "type": "object",

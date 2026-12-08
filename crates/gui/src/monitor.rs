@@ -1620,6 +1620,7 @@ mod tests {
                 class: WorkloadClass::Cpu,
                 name: "Int mix".into(),
                 description: String::new(),
+                stresses: Vec::new(),
                 params_schema: serde_json::json!({}),
                 default_params: serde_json::json!({}),
                 ops_unit: "op".into(),

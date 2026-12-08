@@ -8,6 +8,7 @@ pub(crate) static INT: ChainKind = ChainKind {
     version: "0.1.0",
     name: "GPU INT32 hash",
     description: "Integer math on the GPU, checked for errors.",
+    stresses: &["GPU shader cores", "integer math", "moderate GPU heat"],
     ops_unit: "IOP",
     spirv: SPIRV,
     min_elements: 4096,

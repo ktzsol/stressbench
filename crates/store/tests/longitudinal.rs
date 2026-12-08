@@ -12,6 +12,7 @@ fn descriptor() -> Descriptor {
         class: WorkloadClass::Memory,
         name: "mock".into(),
         description: "mock".into(),
+        stresses: Vec::new(),
         params_schema: json!({"type": "object"}),
         default_params: json!({}),
         ops_unit: "ops".into(),

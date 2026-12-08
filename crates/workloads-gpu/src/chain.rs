@@ -22,6 +22,7 @@ pub(crate) struct ChainKind {
     pub version: &'static str,
     pub name: &'static str,
     pub description: &'static str,
+    pub(crate) stresses: &'static [&'static str],
     pub ops_unit: &'static str,
     pub spirv: &'static [u8],
     pub min_elements: u64,
@@ -55,6 +56,7 @@ impl WorkloadFactory for ChainFactory {
             class: WorkloadClass::Gpu,
             name: k.name.into(),
             description: k.description.into(),
+            stresses: k.stresses.iter().map(|s| s.to_string()).collect(),
             params_schema: json!({
                 "$schema": "https://json-schema.org/draft/2020-12/schema",
                 "type": "object",

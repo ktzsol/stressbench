@@ -36,6 +36,7 @@ impl WorkloadFactory for PcieFactory {
             class: WorkloadClass::Gpu,
             name: "PCIe copy bandwidth".into(),
             description: "Copies data back and forth between system RAM and the graphics card to measure how fast data moves between them.".into(),
+            stresses: vec!["PCIe link".to_string(), "RAM to VRAM copies".to_string(), "light heat".to_string()],
             params_schema: json!({
                 "$schema": "https://json-schema.org/draft/2020-12/schema",
                 "type": "object",

@@ -22,6 +22,7 @@ impl WorkloadFactory for IntMixFactory {
             class: WorkloadClass::Cpu,
             name: "Integer mix".into(),
             description: "A mix of integer math on every CPU core, checked for calculation errors.".into(),
+            stresses: vec!["CPU cores".to_string(), "integer math and division".to_string(), "high heat".to_string()],
             params_schema: json!({
                 "$schema": "https://json-schema.org/draft/2020-12/schema",
                 "type": "object",

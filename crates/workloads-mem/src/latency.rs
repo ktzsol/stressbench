@@ -30,6 +30,7 @@ impl WorkloadFactory for LatencyFactory {
             class: WorkloadClass::Memory,
             name: "Memory latency".into(),
             description: "Measures how long the CPU waits for each read from RAM.".into(),
+            stresses: vec!["RAM latency".to_string(), "memory controller".to_string(), "Infinity Fabric / uncore".to_string(), "high clocks".to_string(), "moderate heat".to_string()],
             params_schema: json!({
                 "$schema": "https://json-schema.org/draft/2020-12/schema",
                 "type": "object",

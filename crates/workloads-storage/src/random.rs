@@ -38,6 +38,7 @@ impl WorkloadFactory for RandomFactory {
             class: WorkloadClass::Storage,
             name: "Random storage I/O".into(),
             description: "Reads or writes small blocks at random places in a test file, like everyday app and Windows use, and checks the data.".into(),
+            stresses: vec!["SSD random access (IOPS)".to_string(), "drive controller".to_string(), "moderate drive heat".to_string()],
             params_schema,
             default_params,
             ops_unit: "IO".into(),

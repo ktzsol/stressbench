@@ -17,6 +17,7 @@ impl WorkloadFactory for Mock {
             class: WorkloadClass::Cpu,
             name: "mock".into(),
             description: "mock".into(),
+            stresses: Vec::new(),
             params_schema: json!({"type":"object","additionalProperties":false,"properties":{}}),
             default_params: json!({}),
             ops_unit: "ops".into(),

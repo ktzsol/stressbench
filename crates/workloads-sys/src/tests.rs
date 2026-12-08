@@ -39,6 +39,7 @@ impl WorkloadFactory for FakeFactory {
             class: WorkloadClass::Cpu,
             name: "fake".into(),
             description: "fake".into(),
+            stresses: Vec::new(),
             params_schema: json!({
                 "$schema": "https://json-schema.org/draft/2020-12/schema",
                 "type": "object",

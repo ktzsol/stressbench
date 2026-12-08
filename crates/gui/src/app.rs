@@ -1163,6 +1163,9 @@ impl GuiApp {
                 }
             });
         ui.add(egui::Label::new(egui::RichText::new(&cur.description).weak()).wrap());
+        if !cur.stresses.is_empty() {
+            ui.add(egui::Label::new(format!("Stresses: {}", cur.stresses.join(" · "))).wrap());
+        }
         if let Some(label) = self.plugin_labels.get(&cur.id) {
             ui.label(egui::RichText::new(format!("From {label}")).weak());
         }

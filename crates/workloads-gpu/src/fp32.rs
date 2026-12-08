@@ -14,6 +14,7 @@ pub(crate) static FP32: ChainKind = ChainKind {
     version: "0.2.0",
     name: "GPU FP32 FMA",
     description: "Heavy floating-point math on the GPU, checked for errors.",
+    stresses: &["GPU shader cores", "FP32 math", "moderate GPU heat"],
     ops_unit: "FLOP",
     spirv: SPIRV,
     min_elements: 4096,

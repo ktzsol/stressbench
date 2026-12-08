@@ -72,6 +72,7 @@ fn rt_descriptor(id: &str, name: &str, description: &str, device_text: &str) -> 
         class: WorkloadClass::Gpu,
         name: name.into(),
         description: description.into(),
+        stresses: vec!["GPU ray-tracing units".to_string(), "VRAM access".to_string(), "high GPU heat".to_string()],
         params_schema: json!({
             "$schema": "https://json-schema.org/draft/2020-12/schema",
             "type": "object",

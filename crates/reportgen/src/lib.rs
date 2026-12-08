@@ -505,6 +505,7 @@ mod tests {
             class: WorkloadClass::Cpu,
             name: "x".into(),
             description: "x".into(),
+            stresses: Vec::new(),
             params_schema: serde_json::json!({"type": "object"}),
             default_params: serde_json::json!({}),
             ops_unit: "op".into(),

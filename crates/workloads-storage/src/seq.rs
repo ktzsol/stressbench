@@ -24,6 +24,7 @@ impl WorkloadFactory for SeqFactory {
             class: WorkloadClass::Storage,
             name: "Sequential storage I/O".into(),
             description: "Reads or writes one large test file from start to end to measure top transfer speed, and checks the data.".into(),
+            stresses: vec!["SSD sequential speed".to_string(), "drive controller".to_string(), "moderate drive heat".to_string()],
             params_schema,
             default_params,
             ops_unit: "MiB".into(),

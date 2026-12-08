@@ -52,6 +52,7 @@ impl WorkloadFactory for PowerFactory {
             class: WorkloadClass::Gpu,
             name: "GPU power virus".into(),
             description: "Pushes the GPU to its maximum power draw to test cooling and power delivery.".into(),
+            stresses: vec!["GPU power delivery".to_string(), "GPU cooling".to_string(), "GPU shader cores".to_string(), "maximum GPU heat".to_string()],
             params_schema: json!({
                 "$schema": "https://json-schema.org/draft/2020-12/schema",
                 "type": "object",

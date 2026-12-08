@@ -12,6 +12,7 @@ pub(crate) static FP16: ChainKind = ChainKind {
     version: "0.1.0",
     name: "GPU FP16 FMA",
     description: "Heavy lower-precision math on the GPU (common in AI workloads), checked for errors.",
+    stresses: &["GPU shader cores", "FP16 math", "moderate GPU heat"],
     ops_unit: "FLOP",
     spirv: SPIRV,
     min_elements: 8192,

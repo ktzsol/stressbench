@@ -2078,8 +2078,17 @@ mod tests {
             .chain(workloads_storage::factories())
             .chain(workloads_sys::factories());
         for f in all {
-            let id = f.descriptor().id;
+            let d = f.descriptor();
+            let id = d.id.clone();
             assert!(doc.contains(&format!("`{id}`")), "docs/workloads.md does not mention `{id}`");
+            assert!(!d.stresses.is_empty(), "`{id}` has no stresses tags");
+            let start = doc.find(&format!("### `{id}` ")).unwrap_or_else(|| panic!("no heading for `{id}`"));
+            let rest = &doc[start + 1..];
+            let end = ["\n## ", "\n### "].iter().filter_map(|m| rest.find(m)).min().map_or(doc.len(), |e| start + 1 + e);
+            assert!(
+                doc[start..end].contains(&format!("Stresses: {}.", d.stresses.join(" · "))),
+                "docs/workloads.md entry for `{id}` lacks its Stresses line"
+            );
         }
     }
 
@@ -2131,6 +2140,7 @@ mod tests {
             class: workload_api::WorkloadClass::Cpu,
             name: "Sample".into(),
             description: "d".into(),
+            stresses: Vec::new(),
             params_schema: serde_json::json!({"type": "object"}),
             default_params: serde_json::json!({}),
             ops_unit: "ops".into(),
@@ -2600,6 +2610,7 @@ mod tests {
             class: WorkloadClass::Cpu,
             name: "FFT".into(),
             description: "d".into(),
+            stresses: Vec::new(),
             params_schema: serde_json::json!({"type": "object"}),
             default_params: serde_json::json!({}),
             ops_unit: "FLOP".into(),

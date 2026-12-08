@@ -43,6 +43,7 @@ impl WorkloadFactory for SlcFactory {
             class: WorkloadClass::Storage,
             name: "SLC cache cliff".into(),
             description: "Writes a large file once to find where the drive's fast write cache runs out and speed drops.".into(),
+            stresses: vec!["SSD write cache (SLC)".to_string(), "sustained writes".to_string(), "high drive heat".to_string()],
             params_schema,
             default_params,
             ops_unit: "MiB".into(),

@@ -77,6 +77,7 @@ fn raster_descriptor(id: &str, name: &str, description: &str, device_text: &str)
         class: WorkloadClass::Gpu,
         name: name.into(),
         description: description.into(),
+        stresses: vec!["GPU 3D pipeline".to_string(), "GPU shader cores".to_string(), "game-like load".to_string(), "high GPU heat".to_string()],
         params_schema: json!({
             "$schema": "https://json-schema.org/draft/2020-12/schema",
             "type": "object",

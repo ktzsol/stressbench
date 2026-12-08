@@ -30,6 +30,7 @@ impl WorkloadFactory for BandwidthFactory {
             class: WorkloadClass::Memory,
             name: "Memory bandwidth".into(),
             description: "Moves as much data as possible to and from RAM to measure memory speed, and checks that it arrives intact.".into(),
+            stresses: vec!["RAM bandwidth".to_string(), "memory controller".to_string(), "Infinity Fabric / uncore".to_string(), "moderate heat".to_string()],
             params_schema: json!({
                 "$schema": "https://json-schema.org/draft/2020-12/schema",
                 "type": "object",

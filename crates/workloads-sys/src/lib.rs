@@ -176,6 +176,7 @@ fn build_descriptor(cpu: &Candidates, mem: &Candidates, gpu: &Candidates) -> Des
         class: WorkloadClass::Cpu,
         name: "Combined load (CPU + memory + GPU)".into(),
         description: "Loads the CPU, memory and GPU at the same time to test whole-system power delivery and stability.".into(),
+        stresses: vec!["CPU cores".to_string(), "RAM".to_string(), "GPU".to_string(), "power supply (PSU)".to_string(), "maximum heat".to_string()],
         params_schema,
         default_params,
         ops_unit: "mixed".into(),

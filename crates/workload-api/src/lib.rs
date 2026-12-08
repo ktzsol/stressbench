@@ -58,6 +58,11 @@ pub struct Descriptor {
     pub name: String,
     /// Human description.
     pub description: String,
+    /// Short plain-language tags for what the workload loads hardest, most important first, ending with a heat
+    /// level ("light|moderate|high|maximum [GPU|drive] heat"). Shown as "Stresses: a · b · c". Optional: plugins
+    /// that omit it get an empty list.
+    #[serde(default)]
+    pub stresses: Vec<String>,
     /// JSON Schema (draft 2020-12), type "object".
     pub params_schema: serde_json::Value,
     /// Default params object; must validate against `params_schema`.
