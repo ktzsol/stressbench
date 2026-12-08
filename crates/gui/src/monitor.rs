@@ -5,7 +5,7 @@ use crate::settings::WindowChoice;
 use crate::theme;
 use analysis::units::{fmt_rate, fmt_score, fmt_value, group_thousands};
 use eframe::egui::{self, RichText};
-use egui_plot::{Corner, HoverPosition, Legend, Line, Plot, PlotBounds, PlotPoint, PlotPoints};
+use egui_plot::{Corner, HoverPosition, Legend, Line, LineStyle, Plot, PlotBounds, PlotPoint, PlotPoints};
 use engine::RunStatus;
 use store::score::RunScore;
 use telemetry::{ChannelDesc, ChannelKind};
@@ -41,7 +41,7 @@ pub(crate) enum MonitorPage {
     Log,
 }
 
-/// Telemetry series (indices into the descriptor slice) that share a kind, provider and unit.
+/// Telemetry series (indices into the descriptor slice) that share a kind, provider, unit and sensor role.
 #[derive(Debug, PartialEq)]
 pub(crate) struct ChartGroup {
     pub id: String,
@@ -59,14 +59,12 @@ pub(crate) struct ChartGroup {
     /// one section per bucket.
     pub bucket: String,
     pub bucket_title: String,
-}
-
-impl ChartGroup {
     /// `series` minus `limits`, in order; all of `series` when every series is a limit (a limit-only group).
-    pub(crate) fn measured(&self) -> Vec<usize> {
-        let m: Vec<usize> = self.series.iter().copied().filter(|i| !self.limits.contains(i)).collect();
-        if m.is_empty() { self.series.clone() } else { m }
-    }
+    /// Computed once by `chart_groups`.
+    pub measured: Vec<usize>,
+    /// Parallel to `limits`: the series index of the sensor each limit belongs to (the measured series whose id equals
+    /// the limit's id minus its trailing "_limit"), or None.
+    pub limit_sensor: Vec<Option<usize>>,
 }
 
 fn provider(d: &ChannelDesc) -> &str {
@@ -196,31 +194,47 @@ pub(crate) fn chart_groups(descs: &[&ChannelDesc]) -> Vec<ChartGroup> {
                     title: bucket_title.clone(),
                     kind,
                     unit: unit.to_string(),
+                    measured: bucket_series.clone(),
                     series: bucket_series,
                     graph,
                     limits: Vec::new(),
+                    limit_sensor: Vec::new(),
                     bucket,
                     bucket_title,
                 });
                 continue;
             }
+            let keyed: Vec<(usize, &str, bool)> = bucket_series
+                .iter()
+                .map(|&i| {
+                    let (k, l) = role_key(role(descs[i]));
+                    (i, k, l)
+                })
+                .collect();
             let mut role_keys: Vec<&str> = Vec::new();
-            for &i in &bucket_series {
-                let k = role_key(role(descs[i])).0;
+            for &(_, k, _) in &keyed {
                 if !role_keys.contains(&k) {
                     role_keys.push(k);
                 }
             }
             for &key in &role_keys {
-                let series: Vec<usize> =
-                    bucket_series.iter().copied().filter(|&i| role_key(role(descs[i])).0 == key).collect();
-                let limits: Vec<usize> =
-                    series.iter().copied().filter(|&i| role_key(role(descs[i])).1).collect();
+                let series: Vec<usize> = keyed.iter().filter(|e| e.1 == key).map(|e| e.0).collect();
+                let limits: Vec<usize> = keyed.iter().filter(|e| e.1 == key && e.2).map(|e| e.0).collect();
+                let mut measured: Vec<usize> = series.iter().copied().filter(|i| !limits.contains(i)).collect();
+                if measured.is_empty() {
+                    measured = series.clone();
+                }
+                let limit_sensor: Vec<Option<usize>> = limits
+                    .iter()
+                    .map(|&l| {
+                        let stripped = descs[l].id.strip_suffix("_limit")?;
+                        measured.iter().copied().find(|&m| m != l && descs[m].id == stripped)
+                    })
+                    .collect();
                 let title = if role_keys.len() == 1 {
                     bucket_title.clone()
                 } else {
-                    let first = series.iter().copied().find(|i| !limits.contains(i)).unwrap_or(series[0]);
-                    format!("{} \u{b7} {}", provider_label(prov), sensor_label(&descs[first].name))
+                    format!("{} \u{b7} {}", provider_label(prov), sensor_label(&descs[measured[0]].name))
                 };
                 groups.push(ChartGroup {
                     id: format!("{bucket}-{key}"),
@@ -230,6 +244,8 @@ pub(crate) fn chart_groups(descs: &[&ChannelDesc]) -> Vec<ChartGroup> {
                     series,
                     graph,
                     limits,
+                    measured,
+                    limit_sensor,
                     bucket: bucket.clone(),
                     bucket_title: bucket_title.clone(),
                 });
@@ -301,6 +317,12 @@ struct PlotLine<'a> {
     name: &'a str,
     pts: &'a [PlotPoint],
     color: egui::Color32,
+    dashed: bool,
+}
+
+/// Whether a plot with these lines shows a legend.
+fn show_legend(lines: &[PlotLine<'_>]) -> bool {
+    lines.len() >= 2
 }
 
 fn draw_plot(ui: &mut egui::Ui, id: &str, x: (f64, f64), y: (f64, f64), vf: ValFmt<'_>, lines: &[PlotLine<'_>]) {
@@ -321,13 +343,17 @@ fn draw_plot(ui: &mut egui::Ui, id: &str, x: (f64, f64), y: (f64, f64), vf: ValF
             }
             HoverPosition::Elsewhere { .. } => None,
         });
-    if (2..=AGG_THRESHOLD).contains(&lines.len()) {
+    if show_legend(lines) {
         plot = plot.legend(Legend::default().position(Corner::LeftTop));
     }
     plot.show(ui, |plot_ui| {
         plot_ui.set_plot_bounds(PlotBounds::from_min_max([x.0, y.0], [x.1, y.1]));
         for l in lines {
-            plot_ui.line(Line::new(l.name, PlotPoints::Borrowed(l.pts)).color(l.color));
+            let mut line = Line::new(l.name, PlotPoints::Borrowed(l.pts)).color(l.color);
+            if l.dashed {
+                line = line.style(LineStyle::Dashed { length: 6.0 });
+            }
+            plot_ui.line(line);
         }
     });
 }
@@ -350,12 +376,13 @@ fn agg_index(live: &LiveRun, g: &ChartGroup) -> Option<usize> {
     live.aggs.iter().position(|a| a.group_id == g.id)
 }
 
+/// Measured series only: a limit above the sensor's peak is clipped by the plot bounds.
 fn group_run_max(live: &LiveRun, g: &ChartGroup) -> f64 {
-    g.series.iter().filter_map(|&i| live.series[i].stats.max()).fold(0.0, f64::max)
+    g.measured.iter().filter_map(|&i| live.series[i].stats.max()).fold(0.0, f64::max)
 }
 
 fn group_lasts(live: &LiveRun, g: &ChartGroup) -> Vec<f64> {
-    g.measured().iter().filter_map(|&i| live.series[i].stats.last()).collect()
+    g.measured.iter().filter_map(|&i| live.series[i].stats.last()).collect()
 }
 
 fn mean(xs: &[f64]) -> Option<f64> {
@@ -372,7 +399,7 @@ fn card_value(live: &LiveRun, g: &ChartGroup) -> String {
     let f = |v: Option<f64>| v.map_or_else(|| "\u{2014}".to_string(), |v| fmt_value(v, &g.unit));
     if agg_index(live, g).is_some() {
         format!("avg {} \u{b7} max {}", f(mean(&lasts)), f(max_of(&lasts)))
-    } else if g.measured().len() > 1 {
+    } else if g.measured.len() > 1 {
         format!("max {}", f(max_of(&lasts)))
     } else {
         f(lasts.first().copied())
@@ -402,9 +429,55 @@ fn throughput_card(ui: &mut egui::Ui, v: &View<'_>) {
         let now = live.current_ops_per_sec().map_or_else(|| "\u{2014}".to_string(), |r| fmt_rate(r, &live.ops_unit));
         card_header(ui, "Throughput", &now);
         let y = y_bounds(None, "", live.throughput_stats.max().unwrap_or(0.0));
-        let lines = [PlotLine { name: "throughput", pts: &v.scratch[0], color: theme::series(0, v.dark) }];
+        let lines =
+            [PlotLine { name: "throughput", pts: &v.scratch[0], color: theme::series(0, v.dark), dashed: false }];
         draw_plot(ui, "throughput", v.x, y, ValFmt::Rate(&live.ops_unit), &lines);
     });
+}
+
+/// The (limit index, sensor) pairs of the limits of `g` that are not themselves measured series.
+fn extra_limits(g: &ChartGroup) -> Vec<(usize, Option<usize>)> {
+    g.limits.iter().copied().zip(g.limit_sensor.iter().copied()).filter(|(i, _)| !g.measured.contains(i)).collect()
+}
+
+/// The lines a graph card draws for `g`.
+fn group_lines<'a>(live: &'a LiveRun, g: &ChartGroup, scratch: &'a [Vec<PlotPoint>], dark: bool) -> Vec<PlotLine<'a>> {
+    let extra = extra_limits(g);
+    if let Some(a) = agg_index(live, g) {
+        let s = agg_slot(live, a);
+        let mut lines: Vec<PlotLine<'_>> = ["highest", "average", "lowest"]
+            .iter()
+            .enumerate()
+            .map(|(k, name)| PlotLine { name, pts: &scratch[s + k], color: theme::series(k, dark), dashed: false })
+            .collect();
+        lines.extend(extra.iter().map(|&(i, _)| PlotLine {
+            name: "limit",
+            pts: &scratch[i + 1],
+            color: theme::limit(dark),
+            dashed: true,
+        }));
+        return lines;
+    }
+    let mut lines: Vec<PlotLine<'_>> = g
+        .measured
+        .iter()
+        .enumerate()
+        .map(|(k, &i)| PlotLine {
+            name: live.series[i].desc.name.as_str(),
+            pts: &scratch[i + 1],
+            color: theme::series(k, dark),
+            dashed: false,
+        })
+        .collect();
+    let single = extra.len() == 1;
+    for (i, sensor) in extra {
+        let color = sensor
+            .and_then(|m| g.measured.iter().position(|&x| x == m))
+            .map_or_else(|| theme::limit(dark), |k| theme::series(k, dark));
+        let name = if single { live.series[i].desc.name.as_str() } else { "limit" };
+        lines.push(PlotLine { name, pts: &scratch[i + 1], color, dashed: true });
+    }
+    lines
 }
 
 fn group_card(ui: &mut egui::Ui, v: &View<'_>, g: &ChartGroup) {
@@ -412,32 +485,7 @@ fn group_card(ui: &mut egui::Ui, v: &View<'_>, g: &ChartGroup) {
     card(ui, |ui| {
         card_header(ui, &g.title, &card_value(live, g));
         let y = y_bounds(Some(g.kind), &g.unit, group_run_max(live, g));
-        let lines: Vec<PlotLine<'_>> = match agg_index(live, g) {
-            Some(a) => {
-                let s = agg_slot(live, a);
-                let mut lines: Vec<PlotLine<'_>> = ["highest", "average", "lowest"]
-                    .iter()
-                    .enumerate()
-                    .map(|(k, name)| PlotLine { name, pts: &v.scratch[s + k], color: theme::series(k, v.dark) })
-                    .collect();
-                lines.extend(g.limits.iter().enumerate().map(|(k, &i)| PlotLine {
-                    name: live.series[i].desc.name.as_str(),
-                    pts: &v.scratch[i + 1],
-                    color: theme::series(3 + k, v.dark),
-                }));
-                lines
-            }
-            None => g
-                .series
-                .iter()
-                .enumerate()
-                .map(|(k, &i)| PlotLine {
-                    name: live.series[i].desc.name.as_str(),
-                    pts: &v.scratch[i + 1],
-                    color: theme::series(k, v.dark),
-                })
-                .collect(),
-        };
+        let lines = group_lines(live, g, v.scratch, v.dark);
         draw_plot(ui, &g.id, v.x, y, ValFmt::Value(&g.unit), &lines);
     });
 }
@@ -689,7 +737,7 @@ fn glance_section(ui: &mut egui::Ui, live: &LiveRun, groups: &[ChartGroup]) {
             ui.end_row();
             for g in graphs {
                 let lasts = group_lasts(live, g);
-                let measured = g.measured();
+                let measured = &g.measured;
                 let now = match (measured.len(), mean(&lasts)) {
                     (_, None) => "\u{2014}".to_string(),
                     (1, Some(m)) => fmt_value(m, &g.unit),
@@ -808,8 +856,9 @@ fn fill_scratch(
                     for (k, ring) in [&agg.max, &agg.avg, &agg.min].into_iter().enumerate() {
                         ring.decimate(x.0, x.1, columns, |t, v| scratch[s + k].push(PlotPoint::new(t, v)));
                     }
-                    // Limit lines are drawn per series even though the group is aggregated.
-                    for &i in &g.limits {
+                    // Limit lines are drawn per series even though the group is aggregated (limits that are not
+                    // themselves measured series; a limit-only group aggregates its limits).
+                    for (i, _) in extra_limits(g) {
                         let ring = &live.series[i].ring;
                         ring.decimate(x.0, x.1, columns, |t, v| scratch[i + 1].push(PlotPoint::new(t, v)));
                     }
@@ -1085,7 +1134,8 @@ mod tests {
         assert_eq!(g.len(), 1);
         assert_eq!(g[0].series, [0, 1]);
         assert_eq!(g[0].limits, [1]);
-        assert_eq!(g[0].measured(), [0]);
+        assert_eq!(g[0].measured, [0]);
+        assert_eq!(g[0].limit_sensor, [Some(0)]);
         let d = [
             ch("amd.tdc_current", "A", ChannelKind::Other),
             ch("amd.tdc_current_limit", "A", ChannelKind::Other),
@@ -1094,16 +1144,121 @@ mod tests {
         ];
         let g = groups(&d);
         assert_eq!(g.len(), 2);
-        assert!(g.iter().all(|g| g.limits.len() == 1 && g.measured().len() == 1));
+        assert!(g.iter().all(|g| g.limits.len() == 1 && g.measured.len() == 1));
         let d = [ch("amd.ppt_power_limit", "W", ChannelKind::Other)];
         let g = groups(&d);
         assert_eq!(g.len(), 1);
-        assert_eq!(g[0].measured(), g[0].series);
+        assert_eq!(g[0].measured, g[0].series);
+    }
+
+    #[test]
+    fn limit_sensor_pairing() {
+        let p = ChannelKind::PowerW;
+        let d = [
+            ch("nvml.gpu0_power", "W", p),
+            ch("nvml.gpu0_power_limit", "W", p),
+            ch("nvml.gpu1_power", "W", p),
+            ch("nvml.gpu1_power_limit", "W", p),
+        ];
+        let g = groups(&d);
+        assert_eq!(g.len(), 1);
+        assert_eq!(g[0].measured, [0, 2]);
+        assert_eq!(g[0].limits, [1, 3]);
+        assert_eq!(g[0].limit_sensor, [Some(0), Some(2)]);
+        let d = [ch("amd.ppt_power", "W", p), ch("amd.ppt_power_limit", "W", p)];
+        assert_eq!(groups(&d)[0].limit_sensor, [Some(0)]);
+        let d = [ch("x.gpu1_power", "W", p), ch("x.gpu0_power_limit", "W", p)];
+        let g = groups(&d);
+        assert_eq!(g[0].limits, [1]);
+        assert_eq!(g[0].limit_sensor, [None]);
+    }
+
+    #[test]
+    fn non_graph_group_has_no_limits() {
+        let d = [ch("amd.a_limit", "", ChannelKind::Counter), ch("amd.b", "", ChannelKind::Counter)];
+        let g = groups(&d);
+        assert_eq!(g.len(), 1);
+        assert!(!g[0].graph);
+        assert_eq!(g[0].measured, g[0].series);
+        assert!(g[0].limits.is_empty() && g[0].limit_sensor.is_empty());
+    }
+
+    fn power_run(gpus: usize) -> LiveRun {
+        let mut channels = Vec::new();
+        for i in 0..gpus {
+            channels.push(named(&format!("nvml.gpu{i}_power"), &format!("GPU{i} power"), "W", ChannelKind::PowerW));
+            let (id, name) = (format!("nvml.gpu{i}_power_limit"), format!("GPU{i} power limit"));
+            channels.push(named(&id, &name, "W", ChannelKind::PowerW));
+        }
+        run_with(channels, false)
+    }
+
+    fn lines_of(live: &LiveRun, dark: bool, f: impl FnOnce(&[PlotLine<'_>])) {
+        let descs: Vec<&ChannelDesc> = live.series.iter().map(|s| &s.desc).collect();
+        let g = chart_groups(&descs).remove(0);
+        let scratch = vec![Vec::new(); 1 + live.series.len() + 3 * live.aggs.len()];
+        f(&group_lines(live, &g, &scratch, dark));
+    }
+
+    #[test]
+    fn group_lines_four_gpus() {
+        let live = power_run(4);
+        assert!(live.aggs.is_empty());
+        for dark in [true, false] {
+            lines_of(&live, dark, |lines| {
+                assert_eq!(lines.len(), 8);
+                assert!(show_legend(lines));
+                let measured: Vec<_> = lines.iter().filter(|l| !l.dashed).collect();
+                assert_eq!(measured.len(), 4);
+                for (a, la) in measured.iter().enumerate() {
+                    for lb in &measured[a + 1..] {
+                        assert_ne!(la.color, lb.color);
+                    }
+                }
+                let dashed: Vec<_> = lines.iter().filter(|l| l.dashed).collect();
+                assert_eq!(dashed.len(), 4);
+                for (k, l) in dashed.iter().enumerate() {
+                    assert_eq!(l.name, "limit");
+                    assert_eq!(l.color, measured[k].color);
+                }
+            });
+        }
+    }
+
+    #[test]
+    fn group_lines_single_gpu_keeps_limit_name() {
+        let live = power_run(1);
+        lines_of(&live, true, |lines| {
+            assert_eq!(lines.len(), 2);
+            assert!(!lines[0].dashed);
+            assert!(lines[1].dashed);
+            assert_eq!(lines[1].name, "GPU0 power limit");
+            assert_eq!(lines[1].color, lines[0].color);
+        });
+    }
+
+    #[test]
+    fn group_lines_aggregated_limits() {
+        let live = power_run(7);
+        assert_eq!(live.aggs.len(), 1);
+        for dark in [true, false] {
+            lines_of(&live, dark, |lines| {
+                assert_eq!(lines.len(), 10);
+                assert_eq!(lines.iter().filter(|l| !l.dashed).count(), 3);
+                let dashed: Vec<_> = lines.iter().filter(|l| l.dashed).collect();
+                assert_eq!(dashed.len(), 7);
+                for l in dashed {
+                    assert_eq!(l.name, "limit");
+                    assert_eq!(l.color, theme::limit(dark));
+                    assert!(lines[..3].iter().all(|s| s.color != l.color));
+                }
+            });
+        }
     }
 
     #[test]
     fn glance_and_card_values_exclude_limits() {
-        let mut live = populated(false);
+        let mut live = run_with(Vec::new(), false);
         let d = [ch("nvml.gpu0_power", "W", ChannelKind::PowerW), ch("nvml.gpu0_power_limit", "W", ChannelKind::PowerW)];
         let g = groups(&d).remove(0);
         live.series.clear();
@@ -1118,7 +1273,26 @@ mod tests {
         }
         assert_eq!(group_lasts(&live, &g), [100.0]);
         assert_eq!(card_value(&live, &g), fmt_value(100.0, "W"));
-        assert_eq!(group_run_max(&live, &g), 450.0);
+        assert_eq!(group_run_max(&live, &g), 100.0);
+    }
+
+    #[test]
+    fn group_run_max_ignores_limits() {
+        let mut live = run_with(Vec::new(), false);
+        let d = [ch("nvml.gpu0_power", "W", ChannelKind::PowerW), ch("nvml.gpu0_power_limit", "W", ChannelKind::PowerW)];
+        let g = groups(&d).remove(0);
+        live.series.clear();
+        for (desc, v) in d.iter().zip([100.0, 450.0]) {
+            let mut s = crate::live::Series {
+                desc: desc.clone(),
+                ring: crate::ring::RingSeries::new(8),
+                stats: Default::default(),
+            };
+            s.stats.push(v);
+            live.series.push(s);
+        }
+        assert_eq!(group_run_max(&live, &g), 100.0);
+        assert_ne!(group_run_max(&live, &g), 450.0);
     }
 
     #[test]
@@ -1173,13 +1347,29 @@ mod tests {
     }
 
     fn populated(finish: bool) -> LiveRun {
-        use engine::{RunEvent, RunSpec, RunStatus, RunSummary};
-        use telemetry::Reading;
-        use workload_api::{Mode, WorkloadClass};
         let mut channels: Vec<ChannelDesc> =
             (0..8).map(|i| ch(&format!("amd.core{i}_clock"), "MHz", ChannelKind::ClockMhz)).collect();
         channels.push(ch("amd.tctl", "C", ChannelKind::TemperatureC));
         channels.push(ch("amd.count", "", ChannelKind::Counter));
+        // An aggregated group with limits (7 GPUs) and a plain group with a limit.
+        for i in 0..7 {
+            channels.push(named(&format!("nvml.gpu{i}_power"), &format!("GPU{i} power"), "W", ChannelKind::PowerW));
+            channels.push(named(
+                &format!("nvml.gpu{i}_power_limit"),
+                &format!("GPU{i} power limit"),
+                "W",
+                ChannelKind::PowerW,
+            ));
+        }
+        channels.push(ch("amd.package_power", "W", ChannelKind::PowerW));
+        channels.push(ch("amd.package_power_limit", "W", ChannelKind::PowerW));
+        run_with(channels, finish)
+    }
+
+    fn run_with(channels: Vec<ChannelDesc>, finish: bool) -> LiveRun {
+        use engine::{RunEvent, RunSpec, RunStatus, RunSummary};
+        use telemetry::Reading;
+        use workload_api::{Mode, WorkloadClass};
         let mut spec = RunSpec::new("cpu.int-mix", Mode::Stress);
         spec.duration = std::time::Duration::from_secs(30);
         let mut l = LiveRun::new();
@@ -1251,7 +1441,7 @@ mod tests {
         let mut window = WindowChoice::Min1;
         for finish in [false, true] {
             let live = populated(finish);
-            assert_eq!(live.aggs.len(), 1);
+            assert_eq!(live.aggs.len(), 2);
             for width in [500.0, 1500.0] {
                 for p in [MonitorPage::Overview, MonitorPage::Graphs, MonitorPage::Table, MonitorPage::Log] {
                     let mut page = p;
@@ -1266,8 +1456,9 @@ mod tests {
                 }
             }
         }
-        // 8 clock series + temperature + counter, then 3 lines for the one aggregate.
-        assert_eq!(scratch.len(), 1 + 10 + 3);
+        // 8 clock series + temperature + counter + 14 GPU power/limit + 2 package power/limit, then 3 lines for each
+        // of the two aggregates.
+        assert_eq!(scratch.len(), 1 + 26 + 6);
     }
 
     #[test]

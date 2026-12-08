@@ -100,9 +100,24 @@ pub fn series(i: usize, dark_mode: bool) -> egui::Color32 {
     p[i % SERIES_LEN]
 }
 
+/// Colour of a limit line that has no paired sensor (aggregated groups, unpaired limits); distinct from every
+/// `series` colour.
+pub fn limit(dark_mode: bool) -> egui::Color32 {
+    if dark_mode { egui::Color32::from_rgb(170, 170, 170) } else { egui::Color32::from_rgb(110, 110, 110) }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn limit_differs_from_series() {
+        for d in [true, false] {
+            for i in 0..SERIES_LEN {
+                assert_ne!(limit(d), series(i, d));
+            }
+        }
+    }
 
     #[test]
     fn choice_round_trips_egui() {

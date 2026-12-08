@@ -314,10 +314,10 @@ impl LiveRun {
                 self.throughput_stats = LiveStats::default();
                 self.agg_of = vec![None; channels.len()];
                 let descs: Vec<&ChannelDesc> = channels.iter().collect();
-                for g in crate::monitor::chart_groups(&descs) {
-                    let measured = g.measured();
+                for g in crate::monitor::chart_groups(&descs).into_iter().filter(|g| g.graph) {
+                    let measured = &g.measured;
                     if measured.len() > crate::monitor::AGG_THRESHOLD {
-                        for &i in &measured {
+                        for &i in measured {
                             self.agg_of[i] = Some(self.aggs.len());
                         }
                         self.aggs.push(GroupAgg {
@@ -590,6 +590,17 @@ mod tests {
 
     fn started(channels: &[&str]) -> RunEvent {
         started_n(channels, 1)
+    }
+
+    /// `started` with every channel in `unit`.
+    fn started_unit(channels: &[&str], unit: &str) -> RunEvent {
+        let mut ev = started(channels);
+        if let RunEvent::Started { channels, .. } = &mut ev {
+            for c in channels.iter_mut() {
+                c.unit = unit.into();
+            }
+        }
+        ev
     }
 
     fn started_n(channels: &[&str], threads: u32) -> RunEvent {
@@ -967,10 +978,11 @@ mod tests {
 
     #[test]
     fn many_series_of_one_group_get_one_agg() {
-        let ids: Vec<String> = (0..8).map(|i| format!("p.c{i}")).collect();
+        let ids: Vec<String> = (0..8).map(|i| format!("p.core{i}_a")).collect();
         let refs: Vec<&str> = ids.iter().map(String::as_str).collect();
         let mut l = LiveRun::new();
-        l.apply(&started(&refs));
+        // Unit "A" with kind Other is graphable.
+        l.apply(&started_unit(&refs, "A"));
         assert_eq!(l.aggs.len(), 1);
         for k in 0..3u64 {
             let readings = ids
@@ -988,7 +1000,17 @@ mod tests {
         assert_eq!(l.series[7].stats.max(), Some(27.0));
         // Groups at or below the threshold are not aggregated.
         let mut l = LiveRun::new();
-        l.apply(&started(&["p.c0", "p.c1"]));
+        l.apply(&started_unit(&["p.core0_a", "p.core1_a"], "A"));
+        assert!(l.aggs.is_empty());
+    }
+
+    #[test]
+    fn non_graph_groups_get_no_agg() {
+        let ids: Vec<String> = (0..8).map(|i| format!("p.core{i}_a")).collect();
+        let refs: Vec<&str> = ids.iter().map(String::as_str).collect();
+        let mut l = LiveRun::new();
+        // Unit "u" with kind Other is table-only.
+        l.apply(&started(&refs));
         assert!(l.aggs.is_empty());
     }
 
