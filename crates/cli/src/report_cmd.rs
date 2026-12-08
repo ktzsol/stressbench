@@ -20,17 +20,17 @@ pub enum ReportCmd {
         #[command(flatten)]
         out: OutArgs,
     },
-    /// Report for one stored suite: header, per-step table and each step's run section.
+    /// Report for one suite run.
     Suite {
         /// Suite id (printed by `suite run`).
         suite_id: i64,
-        /// Header and step table only (no per-step run sections, no System section).
+        /// Header and step table only.
         #[arg(long)]
         summary_only: bool,
         #[command(flatten)]
         out: OutArgs,
     },
-    /// Comparison + clock-normalised regression report.
+    /// Comparison and regression report.
     Compare(ReportCompareArgs),
 }
 
@@ -58,7 +58,7 @@ pub struct OutArgs {
     /// Report format.
     #[arg(long, value_enum, default_value_t = FormatArg::Html)]
     pub format: FormatArg,
-    /// Output file ("-" = stdout). Default: a new file in the reports folder; its path is printed.
+    /// Output file ("-" = stdout; default: reports folder).
     #[arg(long)]
     pub out: Option<PathBuf>,
 }
@@ -77,19 +77,19 @@ pub struct ReportCompareArgs {
     /// Only runs of this mode.
     #[arg(long, value_enum)]
     pub mode: Option<ModeArg>,
-    /// Label of the baseline configuration (default: the first group).
+    /// Baseline label (default: the first group).
     #[arg(long)]
     pub baseline: Option<String>,
     /// Include failed and cancelled runs.
     #[arg(long)]
     pub include_failed: bool,
-    /// Compare runs even if their mode, threads, pinning, cores or params differ.
+    /// Compare runs whose settings differ.
     #[arg(long)]
     pub allow_mixed: bool,
-    /// A config regresses when ops/s is significantly lower than the running peak by at least this many percent.
+    /// Percent below the peak that counts as a regression.
     #[arg(long, default_value_t = 2.0)]
     pub drop_pct: f64,
-    /// The reference clock counts as held when it is at most this many percent below the peak's clock.
+    /// Percent the clock may fall and still count as held.
     #[arg(long, default_value_t = 1.0)]
     pub clock_tol_pct: f64,
     /// Leave the regression section out.

@@ -120,35 +120,35 @@ fn build_descriptor(cpu: &Candidates, mem: &Candidates, gpu: &Candidates) -> Des
         "properties": {
             "cpu_workload": {
                 "type": "string", "enum": ids(&cd), "default": cpu_default,
-                "description": "CPU sub-workload run by the CPU workers"
+                "description": "CPU workload"
             },
             "cpu_params": {
                 "type": "object", "default": {},
-                "description": "Params of the CPU sub-workload (its own schema; omitted keys use its defaults)"
+                "description": "CPU workload parameters; omitted keys use defaults"
             },
             "mem_workload": {
                 "type": "string", "enum": ids(&md), "default": mem_default,
-                "description": "Memory sub-workload run by the memory workers"
+                "description": "Memory workload"
             },
             "mem_threads": {
                 "type": "integer", "minimum": 0, "maximum": MAX_MEM_THREADS, "default": 2,
-                "description": "Workers running the memory workload (0 disables the memory role)"
+                "description": "Memory workload threads (0 = no memory load)"
             },
             "mem_params": {
                 "type": "object", "default": {},
-                "description": "Params of the memory sub-workload (its own schema; omitted keys use its defaults)"
+                "description": "Memory workload parameters; omitted keys use defaults"
             },
             "gpu_workload": {
                 "type": "string", "enum": gpu_ids, "default": gpu_default,
-                "description": "GPU sub-workload run by the GPU host worker (none disables the GPU role)"
+                "description": "GPU workload (none = no GPU load)"
             },
             "gpu_device": {
                 "type": "integer", "minimum": -1, "maximum": 15, "default": -1,
-                "description": "Device index passed to the GPU sub-workload as its `device` parameter (its meaning depends on the backend; see that workload; -1 = auto)"
+                "description": "GPU index for that workload's API (-1 = auto)"
             },
             "gpu_params": {
                 "type": "object", "default": {},
-                "description": "Params of the GPU sub-workload (its own schema, without device; omitted keys use its defaults)"
+                "description": "GPU workload parameters, without device"
             }
         },
         "allOf": all_of
@@ -179,7 +179,7 @@ fn build_descriptor(cpu: &Candidates, mem: &Candidates, gpu: &Candidates) -> Des
         version: "1.0.0".into(),
         class: WorkloadClass::Cpu,
         name: "Combined load (CPU + memory + GPU)".into(),
-        description: "Loads the CPU, memory and GPU at the same time to test whole-system power delivery and stability.".into(),
+        description: "Loads CPU, memory and GPU at once. Use it to test power delivery and whole-system stability.".into(),
         stresses: vec!["CPU cores".to_string(), "RAM".to_string(), "GPU".to_string(), "power supply (PSU)".to_string(), "maximum heat".to_string()],
         params_schema,
         default_params,

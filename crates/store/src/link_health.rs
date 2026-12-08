@@ -275,7 +275,7 @@ impl LinkHealth {
         let c = &self.caps;
         Some(match self.subject {
             LinkSubject::Gpu { .. } if c.slot_max_gen.is_some() || c.slot_max_width.is_some() => format!(
-                "PCIe link ran below the slot's capability under load: {loaded} vs {}. Check the card is fully seated, the BIOS PCIe link setting and any riser cable.",
+                "PCIe link ran below the slot's capability under load: {loaded} vs {}. Check card seating, the BIOS PCIe setting and any riser.",
                 link_text(c.slot_max_gen.or(c.device_max_gen), c.slot_max_width.or(c.device_max_width))
             ),
             LinkSubject::Gpu { .. } => format!(

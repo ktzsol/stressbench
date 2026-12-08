@@ -18,15 +18,15 @@ fn extra_schema() -> Value {
         "kernel": { "type": "string", "enum": ["write"], "default": "write" },
         "window_mib": {
             "type": "integer", "minimum": 16, "maximum": 16384, "default": 1024,
-            "description": "MiB written per iteration (one measurement window)"
+            "description": "MiB written per measurement"
         },
         "drop_pct": {
             "type": "integer", "minimum": 10, "maximum": 95, "default": 70,
-            "description": "cliff threshold: window MiB/s below this percent of the plateau"
+            "description": "Speed below this percent of the fast phase counts as the cliff"
         },
         "confirm": {
             "type": "integer", "minimum": 1, "maximum": 20, "default": 3,
-            "description": "consecutive windows below the threshold to confirm the cliff"
+            "description": "Slow measurements in a row that confirm the cliff"
         }
     })
 }
@@ -45,7 +45,7 @@ impl WorkloadFactory for SlcFactory {
             version: "0.1.0".into(),
             class: WorkloadClass::Storage,
             name: "SLC cache cliff".into(),
-            description: "Writes a large file once to find where the drive's fast write cache runs out and speed drops.".into(),
+            description: "Finds where the drive's fast write cache runs out. Writes 64 GiB per repeat by default, wearing the drive.".into(),
             stresses: vec!["SSD write cache (SLC)".to_string(), "sustained writes".to_string(), "high drive heat".to_string()],
             params_schema,
             default_params,

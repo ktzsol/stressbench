@@ -233,7 +233,7 @@ pub fn drift_summary(d: &RunDrift, total_repeats: usize) -> Option<String> {
             let x = t.total_pct.abs();
             match v {
                 DriftVerdict::DownUnconfirmed => {
-                    format!("Throughput fell {x:.1}% across {n} repeats; not confirmed with {n} repeats (run more repeats)")
+                    format!("Throughput fell {x:.1}% across {n} repeats (not significant; run more repeats)")
                 }
                 DriftVerdict::Up => format!("Throughput rose {x:.1}% across {n} repeats (warm-up?)"),
                 DriftVerdict::UpUnconfirmed => format!("Throughput rose {x:.1}% across {n} repeats (not significant)"),
@@ -478,7 +478,7 @@ mod tests {
     fn unconfirmed_drop_has_summary_not_warning() {
         let d = run_drift("cpu.int.alu", &summary(&[100.0, 95.0, 96.0]), None, &dflt());
         assert!(drift_warning(&d).is_none());
-        assert!(drift_summary(&d, 3).unwrap().contains("not confirmed with 3 repeats"));
+        assert!(drift_summary(&d, 3).unwrap().contains("across 3 repeats (not significant; run more repeats)"));
     }
 
     #[test]

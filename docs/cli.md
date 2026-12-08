@@ -11,7 +11,7 @@ Global options:
 
 | Flag | Value | Default | Meaning |
 |---|---|---|---|
-| `--db` | path | `%LOCALAPPDATA%\Stressbench\stressbench.db` | Path of the SQLite database. Every command accepts it. |
+| `--db` | path | `%LOCALAPPDATA%\Stressbench\stressbench.db` | Results database file. Every command accepts it. |
 | `-h`, `--help` | | | Print help. |
 | `-V`, `--version` | | | Print the version. |
 
@@ -37,7 +37,7 @@ List the workloads: id, version, class and name. Plugins named with `--plugin` a
 
 | Flag | Value | Default | Meaning |
 |---|---|---|---|
-| `--plugin` | absolute path | | Load a workload plugin DLL (repeatable). |
+| `--plugin` | absolute path | | Load a plugin DLL (repeatable). |
 
 ```
 stressbench list
@@ -51,7 +51,7 @@ Print one workload descriptor as JSON: name, version, class, description, `ops_u
 | Flag | Value | Default | Meaning |
 |---|---|---|---|
 | `<ID>` | workload id | | Required. |
-| `--plugin` | absolute path | | Load a workload plugin DLL (repeatable). |
+| `--plugin` | absolute path | | Load a plugin DLL (repeatable). |
 
 ```
 stressbench describe cpu.fft
@@ -71,17 +71,17 @@ Workload and parameters:
 |---|---|---|---|
 | `<ID>` | workload id | | Required. |
 | `--mode` | `stress`, `bench` | `stress` | Run mode. |
-| `-p`, `--param` | `key=value` | | Parameter override (repeatable). |
-| `--params-file` | path | | JSON file with a params object. |
-| `--seed` | number | `24301` | Seed. |
-| `--verify-every` | N | `1` | Verify after every Nth iteration. |
+| `-p`, `--param` | `key=value` | | Set a parameter (repeatable). |
+| `--params-file` | path | | JSON file of parameters. |
+| `--seed` | number | `24301` | Random seed. |
+| `--verify-every` | N | `1` | Check results every Nth iteration. |
 | `--stop-on-error` | `true`, `false` | `true` in stress mode, `false` in bench mode | Stop on the first error. |
 
 Duration and repeats:
 
 | Flag | Value | Default | Meaning |
 |---|---|---|---|
-| `--duration` | duration, e.g. `60s` | `60s` | Duration per repeat. |
+| `--duration` | duration, e.g. `60s` | `60s` | Time per repeat. |
 | `--iterations` | N | | Iteration cap per worker per repeat. |
 | `--repeats` | N | 3 in bench mode, 1 in stress mode | Number of repeats. |
 
@@ -92,11 +92,11 @@ Threads and affinity:
 | Flag | Value | Default | Meaning |
 |---|---|---|---|
 | `--threads` | N | `0` | Worker threads (0 = all). |
-| `--pin` | `none`, `physical-first`, `cores`, `core-cycle` | `none` | Thread pinning policy. |
+| `--pin` | `none`, `physical-first`, `cores`, `core-cycle` | `none` | Pin worker threads to cores. |
 | `--cores` | comma-separated core ids | all cores | Core ids for `--pin cores` and `--pin core-cycle`. Single core: `--pin cores --cores N`. |
 | `--dwell` | duration | `30s` | Time per core with `--pin core-cycle`. |
 | `--transitions` | flag | off | Idle↔load schedule: a load window of 250 ms, then all workers idle together for 2 ms, 20 ms, 200 ms and 2 s in turn. See [results.md](results.md#load-transitions). |
-| `--load` | duration | `250ms` | Load window per cycle. Implies `--transitions`. |
+| `--load` | duration | `250ms` | Load time per cycle. Implies `--transitions`. |
 | `--idle` | comma-separated durations | `2ms,20ms,200ms,2s` | Idle lengths cycled after each load window, 1 to 16 entries of 1 ms to 10 min. Implies `--transitions`. |
 | `--idle-before` | duration | none | Idle baseline before the load, with telemetry and hardware-error recording but no workers. Enables the soak phases. See [results.md](results.md#soak-phases). |
 | `--cooldown` | duration | none | Cooldown after the last repeat, recorded the same way. Enables the soak phases. |
@@ -125,9 +125,9 @@ Abort limits. See [safety.md](safety.md).
 |---|---|---|---|
 | `--abort-temp` | degrees C | | Abort when any temperature channel reaches this value. |
 | `--abort-power` | watts | | Abort when any measured power channel reaches this value (CPU and GPU alike). |
-| `--abort-channel` | `ID=MAX` | | Abort when the named telemetry channel reaches MAX, e.g. `nvml.gpu0_temp=85` (repeatable). |
+| `--abort-channel` | `ID=MAX` | | Abort when a sensor reaches MAX, e.g. `nvml.gpu0_temp=85` (repeatable). |
 | `--abort-hw-errors` | N | | Abort once N hardware errors were detected. |
-| `--abort-stall` | duration | | Abort when one iteration of a worker runs longer than this, e.g. `30s`. |
+| `--abort-stall` | duration | | Abort if one iteration runs longer than this, e.g. `30s`. |
 | `--abort-sustain` | N | `1` | Consecutive telemetry samples at or over a limit needed to abort. |
 
 Storage: `run` has no storage-specific flags. Storage workloads take their settings (`dir`, `file_mib`, `kernel`, and
@@ -137,13 +137,13 @@ Plugins:
 
 | Flag | Value | Default | Meaning |
 |---|---|---|---|
-| `--plugin` | absolute path | | Load a workload plugin DLL (repeatable). See [plugins.md](plugins.md). |
+| `--plugin` | absolute path | | Load a plugin DLL (repeatable). See [plugins.md](plugins.md). |
 
 Store and label:
 
 | Flag | Value | Default | Meaning |
 |---|---|---|---|
-| `--label` | text | | Configuration label. `compare` and `regress` group runs by label. |
+| `--label` | text | | Label for this run. `compare` and `regress` group runs by label. |
 | `--no-store` | | | Do not store the run. |
 
 ```
@@ -179,9 +179,9 @@ ids as arguments, or select runs with filters.
 | `--workload` | id | | Only runs of this workload. |
 | `--label` | text | | Only runs with this label (repeatable; also sets the group order). |
 | `--mode` | `stress`, `bench` | | Only runs of this mode. |
-| `--baseline` | label | the first group | Label of the baseline configuration. |
+| `--baseline` | label | the first group | Baseline label. |
 | `--include-failed` | | | Include failed and cancelled runs. |
-| `--allow-mixed` | | | Compare runs even if their mode, threads, pinning, cores or params differ. |
+| `--allow-mixed` | | | Compare runs whose settings differ (mode, threads, pinning, cores or params). |
 | `--json` | | | Print JSON instead of a table. |
 
 ```
@@ -197,8 +197,8 @@ per run and subject with the °C/W change against the baseline group; `--json` a
 
 ## regress
 
-Find the peak before a throughput regression across labelled configurations, normalised by reference clock. The order
-of the `--label` flags is the progression order.
+Find where throughput started dropping across labelled runs, normalised by reference clock. The order of the `--label`
+flags is the progression order.
 
 | Flag | Value | Default | Meaning |
 |---|---|---|---|
@@ -207,9 +207,9 @@ of the `--label` flags is the progression order.
 | `--label` | text | | Only runs with this label (repeatable; the order is the progression order). |
 | `--mode` | `stress`, `bench` | | Only runs of this mode. |
 | `--include-failed` | | | Include failed and cancelled runs. |
-| `--allow-mixed` | | | Analyse runs even if their mode, threads, pinning, cores or params differ. |
+| `--allow-mixed` | | | Analyse runs whose settings differ (mode, threads, pinning, cores or params). |
 | `--drop-pct` | percent | `2` | A configuration regresses when ops/s is significantly lower than the running peak by at least this many percent. |
-| `--clock-tol-pct` | percent | `1` | The reference clock counts as held when it is at most this many percent below the peak's clock. |
+| `--clock-tol-pct` | percent | `1` | Percent the clock may fall and still count as held. |
 | `--json` | | | Print JSON instead of a table. |
 
 ```
@@ -235,12 +235,12 @@ roles that count in different units.
 | `--workload` | id | | Only runs of this workload. |
 | `--mode` | `stress`, `bench` | | Only runs of this mode. |
 | `--last` | count | `30` | Analyse only the newest N runs of each series (`0` = all). |
-| `--max-age-days` | days | `7` | Remind when the newest series of a workload has not been run for this many days (`0` disables the reminder). |
-| `--drop-pct` | percent | `2` | Throughput (and ops/MHz) counts as drifting when the total change is at least this many percent. |
-| `--clock-tol-pct` | percent | `1` | The reference clock counts as held when it fell at most this many percent. |
-| `--stretch-pp` | points | `1` | The clock stretch counts as rising when it grew by at least this many percentage points. |
-| `--cooling-pct` | percent | `10` | Thermal resistance (°C/W) counts as rising when it grew by at least this many percent. |
-| `--min-span-days` | days | `1` | A series needs to span at least this many days. |
+| `--max-age-days` | days | `7` | Remind after this many days without a run (`0` = off). |
+| `--drop-pct` | percent | `2` | Percent change that counts as drift (throughput and ops/MHz). |
+| `--clock-tol-pct` | percent | `1` | Clock fall, in percent, still counted as steady. |
+| `--stretch-pp` | points | `1` | Clock stretch rise that counts, in percentage points. |
+| `--cooling-pct` | percent | `10` | °C/W rise that counts, in percent. |
+| `--min-span-days` | days | `1` | Days a series must span. |
 | `--include-failed` | | | Include failed and cancelled runs. |
 | `--json` | | | Print JSON instead of text. |
 
@@ -309,9 +309,9 @@ Comparison plus a clock-normalised regression report. It takes the selection and
 | `--workload` | id | | Only runs of this workload. |
 | `--label` | text | | Only runs with this label (repeatable; also sets the group order). |
 | `--mode` | `stress`, `bench` | | Only runs of this mode. |
-| `--baseline` | label | the first group | Label of the baseline configuration. |
+| `--baseline` | label | the first group | Baseline label. |
 | `--include-failed` | | | Include failed and cancelled runs. |
-| `--allow-mixed` | | | Compare runs even if their mode, threads, pinning, cores or params differ. |
+| `--allow-mixed` | | | Compare runs whose settings differ (mode, threads, pinning, cores or params). |
 | `--drop-pct` | percent | `2` | Regression threshold, as in `regress`. |
 | `--clock-tol-pct` | percent | `1` | Reference clock tolerance, as in `regress`. |
 | `--no-regress` | | | Leave the regression section out. |
@@ -324,7 +324,7 @@ stressbench report compare --label A --label B --format md --out compare.md
 
 ## bundle
 
-Export, import or inspect portable run bundles (`.sbrun`). Subcommands: `export`, `import`, `info`.
+Export, import or inspect run bundles (`.sbrun`). Subcommands: `export`, `import`, `info`.
 
 To browse a bundle's runs without importing them, see "Viewing a bundle" in [results.md](results.md).
 
@@ -342,7 +342,7 @@ among themselves, use `--allow-mixed`, or export with `--no-redact`.
 |---|---|---|---|
 | `<RUN_IDS>...` | run ids | | Required. Ids of the runs to export. |
 | `-o`, `--out` | path | a new file in `%LOCALAPPDATA%\Stressbench\bundles` | Output file (must not exist). The path is printed. |
-| `--no-redact` | | | Keep paths and other redacted fields as stored. |
+| `--no-redact` | | | Keep paths and other redacted fields. |
 
 ```
 stressbench bundle export 1 2 3 --out my-runs.sbrun
@@ -430,8 +430,8 @@ entries. It does not run a workload.
 | Flag | Value | Default | Meaning |
 |---|---|---|---|
 | `--max` | N | `20` | Maximum number of events. |
-| `--banks` | | | List the MCA bank kinds (IPID) instead of WHEA events. Needs PawnIO and elevation. |
-| `--kernel` | | | List decoded Kernel-WHEA/Operational event 42 entries (WHEA event log entries) instead of WHEA-Logger events. |
+| `--banks` | | | List MCA bank types instead. Needs PawnIO and elevation. |
+| `--kernel` | | | List Kernel-WHEA event 42 entries instead. |
 | `--pawnio-modules` | directory | | Directory with the PawnIO modules (with `--banks`). |
 
 ```
@@ -449,9 +449,9 @@ seconds.
 | Flag | Value | Default | Meaning |
 |---|---|---|---|
 | `--pawnio-modules` | directory | | Directory holding the PawnIO module blobs. |
-| `--port` | 0 to 2 | leave the port alone | Select this PIIX4 SMBus port for the scan. It is restored afterwards. |
+| `--port` | 0 to 2 | leave the port alone | Use this PIIX4 SMBus port, then restore it. |
 | `--json` | | | Print JSON instead of text. |
-| `--raw` | | | Include a hex dump of the raw image (serial bytes masked unless `--serial`). |
+| `--raw` | | | Add a hex dump (serial masked unless `--serial`). |
 | `--serial` | | | Show the DIMM serial number. |
 
 ```
@@ -485,7 +485,7 @@ stressbench pcie
 
 ```
 NVIDIA GeForce RTX 5080  current Gen1 x16  device max Gen5 x16  slot max Gen5 x16
-  note: below the best link this slot allows — links drop speed at idle to save power; recheck under load (any gpu.* / storage.* run records the loaded link)
+  note: below the best link this slot allows; links slow down when idle (a gpu.* or storage.* run records the loaded link)
 PhysicalDrive0 Samsung SSD 990 PRO  current Gen4 x4  device max Gen4 x4
 ```
 

@@ -9,12 +9,11 @@ use std::collections::BTreeMap;
 use workload_api::frametime::{FrameHist, HIST_PREFIX, bucket_bounds_ns, decode};
 
 /// Caveat shown under the report section.
-pub const FRAME_TIMES_NOTE: &str = "GPU render time of each frame from GPU timestamps on an offscreen target: not \
-    display pacing or presentation. Percentiles come from log buckets (about ±4.5%). The first frame of each batch \
-    follows the submit gap and is analysed separately.";
+pub const FRAME_TIMES_NOTE: &str = "GPU render time per frame, off-screen (not display pacing). Percentiles are \
+    approximate (±4.5%); each batch's first frame is analysed separately.";
 /// Line shown for a gpu.raster*/gpu.rt* run that has no histogram.
-pub const FRAME_TIMES_UNAVAILABLE: &str = "Frame times: not available (no per-frame GPU timestamps for this run: \
-    the batch was longer than 4096 frames, the device has no timestamp support, or the run predates frame timing).";
+pub const FRAME_TIMES_UNAVAILABLE: &str = "Frame times: not available (batch over 4096 frames, no GPU timestamps, \
+    or an older run).";
 
 /// True for the M6 scenes: id is "gpu.raster", "gpu.rt" or starts with "gpu.raster." / "gpu.rt.".
 pub fn is_scene_workload(workload_id: &str) -> bool {

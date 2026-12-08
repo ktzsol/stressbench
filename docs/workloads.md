@@ -131,8 +131,8 @@ Throughput unit: `MiB`.
 | `kernel` | string | `read` | `read`, `write`, `copy`, `write_nt`, `copy_nt` |  |
 | `size_mib` | integer | `256` | 1 to 16384 |  |
 | `passes` | integer | `4` | 1 to 1000 |  |
-| `pages` | string | `auto` | `auto`, `large`, `normal` | auto falls back to normal pages; large requires the Lock pages in memory right and a re-logon |
-| `numa` | string | `auto` | `auto`, `local`, `remote` | auto = OS first-touch placement; local/remote prefer the worker CPU's NUMA node or the next node |
+| `pages` | string | `auto` | `auto`, `large`, `normal` | Page size; large needs the "Lock pages in memory" right and a new sign-in |
+| `numa` | string | `auto` | `auto`, `local`, `remote` | RAM placement: auto, the worker's NUMA node (local) or the next one (remote) |
 
 ### `mem.latency` — Memory latency
 
@@ -150,8 +150,8 @@ Throughput unit: `loads`.
 |---|---|---|---|---|
 | `size_mib` | integer | `256` | 1 to 16384 |  |
 | `hops` | integer | `1000000` | 1 to 2147483648 |  |
-| `pages` | string | `auto` | `auto`, `large`, `normal` | auto falls back to normal pages; large requires the Lock pages in memory right and a re-logon |
-| `numa` | string | `auto` | `auto`, `local`, `remote` | auto = OS first-touch placement; local/remote prefer the worker CPU's NUMA node or the next node |
+| `pages` | string | `auto` | `auto`, `large`, `normal` | Page size; large needs the "Lock pages in memory" right and a new sign-in |
+| `numa` | string | `auto` | `auto`, `local`, `remote` | RAM placement: auto, the worker's NUMA node (local) or the next one (remote) |
 
 ### `mem.pattern` — Memory pattern test
 
@@ -171,17 +171,17 @@ Throughput unit: `MiB`.
 | Parameter | Type | Default | Allowed values | Description |
 |---|---|---|---|---|
 | `test` | string | `cycle` | `cycle`, `moving_inversions`, `random`, `address` |  |
-| `memory_pct` | integer | `50` | 1 to 75 | share of physical memory tested across all workers; ignored when size_mib > 0 |
-| `size_mib` | integer | `0` | 0 to 16384 | per-worker buffer; 0 = derive from memory_pct |
-| `pages` | string | `auto` | `auto`, `large`, `normal` | auto falls back to normal pages; large requires the Lock pages in memory right and a re-logon |
-| `numa` | string | `auto` | `auto`, `local`, `remote` | auto = OS first-touch placement; local/remote prefer the worker CPU's NUMA node or the next node |
+| `memory_pct` | integer | `50` | 1 to 75 | Share of RAM to test, all workers together; ignored if size_mib > 0 |
+| `size_mib` | integer | `0` | 0 to 16384 | Buffer per worker in MiB; 0 = use memory_pct |
+| `pages` | string | `auto` | `auto`, `large`, `normal` | Page size; large needs the "Lock pages in memory" right and a new sign-in |
+| `numa` | string | `auto` | `auto`, `local`, `remote` | RAM placement: auto, the worker's NUMA node (local) or the next one (remote) |
 
 `test` options:
 
-- `cycle`: Moving inversions, random and address in turn. Default: the general check, for a short run or a long soak.
-- `moving_inversions`: One bit pattern per round (zeros, alternating, stripes, then a walking bit), written, checked and inverted going up and down memory. Finds stuck bits and neighbouring bits that disturb each other; all 71 patterns take 71 rounds.
-- `random`: Fresh random data every round, checked and then inverted. Closest to real use; best for hunting rare errors from memory overclocks or tight timings.
-- `address`: Each word holds its own offset, inverted on alternate rounds. Finds addressing faults (data landing in the wrong place).
+- `cycle`: Default. Moving inversions, random and address in turn; the general check.
+- `moving_inversions`: Fixed patterns, then inverted. Finds stuck or interfering bits; 71 rounds for all.
+- `random`: Fresh random data each round. Best for rare errors from overclocks or tight timings.
+- `address`: Each word holds its own offset. Finds data landing in the wrong place.
 
 ## GPU
 
@@ -205,9 +205,9 @@ Throughput unit: `FLOP`.
 | Parameter | Type | Default | Allowed values | Description |
 |---|---|---|---|---|
 | `elements` | integer | `8388608` | 8192 to 67108864 | Total half-precision values (a multiple of 2048) |
-| `inner_iters` | integer | `1024` | 1 to 65536 | Coupled logistic-map steps per dispatch |
-| `device` | integer | `-1` | -1 to 15 | Vulkan device index in enumeration order (-1 = auto: first discrete GPU, else the first usable device) |
-| `target_ms` | integer | `50` | 10 to 250 | GPU time per submit, set by calibration |
+| `inner_iters` | integer | `1024` | 1 to 65536 | Math steps per dispatch |
+| `device` | integer | `-1` | -1 to 15 | GPU to use, in Vulkan order (-1 = first discrete GPU, else first usable) |
+| `target_ms` | integer | `50` | 10 to 250 | Target GPU time per batch, in ms |
 
 ### `gpu.fp32` — GPU FP32 FMA
 
@@ -222,9 +222,9 @@ Throughput unit: `FLOP`.
 | Parameter | Type | Default | Allowed values | Description |
 |---|---|---|---|---|
 | `elements` | integer | `4194304` | 4096 to 33554432 | Total floats (a multiple of 1024) |
-| `inner_iters` | integer | `1024` | 1 to 65536 | Logistic-map steps per dispatch |
-| `device` | integer | `-1` | -1 to 15 | Vulkan device index in enumeration order (-1 = auto: first discrete GPU, else the first usable device) |
-| `target_ms` | integer | `50` | 10 to 250 | GPU time per submit, set by calibration |
+| `inner_iters` | integer | `1024` | 1 to 65536 | Math steps per dispatch |
+| `device` | integer | `-1` | -1 to 15 | GPU to use, in Vulkan order (-1 = first discrete GPU, else first usable) |
+| `target_ms` | integer | `50` | 10 to 250 | Target GPU time per batch, in ms |
 
 ### `gpu.int` — GPU INT32 hash
 
@@ -239,9 +239,9 @@ Throughput unit: `IOP`.
 | Parameter | Type | Default | Allowed values | Description |
 |---|---|---|---|---|
 | `elements` | integer | `4194304` | 4096 to 33554432 | Total 32-bit words (a multiple of 1024) |
-| `inner_iters` | integer | `1024` | 1 to 65536 | Hash steps per dispatch |
-| `device` | integer | `-1` | -1 to 15 | Vulkan device index in enumeration order (-1 = auto: first discrete GPU, else the first usable device) |
-| `target_ms` | integer | `50` | 10 to 250 | GPU time per submit, set by calibration |
+| `inner_iters` | integer | `1024` | 1 to 65536 | Math steps per dispatch |
+| `device` | integer | `-1` | -1 to 15 | GPU to use, in Vulkan order (-1 = first discrete GPU, else first usable) |
+| `target_ms` | integer | `50` | 10 to 250 | Target GPU time per batch, in ms |
 
 ### `gpu.power` — GPU power virus
 
@@ -255,12 +255,12 @@ Throughput unit: `FLOP`.
 
 | Parameter | Type | Default | Allowed values | Description |
 |---|---|---|---|---|
-| `vram_mib` | integer | `512` | 16 to 2048 | Size of the random-read VRAM buffer in MiB (a power of two) |
-| `lanes` | integer | `1048576` | 16384 to 16777216 | GPU invocations (a multiple of 256); each owns 8 state words |
-| `alu_steps` | integer | `1536` | 1 to 4096 | FP32 FMA steps per memory-load round |
-| `inner_iters` | integer | `8` | 1 to 65536 | Memory-load rounds per dispatch |
-| `device` | integer | `-1` | -1 to 15 | Vulkan device index in enumeration order (-1 = auto: first discrete GPU, else the first usable device) |
-| `target_ms` | integer | `100` | 10 to 250 | GPU time per submit, set by calibration |
+| `vram_mib` | integer | `512` | 16 to 2048 | Size of the VRAM read buffer in MiB (a power of two) |
+| `lanes` | integer | `1048576` | 16384 to 16777216 | GPU threads (a multiple of 256) |
+| `alu_steps` | integer | `1536` | 1 to 4096 | Math steps per memory round |
+| `inner_iters` | integer | `8` | 1 to 65536 | Memory rounds per dispatch |
+| `device` | integer | `-1` | -1 to 15 | GPU to use, in Vulkan order (-1 = first discrete GPU, else first usable) |
+| `target_ms` | integer | `100` | 10 to 250 | Target GPU time per batch, in ms |
 
 ### `gpu.raster` — GPU raster scene
 
@@ -281,13 +281,13 @@ Throughput unit: `pixel`.
 
 | Parameter | Type | Default | Allowed values | Description |
 |---|---|---|---|---|
-| `width` | integer | `1920` | 64 to 7680 | Render target width in pixels |
-| `height` | integer | `1080` | 64 to 4320 | Render target height in pixels |
-| `objects` | integer | `1024` | 1 to 65536 | Torus instances on a cube grid |
-| `detail` | integer | `48` | 3 to 256 | Torus tessellation: detail x detail quads (2 * detail^2 triangles per object) |
-| `shade_iters` | integer | `16` | 0 to 256 | Procedural ALU rounds per fragment |
-| `device` | integer | `-1` | -1 to 15 | Vulkan device index in enumeration order (-1 = auto: first discrete GPU, else the first usable device) |
-| `target_ms` | integer | `100` | 10 to 250 | GPU time per submit, set by calibration |
+| `width` | integer | `1920` | 64 to 7680 | Render width in pixels |
+| `height` | integer | `1080` | 64 to 4320 | Render height in pixels |
+| `objects` | integer | `1024` | 1 to 65536 | Objects in the scene |
+| `detail` | integer | `48` | 3 to 256 | Mesh detail (2 × detail² triangles per object) |
+| `shade_iters` | integer | `16` | 0 to 256 | Shading work per pixel |
+| `device` | integer | `-1` | -1 to 15 | GPU to use, in Vulkan order (-1 = first discrete GPU, else first usable) |
+| `target_ms` | integer | `100` | 10 to 250 | Target GPU time per batch, in ms |
 
 ### `gpu.raster.d3d12` — GPU raster scene (D3D12)
 
@@ -308,13 +308,13 @@ Throughput unit: `pixel`.
 
 | Parameter | Type | Default | Allowed values | Description |
 |---|---|---|---|---|
-| `width` | integer | `1920` | 64 to 7680 | Render target width in pixels |
-| `height` | integer | `1080` | 64 to 4320 | Render target height in pixels |
-| `objects` | integer | `1024` | 1 to 65536 | Torus instances on a cube grid |
-| `detail` | integer | `48` | 3 to 256 | Torus tessellation: detail x detail quads (2 * detail^2 triangles per object) |
-| `shade_iters` | integer | `16` | 0 to 256 | Procedural ALU rounds per fragment |
-| `device` | integer | `-1` | -1 to 15 | D3D12 adapter index in DXGI high-performance order, software adapters skipped (-1 = auto: the first, i.e. highest-performance, adapter) |
-| `target_ms` | integer | `100` | 10 to 250 | GPU time per submit, set by calibration |
+| `width` | integer | `1920` | 64 to 7680 | Render width in pixels |
+| `height` | integer | `1080` | 64 to 4320 | Render height in pixels |
+| `objects` | integer | `1024` | 1 to 65536 | Objects in the scene |
+| `detail` | integer | `48` | 3 to 256 | Mesh detail (2 × detail² triangles per object) |
+| `shade_iters` | integer | `16` | 0 to 256 | Shading work per pixel |
+| `device` | integer | `-1` | -1 to 15 | GPU to use, in Windows high-performance order (-1 = the first) |
+| `target_ms` | integer | `100` | 10 to 250 | Target GPU time per batch, in ms |
 
 ### `gpu.rt` — GPU ray query
 
@@ -335,13 +335,13 @@ Throughput unit: `ray`.
 
 | Parameter | Type | Default | Allowed values | Description |
 |---|---|---|---|---|
-| `width` | integer | `1920` | 64 to 7680 | Image width in pixels (one thread per pixel) |
+| `width` | integer | `1920` | 64 to 7680 | Image width in pixels |
 | `height` | integer | `1080` | 64 to 4320 | Image height in pixels |
-| `rays` | integer | `4` | 1 to 64 | Rays per pixel per frame, including the primary ray |
-| `objects` | integer | `4096` | 1 to 262144 | Torus instances on a square grid |
-| `detail` | integer | `64` | 3 to 512 | Torus tessellation: detail x detail quads (2 * detail^2 triangles per torus) |
-| `device` | integer | `-1` | -1 to 15 | Vulkan device index in enumeration order (-1 = auto: first discrete GPU, else the first usable device) |
-| `target_ms` | integer | `100` | 10 to 2000 | GPU time per submit, set by calibration |
+| `rays` | integer | `4` | 1 to 64 | Rays per pixel per frame |
+| `objects` | integer | `4096` | 1 to 262144 | Objects in the scene |
+| `detail` | integer | `64` | 3 to 512 | Mesh detail (2 × detail² triangles per object) |
+| `device` | integer | `-1` | -1 to 15 | GPU to use, in Vulkan order (-1 = first discrete GPU, else first usable) |
+| `target_ms` | integer | `100` | 10 to 2000 | Target GPU time per batch, in ms |
 
 ### `gpu.rt.d3d12` — GPU ray query (D3D12)
 
@@ -362,13 +362,13 @@ Throughput unit: `ray`.
 
 | Parameter | Type | Default | Allowed values | Description |
 |---|---|---|---|---|
-| `width` | integer | `1920` | 64 to 7680 | Image width in pixels (one thread per pixel) |
+| `width` | integer | `1920` | 64 to 7680 | Image width in pixels |
 | `height` | integer | `1080` | 64 to 4320 | Image height in pixels |
-| `rays` | integer | `4` | 1 to 64 | Rays per pixel per frame, including the primary ray |
-| `objects` | integer | `4096` | 1 to 262144 | Torus instances on a square grid |
-| `detail` | integer | `64` | 3 to 512 | Torus tessellation: detail x detail quads (2 * detail^2 triangles per torus) |
-| `device` | integer | `-1` | -1 to 15 | D3D12 adapter index in DXGI high-performance order, software adapters skipped (-1 = auto: the first, i.e. highest-performance, adapter) |
-| `target_ms` | integer | `100` | 10 to 2000 | GPU time per submit, set by calibration |
+| `rays` | integer | `4` | 1 to 64 | Rays per pixel per frame |
+| `objects` | integer | `4096` | 1 to 262144 | Objects in the scene |
+| `detail` | integer | `64` | 3 to 512 | Mesh detail (2 × detail² triangles per object) |
+| `device` | integer | `-1` | -1 to 15 | GPU to use, in Windows high-performance order (-1 = the first) |
+| `target_ms` | integer | `100` | 10 to 2000 | Target GPU time per batch, in ms |
 
 ### `gpu.vram` — GPU VRAM pattern test
 
@@ -387,19 +387,19 @@ Throughput unit: `MiB`.
 
 | Parameter | Type | Default | Allowed values | Description |
 |---|---|---|---|---|
-| `test` | string | `cycle` | `cycle`, `solid`, `checker`, `walking`, `random`, `address` | Pattern test to run; cycle = all five in turn |
-| `vram_pct` | integer | `80` | 1 to 95 | Share of the free VRAM budget (driver budget minus current usage) to test; ignored when size_mib > 0 |
-| `size_mib` | integer | `0` | 0 to 262144 | MiB of VRAM to test; 0 = derive from vram_pct |
-| `device` | integer | `-1` | -1 to 15 | Vulkan device index in enumeration order (-1 = auto: first discrete GPU, else the first usable device) |
+| `test` | string | `cycle` | `cycle`, `solid`, `checker`, `walking`, `random`, `address` | Test pattern |
+| `vram_pct` | integer | `80` | 1 to 95 | Share of free VRAM to test, in percent; ignored if size_mib > 0 |
+| `size_mib` | integer | `0` | 0 to 262144 | VRAM to test, in MiB; 0 = use vram_pct |
+| `device` | integer | `-1` | -1 to 15 | GPU to use, in Vulkan order (-1 = first discrete GPU, else first usable) |
 
 `test` options:
 
-- `cycle`: All five patterns in turn. Default: the general check, for a short run or a long soak.
+- `cycle`: Default. All five patterns in turn; the general check.
 - `solid`: All zeros, then all ones. Finds bits stuck at 0 or 1.
-- `checker`: Alternating 0101/1010 bits. Finds neighbouring bits that disturb each other.
-- `walking`: One set bit per word, its position shifting by word and by round. Finds faulty individual data lines; a full sweep of all 32 positions takes 32 rounds.
-- `random`: Fresh random data every round. Closest to real use; best for hunting rare overclock or undervolt errors.
-- `address`: Each word holds its own index. Finds addressing faults (data landing in the wrong place).
+- `checker`: Alternating bits. Finds neighbouring bits that disturb each other.
+- `walking`: One set bit that moves each round. Finds faulty data lines; 32 rounds for all.
+- `random`: Fresh random data each round. Best for rare overclock or undervolt errors.
+- `address`: Each word holds its own index. Finds data landing in the wrong place.
 
 ### `gpu.pcie` — PCIe copy bandwidth
 
@@ -420,9 +420,9 @@ Throughput unit: `MiB`.
 
 | Parameter | Type | Default | Allowed values | Description |
 |---|---|---|---|---|
-| `size_mib` | integer | `256` | 16 to 2048 | Bytes per copy, in MiB |
+| `size_mib` | integer | `256` | 16 to 2048 | Copy size in MiB |
 | `reps` | integer | `16` | 1 to 64 | Timed rounds per iteration |
-| `device` | integer | `-1` | -1 to 15 | Vulkan device index in enumeration order (-1 = auto: first discrete GPU, else the first usable device) |
+| `device` | integer | `-1` | -1 to 15 | GPU to use, in Vulkan order (-1 = first discrete GPU, else first usable) |
 
 ## System
 
@@ -490,14 +490,14 @@ stressbench run sys.combined -p gpu_workload=none --threads 8 --duration 60s
 
 | Parameter | Type | Default | Allowed values | Description |
 |---|---|---|---|---|
-| `cpu_workload` | string | `cpu.fft` | any `cpu.*` workload | CPU sub-workload run by the CPU workers |
-| `mem_workload` | string | `mem.pattern` | any `mem.*` workload | Memory sub-workload run by the memory workers |
-| `gpu_workload` | string | `gpu.power` | any `gpu.*` workload, `none` | GPU sub-workload run by the GPU host worker; `none` disables the GPU role |
-| `mem_threads` | integer | `2` | 0 to 256 | Workers running the memory workload; 0 disables the memory role |
-| `gpu_device` | integer | `-1` | -1 to 15 | Device index passed to the GPU sub-workload as its `device` parameter (its meaning depends on the backend; see that workload; -1 = auto) |
-| `cpu_params` | object | `{}` | the chosen CPU workload's parameters | Params of the CPU sub-workload (omitted keys use its defaults) |
-| `mem_params` | object | `{}` | the chosen memory workload's parameters | Params of the memory sub-workload (omitted keys use its defaults) |
-| `gpu_params` | object | `{}` | the chosen GPU workload's parameters, without `device` | Params of the GPU sub-workload (omitted keys use its defaults) |
+| `cpu_workload` | string | `cpu.fft` | any `cpu.*` workload | CPU workload |
+| `mem_workload` | string | `mem.pattern` | any `mem.*` workload | Memory workload |
+| `gpu_workload` | string | `gpu.power` | any `gpu.*` workload, `none` | GPU workload (none = no GPU load) |
+| `mem_threads` | integer | `2` | 0 to 256 | Memory workload threads (0 = no memory load) |
+| `gpu_device` | integer | `-1` | -1 to 15 | GPU index for that workload's API (-1 = auto) |
+| `cpu_params` | object | `{}` | the chosen CPU workload's parameters | CPU workload parameters; omitted keys use defaults |
+| `mem_params` | object | `{}` | the chosen memory workload's parameters | Memory workload parameters; omitted keys use defaults |
+| `gpu_params` | object | `{}` | the chosen GPU workload's parameters, without `device` | GPU workload parameters, without device |
 
 ## Storage
 
@@ -527,15 +527,15 @@ Throughput unit: `IO`.
 
 | Parameter | Type | Default | Allowed values | Description |
 |---|---|---|---|---|
-| `dir` | string | (empty) |  | directory for the test file; empty = the temp directory |
+| `dir` | string | (empty) |  | Folder for the test file; empty = temp folder |
 | `kernel` | string | `read` | `read`, `write`, `mixed` |  |
-| `read_pct` | integer | `70` | 0 to 100 | percentage of reads for kernel=mixed |
+| `read_pct` | integer | `70` | 0 to 100 | Read percentage when kernel = mixed |
 | `block_kib` | integer | `4` | 4 to 1024 |  |
-| `qd` | integer | `32` | 1 to 256 | queue depth |
-| `file_mib` | integer | `1024` | 8 to 1048576 | test file size per worker in MiB |
+| `qd` | integer | `32` | 1 to 256 | Queue depth (requests in flight) |
+| `file_mib` | integer | `1024` | 8 to 1048576 | Test file size per worker in MiB |
 | `ops` | integer | `65536` | 1 to 10000000 | I/Os per iteration |
-| `check` | string | `full` | `full`, `header` | read verification: every payload word, or only the per-4 KiB headers |
-| `write_through` | boolean | false |  | forced unit access on writes (slower on drives with volatile caches) |
+| `check` | string | `full` | `full`, `header` | Verify every word (full) or only each 4 KiB header |
+| `write_through` | boolean | false |  | Force writes to the media (slower on drives with a write cache) |
 
 ### `storage.seq` — Sequential storage I/O
 
@@ -553,13 +553,13 @@ Throughput unit: `MiB`.
 
 | Parameter | Type | Default | Allowed values | Description |
 |---|---|---|---|---|
-| `dir` | string | (empty) |  | directory for the test file; empty = the temp directory |
+| `dir` | string | (empty) |  | Folder for the test file; empty = temp folder |
 | `kernel` | string | `read` | `read`, `write` |  |
 | `block_kib` | integer | `1024` | 4 to 65536 |  |
-| `qd` | integer | `8` | 1 to 256 | queue depth |
-| `file_mib` | integer | `1024` | 8 to 1048576 | test file size per worker in MiB |
-| `check` | string | `full` | `full`, `header` | read verification: every payload word, or only the per-4 KiB headers |
-| `write_through` | boolean | false |  | forced unit access on writes (slower on drives with volatile caches) |
+| `qd` | integer | `8` | 1 to 256 | Queue depth (requests in flight) |
+| `file_mib` | integer | `1024` | 8 to 1048576 | Test file size per worker in MiB |
+| `check` | string | `full` | `full`, `header` | Verify every word (full) or only each 4 KiB header |
+| `write_through` | boolean | false |  | Force writes to the media (slower on drives with a write cache) |
 
 ### `storage.slc` — SLC cache cliff
 
@@ -588,16 +588,16 @@ Throughput unit: `MiB`.
 
 | Parameter | Type | Default | Allowed values | Description |
 |---|---|---|---|---|
-| `dir` | string | (empty) |  | directory for the test file; empty = the temp directory |
-| `file_mib` | integer | `65536` | 8 to 1048576 | test file size per worker in MiB |
+| `dir` | string | (empty) |  | Folder for the test file; empty = temp folder |
+| `file_mib` | integer | `65536` | 8 to 1048576 | Test file size per worker in MiB |
 | `kernel` | string | `write` | `write` |  |
 | `block_kib` | integer | `1024` | 4 to 65536 |  |
-| `qd` | integer | `8` | 1 to 256 | queue depth |
-| `window_mib` | integer | `1024` | 16 to 16384 | MiB written per iteration (one measurement window) |
-| `drop_pct` | integer | `70` | 10 to 95 | cliff threshold: window MiB/s below this percent of the plateau |
-| `confirm` | integer | `3` | 1 to 20 | consecutive windows below the threshold to confirm the cliff |
-| `check` | string | `full` | `full`, `header` | read verification: every payload word, or only the per-4 KiB headers |
-| `write_through` | boolean | false |  | forced unit access on writes (slower on drives with volatile caches) |
+| `qd` | integer | `8` | 1 to 256 | Queue depth (requests in flight) |
+| `window_mib` | integer | `1024` | 16 to 16384 | MiB written per measurement |
+| `drop_pct` | integer | `70` | 10 to 95 | Speed below this percent of the fast phase counts as the cliff |
+| `confirm` | integer | `3` | 1 to 20 | Slow measurements in a row that confirm the cliff |
+| `check` | string | `full` | `full`, `header` | Verify every word (full) or only each 4 KiB header |
+| `write_through` | boolean | false |  | Force writes to the media (slower on drives with a write cache) |
 
 ## Plugin workloads
 

@@ -46,7 +46,7 @@ impl WorkloadFactory for VramFactory {
             version: "0.1.0".into(),
             class: WorkloadClass::Gpu,
             name: "GPU VRAM pattern test".into(),
-            description: "Writes test patterns to the graphics card's memory and reads them back to find VRAM errors.".into(),
+            description: "Writes patterns to video memory and reads them back to find errors. Use it after tuning VRAM.".into(),
             stresses: vec!["VRAM stability".to_string(), "GPU memory controller".to_string(), "moderate GPU heat".to_string()],
             params_schema: json!({
                 "$schema": "https://json-schema.org/draft/2020-12/schema",
@@ -57,27 +57,27 @@ impl WorkloadFactory for VramFactory {
                     "test": {
                         "type": "string", "enum": ["cycle", "solid", "checker", "walking", "random", "address"],
                         "default": "cycle",
-                        "description": "Pattern test to run; cycle = all five in turn",
+                        "description": "Test pattern",
                         "enumDescriptions": [
-                            "All five patterns in turn. Default: the general check, for a short run or a long soak.",
+                            "Default. All five patterns in turn; the general check.",
                             "All zeros, then all ones. Finds bits stuck at 0 or 1.",
-                            "Alternating 0101/1010 bits. Finds neighbouring bits that disturb each other.",
-                            "One set bit per word, its position shifting by word and by round. Finds faulty individual data lines; a full sweep of all 32 positions takes 32 rounds.",
-                            "Fresh random data every round. Closest to real use; best for hunting rare overclock or undervolt errors.",
-                            "Each word holds its own index. Finds addressing faults (data landing in the wrong place)."
+                            "Alternating bits. Finds neighbouring bits that disturb each other.",
+                            "One set bit that moves each round. Finds faulty data lines; 32 rounds for all.",
+                            "Fresh random data each round. Best for rare overclock or undervolt errors.",
+                            "Each word holds its own index. Finds data landing in the wrong place."
                         ]
                     },
                     "vram_pct": {
                         "type": "integer", "minimum": 1, "maximum": 95, "default": DEFAULT_PCT,
-                        "description": "Share of the free VRAM budget (driver budget minus current usage) to test; ignored when size_mib > 0"
+                        "description": "Share of free VRAM to test, in percent; ignored if size_mib > 0"
                     },
                     "size_mib": {
                         "type": "integer", "minimum": 0, "maximum": MAX_SIZE_MIB, "default": 0,
-                        "description": "MiB of VRAM to test; 0 = derive from vram_pct"
+                        "description": "VRAM to test, in MiB; 0 = use vram_pct"
                     },
                     "device": {
                         "type": "integer", "minimum": -1, "maximum": 15, "default": -1,
-                        "description": "Vulkan device index in enumeration order (-1 = auto: first discrete GPU, else the first usable device)"
+                        "description": "GPU to use, in Vulkan order (-1 = first discrete GPU, else first usable)"
                     }
                 }
             }),

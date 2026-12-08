@@ -67,7 +67,7 @@ pub(crate) struct RasterFactory;
 pub(crate) struct RasterD3d12Factory;
 
 const VULKAN_DEVICE_TEXT: &str =
-    "Vulkan device index in enumeration order (-1 = auto: first discrete GPU, else the first usable device)";
+    "GPU to use, in Vulkan order (-1 = first discrete GPU, else first usable)";
 
 /// The shared descriptor body; only id, name, description and the `device` parameter text differ per backend.
 fn raster_descriptor(id: &str, name: &str, description: &str, device_text: &str) -> Descriptor {
@@ -86,27 +86,27 @@ fn raster_descriptor(id: &str, name: &str, description: &str, device_text: &str)
             "properties": {
                 "width": {
                     "type": "integer", "minimum": MIN_WIDTH, "maximum": MAX_WIDTH, "default": DEFAULT_WIDTH,
-                    "description": "Render target width in pixels"
+                    "description": "Render width in pixels"
                 },
                 "height": {
                     "type": "integer", "minimum": MIN_HEIGHT, "maximum": MAX_HEIGHT, "default": DEFAULT_HEIGHT,
-                    "description": "Render target height in pixels"
+                    "description": "Render height in pixels"
                 },
                 "objects": {
                     "type": "integer", "minimum": 1, "maximum": MAX_OBJECTS, "default": DEFAULT_OBJECTS,
-                    "description": "Torus instances on a cube grid"
+                    "description": "Objects in the scene"
                 },
                 "detail": {
                     "type": "integer", "minimum": MIN_DETAIL, "maximum": MAX_DETAIL, "default": DEFAULT_DETAIL,
-                    "description": "Torus tessellation: detail x detail quads (2 * detail^2 triangles per object)"
+                    "description": "Mesh detail (2 × detail² triangles per object)"
                 },
                 "shade_iters": {
                     "type": "integer", "minimum": 0, "maximum": MAX_SHADE, "default": DEFAULT_SHADE,
-                    "description": "Procedural ALU rounds per fragment"
+                    "description": "Shading work per pixel"
                 },
                 "target_ms": {
                     "type": "integer", "minimum": 10, "maximum": 250, "default": DEFAULT_TARGET_MS,
-                    "description": "GPU time per submit, set by calibration"
+                    "description": "Target GPU time per batch, in ms"
                 },
                 "device": {
                     "type": "integer", "minimum": -1, "maximum": 15, "default": -1,
@@ -130,7 +130,7 @@ impl WorkloadFactory for RasterFactory {
         raster_descriptor(
             "gpu.raster",
             "GPU raster scene",
-            "Renders a game-like 3D scene off-screen using Vulkan, checked for errors.",
+            "Renders a game-like 3D scene off-screen with Vulkan. A stability test close to gaming.",
             VULKAN_DEVICE_TEXT,
         )
     }
@@ -146,7 +146,7 @@ impl WorkloadFactory for RasterD3d12Factory {
         raster_descriptor(
             "gpu.raster.d3d12",
             "GPU raster scene (D3D12)",
-            "Renders a game-like 3D scene off-screen using DirectX 12, checked for errors.",
+            "Renders a game-like 3D scene off-screen with DirectX 12. A stability test close to gaming.",
             crate::d3d12::D3D12_DEVICE_TEXT,
         )
     }

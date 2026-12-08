@@ -8,9 +8,8 @@ use serde::{Deserialize, Serialize};
 use std::collections::HashSet;
 
 /// Caveat shown under the report section.
-pub const THERMAL_NOTE: &str = "Temperatures and power are the sensors' readings, not wall power. AMD Tctl may \
-    include a vendor offset. °C/W needs an idle baseline (--idle-before) and a power rise of at least 5 W. Over \
-    ambient uses the room temperature you entered (--ambient).";
+pub const THERMAL_NOTE: &str = "Sensor readings, not wall power (AMD Tctl may include an offset). °C/W needs an \
+    idle baseline (--idle-before) and a rise of at least 5 W.";
 
 /// CPU package (temperature, power) channel pairs, first present wins.
 const CPU_PAIRS: [(&str, &str); 3] = [
@@ -53,15 +52,15 @@ impl ThermalSubject {
         f.slope_c_per_min.map(|s| format!("slope {s:+.2} °C/min over the last {}", dur(f.steady_window_s)))
     }
 
-    /// "steady after 3m20s (slope ...)", "NOT steady (slope ...)" or "steadiness unknown (too few samples)".
+    /// "steady after 3m20s", "NOT steady (slope ...)" or "steadiness unknown (too few samples)".
     fn steadiness_text(&self) -> String {
         let f = &self.fit;
         let slope = self.slope_text().map(|s| format!(" ({s})")).unwrap_or_default();
         match (f.slope_c_per_min, f.steady) {
             (None, _) => "steadiness unknown (too few samples)".to_string(),
             (Some(_), true) => match f.time_to_steady_s {
-                Some(t) => format!("steady after {}{slope}", dur(t)),
-                None => format!("steady{slope}"),
+                Some(t) => format!("steady after {}", dur(t)),
+                None => "steady".to_string(),
             },
             (Some(_), false) => format!("NOT steady{slope}"),
         }
@@ -166,8 +165,7 @@ impl ThermalSubject {
         let long_unsteady = !f.steady && f.load_s >= ThermalParams::default().steady_min_s;
         let steadiness = f.slope_c_per_min.filter(|_| long_unsteady).map(|slope| {
             format!(
-                "{}: temperature still changing at the end of the load ({slope:+.2} °C/min); run longer for a \
-                 steady-state reading.",
+                "{}: temperature still changing at the end of the load ({slope:+.2} °C/min); run longer.",
                 self.label
             )
         });
@@ -349,8 +347,8 @@ mod tests {
         let s = subject(fit()).summary_line();
         assert_eq!(
             s,
-            "Thermal (CPU package, amd.tctl): idle 40.0 °C → steady 80.0 °C (+40.0 °C), peak 81.2 °C; steady after 4m05s \
-             (slope +0.05 °C/min over the last 2m00s); 0.400 °C/W at 120 W; cooldown back within 2 °C of idle after 45 s"
+            "Thermal (CPU package, amd.tctl): idle 40.0 °C → steady 80.0 °C (+40.0 °C), peak 81.2 °C; steady after 4m05s; \
+             0.400 °C/W at 120 W; cooldown back within 2 °C of idle after 45 s"
         );
     }
 
@@ -416,7 +414,7 @@ mod tests {
         f.load_s = 300.0;
         let both = subject(f.clone()).warning().expect("both");
         assert!(both.starts_with("CPU package: temperature still changing") && both.ends_with("check the entry."), "{both}");
-        assert!(both.contains("steady-state reading. CPU package: idle baseline"), "{both}");
+        assert!(both.contains("run longer. CPU package: idle baseline"), "{both}");
         // A load-start baseline says nothing about the room.
         f.baseline_kind = BaselineKind::LoadStart;
         assert!(!subject(f).warning().expect("steadiness only").contains("room temperature"));
@@ -431,8 +429,7 @@ mod tests {
         let w = subject(f.clone()).warning().expect("warning");
         assert_eq!(
             w,
-            "CPU package: temperature still changing at the end of the load (+1.25 °C/min); run longer for a \
-             steady-state reading."
+            "CPU package: temperature still changing at the end of the load (+1.25 °C/min); run longer."
         );
         f.load_s = 20.0;
         assert_eq!(subject(f.clone()).warning(), None);

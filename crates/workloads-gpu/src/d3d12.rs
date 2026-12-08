@@ -93,7 +93,7 @@ impl Drop for Event {
 }
 
 /// The `device` parameter text shared by the D3D12 workload factories.
-pub(crate) const D3D12_DEVICE_TEXT: &str = "D3D12 adapter index in DXGI high-performance order, software adapters skipped (-1 = auto: the first, i.e. highest-performance, adapter)";
+pub(crate) const D3D12_DEVICE_TEXT: &str = "GPU to use, in Windows high-performance order (-1 = the first)";
 /// D3D12_RAYTRACING_MAX_INSTANCES_PER_TOP_LEVEL_ACCELERATION_STRUCTURE.
 const MAX_TLAS_INSTANCES: u64 = 1 << 24;
 /// D3D12_RAYTRACING_MAX_PRIMITIVES_PER_BOTTOM_LEVEL_ACCELERATION_STRUCTURE.

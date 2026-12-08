@@ -29,7 +29,7 @@ impl WorkloadFactory for BandwidthFactory {
             version: "1.1.0".into(),
             class: WorkloadClass::Memory,
             name: "Memory bandwidth".into(),
-            description: "Moves as much data as possible to and from RAM to measure memory speed, and checks that it arrives intact.".into(),
+            description: "Measures how fast data moves to and from RAM. Use it to compare memory settings.".into(),
             stresses: vec!["RAM bandwidth".to_string(), "memory controller".to_string(), "Infinity Fabric / uncore".to_string(), "moderate heat".to_string()],
             params_schema: json!({
                 "$schema": "https://json-schema.org/draft/2020-12/schema",
@@ -44,13 +44,13 @@ impl WorkloadFactory for BandwidthFactory {
                         "type": "string",
                         "enum": ["auto", "large", "normal"],
                         "default": "auto",
-                        "description": "auto falls back to normal pages; large requires the Lock pages in memory right and a re-logon"
+                        "description": "Page size; large needs the \"Lock pages in memory\" right and a new sign-in"
                     },
                     "numa": {
                         "type": "string",
                         "enum": ["auto", "local", "remote"],
                         "default": "auto",
-                        "description": "auto = OS first-touch placement; local/remote prefer the worker CPU's NUMA node or the next node"
+                        "description": "RAM placement: auto, the worker's NUMA node (local) or the next one (remote)"
                     }
                 }
             }),

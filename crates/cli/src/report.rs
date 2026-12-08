@@ -160,13 +160,13 @@ pub struct CompareArgs {
     /// Only runs of this mode.
     #[arg(long, value_enum)]
     pub mode: Option<ModeArg>,
-    /// Label of the baseline configuration (default: the first group).
+    /// Baseline label (default: the first group).
     #[arg(long)]
     pub baseline: Option<String>,
     /// Include failed and cancelled runs.
     #[arg(long)]
     pub include_failed: bool,
-    /// Compare runs even if their mode, threads, pinning, cores or params differ.
+    /// Compare runs whose settings differ.
     #[arg(long)]
     pub allow_mixed: bool,
     /// Print JSON instead of a table.
@@ -328,13 +328,13 @@ pub struct RegressArgs {
     /// Include failed and cancelled runs.
     #[arg(long)]
     pub include_failed: bool,
-    /// Analyse runs even if their mode, threads, pinning, cores or params differ.
+    /// Analyse runs whose settings differ.
     #[arg(long)]
     pub allow_mixed: bool,
-    /// A config regresses when ops/s is significantly lower than the running peak by at least this many percent.
+    /// Percent below the peak that counts as a regression.
     #[arg(long, default_value_t = 2.0)]
     pub drop_pct: f64,
-    /// The reference clock counts as held when it is at most this many percent below the peak's clock.
+    /// Percent the clock may fall and still count as held.
     #[arg(long, default_value_t = 1.0)]
     pub clock_tol_pct: f64,
     /// Print JSON instead of a table.
@@ -554,22 +554,22 @@ pub struct TrackArgs {
     /// Analyse only the newest N runs of each series (0 = all).
     #[arg(long, default_value_t = 30)]
     pub last: usize,
-    /// Remind when the newest series of a workload has not been run for this many days (0 disables the reminder).
+    /// Remind after this many days without a run (0 = off).
     #[arg(long, default_value_t = 7.0)]
     pub max_age_days: f64,
-    /// Throughput (and ops/MHz) counts as drifting when the total change is at least this many percent.
+    /// Percent change that counts as drift.
     #[arg(long, default_value_t = 2.0)]
     pub drop_pct: f64,
-    /// The reference clock counts as held when it fell at most this many percent.
+    /// Clock fall, in percent, still counted as steady.
     #[arg(long, default_value_t = 1.0)]
     pub clock_tol_pct: f64,
-    /// The clock stretch counts as rising when it grew by at least this many percentage points.
+    /// Clock stretch rise that counts, in percentage points.
     #[arg(long, default_value_t = 1.0)]
     pub stretch_pp: f64,
-    /// Thermal resistance (°C/W) counts as rising when it grew by at least this many percent.
+    /// °C/W rise that counts, in percent.
     #[arg(long, default_value_t = 10.0)]
     pub cooling_pct: f64,
-    /// A series needs to span at least this many days.
+    /// Days a series must span.
     #[arg(long, default_value_t = 1.0)]
     pub min_span_days: f64,
     /// Include failed and cancelled runs.
@@ -1101,11 +1101,11 @@ pub fn core_map_text(m: &store::CoreMap, ops_unit: &str) -> String {
         let _ = writeln!(out, "{t}");
     }
     if !m.has_req_clock {
-        out.push_str("stretch n/a: no requested-clock telemetry (needs AMD Ryzen/EPYC (Zen or later) telemetry through PawnIO; Intel exposes no requested clock)\n");
+        out.push_str("stretch n/a: needs requested-clock telemetry (AMD Zen through PawnIO)\n");
     }
     let _ = writeln!(
         out,
-        "stretch = active clock below the requested (HW P-state) clock; flagged at >= {:.1} %",
+        "stretch = active clock below the requested clock; flagged at >= {:.1} %",
         store::STRETCH_FLAG_PCT
     );
     out
@@ -1664,7 +1664,7 @@ mod tests {
         assert!(t.lines().next().unwrap().ends_with(" · interrupted"), "{t}");
         assert!(t.contains("suspect core 1: the run was interrupted while this core was loaded"), "{t}");
         assert!(t.contains("unattributed: verify 2 · workload 1 · hardware 4 (memory/uncore or no core)"), "{t}");
-        assert!(t.contains("stretch n/a: no requested-clock telemetry"), "{t}");
+        assert!(t.contains("stretch n/a: needs requested-clock telemetry"), "{t}");
         assert!(t.contains("2 error events could not be read and are not counted"), "{t}");
         assert!(row_of(&t, "1").contains("suspect"), "{t}");
     }

@@ -47,7 +47,7 @@ fn fp32_descriptor_unchanged() {
     assert_eq!(d.ops_unit, "FLOP");
     assert_eq!(
         d.description,
-        "Heavy floating-point math on the GPU, checked for errors."
+        "Floating-point math on the GPU. A basic GPU stability test."
     );
     assert_eq!(
         d.params_schema,
@@ -63,15 +63,15 @@ fn fp32_descriptor_unchanged() {
                 },
                 "inner_iters": {
                     "type": "integer", "minimum": 1, "maximum": 65_536u64, "default": 1024u64,
-                    "description": "Logistic-map steps per dispatch"
+                    "description": "Math steps per dispatch"
                 },
                 "target_ms": {
                     "type": "integer", "minimum": 10, "maximum": 250, "default": 50u64,
-                    "description": "GPU time per submit, set by calibration"
+                    "description": "Target GPU time per batch, in ms"
                 },
                 "device": {
                     "type": "integer", "minimum": -1, "maximum": 15, "default": -1,
-                    "description": "Vulkan device index in enumeration order (-1 = auto: first discrete GPU, else the first usable device)"
+                    "description": "GPU to use, in Vulkan order (-1 = first discrete GPU, else first usable)"
                 }
             }
         })
@@ -89,13 +89,13 @@ fn fp16_int_schema() {
     assert_eq!(h.params_schema["properties"]["elements"]["maximum"], 67_108_864u64);
     assert_eq!(h.params_schema["properties"]["elements"]["minimum"], 8192u64);
     assert_eq!(h.params_schema["properties"]["elements"]["description"], "Total half-precision values (a multiple of 2048)");
-    assert_eq!(h.params_schema["properties"]["inner_iters"]["description"], "Coupled logistic-map steps per dispatch");
+    assert_eq!(h.params_schema["properties"]["inner_iters"]["description"], "Math steps per dispatch");
     assert_eq!(h.version, "0.1.0");
     let i = descriptor("gpu.int");
     assert_eq!(i.params_schema["properties"]["elements"]["default"], 4_194_304u64);
     assert_eq!(i.params_schema["properties"]["elements"]["maximum"], 33_554_432u64);
     assert_eq!(i.params_schema["properties"]["elements"]["description"], "Total 32-bit words (a multiple of 1024)");
-    assert_eq!(i.params_schema["properties"]["inner_iters"]["description"], "Hash steps per dispatch");
+    assert_eq!(i.params_schema["properties"]["inner_iters"]["description"], "Math steps per dispatch");
     assert_eq!(i.ops_unit, "IOP");
 }
 
@@ -129,7 +129,7 @@ fn power_schema() {
     assert_eq!(bounds("target_ms"), j(10, 250, 100));
     assert_eq!(props["device"]["default"], -1);
     assert!(props.get("threads").is_none(), "must not clash with the engine run-level threads");
-    assert_eq!(props["lanes"]["description"], "GPU invocations (a multiple of 256); each owns 8 state words");
+    assert_eq!(props["lanes"]["description"], "GPU threads (a multiple of 256)");
     assert_eq!(
         d.default_params,
         serde_json::json!({
@@ -185,7 +185,7 @@ fn raster_d3d12_schema() {
     let dev_d = dp["properties"]["device"]["description"].take();
     let dev_v = vp["properties"]["device"]["description"].take();
     assert_ne!(dev_d, dev_v);
-    assert!(dev_d.as_str().unwrap().starts_with("D3D12 adapter index"));
+    assert_eq!(dev_d, "GPU to use, in Windows high-performance order (-1 = the first)");
     assert_eq!(dp, vp, "schema must match gpu.raster apart from the device description");
     assert!(d.description.contains("DirectX 12"));
     let validator = jsonschema::validator_for(&d.params_schema).expect("schema");
@@ -275,7 +275,7 @@ fn rt_d3d12_schema() {
     let dev_d = dp["properties"]["device"]["description"].take();
     let dev_v = vp["properties"]["device"]["description"].take();
     assert_ne!(dev_d, dev_v);
-    assert!(dev_d.as_str().unwrap().starts_with("D3D12 adapter index"));
+    assert_eq!(dev_d, "GPU to use, in Windows high-performance order (-1 = the first)");
     assert_eq!(dp, vp, "schema must match gpu.rt apart from the device description");
     assert!(d.description.contains("DirectX 12"));
     assert!(!d.description.contains("Vulkan"));

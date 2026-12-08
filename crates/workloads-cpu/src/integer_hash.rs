@@ -22,7 +22,7 @@ impl WorkloadFactory for IntegerHashFactory {
             version: "1.0.0".into(),
             class: WorkloadClass::Cpu,
             name: "Integer hash".into(),
-            description: "Fast, simple integer math on every CPU core, checked for calculation errors.".into(),
+            description: "Simple integer math on every core. A cooler CPU stability test than FFT.".into(),
             stresses: vec!["CPU cores".to_string(), "integer math".to_string(), "L2 cache".to_string(), "high heat".to_string()],
             params_schema: json!({
                 "$schema": "https://json-schema.org/draft/2020-12/schema",

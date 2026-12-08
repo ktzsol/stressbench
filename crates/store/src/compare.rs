@@ -18,7 +18,7 @@ pub const GROUP_COLUMNS: [&str; 11] =
     ["label", "runs", "n", "errors", "score", "mean", "±CI95", "CV", "min", "max", "vs baseline"];
 
 /// Footnote explaining the `*` marker and the pooling of samples.
-pub const CAVEAT: &str = "* = Welch t-test p<0.05; samples are per-repeat ops/s pooled across runs (repeats within one run are correlated, so CIs are optimistic when a label has several runs)";
+pub const CAVEAT: &str = "* in vs baseline = significant (p<0.05). CIs are optimistic for labels with several runs.";
 
 /// Cells of group `i` in [`GROUP_COLUMNS`] order.
 pub fn group_cells(r: &CompareReport, i: usize) -> Vec<String> {
@@ -74,8 +74,8 @@ pub const THERMAL_COLUMNS: [&str; 11] = [
 ];
 
 /// Footnote under the thermal table.
-pub const THERMAL_COMPARE_NOTE: &str = "Thermal: °C/W needs an idle baseline (--idle-before). Compare runs that \
-    started from the same idle state, fan profile and room temperature.";
+pub const THERMAL_COMPARE_NOTE: &str = "Thermal: compare runs with the same idle state, fans and room temperature; \
+    °C/W needs --idle-before.";
 
 /// Cells of thermal row `i` in [`THERMAL_COLUMNS`] order.
 pub fn thermal_cells(r: &CompareReport, i: usize) -> Vec<String> {

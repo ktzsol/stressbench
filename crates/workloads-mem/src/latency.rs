@@ -29,7 +29,7 @@ impl WorkloadFactory for LatencyFactory {
             version: "1.1.0".into(),
             class: WorkloadClass::Memory,
             name: "Memory latency".into(),
-            description: "Measures how long the CPU waits for each read from RAM.".into(),
+            description: "Measures how long the CPU waits for each read from RAM. Use it to compare memory timings.".into(),
             stresses: vec!["RAM latency".to_string(), "memory controller".to_string(), "Infinity Fabric / uncore".to_string(), "high clocks".to_string(), "moderate heat".to_string()],
             params_schema: json!({
                 "$schema": "https://json-schema.org/draft/2020-12/schema",
@@ -43,13 +43,13 @@ impl WorkloadFactory for LatencyFactory {
                         "type": "string",
                         "enum": ["auto", "large", "normal"],
                         "default": "auto",
-                        "description": "auto falls back to normal pages; large requires the Lock pages in memory right and a re-logon"
+                        "description": "Page size; large needs the \"Lock pages in memory\" right and a new sign-in"
                     },
                     "numa": {
                         "type": "string",
                         "enum": ["auto", "local", "remote"],
                         "default": "auto",
-                        "description": "auto = OS first-touch placement; local/remote prefer the worker CPU's NUMA node or the next node"
+                        "description": "RAM placement: auto, the worker's NUMA node (local) or the next one (remote)"
                     }
                 }
             }),

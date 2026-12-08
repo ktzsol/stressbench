@@ -35,7 +35,7 @@ impl WorkloadFactory for PcieFactory {
             version: "0.1.0".into(),
             class: WorkloadClass::Gpu,
             name: "PCIe copy bandwidth".into(),
-            description: "Copies data back and forth between system RAM and the graphics card to measure how fast data moves between them.".into(),
+            description: "Measures copy speed between RAM and the graphics card. Use it to check the PCIe link.".into(),
             stresses: vec!["PCIe link".to_string(), "RAM to VRAM copies".to_string(), "light heat".to_string()],
             params_schema: json!({
                 "$schema": "https://json-schema.org/draft/2020-12/schema",
@@ -45,7 +45,7 @@ impl WorkloadFactory for PcieFactory {
                 "properties": {
                     "size_mib": {
                         "type": "integer", "minimum": MIN_SIZE_MIB, "maximum": MAX_SIZE_MIB, "default": DEFAULT_SIZE_MIB,
-                        "description": "Bytes per copy, in MiB"
+                        "description": "Copy size in MiB"
                     },
                     "reps": {
                         "type": "integer", "minimum": 1, "maximum": MAX_REPS, "default": DEFAULT_REPS,
@@ -53,7 +53,7 @@ impl WorkloadFactory for PcieFactory {
                     },
                     "device": {
                         "type": "integer", "minimum": -1, "maximum": 15, "default": -1,
-                        "description": "Vulkan device index in enumeration order (-1 = auto: first discrete GPU, else the first usable device)"
+                        "description": "GPU to use, in Vulkan order (-1 = first discrete GPU, else first usable)"
                     }
                 }
             }),

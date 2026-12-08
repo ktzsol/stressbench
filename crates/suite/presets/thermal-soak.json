@@ -1,6 +1,6 @@
 {
   "name": "thermal-soak",
-  "description": "About 74 minutes: idle baseline, 30 min load and cooldown, CPU then GPU, for time to steady temperature and °C/W.",
+  "description": "About 74 minutes: CPU then GPU temperatures from idle to steady, then cooldown.",
   "label": "thermal-soak",
   "on_failure": "stop",
   "abort": { "stall": "5m" },

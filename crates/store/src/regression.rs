@@ -570,7 +570,7 @@ pub const COLUMNS: [&str; 9] = [
 
 /// Hint shown when a config has fewer than two repeats.
 pub const FEW_REPEATS_HINT: &str =
-    "hint: each config needs >= 2 repeats in total (bench mode defaults to 3; stress runs have 1) — add runs or --repeats";
+    "hint: each config needs 2+ repeats; add runs or use --repeats";
 
 /// True when any config lacks the >= 2 repeats the analysis needs.
 pub fn needs_more_repeats(r: &RegressionReport) -> bool {

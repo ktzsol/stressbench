@@ -51,7 +51,7 @@ impl WorkloadFactory for PowerFactory {
             version: "0.1.0".into(),
             class: WorkloadClass::Gpu,
             name: "GPU power virus".into(),
-            description: "Pushes the GPU to its maximum power draw to test cooling and power delivery.".into(),
+            description: "Pushes the GPU to maximum power draw. Use it to test cooling and power delivery.".into(),
             stresses: vec!["GPU power delivery".to_string(), "GPU cooling".to_string(), "GPU shader cores".to_string(), "maximum GPU heat".to_string()],
             params_schema: json!({
                 "$schema": "https://json-schema.org/draft/2020-12/schema",
@@ -61,28 +61,28 @@ impl WorkloadFactory for PowerFactory {
                 "properties": {
                     "lanes": {
                         "type": "integer", "minimum": MIN_LANES, "maximum": MAX_LANES, "default": DEFAULT_LANES,
-                        "description": "GPU invocations (a multiple of 256); each owns 8 state words"
+                        "description": "GPU threads (a multiple of 256)"
                     },
                     "inner_iters": {
                         "type": "integer", "minimum": 1, "maximum": MAX_ITERS, "default": DEFAULT_ITERS,
-                        "description": "Memory-load rounds per dispatch"
+                        "description": "Memory rounds per dispatch"
                     },
                     "alu_steps": {
                         "type": "integer", "minimum": 1, "maximum": MAX_ALU, "default": DEFAULT_ALU,
-                        "description": "FP32 FMA steps per memory-load round"
+                        "description": "Math steps per memory round"
                     },
                     "vram_mib": {
                         "type": "integer", "minimum": MIN_VRAM_MIB, "maximum": MAX_VRAM_MIB,
                         "default": DEFAULT_VRAM_MIB,
-                        "description": "Size of the random-read VRAM buffer in MiB (a power of two)"
+                        "description": "Size of the VRAM read buffer in MiB (a power of two)"
                     },
                     "target_ms": {
                         "type": "integer", "minimum": 10, "maximum": 250, "default": DEFAULT_TARGET_MS,
-                        "description": "GPU time per submit, set by calibration"
+                        "description": "Target GPU time per batch, in ms"
                     },
                     "device": {
                         "type": "integer", "minimum": -1, "maximum": 15, "default": -1,
-                        "description": "Vulkan device index in enumeration order (-1 = auto: first discrete GPU, else the first usable device)"
+                        "description": "GPU to use, in Vulkan order (-1 = first discrete GPU, else first usable)"
                     }
                 }
             }),
