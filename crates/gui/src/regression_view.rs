@@ -4,8 +4,11 @@ use eframe::egui;
 use store::RegressionReport;
 
 /// Shown when the selection forms a single config, where the summary line alone would read like a result.
-pub const ONE_CONFIG_HINT: &str =
-    "Only one config in this selection. Give runs different labels (Label on the Run tab) to find the peak before regression.";
+pub const ONE_CONFIG_HINT: &str = "Peak needs two or more labels.";
+
+/// Table headers (the store's originals are the hovers).
+pub const HEADERS: [&str; 9] =
+    ["Config", "Repeats", "Score", "Throughput", "Clock (MHz)", "Ops/MHz", "Vs peak", "Clock change", "Verdict"];
 
 /// The hint for a single-config selection, `None` otherwise.
 pub fn one_config_hint(r: &store::RegressionReport) -> Option<&'static str> {
@@ -20,11 +23,11 @@ pub fn ui(ui: &mut egui::Ui, r: &RegressionReport) {
         ui.weak(h);
     }
     if store::needs_more_repeats(r) {
-        ui.weak(store::FEW_REPEATS_HINT);
+        ui.weak("Each config needs 2+ repeats in total (Bench mode, or more runs).");
     }
     egui::Grid::new("regression-table").striped(true).show(ui, |ui| {
-        for h in store::COLUMNS {
-            ui.strong(h);
+        for (h, full) in HEADERS.into_iter().zip(store::COLUMNS) {
+            ui.strong(h).on_hover_text(full);
         }
         ui.end_row();
         for (i, c) in p.configs.iter().enumerate() {
@@ -48,7 +51,7 @@ pub fn ui(ui: &mut egui::Ui, r: &RegressionReport) {
                     // Cell 1 is the score; its hover names the caveats of a starred cell.
                     let caveats = r.config_score_caveats.get(i).filter(|v| j == 1 && !v.is_empty());
                     if let Some(caveats) = caveats {
-                        resp.on_hover_text(format!("with caveats: {}", caveats.join(", ")));
+                        resp.on_hover_text(format!("Caveats: {}", caveats.join(", ")));
                     }
                 }
             }

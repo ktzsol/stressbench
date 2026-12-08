@@ -98,7 +98,7 @@ pub fn overdue_summary(r: &TrackReport) -> Option<String> {
     }
     let shown = ids.iter().take(MAX_REMINDER_IDS).copied().collect::<Vec<_>>().join(", ");
     let more = if ids.len() > MAX_REMINDER_IDS { format!(" (+{} more)", ids.len() - MAX_REMINDER_IDS) } else { String::new() };
-    Some(format!("{} overdue: {shown}{more}", r.label))
+    Some(format!("Re-run {}: {shown}{more}", r.label))
 }
 
 /// Whether a series' collapsing header starts open.
@@ -163,8 +163,19 @@ impl Default for TrackView {
     }
 }
 
-fn date_of(started_at: &str) -> &str {
-    started_at.get(..10).unwrap_or(started_at)
+/// The text shown instead of the series when the report has none: what the view is for, or why the runs found are
+/// unusable (their reasons are listed below it).
+pub fn empty_text(report: &TrackReport) -> String {
+    if report.skipped.is_empty() {
+        format!("Tracks runs labelled \"{l}\" over time. Run a workload with that label to start.", l = report.label)
+    } else {
+        format!("No usable runs labelled \"{}\".", report.label)
+    }
+}
+
+/// Local date (YYYY-MM-DD) of a stored start time, converted like History's Started column.
+fn local_date(started_at: &str) -> String {
+    crate::history::started_text(started_at).chars().take(10).collect()
 }
 
 impl TrackView {
@@ -185,6 +196,11 @@ impl TrackView {
     /// Recompute on the next `ui` call.
     pub fn mark_stale(&mut self) {
         self.stale = true;
+    }
+
+    /// The last report; `None` before the first recompute.
+    pub fn result(&self) -> Option<&Result<TrackReport, String>> {
+        self.result.as_ref()
     }
 
     /// The store request for the current filters; `max_age_days <= 0` means no overdue check.
@@ -244,7 +260,7 @@ impl TrackView {
             ui.label("Last");
             let resp = ui
                 .add(egui::DragValue::new(&mut self.last).range(0..=1000))
-                .on_hover_text("newest runs per series; 0 = all");
+                .on_hover_text("Newest runs per series (0 = all)");
             if resp.drag_stopped() || resp.lost_focus() {
                 self.stale = true;
             }
@@ -256,9 +272,7 @@ impl TrackView {
             ui.label("Remind after");
             let resp = ui
                 .add(egui::DragValue::new(max_age_days).range(0.0..=365.0).speed(0.5).suffix(" days"))
-                .on_hover_text(
-                    "a workload's newest baseline series counts as overdue after this many days; 0 = off",
-                );
+                .on_hover_text("Days until a re-run is due (0 = off)");
             if resp.drag_stopped() || resp.lost_focus() {
                 self.stale = true;
                 action.reminder_days_committed = true;
@@ -274,15 +288,7 @@ impl TrackView {
                             .on_hover_text(tip);
                         changed |= r.drag_stopped() || r.lost_focus();
                     };
-                    drag(
-                        ui,
-                        "Drop",
-                        &mut p.drop_pct,
-                        0.1,
-                        50.0,
-                        " %",
-                        "total throughput (and ops/MHz) change in percent that counts as drift",
-                    );
+                    drag(ui, "Drop", &mut p.drop_pct, 0.1, 50.0, " %", "Throughput change that counts as drift");
                     drag(
                         ui,
                         "Clock tolerance",
@@ -290,18 +296,11 @@ impl TrackView {
                         0.0,
                         50.0,
                         " %",
-                        "total reference-clock fall in percent above which a throughput drop is attributed to the clock",
+                        "Clock fall above which a drop is put down to the clock",
                     );
-                    drag(
-                        ui,
-                        "Stretch",
-                        &mut p.stretch_pp,
-                        0.1,
-                        50.0,
-                        " pp",
-                        "total rise of the clock stretch, in percentage points, that counts as drift",
-                    );
-                    drag(ui, "Min span", &mut p.min_span_days, 0.0, 365.0, " days", "minimum span of the series in days");
+                    let tip = "Rise in clock stretch that counts as drift";
+                    drag(ui, "Stretch", &mut p.stretch_pp, 0.1, 50.0, " pp", tip);
+                    drag(ui, "Min span", &mut p.min_span_days, 0.0, 365.0, " days", "Shortest series span to judge");
                     if changed {
                         self.stale = true;
                     }
@@ -323,18 +322,10 @@ impl TrackView {
 fn show_report(ui: &mut egui::Ui, report: &TrackReport, interval_days: f64) {
     for note in &report.notes {
         let note: &CompareNote = note;
-        ui.colored_label(theme::warn(ui), note.to_string());
+        ui.colored_label(theme::warn(ui), crate::compare_view::note_text(note));
     }
     if report.series.is_empty() {
-        let text = if report.skipped.is_empty() {
-            format!(
-                "No finished runs with label \"{}\". Store runs with that label (Run tab → Label) every few days to track them.",
-                report.label
-            )
-        } else {
-            format!("No usable runs with label \"{}\".", report.label)
-        };
-        ui.colored_label(theme::muted(ui), text);
+        ui.colored_label(theme::muted(ui), empty_text(report));
         for k in &report.skipped {
             ui.colored_label(theme::muted(ui), k);
         }
@@ -399,37 +390,36 @@ fn series_ui(ui: &mut egui::Ui, se: &Series, ordinal: usize, n_series: usize, in
     }
     egui::CollapsingHeader::new(header).id_salt(sid).default_open(default_open(se, n_series)).show(ui, |ui| {
         let mut parts = vec![hw.cpu.clone()];
-        parts.extend(hw.bios.as_ref().map(|b| format!("bios {b}")));
-        parts.extend(hw.board.as_ref().map(|b| format!("board {b}")));
-        parts.extend(hw.memory.as_ref().map(|m| format!("memory {m}")));
-        ui.colored_label(theme::muted(ui), format!("hardware: {}", parts.join(" · ")));
+        parts.extend(hw.bios.as_ref().map(|b| format!("BIOS {b}")));
+        parts.extend(hw.board.as_ref().map(|b| format!("Board {b}")));
+        parts.extend(hw.memory.as_ref().map(|m| format!("Memory {m}")));
+        ui.colored_label(theme::muted(ui), format!("Hardware: {}", parts.join(" · ")));
         if let (Some(first), Some(last)) = (se.runs.first(), se.runs.last()) {
-            let mut line = format!(
-                "runs {} · {} → {} ({:.1} days) · last run {:.1} days ago",
-                se.runs.len(),
-                date_of(&first.started_at),
-                date_of(&last.started_at),
-                last.point.days,
+            let n = se.runs.len();
+            ui.label(format!(
+                "{n} {} · {} → {} · last run {:.1} days ago",
+                if n == 1 { "run" } else { "runs" },
+                local_date(&first.started_at),
+                local_date(&last.started_at),
                 se.last_run_age_days
-            );
+            ));
             if let Some(v) = last.score {
-                line.push_str(&format!(" · latest score {}", store::score::score_cell(v, &last.score_caveats)));
+                let line = ui.label(format!("Latest score {}", store::score::score_cell(v, &last.score_caveats)));
                 if !last.score_caveats.is_empty() {
-                    line.push_str(&format!(" ({})", last.score_caveats.join(", ")));
+                    line.on_hover_text(last.score_caveats.join(", "));
                 }
             }
-            ui.label(line);
         }
         egui::Grid::new(sid.with("metrics")).striped(true).show(ui, |ui| {
-            for h in ["Metric", "n", "change", "trend"] {
+            for h in ["Metric", "Runs", "Change", "Trend"] {
                 ui.strong(h);
             }
             ui.end_row();
             let rows: [(&str, &Metric, &str, bool); 4] = [
-                ("ops/s", &a.ops, "%", false),
-                ("clock MHz", &a.clock, "%", false),
-                ("ops/MHz", &a.ops_per_mhz, "%", false),
-                ("stretch", &a.stretch, "pp", true),
+                ("Ops/s", &a.ops, "%", false),
+                ("Clock (MHz)", &a.clock, "%", false),
+                ("Ops/MHz", &a.ops_per_mhz, "%", false),
+                ("Stretch", &a.stretch, "pp", true),
             ];
             for (name, m, unit, negate) in rows {
                 ui.label(name);
@@ -457,7 +447,7 @@ fn series_ui(ui: &mut egui::Ui, se: &Series, ordinal: usize, n_series: usize, in
             if t.excluded > 0 {
                 ui.colored_label(
                     theme::muted(ui),
-                    format!("{}: {} run(s) without a steady idle-baseline fit", t.subject, t.excluded),
+                    format!("{}: {} run(s) without a steady idle baseline", t.subject, t.excluded),
                 );
             }
         }
@@ -470,10 +460,7 @@ fn series_ui(ui: &mut egui::Ui, se: &Series, ordinal: usize, n_series: usize, in
         if se.overdue {
             ui.colored_label(
                 theme::warn(ui),
-                format!(
-                    "baseline overdue: last run {:.1} days ago (interval {} days)",
-                    se.last_run_age_days, interval_days
-                ),
+                format!("Re-run due: last run {:.1} days ago (every {} days)", se.last_run_age_days, interval_days),
             );
         }
         if se.runs.len() >= 2 {
@@ -494,11 +481,11 @@ fn chart(ui: &mut egui::Ui, se: &Series, sid: egui::Id) {
         .allow_boxed_zoom(false)
         .allow_double_click_reset(false)
         .legend(Legend::default())
-        .x_axis_label("days")
+        .x_axis_label("Days")
         .y_axis_label("% of first run")
         .show(ui, |plot_ui| {
             plot_ui.hline(HLine::new("100 %", 100.0).color(muted));
-            let named = [("ops/s", lines.ops), ("clock MHz", lines.clock), ("ops/MHz", lines.ops_per_mhz)];
+            let named = [("Ops/s", lines.ops), ("Clock (MHz)", lines.clock), ("Ops/MHz", lines.ops_per_mhz)];
             for (k, (name, pts)) in named.into_iter().enumerate() {
                 if pts.is_empty() {
                     continue;
@@ -609,9 +596,9 @@ mod tests {
     fn overdue_summary_dedups_and_truncates() {
         assert_eq!(overdue_summary(&report(vec![two("a", false)])), None);
         let r = report(vec![two("cpu.x", true), two("cpu.x", true), two("mem.y", true), two("z", false)]);
-        assert_eq!(overdue_summary(&r).as_deref(), Some("baseline overdue: cpu.x, mem.y"));
+        assert_eq!(overdue_summary(&r).as_deref(), Some("Re-run baseline: cpu.x, mem.y"));
         let five = report((1..=5).map(|i| two(&format!("w{i}"), true)).collect());
-        assert_eq!(overdue_summary(&five).as_deref(), Some("baseline overdue: w1, w2, w3 (+2 more)"));
+        assert_eq!(overdue_summary(&five).as_deref(), Some("Re-run baseline: w1, w2, w3 (+2 more)"));
     }
 
     #[test]
@@ -663,6 +650,47 @@ mod tests {
         assert!(!db.exists());
         assert!(!dir.exists());
         assert_eq!(overdue_check(&db, "baseline", 0.0, Utc::now()), None);
+    }
+
+    #[test]
+    fn empty_text_cases() {
+        let mut r = report(Vec::new());
+        assert!(empty_text(&r).starts_with("Tracks runs labelled \"baseline\""), "{}", empty_text(&r));
+        r.skipped = vec!["run 3: no samples".into()];
+        assert_eq!(empty_text(&r), "No usable runs labelled \"baseline\".");
+    }
+
+    /// Draws `show_report` for `r` in a headless frame (twice, like the integration tests).
+    fn draw(r: &TrackReport) {
+        let ctx = egui::Context::default();
+        let _ = crate::fonts::install(&ctx);
+        let input = egui::RawInput {
+            screen_rect: Some(egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(1200.0, 800.0))),
+            ..Default::default()
+        };
+        for _ in 0..2 {
+            ctx.run_ui(input.clone(), |ui| show_report(ui, r, 7.0)).drop_without_applying_deltas();
+        }
+    }
+
+    #[test]
+    fn show_report_draws_series_lines() {
+        draw(&report(vec![two("cpu.x", false)]));
+        let mut se = two("cpu.x", true);
+        let last = se.runs.last_mut().unwrap();
+        last.score = Some(1.5);
+        last.score_caveats = vec!["errors".into()];
+        let mut r = report(vec![se]);
+        r.skipped = vec!["run 9: unfinished".into()];
+        draw(&r);
+    }
+
+    #[test]
+    fn local_date_is_ten_chars() {
+        assert_eq!(local_date("garbage").len(), 7);
+        let d = local_date("2026-01-01T12:00:00Z");
+        assert_eq!(d.len(), 10);
+        assert!(d.starts_with("2026-0") || d.starts_with("2025-12"), "{d}");
     }
 
     #[test]
