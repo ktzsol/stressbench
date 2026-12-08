@@ -132,13 +132,14 @@ impl NvmlInfo {
 }
 
 /// Probe order; also the channel order within a device.
-const ALL_METRICS: [GpuMetric; 15] = [
+const ALL_METRICS: [GpuMetric; 16] = [
     GpuMetric::GraphicsClock,
     GpuMetric::SmClock,
     GpuMetric::MemClock,
     GpuMetric::Power,
     GpuMetric::PowerLimit,
     GpuMetric::Temperature,
+    GpuMetric::CoreVoltage,
     GpuMetric::Utilization,
     GpuMetric::MemUtilization,
     GpuMetric::VramUsed,
@@ -166,6 +167,7 @@ impl GpuMetric {
             GpuMetric::Power => ("power", "GPU{i} power", "W", PowerW),
             GpuMetric::PowerLimit => ("power_limit", "GPU{i} power limit", "W", PowerW),
             GpuMetric::Temperature => ("temp", "GPU{i} temperature", "C", TemperatureC),
+            GpuMetric::CoreVoltage => ("core_voltage", "GPU{i} core voltage (driver-reported)", "V", VoltageV),
             GpuMetric::Utilization => ("util", "GPU{i} utilisation", "%", Percent),
             GpuMetric::MemUtilization => ("mem_util", "GPU{i} memory-controller utilisation", "%", Percent),
             GpuMetric::VramUsed => ("vram_used", "GPU{i} VRAM used", "%", Percent),

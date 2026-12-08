@@ -412,6 +412,9 @@ stressbench cores 12
 Sample the hardware sensors (AMD or Intel through PawnIO, NVIDIA through NVML) a few times and print them. It does not
 run a workload.
 
+NVIDIA GPUs also report `nvml.gpu<N>_core_voltage` (V). NVML has no voltage API, so this one is the driver-reported core
+voltage read through NVAPI (`nvapi64.dll`, query only). It is absent on drivers or GPUs that do not report it.
+
 | Flag | Value | Default | Meaning |
 |---|---|---|---|
 | `--pawnio-modules` | directory | | Directory holding the PawnIO module blobs. |

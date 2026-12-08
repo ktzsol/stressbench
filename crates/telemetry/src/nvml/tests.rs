@@ -257,3 +257,38 @@ fn live_pcie_links_reports_gpu() {
     let links = pcie_links();
     assert!(links.iter().any(|l| l.max_gen.is_some()), "{links:?}");
 }
+
+#[test]
+fn core_voltage_channel_is_optional_and_drops_only_failed_samples() {
+    // Absent without NVAPI: probe failure omits the channel, nothing else changes.
+    let p = NvmlProvider::with_backend(basic(0, FakeBackend::new(1))).unwrap();
+    assert!(p.channels().iter().all(|c| c.id != "nvml.gpu0_core_voltage"));
+    // Present: V / VoltageV, right after the temperature channel.
+    let mut p = NvmlProvider::with_backend(basic(0, FakeBackend::new(1)).with(0, GpuMetric::CoreVoltage, 0.845)).unwrap();
+    let ch = p.channels();
+    let v = ch.iter().find(|c| c.id == "nvml.gpu0_core_voltage").unwrap();
+    assert_eq!((v.unit.as_str(), v.kind), ("V", ChannelKind::VoltageV));
+    let pos = ch.iter().position(|c| c.id == "nvml.gpu0_temp").unwrap();
+    assert_eq!(ch[pos + 1].id, "nvml.gpu0_core_voltage");
+    assert_eq!(get(&p.sample(), "nvml.gpu0_core_voltage"), Some(0.845));
+    // A read failing after the probe only drops that sample.
+    p.backend.values.insert((0, GpuMetric::CoreVoltage), Err(ReadError::Failed("the driver reported 0 V".into())));
+    let r = p.sample();
+    assert!(get(&r, "nvml.gpu0_core_voltage").is_none());
+    assert!(get(&r, "nvml.gpu0_temp").is_some());
+    assert!(p.channels().iter().any(|c| c.id == "nvml.gpu0_core_voltage"));
+}
+
+#[test]
+#[ignore = "needs an NVIDIA GPU + driver"]
+fn live_core_voltage_channel_samples_in_range() {
+    let mut p = NvmlProvider::open().expect("open provider");
+    assert!(
+        p.channels().iter().any(|c| c.id == "nvml.gpu0_core_voltage"),
+        "nvml.gpu0_core_voltage missing; skipped: {:?}",
+        p.info().skipped
+    );
+    let r = p.sample();
+    let v = get(&r, "nvml.gpu0_core_voltage").expect("a core voltage sample");
+    assert!((0.3..1.5).contains(&v), "core voltage {v} V");
+}

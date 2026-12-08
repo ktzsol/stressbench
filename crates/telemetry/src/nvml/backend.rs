@@ -4,6 +4,7 @@ use super::NvmlOpenError;
 use nvml_wrapper::Nvml;
 use nvml_wrapper::enum_wrappers::device::{Clock, PerformanceState, TemperatureSensor};
 use nvml_wrapper::error::NvmlError;
+use std::collections::HashMap;
 use std::ffi::OsString;
 use std::path::PathBuf;
 use std::sync::Mutex;
@@ -23,6 +24,8 @@ pub enum GpuMetric {
     PowerLimit,
     /// Celsius, `temperature(Gpu)`.
     Temperature,
+    /// Volts, driver-reported core voltage through NVAPI (NVML has no voltage API); absent without NVAPI.
+    CoreVoltage,
     /// Percent, `utilization_rates().gpu`.
     Utilization,
     /// Percent, `utilization_rates().memory`.
@@ -89,6 +92,8 @@ static SHARED: Mutex<Option<&'static Nvml>> = Mutex::new(None);
 /// Real backend over `nvml-wrapper`.
 pub struct WrapperBackend {
     nvml: &'static Nvml,
+    /// NVML device index -> PCI bus number, resolved once per device for the NVAPI voltage read.
+    buses: HashMap<u32, u32>,
 }
 
 fn candidate_paths() -> Vec<PathBuf> {
@@ -105,7 +110,7 @@ impl WrapperBackend {
     pub fn open() -> Result<Self, NvmlOpenError> {
         let mut shared = SHARED.lock().unwrap_or_else(|e| e.into_inner());
         if let Some(nvml) = *shared {
-            return Ok(Self { nvml });
+            return Ok(Self { nvml, buses: HashMap::new() });
         }
         let mut last_err = None;
         for path in candidate_paths().into_iter().filter(|p| p.exists()) {
@@ -113,7 +118,7 @@ impl WrapperBackend {
                 Ok(nvml) => {
                     let nvml: &'static Nvml = Box::leak(Box::new(nvml));
                     *shared = Some(nvml);
-                    return Ok(Self { nvml });
+                    return Ok(Self { nvml, buses: HashMap::new() });
                 }
                 Err(e) => last_err = Some(format!("{}: {e}", path.display())),
             }
@@ -178,7 +183,15 @@ fn pstate_number(p: PerformanceState) -> Result<f64, ReadError> {
     Ok(f64::from(n))
 }
 
-fn read_one(dev: &nvml_wrapper::Device<'_>, metric: GpuMetric) -> Result<f64, ReadError> {
+fn nvapi_err(e: platform::nvapi::NvapiError) -> ReadError {
+    match e {
+        platform::nvapi::NvapiError::Unsupported => ReadError::NotSupported,
+        other => ReadError::Failed(other.to_string()),
+    }
+}
+
+/// `bus` is the device's PCI bus number, needed only by `CoreVoltage`.
+fn read_one(dev: &nvml_wrapper::Device<'_>, bus: Option<u32>, metric: GpuMetric) -> Result<f64, ReadError> {
     use GpuMetric::*;
     match metric {
         GraphicsClock => dev.clock_info(Clock::Graphics).map(f64::from).map_err(read_err),
@@ -187,6 +200,10 @@ fn read_one(dev: &nvml_wrapper::Device<'_>, metric: GpuMetric) -> Result<f64, Re
         Power => dev.power_usage().map(|mw| f64::from(mw) / 1000.0).map_err(read_err),
         PowerLimit => dev.enforced_power_limit().map(|mw| f64::from(mw) / 1000.0).map_err(read_err),
         Temperature => dev.temperature(TemperatureSensor::Gpu).map(f64::from).map_err(read_err),
+        CoreVoltage => match bus {
+            Some(b) => platform::nvapi::core_voltage(b).map_err(nvapi_err),
+            None => Err(ReadError::Failed("PCI bus unavailable".into())),
+        },
         Utilization => dev.utilization_rates().map(|u| f64::from(u.gpu)).map_err(read_err),
         MemUtilization => dev.utilization_rates().map(|u| f64::from(u.memory)).map_err(read_err),
         VramUsed => {
@@ -249,7 +266,21 @@ impl NvmlBackend for WrapperBackend {
 
     fn read(&mut self, index: u32, metrics: &[GpuMetric]) -> Result<Vec<Result<f64, ReadError>>, ReadError> {
         let dev = self.nvml.device_by_index(index).map_err(|e| ReadError::Failed(e.to_string()))?;
-        Ok(metrics.iter().map(|&m| read_one(&dev, m)).collect())
+        let bus = if metrics.contains(&GpuMetric::CoreVoltage) {
+            match self.buses.get(&index) {
+                Some(&b) => Some(b),
+                None => {
+                    let b = dev.pci_info().ok().map(|p| p.bus);
+                    if let Some(b) = b {
+                        self.buses.insert(index, b);
+                    }
+                    b
+                }
+            }
+        } else {
+            None
+        };
+        Ok(metrics.iter().map(|&m| read_one(&dev, bus, m)).collect())
     }
 }
 
