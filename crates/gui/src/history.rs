@@ -1381,7 +1381,7 @@ mod tests {
         });
         let _ = std::fs::remove_file(&db);
         assert!(lines.iter().any(|l| l.ends_with(" *")), "{lines:?}");
-        assert!(lines.iter().any(|l| l.starts_with("* after a score")), "{lines:?}");
+        assert!(lines.iter().any(|l| l == store::score::CAVEAT_LEGEND), "{lines:?}");
     }
 
     fn temp_db() -> PathBuf {

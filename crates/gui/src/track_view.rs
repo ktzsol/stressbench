@@ -87,7 +87,7 @@ pub fn norm_lines(series: &Series) -> NormLines {
 }
 
 /// Nav-bar reminder text, None when no series is overdue.
-pub fn overdue_summary(r: &TrackReport) -> Option<String> {
+pub fn overdue_summary(r: &TrackReport, workloads: &[(String, String)]) -> Option<String> {
     let mut ids: Vec<&str> = Vec::new();
     for se in r.series.iter().filter(|se| se.overdue) {
         if !ids.contains(&se.workload_id.as_str()) {
@@ -97,7 +97,7 @@ pub fn overdue_summary(r: &TrackReport) -> Option<String> {
     if ids.is_empty() {
         return None;
     }
-    let shown = ids.iter().take(MAX_REMINDER_IDS).copied().collect::<Vec<_>>().join(", ");
+    let shown = ids.iter().take(MAX_REMINDER_IDS).map(|id| workload_name(workloads, id)).collect::<Vec<_>>().join(", ");
     let more = if ids.len() > MAX_REMINDER_IDS { format!(" (+{} more)", ids.len() - MAX_REMINDER_IDS) } else { String::new() };
     Some(format!("Re-run {}: {shown}{more}", r.label))
 }
@@ -121,7 +121,13 @@ fn tone_colour(ui: &egui::Ui, v: &LongVerdict) -> egui::Color32 {
 
 /// Reminder check used by the app: None if `max_age_days <= 0`, the db file does not exist, the store fails or
 /// nothing is overdue. Never creates the database.
-pub fn overdue_check(db: &Path, label: &str, max_age_days: f64, now: DateTime<Utc>) -> Option<String> {
+pub fn overdue_check(
+    db: &Path,
+    label: &str,
+    max_age_days: f64,
+    now: DateTime<Utc>,
+    workloads: &[(String, String)],
+) -> Option<String> {
     if max_age_days.is_nan() || max_age_days <= 0.0 || !db.exists() {
         return None;
     }
@@ -136,7 +142,7 @@ pub fn overdue_check(db: &Path, label: &str, max_age_days: f64, now: DateTime<Ut
         now,
     };
     let report = store.track(&req, &LongParams::default()).ok()?;
-    overdue_summary(&report)
+    overdue_summary(&report, workloads)
 }
 
 /// What the Track tab asks of the app this frame.
@@ -625,11 +631,13 @@ mod tests {
 
     #[test]
     fn overdue_summary_dedups_and_truncates() {
-        assert_eq!(overdue_summary(&report(vec![two("a", false)])), None);
+        assert_eq!(overdue_summary(&report(vec![two("a", false)]), &[]), None);
         let r = report(vec![two("cpu.x", true), two("cpu.x", true), two("mem.y", true), two("z", false)]);
-        assert_eq!(overdue_summary(&r).as_deref(), Some("Re-run baseline: cpu.x, mem.y"));
+        assert_eq!(overdue_summary(&r, &[]).as_deref(), Some("Re-run baseline: cpu.x, mem.y"));
+        let names = [("cpu.x".to_string(), "Mixed integer".to_string())];
+        assert_eq!(overdue_summary(&r, &names).as_deref(), Some("Re-run baseline: Mixed integer, mem.y"));
         let five = report((1..=5).map(|i| two(&format!("w{i}"), true)).collect());
-        assert_eq!(overdue_summary(&five).as_deref(), Some("Re-run baseline: w1, w2, w3 (+2 more)"));
+        assert_eq!(overdue_summary(&five, &[]).as_deref(), Some("Re-run baseline: w1, w2, w3 (+2 more)"));
     }
 
     #[test]
@@ -677,10 +685,10 @@ mod tests {
     fn overdue_check_never_creates_the_db() {
         let dir = std::env::temp_dir().join(format!("sb-track-{}", std::process::id()));
         let db = dir.join("none.db");
-        assert_eq!(overdue_check(&db, "baseline", 7.0, Utc::now()), None);
+        assert_eq!(overdue_check(&db, "baseline", 7.0, Utc::now(), &[]), None);
         assert!(!db.exists());
         assert!(!dir.exists());
-        assert_eq!(overdue_check(&db, "baseline", 0.0, Utc::now()), None);
+        assert_eq!(overdue_check(&db, "baseline", 0.0, Utc::now(), &[]), None);
     }
 
     #[test]

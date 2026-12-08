@@ -724,6 +724,7 @@ impl GuiApp {
             store::DEFAULT_TRACK_LABEL,
             self.track_reminder_days,
             chrono::Utc::now(),
+            &workload_names(&self.descriptors, &self.plugin_labels),
         );
     }
 
