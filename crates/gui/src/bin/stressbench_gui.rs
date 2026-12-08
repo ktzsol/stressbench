@@ -1,5 +1,8 @@
 //! Stressbench GUI shell.
 #![forbid(unsafe_code)]
+// Release builds are a GUI-subsystem exe so shortcut/Explorer launches open no console window; debug builds keep the
+// console for eprintln output. `--smoke` in release reports via exit code only (stderr is detached unless redirected).
+#![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
 use eframe::egui;
 use gui::app::{GuiApp, SMOKE_EXIT, SmokeOpts};
