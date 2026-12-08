@@ -3,12 +3,40 @@
 All notable changes to Stressbench are documented here. The format follows Keep a Changelog
 (https://keepachangelog.com/en/1.1.0/) and the project uses Semantic Versioning.
 
-## [Unreleased]
+## [0.1.1] - 2026-12-08
 
 ### Added
 
+- **Scores.** Benchmark runs get a score: mean throughput divided by a fixed reference measured on one reference
+  system, times 10,000. Suites get a composite score (geometric mean of their steps). Scores are shown in the CLI
+  (`run`, `history`, `show`, `compare`, `regress`, `track`, `suite`), in HTML and Markdown reports, in JSON and CSV
+  exports and throughout the GUI. Workloads that are not benchmarks get no score.
+- Scores are never hidden: runs with custom settings, errors or an unfinished status are still scored, with a caveat
+  marker (`*`) and a legend explaining what differs from the reference run.
+- **Human-readable units.** Throughput and sensor values are shown in their own units (for example `50.0 GiB/s`,
+  `563 GFLOP/s`, `5.20 GHz`) instead of raw ops/s, in the CLI, reports and GUI.
 - Every workload has a **Stresses** line (GUI, `stressbench describe`, docs/workloads.md) naming what it loads and a
   rough heat level. Plugin descriptors may set the optional `stresses` field.
+
+### Changed
+
+- GUI live monitor redesign: a fixed header with status, elapsed and planned time, progress, iterations, throughput,
+  score and error counts, above Overview, Graphs, Table and Log pages.
+- The live monitor shows the sensors that matter for the workload first (CPU sensors for CPU, memory and storage
+  runs, GPU sensors for GPU runs); the rest sit under a collapsed "Other sensors" section.
+- Graphs show one sensor per chart, with its limit drawn as a dashed line in the same colour, and axes in human
+  units.
+- History, Compare, Track and Suite views in the GUI show scores and human-unit throughput.
+- The GUI sets the run duration in hours, minutes and seconds, with presets per mode (stress 15 min to 12 h, bench
+  10 s to 5 min).
+- Workload descriptions are short plain-language sentences; the technical detail stays in docs/workloads.md.
+- The database schema is upgraded to version 10 automatically on first start (it now records the throughput unit).
+  Runs stored by 0.1.0 show generic ops/s. A database opened by 0.1.1 can no longer be opened by 0.1.0.
+
+### Fixed
+
+- The GUI no longer opens an extra console window.
+- The PawnIO install hint no longer tells portable-zip users to re-run the installer.
 
 ## [0.1.0] - 2026-12-06
 
@@ -119,4 +147,5 @@ First public release.
 - Scores are not comparable with Cinebench, 3DMark or other tools. Compare only runs made with Stressbench on the
   same options.
 
+[0.1.1]: https://github.com/ktzsol/stressbench/releases/tag/v0.1.1
 [0.1.0]: https://github.com/ktzsol/stressbench/releases/tag/v0.1.0
