@@ -44,6 +44,10 @@ const CLOCK_IGNORE_CHASE: &[&str] = &["hash_buffer_kib", "hash_rounds", "mix_ste
 
 /// Reference values measured on `REFERENCE_SYSTEM` (bench, 3 repeats x 20 s, default params, all with 0 errors).
 /// Frozen: re-measure and change the version row when a workload's throughput semantics change.
+///
+/// cpu.clock cycle, mem.bandwidth write/copy/write_nt/copy_nt, gpu.raster and gpu.ray rows: measured 2026-12-09 on the
+/// reference system as the user runs it (GPU tune, PBO Curve Optimizer -25/-20 per CCD, manual memory tune), not at
+/// stock; values as measured.
 pub static REFERENCES: &[Reference] = &[
     Reference {
         workload_id: "cpu.heat",
@@ -86,11 +90,51 @@ pub static REFERENCES: &[Reference] = &[
         ignore_params: CLOCK_IGNORE_CHASE,
     },
     Reference {
+        workload_id: "cpu.clock",
+        version: "1.0.0",
+        variant: "cycle",
+        ops_per_sec: 4.264e10,
+        params_json: r#"{"chase_hops":2000000,"chase_size_kib":8192,"hash_buffer_kib":256,"hash_rounds":1500,"method":"cycle","mix_steps":3700000,"sort_elements":65536,"sort_rounds":110}"#,
+        ignore_params: &[],
+    },
+    Reference {
         workload_id: "mem.bandwidth",
         version: "1.1.0",
         variant: "read",
         ops_per_sec: 7.839e4,
         params_json: r#"{"kernel":"read","numa":"auto","pages":"auto","passes":4,"size_mib":256}"#,
+        ignore_params: &[],
+    },
+    Reference {
+        workload_id: "mem.bandwidth",
+        version: "1.1.0",
+        variant: "write",
+        ops_per_sec: 4.152e4,
+        params_json: r#"{"kernel":"write","numa":"auto","pages":"auto","passes":4,"size_mib":256}"#,
+        ignore_params: &[],
+    },
+    Reference {
+        workload_id: "mem.bandwidth",
+        version: "1.1.0",
+        variant: "copy",
+        ops_per_sec: 9.119e4,
+        params_json: r#"{"kernel":"copy","numa":"auto","pages":"auto","passes":4,"size_mib":256}"#,
+        ignore_params: &[],
+    },
+    Reference {
+        workload_id: "mem.bandwidth",
+        version: "1.1.0",
+        variant: "write_nt",
+        ops_per_sec: 9.907e4,
+        params_json: r#"{"kernel":"write_nt","numa":"auto","pages":"auto","passes":4,"size_mib":256}"#,
+        ignore_params: &[],
+    },
+    Reference {
+        workload_id: "mem.bandwidth",
+        version: "1.1.0",
+        variant: "copy_nt",
+        ops_per_sec: 9.193e4,
+        params_json: r#"{"kernel":"copy_nt","numa":"auto","pages":"auto","passes":4,"size_mib":256}"#,
         ignore_params: &[],
     },
     Reference {
@@ -123,6 +167,38 @@ pub static REFERENCES: &[Reference] = &[
         variant: "int32",
         ops_per_sec: 4.540e13,
         params_json: r#"{"device":-1,"elements":4194304,"inner_iters":1024,"math":"int32","target_ms":50}"#,
+        ignore_params: GPU_IGNORE,
+    },
+    Reference {
+        workload_id: "gpu.raster",
+        version: "0.2.0",
+        variant: "d3d12",
+        ops_per_sec: 4.533e8,
+        params_json: r#"{"api":"d3d12","detail":48,"device":-1,"height":1080,"objects":1024,"shade_iters":300,"target_ms":100,"visible":false,"width":1920}"#,
+        ignore_params: GPU_IGNORE,
+    },
+    Reference {
+        workload_id: "gpu.raster",
+        version: "0.2.0",
+        variant: "vulkan",
+        ops_per_sec: 4.434e8,
+        params_json: r#"{"api":"vulkan","detail":48,"device":-1,"height":1080,"objects":1024,"shade_iters":300,"target_ms":100,"visible":false,"width":1920}"#,
+        ignore_params: GPU_IGNORE,
+    },
+    Reference {
+        workload_id: "gpu.ray",
+        version: "0.2.0",
+        variant: "d3d12",
+        ops_per_sec: 9.989e9,
+        params_json: r#"{"api":"d3d12","detail":64,"device":-1,"height":1080,"objects":4096,"rays":15,"target_ms":100,"visible":false,"width":1920}"#,
+        ignore_params: GPU_IGNORE,
+    },
+    Reference {
+        workload_id: "gpu.ray",
+        version: "0.2.0",
+        variant: "vulkan",
+        ops_per_sec: 1.409e10,
+        params_json: r#"{"api":"vulkan","detail":64,"device":-1,"height":1080,"objects":4096,"rays":15,"target_ms":100,"visible":false,"width":1920}"#,
         ignore_params: GPU_IGNORE,
     },
     Reference {
@@ -324,21 +400,24 @@ mod tests {
         assert!(reference("cpu.nope", "1.0.0").is_none());
         assert!(has_any_reference("cpu.heat"));
         assert!(!has_any_reference("cpu.nope"));
-        // The raster and ray scenes were retuned and wait for a reference run; gpu.compute has its rows.
-        assert!(!has_any_reference("gpu.raster"));
-        assert!(!has_any_reference("gpu.ray"));
-        assert!(has_any_reference("gpu.compute"));
+        for id in ["gpu.raster", "gpu.ray", "gpu.compute"] {
+            assert!(has_any_reference(id), "{id}");
+        }
     }
 
     #[test]
     fn gpu_lineup_references() {
-        // Raster and ray have no row, whatever the api: not scored, no fallback.
+        // Raster and ray: every api resolves to its own 0.2.0 row; an unknown api falls back to the d3d12 row (both
+        // apis share one unit); the retired 0.1.0 has no row.
         for (id, unit) in [("gpu.raster", "pixel"), ("gpu.ray", "ray")] {
-            for variant in [Some("d3d12"), Some("vulkan"), None] {
-                for version in ["0.1.0", "0.2.0"] {
-                    assert_eq!(lookup(id, version, variant), RefLookup::Missing, "{id} {version} {variant:?}");
-                }
+            for api in ["d3d12", "vulkan"] {
+                let want = reference_variant(id, "0.2.0", api).expect(api);
+                assert_eq!(lookup(id, "0.2.0", Some(api)), RefLookup::Exact(want), "{id} {api}");
+                assert_eq!(lookup(id, "0.1.0", Some(api)), RefLookup::Missing, "{id} 0.1.0 {api}");
             }
+            let d3d12 = reference_variant(id, "0.2.0", "d3d12").expect("d3d12");
+            assert_eq!(lookup(id, "0.2.0", None), RefLookup::DefaultVariant(d3d12), "{id}");
+            assert_eq!(lookup(id, "0.1.0", None), RefLookup::Missing, "{id}");
             let sel = selector(id).expect("selector");
             assert_eq!((sel.param, sel.default), ("api", "d3d12"));
             assert_eq!((sel.unit("d3d12"), sel.unit("vulkan")), (Some(unit), Some(unit)));
@@ -365,8 +444,7 @@ mod tests {
 
     #[test]
     fn cpu_clock_and_mem_bandwidth_lookups() {
-        // Each cpu.clock method has its own row in its own unit; the default (cycle) has none, and neither does an
-        // unknown method.
+        // Each cpu.clock method, cycle included, has its own row in its own unit; an unknown method has none.
         let sel = selector("cpu.clock").expect("selector");
         assert_eq!((sel.param, sel.default), ("method", "cycle"));
         for (variant, unit, ops) in [
@@ -381,7 +459,11 @@ mod tests {
             assert!(!want.ignore_params.contains(&"method"), "{variant}");
         }
         assert_eq!(sel.unit("cycle"), Some("hash-words"));
-        assert_eq!(lookup("cpu.clock", "1.0.0", Some("cycle")), RefLookup::Missing);
+        let cycle = reference_variant("cpu.clock", "1.0.0", "cycle").expect("cycle");
+        assert_eq!(lookup("cpu.clock", "1.0.0", Some("cycle")), RefLookup::Exact(cycle));
+        assert_eq!(cycle.ops_per_sec, 4.264e10);
+        assert!(cycle.ignore_params.is_empty()); // cycle runs all four methods, so every param counts
+        // An unknown method has no row to borrow: the units differ across the methods.
         assert_eq!(lookup("cpu.clock", "1.0.0", None), RefLookup::Missing);
         assert_eq!(lookup("cpu.clock", "1.0.0", Some("fft")), RefLookup::Missing);
         assert_eq!(lookup("cpu.clock", "0.9.0", Some("hash")), RefLookup::Missing);
@@ -391,13 +473,13 @@ mod tests {
             let w = reference_variant("cpu.clock", "1.0.0", "hash").expect("hash").ops_per_sec / r.ops_per_sec;
             assert!((w - weight).abs() < 0.001, "{variant}: {w}");
         }
-        // mem.bandwidth: read has the row; the other kernels share its unit and fall back to it.
+        // mem.bandwidth: every kernel has its own row; an unknown kernel falls back to read (all share MiB).
         let sel = selector("mem.bandwidth").expect("selector");
         assert_eq!((sel.param, sel.default), ("kernel", "read"));
         let read = reference_variant("mem.bandwidth", "1.1.0", "read").expect("read");
-        assert_eq!(lookup("mem.bandwidth", "1.1.0", Some("read")), RefLookup::Exact(read));
-        for k in ["write", "copy", "write_nt", "copy_nt"] {
-            assert_eq!(lookup("mem.bandwidth", "1.1.0", Some(k)), RefLookup::DefaultVariant(read), "{k}");
+        for k in ["read", "write", "copy", "write_nt", "copy_nt"] {
+            let want = reference_variant("mem.bandwidth", "1.1.0", k).expect(k);
+            assert_eq!(lookup("mem.bandwidth", "1.1.0", Some(k)), RefLookup::Exact(want), "{k}");
         }
         assert_eq!(lookup("mem.bandwidth", "1.1.0", None), RefLookup::DefaultVariant(read));
         assert_eq!(lookup("mem.bandwidth", "1.1.0", Some("nope")), RefLookup::Missing);

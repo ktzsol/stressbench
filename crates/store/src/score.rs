@@ -839,10 +839,10 @@ mod tests {
         assert_eq!(n.short(), "no reference (v9.9.9)");
         let plugin = evaluate("cpu.sample.xorshift", "1.2.3", None, None, None);
         assert!(matches!(plugin, RunScore::NotScored(NotScored::NoReference { .. })));
-        // The ray tracer deliberately has no reference (it is not a test workload).
-        let rt = evaluate_json("gpu.ray", "0.2.0", None, None, None);
+        // A version of the ray tracer without a row (the retired 0.1.0) is not scored either.
+        let rt = evaluate_json("gpu.ray", "0.1.0", None, None, None);
         let RunScore::NotScored(n) = &rt else { panic!("{rt:?}") };
-        assert_eq!(n.detail(), "Not scored: no reference value for gpu.ray v0.2.0 yet");
+        assert_eq!(n.detail(), "Not scored: no reference value for gpu.ray v0.1.0 yet");
     }
 
     #[test]
@@ -1222,7 +1222,7 @@ mod tests {
         assert!(matches!(bad, RunScore::NotScored(NotScored::NoReference { .. })), "{bad:?}");
     }
 
-    /// cpu.clock scores per `method` (cycle has no reference yet); mem.bandwidth scores per `kernel`.
+    /// cpu.clock scores per `method`, cycle included; mem.bandwidth scores per `kernel`.
     #[test]
     fn cpu_clock_and_mem_bandwidth_score_per_variant() {
         let row = |id: &str, variant: &str| {
@@ -1254,31 +1254,74 @@ mod tests {
             assert!((scored(&s).0 - 20_000.0).abs() < 1e-6, "{m} ({unit}): {s:?}");
             assert!(s.caveats().is_empty(), "{m}: {s:?}");
         }
-        // cycle (the default, so also an absent method) awaits its reference.
-        let mut cycle: Value = serde_json::from_str(sort.params_json).unwrap();
-        cycle["method"] = json!("cycle");
+        // cycle scores against its own row: 10,000 at the row's ops, no caveats.
+        let cycle_row = row("cpu.clock", "cycle");
+        let mut cycle: Value = serde_json::from_str(cycle_row.params_json).unwrap();
+        let sum = summary(RunStatus::Completed, 0, &[cycle_row.ops_per_sec; 2]);
         let s = eval("cpu.clock", "1.0.0", &spec("cpu.clock"), &cycle, &sum);
-        let want = NotScored::NoReference {
-            workload_id: "cpu.clock".into(),
-            version: "1.0.0".into(),
-            variant: Some("method cycle".into()),
-        };
-        assert_eq!(s, RunScore::NotScored(want));
-        cycle.as_object_mut().unwrap().remove("method");
-        let s = eval("cpu.clock", "1.0.0", &spec("cpu.clock"), &cycle, &sum);
-        assert!(matches!(s, RunScore::NotScored(NotScored::NoReference { .. })), "{s:?}");
-
-        // mem.bandwidth: the read kernel is the row; another kernel scores against it (same unit) with a caveat.
-        let read = row("mem.bandwidth", "read");
-        let sum = summary(RunStatus::Completed, 0, &[read.ops_per_sec]);
-        let s = eval("mem.bandwidth", "1.1.0", &spec("mem.bandwidth"), &ref_params("mem.bandwidth"), &sum);
         assert!((scored(&s).0 - 10_000.0).abs() < 1e-6, "{s:?}");
         assert!(s.caveats().is_empty(), "{s:?}");
-        let mut copy = ref_params("mem.bandwidth");
-        copy["kernel"] = json!("copy");
-        let s = eval("mem.bandwidth", "1.1.0", &spec("mem.bandwidth"), &copy, &sum);
+        // cycle runs all four methods, so a param of any of them is a custom setting.
+        cycle["sort_rounds"] = json!(7);
+        let s = eval("cpu.clock", "1.0.0", &spec("cpu.clock"), &cycle, &sum);
+        assert_eq!(s.caveats(), [Caveat::CustomSettings(vec!["sort_rounds 7 (reference 110)".to_string()])]);
+        // An absent method is the default, cycle: scored against its row, with the unset method as a custom setting.
+        cycle["sort_rounds"] = json!(110);
+        cycle.as_object_mut().unwrap().remove("method");
+        let s = eval("cpu.clock", "1.0.0", &spec("cpu.clock"), &cycle, &sum);
         assert!((scored(&s).0 - 10_000.0).abs() < 1e-6, "{s:?}");
-        assert_eq!(s.caveats(), [Caveat::CustomSettings(vec!["kernel copy (reference read)".to_string()])]);
+        assert_eq!(s.caveats(), [Caveat::CustomSettings(vec!["method unset (reference cycle)".to_string()])]);
+
+        // mem.bandwidth: every kernel is scored against its own row, with no caveat.
+        for k in ["read", "write", "copy", "write_nt", "copy_nt"] {
+            let r = row("mem.bandwidth", k);
+            let mut params = ref_params("mem.bandwidth");
+            params["kernel"] = json!(k);
+            let sum = summary(RunStatus::Completed, 0, &[r.ops_per_sec]);
+            let s = eval("mem.bandwidth", "1.1.0", &spec("mem.bandwidth"), &params, &sum);
+            assert!((scored(&s).0 - 10_000.0).abs() < 1e-6, "{k}: {s:?}");
+            assert!(s.caveats().is_empty(), "{k}: {s:?}");
+        }
+        // An unset kernel is the default, read. A same-unit fallback to another row is covered by the synthetic
+        // x.variant / x.same tests above and below.
+        let mut unset = ref_params("mem.bandwidth");
+        unset.as_object_mut().unwrap().remove("kernel");
+        let sum = summary(RunStatus::Completed, 0, &[row("mem.bandwidth", "read").ops_per_sec]);
+        let s = eval("mem.bandwidth", "1.1.0", &spec("mem.bandwidth"), &unset, &sum);
+        assert!((scored(&s).0 - 10_000.0).abs() < 1e-6, "{s:?}");
+        assert_eq!(s.caveats(), [Caveat::CustomSettings(vec!["kernel unset (reference read)".to_string()])]);
+    }
+
+    /// The nine captures the reference rows were taken from, each scored back against its row: 10,000 within the 4
+    /// significant figures the row keeps, at the row's own params, with no caveats.
+    #[test]
+    fn reference_captures_score_10000() {
+        let captures: [(&str, &str, &str, &str, [f64; 3]); 9] = [
+            ("gpu.raster", "0.2.0", "api", "d3d12", [453172264.9784642, 453355754.0050432, 453405139.61332226]),
+            ("gpu.raster", "0.2.0", "api", "vulkan", [443430637.04078615, 443453445.0287919, 443449061.4157437]),
+            ("gpu.ray", "0.2.0", "api", "d3d12", [9996057856.071085, 9977951403.213106, 9992926962.582071]),
+            ("gpu.ray", "0.2.0", "api", "vulkan", [14113041558.428005, 14098198661.525951, 14065263400.547964]),
+            ("cpu.clock", "1.0.0", "method", "cycle", [42439190094.12571, 42696270389.361336, 42787586327.16746]),
+            ("mem.bandwidth", "1.1.0", "kernel", "write", [41615.02343376254, 41645.06739001743, 41311.68421421298]),
+            ("mem.bandwidth", "1.1.0", "kernel", "copy", [91149.06653650115, 91483.97696122222, 90922.14978901498]),
+            (
+                "mem.bandwidth",
+                "1.1.0",
+                "kernel",
+                "write_nt",
+                [100056.28600616733, 98827.80674257776, 98335.01329327075],
+            ),
+            ("mem.bandwidth", "1.1.0", "kernel", "copy_nt", [91928.53782008191, 91371.67002480364, 92484.03010714294]),
+        ];
+        for (id, version, param, variant, ops) in captures {
+            let r = analysis::score::reference_variant(id, version, variant).expect(variant);
+            let params: Value = serde_json::from_str(r.params_json).unwrap();
+            assert_eq!(params[param], json!(variant), "{id} {variant}");
+            let s = eval(id, version, &spec(id), &params, &summary(RunStatus::Completed, 0, &ops));
+            let score = scored(&s).0;
+            assert!((score - 10_000.0).abs() <= 10.0, "{id} {variant}: {score}");
+            assert!(s.caveats().is_empty(), "{id} {variant}: {s:?}");
+        }
     }
 
     #[test]

@@ -65,7 +65,7 @@ Stresses: CPU cores · high clocks · integer math and division · branch predic
 Throughput unit: per method `words` (hash), `lane-steps` (mix), `elements` (sort), `loads` (chase) and `hash-words`
 (cycle). A hash-word is the work the reference system does in the time it hashes one word: cycle counts each method's
 operations times 1 / 3.769 / 12.568 / 43.338 (hash / mix / sort / chase), so the four methods add up to one comparable
-number. Scores are per method; `cycle` has no reference yet and is not scored.
+number. Scores are per method: every method, `cycle` included, is scored against its own reference.
 
 | Parameter | Type | Default | Allowed values | Description |
 |---|---|---|---|---|
@@ -107,8 +107,10 @@ and a new logon after it is granted.
 
 Use it to measure how fast data moves between the CPU and RAM, to compare EXPO/XMP profiles, FCLK and channel setups. A
 low result: check that the memory profile is enabled and the DIMMs sit in the recommended slots. A checksum error means
-unstable memory: run `mem.stability`. Only the `read` kernel has a reference so far; the other kernels are scored
-against it, with a custom-settings note, until their own reference is measured.
+unstable memory: run `mem.stability`. Each kernel is scored against its own reference. The references for the
+`cpu.clock` `cycle` method, the `mem.bandwidth` `write`, `copy`, `write_nt` and `copy_nt` kernels, `gpu.raster` and
+`gpu.ray` were measured on the reference system with the owner's tuning (GPU tune, PBO Curve Optimizer -25/-20 per CCD,
+manual memory tune), not at stock.
 
 Streaming memory bandwidth over a per-worker buffer. read: 64-bit loads summed and checked against a golden checksum.
 write: slice fill with regular stores (write-allocate, so DRAM traffic can exceed the reported bytes). copy: the
@@ -201,8 +203,8 @@ dynamic rendering is needed for `gpu.raster`, and the ray query extensions (`VK_
 queries for `gpu.ray`.
 
 The default raster and ray scenes render at 1920x1080 and are sized for about 60 FPS on a budget GPU (RTX 4060
-class; estimated by scaling from the reference RTX 5080, where they run at about 215 FPS (raster) and about 320 to
-340 FPS (ray)). Faster GPUs are not capped and run at a higher frame rate. On a slower GPU lower `width` and `height`
+class; estimated by scaling from the reference RTX 5080, where they run at about 215 FPS (raster) and about 320
+(D3D12) to 450 (Vulkan) FPS (ray)). Faster GPUs are not capped and run at a higher frame rate. On a slower GPU lower `width` and `height`
 or the scene knobs; when a frame is too slow, the `prepare` error says which knobs to lower.
 
 ### `gpu.compute` — GPU Compute
@@ -275,8 +277,7 @@ report is read back. Every `shade_iters` round of the pixel shader feeds a quart
 check covers all of them.
 
 The default scene is 1920x1080 with 300 shading rounds and runs at about 215 FPS on the reference RTX 5080
-(estimated about 60 FPS on an RTX 4060 or RX 7600). It has no reference yet: the score shows "no reference" until it
-is measured.
+(estimated about 60 FPS on an RTX 4060 or RX 7600). Each `api` is scored against its own reference.
 
 Each iteration also records the GPU time of every frame as a frame-time histogram (metrics `ft_min_ms`,
 `ft_max_ms`, `ft_first_ms`, `ft_hist_<i>`; log buckets, 8 per octave from 1 µs) when the GPU supports
@@ -325,9 +326,9 @@ a compute shader on Vulkan, DXR 1.1 inline ray queries on Direct3D 12); every hi
 result of each iteration is compared with a golden held in GPU memory by a check pass and only a small error report is
 read back. Throughput is reported in rays.
 
-The default scene is 1920x1080 with 15 rays per pixel and runs at about 320 to 340 FPS on the reference RTX 5080
-depending on the API (estimated about 60 FPS on an RTX 4060 and about 45 FPS on an RX 7600, whose ray tracing is
-slower). It has no reference yet: the score shows "no reference" until it is measured.
+The default scene is 1920x1080 with 15 rays per pixel and runs at about 320 FPS (D3D12) and 450 FPS (Vulkan) on the
+reference RTX 5080 (estimated about 60 FPS on an RTX 4060 and about 45 FPS on an RX 7600, whose ray tracing is
+slower). Each `api` is scored against its own reference.
 
 Each iteration also records the GPU time of every frame as a frame-time histogram (metrics `ft_min_ms`,
 `ft_max_ms`, `ft_first_ms`, `ft_hist_<i>`; log buckets, 8 per octave from 1 µs) when the GPU supports

@@ -2185,18 +2185,9 @@ mod tests {
     }
 
     /// Built-in (workload id, variant) pairs that wait for a reference the user measures on the reference system;
-    /// "" = a workload without a variant selector. gpu.raster and gpu.ray: the default scenes were retuned to 1920x1080
-    /// at about 60 FPS on an RTX 4060 class GPU and wait for the user's reference runs. Remove an entry when its row
-    /// lands in analysis::score::REFERENCES.
-    const AWAITING_REFERENCE: &[(&str, &str)] = &[
-        // cpu.clock cycle (a new op weighting) and every mem.bandwidth kernel but read: not yet measured.
-        ("cpu.clock", "cycle"),
-        ("mem.bandwidth", "write"),
-        ("mem.bandwidth", "copy"),
-        ("mem.bandwidth", "write_nt"),
-        ("mem.bandwidth", "copy_nt"),
-        ("gpu.raster", "d3d12"), ("gpu.raster", "vulkan"), ("gpu.ray", "d3d12"), ("gpu.ray", "vulkan"),
-    ];
+    /// "" = a workload without a variant selector. Remove an entry when its row lands in
+    /// analysis::score::REFERENCES.
+    const AWAITING_REFERENCE: &[(&str, &str)] = &[];
 
     /// Scores are only comparable while the reference matches the workload: a version bump or a changed default
     /// parameter must come with a new measurement. A workload that declares a variant selector needs one reference

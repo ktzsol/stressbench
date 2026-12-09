@@ -188,6 +188,8 @@ impl RegressionInput {
                 c.peak_index = None;
                 c.vs_peak = None;
                 c.ops_per_mhz_vs_peak = None;
+                // Computed against the running peak, which was chosen by comparing different units.
+                c.clock_delta_pct = None;
             }
         }
         let (config_scores, config_score_caveats): (Vec<_>, Vec<_>) = progression
@@ -1268,6 +1270,7 @@ mod tests {
         let p = &r.progression;
         assert_eq!((p.first_regression, p.peak_before_regression, p.overall_peak), (None, None, None));
         assert!(p.configs.iter().all(|c| c.vs_peak.is_none() && c.ops_per_mhz_vs_peak.is_none()));
+        assert!(p.configs.iter().all(|c| c.clock_delta_pct.is_none()));
         for (i, unit) in ["FLOP", "IOP"].into_iter().enumerate() {
             let mean = p.configs[i].ops.map(|o| o.mean).unwrap_or(f64::NAN);
             assert!(row_cells(&r, i)[2].starts_with(&fmt_rate(mean, unit)), "{:?}", row_cells(&r, i));
