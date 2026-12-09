@@ -317,6 +317,26 @@ pub(crate) fn hw_adapters() -> Result<Vec<(IDXGIAdapter1, DXGI_ADAPTER_DESC1)>, 
     Ok(adapters)
 }
 
+/// Local (dedicated) video memory currently used by THIS process on hardware adapter `index` (`hw_adapters` order),
+/// from IDXGIAdapter3::QueryVideoMemoryInfo(node 0, DXGI_MEMORY_SEGMENT_GROUP_LOCAL).CurrentUsage. WDDM accounts every
+/// allocation of the process on that adapter, D3D12 and Vulkan alike.
+#[cfg(test)]
+pub(crate) fn process_vram_bytes(index: usize) -> Result<u64, WlError> {
+    use windows::Win32::Graphics::Dxgi::{DXGI_MEMORY_SEGMENT_GROUP_LOCAL, DXGI_QUERY_VIDEO_MEMORY_INFO, IDXGIAdapter3};
+    let adapters = hw_adapters()?;
+    let (adapter, _) = adapters
+        .get(index)
+        .ok_or_else(|| WlError::new(ErrorKind::Config, format!("no hardware adapter {index}")))?;
+    let adapter3 = adapter
+        .cast::<IDXGIAdapter3>()
+        .map_err(|e| WlError::new(ErrorKind::Unsupported, format!("IDXGIAdapter3: {e}")))?;
+    let mut info = DXGI_QUERY_VIDEO_MEMORY_INFO::default();
+    // SAFETY: valid adapter; `info` is a valid out struct that lives across the call.
+    unsafe { adapter3.QueryVideoMemoryInfo(0, DXGI_MEMORY_SEGMENT_GROUP_LOCAL, &mut info) }
+        .map_err(|e| WlError::new(ErrorKind::Unsupported, format!("QueryVideoMemoryInfo: {e}")))?;
+    Ok(info.CurrentUsage)
+}
+
 /// An adapter LUID as 8 bytes: LowPart little-endian, then HighPart little-endian (the form `describe` prints).
 fn luid_bytes(l: windows::Win32::Foundation::LUID) -> [u8; 8] {
     let mut b = [0u8; 8];

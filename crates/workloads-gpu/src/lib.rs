@@ -15,6 +15,8 @@ mod fp32;
 mod int;
 mod pcie;
 mod power;
+#[cfg(all(test, windows))]
+mod probe;
 mod raster;
 mod rt;
 mod visible;
