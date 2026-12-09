@@ -26,8 +26,8 @@ const CYCLE_SLOT: Duration = Duration::from_secs(1);
 
 /// Cycle-mode op weights, indexed like [`ORDER`]: reference ops/s of `hash` divided by that method's ops/s on the
 /// reference system with every thread running the method (mix and sort: the row ratios 3.318e10 / 8.803e9 and
-/// / 2.640e9; chase: hash 32.6 G words/s over chase 910 M loads/s measured back to back on 2026-12-09, because
-/// chase now runs ~18% above its row), so one "hash-word" is the work the reference system does in the time it
+/// / 2.640e9; chase: hash 32.6 G words/s over chase 910 M loads/s measured back to back on 2026-12-09, within 2%
+/// of the row ratio 3.318e10 / 9.080e8), so one "hash-word" is the work the reference system does in the time it
 /// hashes one word. Changing these changes cycle results: bump the descriptor version.
 const CYCLE_WEIGHT: [f64; 4] = [1.0, 3.769, 12.568, 35.82];
 

@@ -45,10 +45,11 @@ const CLOCK_IGNORE_CHASE: &[&str] = &["hash_buffer_kib", "hash_rounds", "mix_ste
 /// Reference values measured on `REFERENCE_SYSTEM` (bench, 3 repeats x 20 s, default params, all with 0 errors).
 /// Frozen: re-measure and change the version row when a workload's throughput semantics change.
 ///
-/// cpu.clock cycle, mem.bandwidth write/copy/write_nt/copy_nt, gpu.raster and gpu.ray rows: measured 2026-12-09 on the
-/// reference system as the user runs it (GPU tune, PBO Curve Optimizer -25/-20 per CCD, manual memory tune), not at
-/// stock; values as measured. The cpu.clock cycle row was re-measured the same day after cycle mode switched to
-/// lockstep (every worker on the same method, one method per second).
+/// cpu.clock cycle and chase, mem.bandwidth write/copy/write_nt/copy_nt, gpu.raster and gpu.ray rows: measured
+/// 2026-12-09 on the reference system as the user runs it (GPU tune, PBO Curve Optimizer -25/-20 per CCD, manual
+/// memory tune), not at stock; values as measured. The cpu.clock cycle row was re-measured the same day after cycle
+/// mode switched to lockstep (every worker on the same method, one method per second). The cpu.clock chase row
+/// replaced an older one (7.656e8) that ran ~18% below the reference system.
 pub static REFERENCES: &[Reference] = &[
     Reference {
         workload_id: "cpu.heat",
@@ -86,7 +87,7 @@ pub static REFERENCES: &[Reference] = &[
         workload_id: "cpu.clock",
         version: "1.0.0",
         variant: "chase",
-        ops_per_sec: 7.656e8,
+        ops_per_sec: 9.080e8,
         params_json: r#"{"chase_hops":2000000,"chase_size_kib":8192,"hash_buffer_kib":256,"hash_rounds":1500,"method":"chase","mix_steps":3700000,"sort_elements":65536,"sort_rounds":110}"#,
         ignore_params: CLOCK_IGNORE_CHASE,
     },
@@ -452,7 +453,7 @@ mod tests {
             ("hash", "words", 3.318e10),
             ("mix", "lane-steps", 8.803e9),
             ("sort", "elements", 2.640e9),
-            ("chase", "loads", 7.656e8),
+            ("chase", "loads", 9.080e8),
         ] {
             let want = reference_variant("cpu.clock", "1.0.0", variant).expect(variant);
             assert_eq!(lookup("cpu.clock", "1.0.0", Some(variant)), RefLookup::Exact(want), "{variant}");
@@ -468,8 +469,9 @@ mod tests {
         assert_eq!(lookup("cpu.clock", "1.0.0", None), RefLookup::Missing);
         assert_eq!(lookup("cpu.clock", "1.0.0", Some("fft")), RefLookup::Missing);
         assert_eq!(lookup("cpu.clock", "0.9.0", Some("hash")), RefLookup::Missing);
-        // The cycle weights are the reference ops/s of hash divided by each method's (see workloads-cpu).
-        for (variant, weight) in [("mix", 3.769), ("sort", 12.568), ("chase", 43.338)] {
+        // The mix and sort cycle weights are the reference ops/s of hash divided by each method's (see workloads-cpu).
+        // The chase weight there (35.82) is a back-to-back hash/chase ratio, within 2% of this row ratio.
+        for (variant, weight) in [("mix", 3.769), ("sort", 12.568), ("chase", 36.542)] {
             let r = reference_variant("cpu.clock", "1.0.0", variant).expect(variant);
             let w = reference_variant("cpu.clock", "1.0.0", "hash").expect("hash").ops_per_sec / r.ops_per_sec;
             assert!((w - weight).abs() < 0.001, "{variant}: {w}");

@@ -23,9 +23,10 @@ All notable changes to Stressbench are documented here. The format follows Keep 
   with the method (`hash_buffer_kib`, `hash_rounds`, `mix_steps`, `sort_elements`, `sort_rounds`, `chase_size_kib`,
   `chase_hops`). Each method is scored against its own reference; `cycle` runs the four methods in turn on every
   worker at once and counts hash-words, which match the `hash` rate on the reference system with every logical
-  processor running. `mem.bandwidth` is now scored per `kernel`: each kernel has its own reference. The old ids are
-  removed, with no aliases: update saved suites and scripts. `sys.power` runs `cpu.heat`, `mem.stability` and
-  `gpu.heat` by default.
+  processor running. `chase` (the `cpu.cache-latency` load) has a reference re-measured on 2026-12-09, so it scores
+  about 16% lower than `cpu.cache-latency` did. `mem.bandwidth` is now scored per `kernel`: each kernel has its own
+  reference. The old ids are removed, with no aliases: update saved suites and scripts. `sys.power` runs `cpu.heat`,
+  `mem.stability` and `gpu.heat` by default.
 - **Six GPU workloads.** The ten GPU workloads are now `gpu.compute`, `gpu.heat`, `gpu.raster`, `gpu.ray`, `gpu.vram`
   and `gpu.pcie`, each with a description that says what it checks and what to do when it fails. `gpu.compute`
   replaces `gpu.fp32`, `gpu.fp16` and `gpu.int` (pick one with `math`: `fp32`, `fp16` or `int32`; `elements` is now a

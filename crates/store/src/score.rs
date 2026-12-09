@@ -1292,16 +1292,17 @@ mod tests {
         assert_eq!(s.caveats(), [Caveat::CustomSettings(vec!["kernel unset (reference read)".to_string()])]);
     }
 
-    /// The nine captures the reference rows were taken from, each scored back against its row: 10,000 within the 4
+    /// The ten captures the reference rows were taken from, each scored back against its row: 10,000 within the 4
     /// significant figures the row keeps, at the row's own params, with no caveats.
     #[test]
     fn reference_captures_score_10000() {
-        let captures: [(&str, &str, &str, &str, [f64; 3]); 9] = [
+        let captures: [(&str, &str, &str, &str, [f64; 3]); 10] = [
             ("gpu.raster", "0.2.0", "api", "d3d12", [453172264.9784642, 453355754.0050432, 453405139.61332226]),
             ("gpu.raster", "0.2.0", "api", "vulkan", [443430637.04078615, 443453445.0287919, 443449061.4157437]),
             ("gpu.ray", "0.2.0", "api", "d3d12", [9996057856.071085, 9977951403.213106, 9992926962.582071]),
             ("gpu.ray", "0.2.0", "api", "vulkan", [14113041558.428005, 14098198661.525951, 14065263400.547964]),
             ("cpu.clock", "1.0.0", "method", "cycle", [32927702351.449337, 33079514542.02131, 32991768958.484505]),
+            ("cpu.clock", "1.0.0", "method", "chase", [912893986.4572487, 903233465.0583453, 907873575.6504612]),
             ("mem.bandwidth", "1.1.0", "kernel", "write", [41615.02343376254, 41645.06739001743, 41311.68421421298]),
             ("mem.bandwidth", "1.1.0", "kernel", "copy", [91149.06653650115, 91483.97696122222, 90922.14978901498]),
             (

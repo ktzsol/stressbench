@@ -67,13 +67,13 @@ Throughput unit: per method `words` (hash), `lane-steps` (mix), `elements` (sort
 (cycle). A hash-word is the work the reference system does in the time it hashes one word: cycle counts each method's
 operations times 1 / 3.769 / 12.568 / 35.82 (hash / mix / sort / chase), measured with every thread on the method, so
 the four methods add up to one comparable number. The chase weight is a hash/chase ratio measured back to back on
-2026-12-09, not the ratio of the two reference rows (which would give 43.3; chase now runs ~18% above its row). The
-basis holds at the default thread count on the reference system (every logical processor running; other CPUs have
-their own method ratios, so there cycle tracks hash only approximately). With fewer threads, or with core-cycle
-pinning (one thread), the methods scale differently (hash gains much more from SMT than mix or chase), so a cycle
-result is then still comparable with other cycle runs at the same settings but no longer equals a hash rate. Each
-method gets equal time when the repeat length is a multiple of 4 s (each repeat starts at `hash`); other lengths favour
-the earlier methods. Scores are per method: every method, `cycle` included, is scored against its own reference.
+2026-12-09 (the two reference rows give 36.5). The basis holds at the default thread count on the reference system
+(every logical processor running; other CPUs have their own method ratios, so there cycle tracks hash only
+approximately). With fewer threads, or with core-cycle pinning (one thread), the methods scale differently (hash gains
+much more from SMT than mix or chase), so a cycle result is then still comparable with other cycle runs at the same
+settings but no longer equals a hash rate. Each method gets equal time when the repeat length is a multiple of 4 s
+(each repeat starts at `hash`); other lengths favour the earlier methods. Scores are per method: every method,
+`cycle` included, is scored against its own reference.
 
 | Parameter | Type | Default | Allowed values | Description |
 |---|---|---|---|---|
