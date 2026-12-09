@@ -678,6 +678,7 @@ mod tests {
             workload_version: "1.0.0".into(),
             score: store::score::RunScore::NotScored(store::score::NotScored::NoData),
             ops_unit: None,
+            ops_per_frame: None,
         };
         let detail = store::RunDetail {
             row,
@@ -730,6 +731,7 @@ mod tests {
             workload_version: "1.0.0".into(),
             score: store::score::RunScore::NotScored(nd.clone()),
             ops_unit: None,
+            ops_per_frame: None,
         };
         let detail = store::RunDetail {
             row,
@@ -805,6 +807,7 @@ mod tests {
             workload_version: "1.0.0".into(),
             score: store::score::RunScore::NotScored(store::score::NotScored::NoData),
             ops_unit: None,
+            ops_per_frame: None,
         };
         let detail = store::RunDetail {
             row,
@@ -896,6 +899,7 @@ mod tests {
             workload_version: "1.0.0".into(),
             score: store::score::RunScore::NotScored(store::score::NotScored::NoData),
             ops_unit: None,
+            ops_per_frame: None,
         };
         let detail = store::RunDetail {
             row,

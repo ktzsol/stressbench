@@ -37,10 +37,11 @@ A run has one throughput value per repeat. `--mode stress` runs one repeat by de
 
 ### Derived FPS (GPU Raster and GPU Ray)
 
-`gpu.raster` and `gpu.ray` show a derived FPS next to their pixel/s or ray/s rate: in the GUI live view and History
-detail, in the CLI run summary and in `report run` and suite reports. One frame is one full render of the scene:
-FPS = pixel/s ÷ (width × height) for GPU Raster and ray/s ÷ (width × height × rays) for GPU Ray, using the parameters
-the run used (shown under Parameters).
+`gpu.raster` and `gpu.ray` show a derived FPS next to their pixel/s or ray/s rate: in the GUI live view, the History
+table and run detail, the CLI run summary and `history` list, and in `report run` and suite reports. The History table
+and the `history` list use the short form `N FPS` (the Throughput header tooltip and a legend line below the list say
+it is wall clock). One frame is one full render of the scene: FPS = pixel/s ÷ (width × height) for GPU Raster and
+ray/s ÷ (width × height × rays) for GPU Ray, using the parameters the run used (shown under Parameters).
 
 The FPS is wall-clock: it includes submission, readback and the check pass, so it differs from, and is normally lower
 than, the GPU-only `avg` fps of the [frame-time analysis](#frame-time-analysis). It is derived for display only: never
@@ -58,7 +59,8 @@ stressbench show 12
 ```
 
 `history` prints one line per run: id, start time, workload, mode, status, mean ops/s (with a 95% interval when the run
-has at least two repeats), errors and label. `--json` prints JSON. `show <id>` prints the whole run as JSON: spec,
+has at least two repeats, plus a derived `N FPS` for GPU Raster and GPU Ray runs, explained by a legend line under the
+list), errors and label. `--json` prints JSON (without the FPS). `show <id>` prints the whole run as JSON: spec,
 resolved parameters, system information, per-repeat summary, `ops_per_sec` statistics, the counts of events,
 iterations and telemetry readings, and a `crash` object (null unless the run was interrupted). The JSON contains
 hardware identifiers of the machine (CPU model, GPU names, firmware and board strings), so look at it before you

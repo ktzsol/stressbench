@@ -560,6 +560,7 @@ fn row_to_run(r: &rusqlite::Row<'_>) -> rusqlite::Result<RunRow> {
         resolved_params_json.as_deref(),
         summary.as_deref(),
     );
+    let ops_per_frame = ops_per_frame_of(&workload_id, resolved_params_json.as_deref());
     Ok(RunRow {
         id: r.get(0)?,
         uuid: r.get(1)?,
@@ -574,7 +575,15 @@ fn row_to_run(r: &rusqlite::Row<'_>) -> rusqlite::Result<RunRow> {
         errors,
         score,
         ops_unit: r.get(11)?,
+        ops_per_frame,
     })
+}
+
+/// Ops of one full frame of a scene run from its stored resolved params JSON (`analysis::fps::ops_per_frame`);
+/// None for other workloads, missing or unparseable params.
+pub(crate) fn ops_per_frame_of(workload_id: &str, resolved_params_json: Option<&str>) -> Option<u64> {
+    let params = serde_json::from_str::<serde_json::Value>(resolved_params_json?).ok()?;
+    analysis::fps::ops_per_frame(workload_id, &params)
 }
 
 /// Filter for [`Store::list_runs_filtered`].
@@ -669,9 +678,17 @@ pub struct RunRow {
     /// `Descriptor.ops_unit`, resolved per variant at insert (`Descriptor::ops_unit_for`); None for runs recorded
     /// before schema v10.
     pub ops_unit: Option<String>,
+    /// Ops of one full frame of a scene run (`gpu.raster`, `gpu.ray`) from its resolved params
+    /// (`analysis::fps::ops_per_frame`), for the derived FPS; None for other workloads or unusable params.
+    pub ops_per_frame: Option<u64>,
 }
 
 impl RunRow {
+    /// Derived wall-clock FPS at `ops_per_sec` (see `analysis::fps`); None unless this is a scene run.
+    pub fn fps(&self, ops_per_sec: f64) -> Option<f64> {
+        analysis::fps::fps_of(self.ops_per_frame, ops_per_sec)
+    }
+
     /// ops_unit for display: the stored unit, or "ops" when unknown.
     pub fn unit(&self) -> &str {
         self.ops_unit.as_deref().unwrap_or("ops")
@@ -1249,6 +1266,48 @@ mod tests {
             .map(Result::unwrap)
             .collect();
         assert_eq!(rows, vec![(Some(0), Some(3)), (None, None)]);
+    }
+
+    #[test]
+    fn ops_per_frame_of_reads_scene_params_only() {
+        let p = Some(r#"{"width":100,"height":10}"#);
+        assert_eq!(ops_per_frame_of("gpu.raster", p), Some(1000));
+        assert_eq!(ops_per_frame_of("gpu.ray", Some(r#"{"width":100,"height":10,"rays":2}"#)), Some(2000));
+        assert_eq!(ops_per_frame_of("cpu.heat", p), None);
+        assert_eq!(ops_per_frame_of("gpu.raster", None), None);
+        assert_eq!(ops_per_frame_of("gpu.raster", Some("not json")), None);
+        assert_eq!(ops_per_frame_of("gpu.raster", Some(r#"{"width":100}"#)), None);
+    }
+
+    #[test]
+    fn listed_runs_carry_ops_per_frame_for_scene_runs_only() {
+        let mut store = Store::open_in_memory().unwrap();
+        for id in ["gpu.raster", "cpu.heat"] {
+            let mut rec = store.recorder();
+            let mut descriptor = pk_descriptor();
+            descriptor.id = id.into();
+            rec.record(&RunEvent::Started {
+                run_id: uuid::Uuid::new_v4(),
+                started_at: chrono::Utc::now(),
+                spec: RunSpec::new(id, Mode::Bench),
+                descriptor,
+                resolved_params: serde_json::json!({"width": 100, "height": 10}),
+                threads: 1,
+                channels: Vec::new(),
+                system: engine::SystemInfo::default(),
+                affinity: Vec::new(),
+                cycle: Vec::new(),
+            })
+            .unwrap();
+            rec.finish().unwrap();
+        }
+        let rows = store.list_runs(0).unwrap();
+        assert_eq!(rows.len(), 2);
+        for r in &rows {
+            let want = (r.workload_id == "gpu.raster").then_some(1000);
+            assert_eq!(r.ops_per_frame, want, "{}", r.workload_id);
+            assert_eq!(r.fps(2.0e6), want.map(|_| 2000.0), "{}", r.workload_id);
+        }
     }
 
     fn pk_descriptor() -> Descriptor {

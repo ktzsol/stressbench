@@ -8,9 +8,9 @@ All notable changes to Stressbench are documented here. The format follows Keep 
 ### Added
 
 - **Derived FPS for GPU Raster and GPU Ray.** `gpu.raster` and `gpu.ray` now show frames per second next to their
-  pixel/s and ray/s rate in the GUI live view and History detail, the CLI run summary and the run and suite reports.
-  One frame is one full render of the scene, from the run's width, height and rays. It is wall-clock and for display
-  only: the stored and scored units are unchanged.
+  pixel/s and ray/s rate in the GUI live view, the History table and detail, the CLI run summary and `history` list,
+  and the run and suite reports. One frame is one full render of the scene, from the run's width, height and rays. It
+  is wall-clock and for display only: the stored and scored units are unchanged.
 
 ### Changed
 

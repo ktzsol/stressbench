@@ -1869,6 +1869,7 @@ mod tests {
             workload_version: "1.0.0".into(),
             score,
             ops_unit: None,
+            ops_per_frame: None,
         }
     }
 

@@ -575,29 +575,43 @@ fn cmd_history(
         println!("no runs");
     }
     let marked = runs.iter().any(|r| !r.score.caveats().is_empty());
-    for r in runs {
-        let ci = match (r.ops_per_sec_mean, analysis::sample_stats(&r.repeat_ops_per_sec)) {
-            (Some(m), Some(st)) if r.repeat_ops_per_sec.len() >= 2 && m > 0.0 => format!(" ±{:.1}%", st.ci95_half / m * 100.0),
-            _ => String::new(),
-        };
-        println!(
-            "{:>4}  {}  {}  {}  {}  score {}  {}{}  errors {}  {}",
-            r.id,
-            r.started_at,
-            r.workload_id,
-            r.mode,
-            r.status.as_deref().unwrap_or("unfinished"),
-            r.score.cell(),
-            r.ops_per_sec_mean.map_or("-".to_string(), |v| analysis::units::fmt_rate(v, r.unit())),
-            ci,
-            r.errors.map_or("-".to_string(), |v| v.to_string()),
-            r.label.as_deref().unwrap_or(""),
-        );
+    let fps_shown = runs.iter().any(|r| r.ops_per_sec_mean.and_then(|m| r.fps(m)).is_some());
+    for r in &runs {
+        println!("{}", history_line(r));
     }
     if marked {
         println!("{}", store::score::CAVEAT_LEGEND);
     }
+    if fps_shown {
+        println!("{}", analysis::fps::FPS_LEGEND);
+    }
     Ok(0)
+}
+
+/// One text line of the `history` list; scene runs (GPU Raster, GPU Ray) append " · <n> FPS" after the rate.
+fn history_line(r: &store::RunRow) -> String {
+    let ci = match (r.ops_per_sec_mean, analysis::sample_stats(&r.repeat_ops_per_sec)) {
+        (Some(m), Some(st)) if r.repeat_ops_per_sec.len() >= 2 && m > 0.0 => format!(" ±{:.1}%", st.ci95_half / m * 100.0),
+        _ => String::new(),
+    };
+    let fps = r
+        .ops_per_sec_mean
+        .and_then(|m| r.fps(m))
+        .map_or(String::new(), |f| format!(" · {}", analysis::fps::fmt_fps_compact(f)));
+    format!(
+        "{:>4}  {}  {}  {}  {}  score {}  {}{}{}  errors {}  {}",
+        r.id,
+        r.started_at,
+        r.workload_id,
+        r.mode,
+        r.status.as_deref().unwrap_or("unfinished"),
+        r.score.cell(),
+        r.ops_per_sec_mean.map_or("-".to_string(), |v| analysis::units::fmt_rate(v, r.unit())),
+        ci,
+        fps,
+        r.errors.map_or("-".to_string(), |v| v.to_string()),
+        r.label.as_deref().unwrap_or(""),
+    )
 }
 
 fn cmd_compare(db: &std::path::Path, a: &report::CompareArgs) -> Result<u8, String> {
@@ -2064,6 +2078,41 @@ mod tests {
     };
     use clap::{CommandFactory, Parser};
     use std::sync::atomic::AtomicBool;
+
+    fn history_row(workload_id: &str, ops_per_frame: Option<u64>) -> store::RunRow {
+        store::RunRow {
+            id: 7,
+            uuid: "u".into(),
+            workload_id: workload_id.into(),
+            workload_version: "1.0.0".into(),
+            mode: "bench".into(),
+            label: Some("lbl".into()),
+            started_at: "2026-01-01T00:00:00+00:00".into(),
+            status: Some("completed".into()),
+            ops_per_sec_mean: Some(2.0e6),
+            repeat_ops_per_sec: vec![2.0e6],
+            errors: Some(0),
+            score: store::score::RunScore::NotScored(store::score::NotScored::NoData),
+            ops_unit: None,
+            ops_per_frame,
+        }
+    }
+
+    #[test]
+    fn history_line_shows_fps_for_scene_runs_only() {
+        use super::history_line;
+        let scene = history_line(&history_row("gpu.raster", Some(1000)));
+        assert!(scene.contains("2000 FPS"), "{scene}");
+        let rate = analysis::units::fmt_rate(2.0e6, "ops");
+        assert!(scene.contains(&format!("{rate} · 2000 FPS  errors 0  lbl")), "{scene}");
+        let cpu = history_line(&history_row("cpu.heat", None));
+        assert!(!cpu.contains("FPS"), "{cpu}");
+        let expected = format!(
+            "   7  2026-01-01T00:00:00+00:00  cpu.heat  bench  completed  score {}  {rate}  errors 0  lbl",
+            store::score::RunScore::NotScored(store::score::NotScored::NoData).cell(),
+        );
+        assert_eq!(cpu, expected);
+    }
 
     #[test]
     fn hint_shown_once() {

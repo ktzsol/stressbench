@@ -24,14 +24,20 @@ pub fn ops_per_frame(workload_id: &str, params: &Value) -> Option<u64> {
     }
 }
 
-/// Derived FPS = `ops_per_sec` ÷ `ops_per_frame(..)`. None when `params` is None, `ops_per_frame` is None,
-/// or `ops_per_sec` is not finite or not > 0.
-pub fn derived_fps(workload_id: &str, params: Option<&Value>, ops_per_sec: f64) -> Option<f64> {
+/// FPS of a run whose frame is `ops_per_frame` ops at `ops_per_sec`: None when `ops_per_frame` is None (or 0),
+/// or `ops_per_sec` is not finite or not > 0. The one place the division and its guards live.
+pub fn fps_of(ops_per_frame: Option<u64>, ops_per_sec: f64) -> Option<f64> {
     if !ops_per_sec.is_finite() || ops_per_sec <= 0.0 {
         return None;
     }
-    let frame = ops_per_frame(workload_id, params?)?;
+    let frame = ops_per_frame.filter(|&f| f > 0)?;
     Some(ops_per_sec / frame as f64)
+}
+
+/// Derived FPS = `ops_per_sec` ÷ `ops_per_frame(..)`. None when `params` is None, `ops_per_frame` is None,
+/// or `ops_per_sec` is not finite or not > 0.
+pub fn derived_fps(workload_id: &str, params: Option<&Value>, ops_per_sec: f64) -> Option<f64> {
+    fps_of(params.and_then(|p| ops_per_frame(workload_id, p)), ops_per_sec)
 }
 
 /// The bare FPS number: `format!("{fps:.0}")` when fps >= 100.0, else 3 significant digits (`crate::units::sig3`).
@@ -39,9 +45,17 @@ pub fn fmt_fps_number(fps: f64) -> String {
     if fps >= 100.0 { format!("{fps:.0}") } else { crate::units::sig3(fps) }
 }
 
+/// Compact display text for tight rows: `"{n} FPS"` with `n` from [`fmt_fps_number`].
+pub fn fmt_fps_compact(fps: f64) -> String {
+    format!("{} FPS", fmt_fps_number(fps))
+}
+
+/// One-line legend for lists that use [`fmt_fps_compact`].
+pub const FPS_LEGEND: &str = "FPS: derived wall-clock frames per second of a GPU Raster or GPU Ray run (display only)";
+
 /// Display text: `"{n} FPS (wall clock)"` with `n` from [`fmt_fps_number`].
 pub fn fmt_fps(fps: f64) -> String {
-    format!("{} FPS (wall clock)", fmt_fps_number(fps))
+    format!("{} (wall clock)", fmt_fps_compact(fps))
 }
 
 /// `rate` unchanged when `fps` is None, else `format!("{rate} · {}", fmt_fps(fps))` (U+00B7 middle dot, spaces around).
@@ -138,6 +152,21 @@ mod tests {
         assert_eq!(fmt_fps(12.345), format!("{} FPS (wall clock)", crate::units::sig3(12.345)));
         assert_eq!(fmt_fps_number(100.0), "100");
         assert_eq!(fmt_fps_number(99.96), crate::units::sig3(99.96));
+    }
+
+    #[test]
+    fn fps_of_divides_and_guards() {
+        assert_eq!(fps_of(Some(500_000), 1.0e9), Some(2000.0));
+        assert_eq!(fps_of(None, 1.0e9), None);
+        assert_eq!(fps_of(Some(0), 1.0e9), None);
+        for v in [0.0, f64::NAN, -1.0, f64::INFINITY] {
+            assert_eq!(fps_of(Some(10), v), None, "{v}");
+        }
+    }
+
+    #[test]
+    fn compact_fps_text() {
+        assert_eq!(fmt_fps_compact(2214.4), "2214 FPS");
     }
 
     #[test]

@@ -790,6 +790,7 @@ mod tests {
             workload_version: "1.0.0".into(),
             score: RunScore::NotScored(NotScored::NoData),
             ops_unit: None,
+            ops_per_frame: None,
         }
     }
 

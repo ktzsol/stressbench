@@ -18,7 +18,7 @@ const COL_WORKLOAD: f32 = 130.0;
 const COL_MODE: f32 = 50.0;
 const COL_STATUS: f32 = 170.0;
 const COL_SCORE: f32 = 70.0;
-const COL_OPS: f32 = 160.0;
+const COL_OPS: f32 = 230.0;
 const COL_ERRORS: f32 = 46.0;
 const TABLE_HEIGHT: f32 = 260.0;
 
@@ -92,14 +92,19 @@ pub enum HistoryAction {
 }
 
 /// "<mean rate> ±9.1%" with at least two repeats, "<mean rate>" with one, "-" without samples (rate in human units).
+/// Scene runs (GPU Raster, GPU Ray) append " · <n> FPS" (derived wall-clock FPS at the same mean).
 pub fn ops_ci_text(row: &RunRow) -> String {
     let Some(st) = sample_stats(&row.repeat_ops_per_sec) else {
         return "-".to_string();
     };
-    if st.n >= 2 && st.mean > 0.0 {
+    let rate = if st.n >= 2 && st.mean > 0.0 {
         format!("{} ±{:.1}%", fmt_rate(st.mean, row.unit()), st.ci95_half / st.mean * 100.0)
     } else {
         fmt_rate(st.mean, row.unit())
+    };
+    match row.fps(st.mean) {
+        Some(fps) => format!("{rate} · {}", analysis::fps::fmt_fps_compact(fps)),
+        None => rate,
     }
 }
 
@@ -817,7 +822,13 @@ impl HistoryView {
                 (COL_ERRORS, "Errors"),
             ] {
                 if t == "Throughput" {
-                    hover_cell(ui, w, t, "Mean per repeat ± 95% confidence interval");
+                    hover_cell(
+                        ui,
+                        w,
+                        t,
+                        "Mean per repeat ± 95% confidence interval. GPU Raster and GPU Ray runs also show their derived \
+                         wall-clock FPS (frames per second).",
+                    );
                 } else {
                     cell(ui, w, t);
                 }
@@ -1228,6 +1239,7 @@ mod tests {
             workload_version: "1.0.0".into(),
             score: store::score::RunScore::NotScored(store::score::NotScored::NoData),
             ops_unit: None,
+            ops_per_frame: None,
         }
     }
 
@@ -1238,6 +1250,25 @@ mod tests {
         let t = ops_ci_text(&row(&[100.0, 110.0, 90.0]));
         let prefix = format!("{} ±", fmt_rate(100.0, "ops"));
         assert!(t.starts_with(&prefix) && t.ends_with('%'), "{t}");
+    }
+
+    #[test]
+    fn ops_ci_text_appends_fps_for_scene_runs_only() {
+        let scene = |samples: &[f64], frame: Option<u64>| {
+            let mut r = row(samples);
+            r.workload_id = "gpu.raster".into();
+            r.ops_per_frame = frame;
+            r
+        };
+        let t = ops_ci_text(&scene(&[1.0e6, 3.0e6], Some(1000)));
+        assert!(t.ends_with(" · 2000 FPS"), "{t}");
+        let one = ops_ci_text(&scene(&[2.0e6], Some(1000)));
+        assert_eq!(one, format!("{} · 2000 FPS", fmt_rate(2.0e6, "ops")));
+        let none = ops_ci_text(&scene(&[1.0e6, 3.0e6], None));
+        assert!(!none.contains("FPS"), "{none}");
+        let cpu = ops_ci_text(&row(&[1.0e6, 3.0e6]));
+        assert!(!cpu.contains("FPS"), "{cpu}");
+        assert_eq!(ops_ci_text(&scene(&[], Some(1000))), "-");
     }
 
     #[test]
