@@ -110,6 +110,21 @@ fn run_five_with(id: &str, overrides: &serde_json::Value) -> u64 {
         let tops = gpu_ms.map(|ms| r.ops as f64 / (ms / 1e3) / 1e12);
         println!("{id} iter {i}: dispatches {:?} gpu_ms {gpu_ms:?} ops {} Tops/s {tops:?}", metric("dispatches"), r.ops);
         assert!(r.ops > 0);
+        if id == "gpu.raster" || id == "gpu.ray" {
+            let get = |n: &str| metric(n).unwrap_or_else(|| panic!("{id}: missing metric {n}"));
+            let (min, max, first) = (get("ft_min_ms"), get("ft_max_ms"), get("ft_first_ms"));
+            assert!(0.0 < min && min <= max, "{id}: ft min {min} max {max}");
+            assert!(first > 0.0, "{id}: ft_first_ms {first}");
+            let sum: f64 = r
+                .extra
+                .iter()
+                .filter(|m| m.name.starts_with(workload_api::frametime::HIST_PREFIX))
+                .map(|m| m.value)
+                .sum();
+            let frames = get("frames");
+            assert!(sum > 0.0 && sum == frames, "{id}: hist frames {sum} vs frames metric {frames}");
+            println!("{id} iter {i}: ft min {min:.3} max {max:.3} first {first:.3} ms, hist frames {sum}");
+        }
         last_ops = r.ops;
     }
     assert_eq!(w.verify(&c, VerifyLevel::Full), VerifyOutcome::Pass);
