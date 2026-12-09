@@ -156,9 +156,10 @@ fn compare_empty_selection_does_not_touch_the_store() {
 fn views_render_one_frame() {
     let fx = fixture();
     let workloads = vec![("cpu.int-mix".to_string(), "Integer mix".to_string())];
+    let groups = vec![("CPU", vec![0usize])];
     let mut h = HistoryView::new();
     frame(&mut |ui| {
-        h.ui(ui, &fx.path, &workloads);
+        h.ui(ui, &fx.path, &workloads, &groups);
     });
     assert_eq!(h.rows().len(), 4);
     let mut c = CompareView::new();
@@ -237,6 +238,7 @@ fn regression_view_renders_clock_columns() {
 fn history_empty_hints() {
     let fx = fixture();
     let workloads = vec![("cpu.int-mix".to_string(), "Integer mix".to_string())];
+    let groups = vec![("CPU", vec![0usize])];
     let mut h = HistoryView::new();
     h.refresh(&fx.path);
     assert_eq!(h.empty_hint(), None);
@@ -244,7 +246,7 @@ fn history_empty_hints() {
     h.refresh(&fx.path);
     assert_eq!(h.empty_hint(), Some("No runs match these filters."));
     frame(&mut |ui| {
-        h.ui(ui, &fx.path, &workloads);
+        h.ui(ui, &fx.path, &workloads, &groups);
     });
     h.set_label_filter("");
     assert_eq!(h.empty_hint(), Some("No runs match these filters."));
@@ -264,10 +266,11 @@ fn history_empty_hints() {
 fn views_render_narrow() {
     let fx = fixture();
     let workloads = vec![("cpu.int-mix".to_string(), "Integer mix".to_string())];
+    let groups = vec![("CPU", vec![0usize])];
     let size = egui::vec2(960.0, 600.0);
     let mut h = HistoryView::new();
     frame_sized(size, &mut |ui| {
-        h.ui(ui, &fx.path, &workloads);
+        h.ui(ui, &fx.path, &workloads, &groups);
     });
     assert_eq!(h.rows().len(), 4);
     let mut c = CompareView::new();
@@ -317,7 +320,7 @@ fn history_save_and_import_bundle() {
     let ok = h2.import_results()[0].clone().unwrap();
     assert!(ok.contains("imported 2 runs as #"), "{ok}");
     frame(&mut |ui| {
-        h2.ui(ui, &fresh, &[]);
+        h2.ui(ui, &fresh, &[], &[]);
     });
     assert_eq!(h2.rows().len(), 2);
 
@@ -403,7 +406,7 @@ fn empty_views_render_one_line() {
     let db = std::env::temp_dir().join(format!("sb-gui-empty-views-{}.db", uuid::Uuid::new_v4()));
     let mut h = HistoryView::new();
     frame(&mut |ui| {
-        h.ui(ui, &db, &[]);
+        h.ui(ui, &db, &[], &[]);
     });
     assert!(h.rows().is_empty());
     assert!(h.error().is_none());
@@ -488,7 +491,7 @@ fn history_detail_renders() {
     assert_eq!(h.detail_id(), Some(fx.a1));
     assert_eq!(h.error(), None);
     frame_sized(egui::vec2(1200.0, 800.0), &mut |ui| {
-        h.ui(ui, &fx.path, &[("cpu.int-mix".to_string(), "Integer mix".to_string())]);
+        h.ui(ui, &fx.path, &[("cpu.int-mix".to_string(), "Integer mix".to_string())], &[("CPU", vec![0])]);
     });
     assert_eq!(h.detail_id(), Some(fx.a1));
     remove_db(&fx.path);

@@ -736,7 +736,12 @@ impl HistoryView {
         self.detail.as_ref().map(|d| d.0)
     }
 
-    fn filter_row(&mut self, ui: &mut egui::Ui, workloads: &[(String, String)]) -> bool {
+    fn filter_row(
+        &mut self,
+        ui: &mut egui::Ui,
+        workloads: &[(String, String)],
+        groups: &[(&'static str, Vec<usize>)],
+    ) -> bool {
         let mut refresh = false;
         let (workload_before, mode_before) = (self.workload.clone(), self.mode);
         ui.horizontal_wrapped(|ui| {
@@ -751,8 +756,11 @@ impl HistoryView {
                 .selected_text(self.workload.as_deref().map_or("Any workload", |id| workload_name(workloads, id)))
                 .show_ui(ui, |ui| {
                     ui.selectable_value(&mut self.workload, None, "Any workload");
-                    for (id, name) in workloads {
-                        ui.selectable_value(&mut self.workload, Some(id.clone()), name);
+                    for (label, idxs) in groups {
+                        ui.label(egui::RichText::new(*label).weak().small());
+                        for (id, name) in idxs.iter().filter_map(|&i| workloads.get(i)) {
+                            ui.selectable_value(&mut self.workload, Some(id.clone()), name);
+                        }
                     }
                 });
             egui::ComboBox::from_id_salt("history-mode")
@@ -1000,7 +1008,13 @@ impl HistoryView {
     }
 
     /// Draws the view; refreshes first if stale. Store reads happen only on refresh and on detail clicks.
-    pub fn ui(&mut self, ui: &mut egui::Ui, db: &Path, workloads: &[(String, String)]) -> HistoryAction {
+    pub fn ui(
+        &mut self,
+        ui: &mut egui::Ui,
+        db: &Path,
+        workloads: &[(String, String)],
+        groups: &[(&'static str, Vec<usize>)],
+    ) -> HistoryAction {
         let mut action = HistoryAction::None;
         if self.stale {
             self.refresh(db);
@@ -1013,7 +1027,7 @@ impl HistoryView {
             export::bundle_result_ui(ui, &self.bundle_result);
             return action;
         }
-        if self.filter_row(ui, workloads) {
+        if self.filter_row(ui, workloads, groups) {
             self.refresh(db);
         }
         ui.horizontal_wrapped(|ui| {
@@ -1377,7 +1391,7 @@ mod tests {
         let db = temp_db();
         let workloads = [("w".to_string(), "Workload".to_string())];
         let lines = crate::monitor::test_text::rendered_lines(1600.0, |ui| {
-            h.ui(ui, &db, &workloads);
+            h.ui(ui, &db, &workloads, &[("CPU", vec![0])]);
         });
         let _ = std::fs::remove_file(&db);
         assert!(lines.iter().any(|l| l.ends_with(" *")), "{lines:?}");
