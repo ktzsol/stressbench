@@ -806,7 +806,7 @@ mod tests {
         let frames = u64::from(prepared(&mut w).frames);
         for _ in 0..3 {
             let r = w.run_iteration(&c).expect("iteration");
-            assert_eq!(r.ops, frames * 256 * 256 * 4);
+            assert_eq!(r.ops, frames * 256 * 256 * DEFAULT_RAYS);
             assert_eq!(r.bytes, 0);
         }
         assert_eq!(w.verify(&c, VerifyLevel::Full), VerifyOutcome::Pass);
@@ -978,7 +978,7 @@ mod tests {
                     .expect("prepare");
                 let frames = u64::from(prepared(&mut w).frames);
                 let r = w.run_iteration(&c).expect("iteration");
-                assert_eq!(r.ops, frames * width * height * 4);
+                assert_eq!(r.ops, frames * width * height * DEFAULT_RAYS);
                 run3_and_verify(&mut w, &c);
                 w.teardown();
             }
