@@ -9,6 +9,7 @@ use crate::form::{FieldKind, FieldValue, FormState, selected_option_hints};
 use crate::history::{HistoryAction, HistoryView};
 use crate::live::LiveStatus;
 use crate::monitor;
+use crate::picker;
 use crate::settings::{self, GuiSettings, RunKind, WindowChoice};
 use crate::suite_run::{SuiteProgress, lock_suite, suite_score};
 use crate::theme::{self, ThemeChoice};
@@ -21,7 +22,7 @@ use std::collections::{BTreeMap, HashMap};
 use std::sync::atomic::{AtomicI32, Ordering};
 use std::time::{Duration, Instant};
 use telemetry::amd_zen::resolve_module_dir;
-use workload_api::{Descriptor, Mode, WorkloadClass};
+use workload_api::{Descriptor, Mode};
 
 /// Exit code requested by smoke mode; read by the binary after `run_native` returns.
 pub static SMOKE_EXIT: AtomicI32 = AtomicI32::new(0);
@@ -138,31 +139,6 @@ fn advanced_title(n: usize) -> String {
     if n > 0 { format!("Advanced ({n} changed)") } else { "Advanced".to_string() }
 }
 
-/// Descriptor indices grouped by class in the order CPU, Memory, GPU, Storage (registry order inside a group); empty
-/// groups are omitted and every index appears exactly once.
-fn workload_groups(descriptors: &[Descriptor]) -> Vec<(&'static str, Vec<usize>)> {
-    let mut groups: Vec<(&'static str, Vec<usize>)> = [
-        WorkloadClass::Cpu,
-        WorkloadClass::Memory,
-        WorkloadClass::Gpu,
-        WorkloadClass::Storage,
-    ]
-    .into_iter()
-    .map(|c| {
-        let title = match c {
-            WorkloadClass::Cpu => "CPU",
-            WorkloadClass::Memory => "Memory",
-            WorkloadClass::Gpu => "GPU",
-            WorkloadClass::Storage => "Storage",
-        };
-        let idxs = descriptors.iter().enumerate().filter(|(_, d)| d.class == c).map(|(i, _)| i).collect();
-        (title, idxs)
-    })
-    .collect();
-    groups.retain(|(_, idxs)| !idxs.is_empty());
-    groups
-}
-
 /// Top-level view selected in the navigation bar.
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum View {
@@ -177,6 +153,8 @@ pub struct GuiApp {
     ctrl: RunController,
     descriptors: Vec<Descriptor>,
     selected: usize,
+    /// Category shown in the workload picker; None follows the selected workload's category.
+    picker_category: Option<picker::Category>,
     forms: HashMap<String, FormState>,
     mode: Mode,
     duration_secs: u64,
@@ -448,6 +426,7 @@ impl GuiApp {
             ctrl,
             descriptors,
             selected: 0,
+            picker_category: None,
             forms,
             mode: Mode::Stress,
             duration_secs: 60,
@@ -525,6 +504,7 @@ impl GuiApp {
             .and_then(|id| self.descriptors.iter().position(|d| &d.id == id))
         {
             self.selected = i;
+            self.picker_category = None;
         }
         self.mode = s.mode;
         self.duration_secs = s.duration_secs;
@@ -572,6 +552,14 @@ impl GuiApp {
     /// Name shown in the workload picker: plugin workloads get a " (plugin)" suffix.
     fn workload_label(&self, d: &Descriptor) -> String {
         display_name(d, &self.plugin_labels)
+    }
+
+    /// Category the picker shows: `picker_category` when it is one of `groups`, else the selected workload's category.
+    fn shown_category(&self, groups: &[(picker::Category, Vec<usize>)]) -> Option<picker::Category> {
+        match self.picker_category {
+            Some(c) if groups.iter().any(|(g, _)| *g == c) => Some(c),
+            _ => self.descriptors.get(self.selected).map(|d| picker::workload_category(&d.id, d.class)),
+        }
     }
 
     fn settings_snapshot(&self) -> GuiSettings {
@@ -878,6 +866,7 @@ impl GuiApp {
                 return;
             };
             self.selected = idx;
+            self.picker_category = None;
             self.mode = Mode::Stress;
             self.duration_secs = 5;
             self.threads = 2;
@@ -1506,20 +1495,39 @@ impl GuiApp {
             return;
         };
         let names: Vec<String> = self.descriptors.iter().map(|d| self.workload_label(d)).collect();
-        let groups = workload_groups(&self.descriptors);
-        ui.horizontal(|ui| {
+        let groups = picker::group_workloads(&self.descriptors, &self.plugin_labels);
+        let shown = self.shown_category(&groups);
+        ui.horizontal_wrapped(|ui| {
             ui.label("Workload");
-            egui::ComboBox::from_id_salt("workload")
-                .selected_text(self.workload_label(&cur))
-                .show_ui(ui, |ui| {
-                    for (title, idxs) in &groups {
-                        ui.label(egui::RichText::new(*title).weak().small());
-                        for &i in idxs {
-                            ui.selectable_value(&mut self.selected, i, names[i].as_str());
+            for (c, _) in &groups {
+                if ui.selectable_label(Some(*c) == shown, c.label()).clicked() {
+                    self.picker_category = Some(*c);
+                }
+            }
+        });
+        let rows = groups.iter().find(|(c, _)| Some(*c) == shown).map(|(_, v)| v.as_slice()).unwrap_or(&[]);
+        egui::ScrollArea::vertical().id_salt("workload-list").max_height(280.0).auto_shrink([false, true]).show(
+            ui,
+            |ui| {
+                ui.with_layout(egui::Layout::top_down_justified(egui::Align::LEFT), |ui| {
+                    for &i in rows {
+                        let mut job = egui::text::LayoutJob::default();
+                        let name = egui::RichText::new(names[i].as_str()).strong();
+                        name.append_to(&mut job, ui.style(), egui::FontSelection::Default, egui::Align::LEFT);
+                        let first = picker::first_sentence(&self.descriptors[i].description);
+                        if !first.is_empty() {
+                            let line = egui::RichText::new(format!("\n{first}")).weak();
+                            line.append_to(&mut job, ui.style(), egui::FontSelection::Default, egui::Align::LEFT);
+                        }
+                        job.wrap.max_width = ui.available_width();
+                        if ui.selectable_label(i == self.selected, job).clicked() {
+                            self.selected = i;
+                            self.picker_category = None;
                         }
                     }
                 });
-        });
+            },
+        );
         self.about_tile(ui);
         ui.horizontal(|ui| {
             ui.label("Mode");
@@ -1760,8 +1768,11 @@ impl eframe::App for GuiApp {
             View::Run => self.run_view(ui),
             View::History => {
                 let workloads = workload_names(&self.descriptors, &self.plugin_labels);
+                let picked = picker::group_workloads(&self.descriptors, &self.plugin_labels);
+                let groups: Vec<(&'static str, Vec<usize>)> =
+                    picked.iter().map(|(c, v)| (c.label(), v.clone())).collect();
                 egui::CentralPanel::default().show(ui, |ui| {
-                    if let HistoryAction::Compare(ids) = self.history.ui(ui, &self.db_path, &workloads) {
+                    if let HistoryAction::Compare(ids) = self.history.ui(ui, &self.db_path, &workloads, &groups) {
                         self.compare.set_runs(ids);
                         self.view = View::Compare;
                     }
@@ -1801,6 +1812,7 @@ mod tests {
         step_outcome_text, workload_hover, workload_name, workload_names,
     };
     use crate::controller::{RunController, default_registry};
+    use crate::picker;
     use crate::settings::{GuiSettings, RunKind};
     use eframe::egui;
     use std::borrow::Cow;
@@ -2100,18 +2112,37 @@ mod tests {
     }
 
     #[test]
-    fn workload_groups_cover_every_index() {
-        let a = app();
-        let groups = super::workload_groups(&a.descriptors);
-        let mut seen: Vec<usize> = groups.iter().flat_map(|(_, v)| v.iter().copied()).collect();
-        seen.sort_unstable();
-        assert_eq!(seen, (0..a.descriptors.len()).collect::<Vec<_>>());
-        let order = ["CPU", "Memory", "GPU", "Storage"];
-        let pos: Vec<usize> = groups.iter().map(|(t, _)| order.iter().position(|o| o == t).unwrap()).collect();
-        assert!(pos.windows(2).all(|w| w[0] < w[1]), "{pos:?}");
-        for (_, idxs) in &groups {
-            assert!(idxs.windows(2).all(|w| w[0] < w[1]));
+    fn picker_shows_the_selected_category_unless_overridden() {
+        let mut a = app();
+        let groups = picker::group_workloads(&a.descriptors, &a.plugin_labels);
+        let (last_cat, last_idxs) = groups.last().unwrap().clone();
+        let first_cat = groups[0].0;
+        let id = a.descriptors[last_idxs[0]].id.clone();
+        let path = std::env::temp_dir().join(format!("sb-gui-settings-{}.json", uuid::Uuid::new_v4()));
+        a.ctrl.shutdown();
+        let gs = GuiSettings { workload_id: Some(id), ..GuiSettings::default() };
+        let mut a = app().with_settings(gs, path);
+        assert_eq!(a.selected, last_idxs[0]);
+        assert_eq!(a.shown_category(&groups), Some(last_cat));
+        a.picker_category = Some(first_cat);
+        assert_eq!(a.shown_category(&groups), Some(first_cat));
+        let without: Vec<_> = groups.iter().filter(|(c, _)| *c != first_cat).cloned().collect();
+        assert_eq!(a.shown_category(&without), Some(last_cat));
+        a.ctrl.shutdown();
+    }
+
+    #[test]
+    fn panel_renders_every_picker_category_and_an_empty_description() {
+        let mut a = app();
+        let groups = picker::group_workloads(&a.descriptors, &a.plugin_labels);
+        for (c, _) in &groups {
+            a.picker_category = Some(*c);
+            render_panel(&mut a, egui::vec2(960.0, 600.0));
         }
+        a.picker_category = None;
+        a.descriptors[a.selected].description.clear();
+        render_panel(&mut a, egui::vec2(960.0, 600.0));
+        a.ctrl.shutdown();
     }
 
     #[test]
