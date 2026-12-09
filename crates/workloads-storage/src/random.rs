@@ -1,4 +1,4 @@
-//! `storage.random`: random-offset unbuffered reads / writes / mixed at a fixed queue depth.
+//! `storage.responsiveness`: random-offset unbuffered reads / writes / mixed at a fixed queue depth.
 use crate::common::{
     Common, DEFAULT_FILE_MIB, Disk, SchemaSpec, check_sizes, io_metrics, param_str, param_u64, parse_common, schema,
     worker_state, xorshift64star,
@@ -34,11 +34,16 @@ impl WorkloadFactory for RandomFactory {
         let order = ["dir", "kernel", "read_pct", "block_kib", "qd", "file_mib", "ops", "check", "write_through"];
         let (params_schema, default_params) = schema(&SPEC, extra, &order);
         Descriptor {
-            id: "storage.random".into(),
+            id: "storage.responsiveness".into(),
             version: "0.1.0".into(),
             class: WorkloadClass::Storage,
-            name: "Random storage I/O".into(),
-            description: "Small reads and writes at random places in a test file. Measures everyday responsiveness.".into(),
+            name: "Storage Responsiveness".into(),
+            description: "Measures small random reads and writes (IOPS), the speed that makes everyday use feel \
+                          snappy. A low result: check the drive temperature, or free up space on a nearly full \
+                          drive. A verify error means a drive fault. Sends unbuffered I/O to random offsets of a \
+                          test file (reads, writes or a mix); writes follow a plan and every block header is \
+                          checked."
+                .into(),
             stresses: vec!["SSD random access (IOPS)".to_string(), "drive controller".to_string(), "moderate drive heat".to_string()],
             params_schema,
             default_params,

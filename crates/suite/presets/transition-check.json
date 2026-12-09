@@ -4,8 +4,8 @@
   "on_failure": "stop",
   "abort": { "stall": "5m" },
   "steps": [
-    { "name": "CPU FFT, all threads, idle↔load", "workload": "cpu.fft", "duration": "5m", "transitions": true },
-    { "name": "Per-core cycle, idle↔load", "workload": "cpu.integer-hash", "duration": "8m", "pin": "core_cycle",
-      "dwell": "30s", "transitions": true }
+    { "name": "CPU Heat, all threads, idle↔load", "workload": "cpu.heat", "duration": "5m", "transitions": true },
+    { "name": "Per-core cycle, idle↔load", "workload": "cpu.clock", "params": { "method": "hash" }, "duration": "8m",
+      "pin": "core_cycle", "dwell": "30s", "transitions": true }
   ]
 }

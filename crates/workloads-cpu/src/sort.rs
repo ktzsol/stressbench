@@ -1,50 +1,13 @@
-//! `cpu.sort`: branchy integer sort of a per-worker array, verified by folding the sorted output.
-use crate::common::{FOLD_INIT, fold, param_u64, worker_state, xorshift64star};
-use serde_json::{Value, json};
+//! `cpu.clock` method `sort`: branchy integer sort of a per-worker array, verified by folding the sorted output.
+use crate::common::{FOLD_INIT, MethodResult, fold, param_u64, worker_state, xorshift64star};
+use serde_json::Value;
 use std::hint::black_box;
-use workload_api::{
-    CONTRACT_VERSION, Descriptor, ErrorKind, IterationResult, Requirements, VerifyLevel, VerifyOutcome, WlError,
-    Workload, WorkloadClass, WorkloadFactory, WorkerCtx,
-};
+use workload_api::{ErrorKind, WlError, WorkerCtx};
 
-const DEFAULT_ELEMENTS: u64 = 65536;
-const DEFAULT_ROUNDS: u64 = 110;
-const MAX_ELEMENTS: u64 = 67_108_864;
-const MAX_ROUNDS: u64 = 65536;
-
-/// Factory for the sort workload.
-pub struct SortFactory;
-
-impl WorkloadFactory for SortFactory {
-    fn descriptor(&self) -> Descriptor {
-        Descriptor {
-            id: "cpu.sort".into(),
-            version: "1.0.0".into(),
-            class: WorkloadClass::Cpu,
-            name: "Integer sort".into(),
-            description: "Sorts large lists over and over. A stability test closer to everyday apps.".into(),
-            stresses: vec!["CPU cores".to_string(), "branch prediction".to_string(), "L2 cache".to_string(), "high heat".to_string()],
-            params_schema: json!({
-                "$schema": "https://json-schema.org/draft/2020-12/schema",
-                "type": "object",
-                "additionalProperties": false,
-                "x-order": ["elements", "rounds"],
-                "properties": {
-                    "elements": { "type": "integer", "minimum": 16, "maximum": MAX_ELEMENTS, "default": DEFAULT_ELEMENTS },
-                    "rounds": { "type": "integer", "minimum": 1, "maximum": MAX_ROUNDS, "default": DEFAULT_ROUNDS }
-                }
-            }),
-            default_params: json!({ "elements": DEFAULT_ELEMENTS, "rounds": DEFAULT_ROUNDS }),
-            ops_unit: "elements".into(),
-            requirements: Requirements::default(),
-            contract_version: CONTRACT_VERSION,
-        }
-    }
-
-    fn create(&self) -> Box<dyn Workload> {
-        Box::new(Sort::default())
-    }
-}
+pub(crate) const DEFAULT_ELEMENTS: u64 = 65536;
+pub(crate) const DEFAULT_ROUNDS: u64 = 110;
+pub(crate) const MAX_ELEMENTS: u64 = 67_108_864;
+pub(crate) const MAX_ROUNDS: u64 = 65536;
 
 #[inline(never)]
 fn kernel(src: &[u32], work: &mut [u32], rounds: u32) -> u64 {
@@ -67,40 +30,37 @@ fn alloc_u32(len: usize) -> Result<Vec<u32>, WlError> {
     Ok(v)
 }
 
+/// Per-worker state of the sort method.
 #[derive(Default)]
-struct Sort {
+pub(crate) struct SortState {
     src: Vec<u32>,
     work: Vec<u32>,
     rounds: u32,
-    golden: u64,
+    pub(crate) golden: u64,
     pending_errors: u64,
     first_bad: Option<u64>,
 }
 
-impl Workload for Sort {
-    fn prepare(&mut self, ctx: &WorkerCtx, params: &Value) -> Result<(), WlError> {
-        if !params.is_object() {
-            return Err(WlError::new(ErrorKind::Config, "params must be an object"));
-        }
-        let elements = param_u64(params, "elements", DEFAULT_ELEMENTS, 16, MAX_ELEMENTS)? as usize;
-        let rounds = param_u64(params, "rounds", DEFAULT_ROUNDS, 1, MAX_ROUNDS)?;
+impl SortState {
+    /// Reads `sort_elements` and `sort_rounds`, fills the array and computes the golden value.
+    pub(crate) fn prepare(ctx: &WorkerCtx, params: &Value) -> Result<Self, WlError> {
+        let elements = param_u64(params, "sort_elements", DEFAULT_ELEMENTS, 16, MAX_ELEMENTS)? as usize;
+        let rounds = param_u64(params, "sort_rounds", DEFAULT_ROUNDS, 1, MAX_ROUNDS)?;
         let mut state = worker_state(ctx, 0x5027_0000_0000_0003);
         let mut src = alloc_u32(elements)?;
         src.extend((0..elements).map(|_| xorshift64star(&mut state) as u32));
         let mut work = alloc_u32(elements)?;
         work.resize(elements, 0);
-        self.rounds = rounds as u32;
-        self.golden = kernel(&src, &mut work, self.rounds);
-        self.src = src;
-        self.work = work;
-        self.pending_errors = 0;
-        self.first_bad = None;
-        Ok(())
+        let rounds = rounds as u32;
+        let golden = kernel(&src, &mut work, rounds);
+        Ok(Self { src, work, rounds, golden, pending_errors: 0, first_bad: None })
     }
 
-    fn run_iteration(&mut self, _ctx: &WorkerCtx) -> Result<IterationResult, WlError> {
+    /// One pass of the kernel, compared with the golden value.
+    pub(crate) fn run(&mut self) -> MethodResult {
         let h = kernel(&self.src, &mut self.work, self.rounds);
-        if h != self.golden {
+        let ok = h == self.golden;
+        if !ok {
             self.pending_errors += 1;
             if self.first_bad.is_none() {
                 self.first_bad = Some(h);
@@ -108,37 +68,39 @@ impl Workload for Sort {
         }
         let n = self.src.len() as u64;
         let rounds = u64::from(self.rounds);
-        Ok(IterationResult { ops: rounds * n, bytes: rounds * n * 4, extra: Vec::new() })
+        MethodResult { ops: rounds * n, bytes: rounds * n * 4, extra: Vec::new(), ok }
     }
 
-    fn verify(&mut self, _ctx: &WorkerCtx, _level: VerifyLevel) -> VerifyOutcome {
-        let out = if self.pending_errors == 0 {
-            VerifyOutcome::Pass
-        } else {
-            VerifyOutcome::Fail {
-                errors: self.pending_errors,
-                detail: format!(
-                    "sort mismatch in {} iteration(s): expected {:#018x}, first bad {:#018x}",
-                    self.pending_errors,
-                    self.golden,
-                    self.first_bad.unwrap_or(0)
-                ),
-            }
-        };
+    /// Test hook: damage the input so the next pass mismatches the golden value.
+    #[cfg(test)]
+    pub(crate) fn corrupt(&mut self) {
+        self.src[0] ^= 1;
+    }
+
+    /// The mismatches since the last call (count and detail text), or None; resets the counters.
+    pub(crate) fn take_failure(&mut self) -> Option<(u64, String)> {
+        if self.pending_errors == 0 {
+            return None;
+        }
+        let out = (
+            self.pending_errors,
+            format!(
+                "sort mismatch in {} iteration(s): expected {:#018x}, first bad {:#018x}",
+                self.pending_errors,
+                self.golden,
+                self.first_bad.unwrap_or(0)
+            ),
+        );
         self.pending_errors = 0;
         self.first_bad = None;
-        out
-    }
-
-    fn teardown(&mut self) {
-        self.src = Vec::new();
-        self.work = Vec::new();
+        Some(out)
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use serde_json::json;
     use workload_api::CancelToken;
 
     fn ctx(worker: u32) -> WorkerCtx {
@@ -146,19 +108,11 @@ mod tests {
     }
 
     fn small() -> Value {
-        json!({ "elements": 256, "rounds": 2 })
+        json!({ "sort_elements": 256, "sort_rounds": 2 })
     }
 
-    fn make(worker: u32) -> Sort {
-        let mut w = Sort::default();
-        w.prepare(&ctx(worker), &small()).expect("prepare");
-        w
-    }
-
-    impl Sort {
-        fn corrupt(&mut self) {
-            self.src[0] ^= 1;
-        }
+    fn make(worker: u32) -> SortState {
+        SortState::prepare(&ctx(worker), &small()).expect("prepare")
     }
 
     #[test]
@@ -174,35 +128,33 @@ mod tests {
     #[test]
     fn iteration_then_verify_passes() {
         let mut w = make(0);
-        let c = ctx(0);
-        let r = w.run_iteration(&c).expect("iter");
+        let r = w.run();
         assert_eq!(r.ops, 256 * 2);
         assert_eq!(r.bytes, 256 * 2 * 4);
-        assert_eq!(w.verify(&c, VerifyLevel::Full), VerifyOutcome::Pass);
+        assert!(r.ok);
+        assert!(w.take_failure().is_none());
     }
 
     #[test]
     fn corruption_fails_verify() {
         let mut w = make(0);
-        let c = ctx(0);
         w.corrupt();
-        w.run_iteration(&c).expect("iter");
-        assert!(matches!(w.verify(&c, VerifyLevel::Full), VerifyOutcome::Fail { errors: 1, .. }));
+        assert!(!w.run().ok);
+        assert!(matches!(w.take_failure(), Some((1, _))));
     }
 
     #[test]
     fn errors_are_sticky_until_verify() {
         let mut w = make(0);
-        let c = ctx(0);
-        w.run_iteration(&c).expect("iter 1");
+        w.run();
         w.corrupt();
-        w.run_iteration(&c).expect("iter 2");
+        w.run();
         w.corrupt(); // restore
-        w.run_iteration(&c).expect("iter 3");
-        w.run_iteration(&c).expect("iter 4");
-        assert!(matches!(w.verify(&c, VerifyLevel::Full), VerifyOutcome::Fail { errors: 1, .. }));
-        w.run_iteration(&c).expect("iter 5");
-        assert_eq!(w.verify(&c, VerifyLevel::Full), VerifyOutcome::Pass);
+        w.run();
+        w.run();
+        assert!(matches!(w.take_failure(), Some((1, _))));
+        w.run();
+        assert!(w.take_failure().is_none());
     }
 
     #[test]
@@ -213,12 +165,9 @@ mod tests {
 
     #[test]
     fn bad_params_rejected() {
-        let mut w = Sort::default();
-        let e = w.prepare(&ctx(0), &json!({ "rounds": "x" })).expect_err("type");
+        let e = SortState::prepare(&ctx(0), &json!({ "sort_rounds": "x" })).err().expect("type");
         assert_eq!(e.kind, ErrorKind::Config);
-        let e = w.prepare(&ctx(0), &json!({ "elements": 8 })).expect_err("range");
-        assert_eq!(e.kind, ErrorKind::Config);
-        let e = w.prepare(&ctx(0), &json!(5)).expect_err("shape");
+        let e = SortState::prepare(&ctx(0), &json!({ "sort_elements": 8 })).err().expect("range");
         assert_eq!(e.kind, ErrorKind::Config);
     }
 
@@ -226,14 +175,12 @@ mod tests {
     #[test]
     #[ignore]
     fn calibrate() {
-        let mut w = Sort::default();
         let rounds: u64 = std::env::var("ROUNDS").ok().and_then(|s| s.parse().ok()).unwrap_or(DEFAULT_ROUNDS);
-        w.prepare(&ctx(0), &json!({ "rounds": rounds })).expect("prepare");
-        let c = ctx(0);
+        let mut w = SortState::prepare(&ctx(0), &json!({ "sort_rounds": rounds })).expect("prepare");
         let n = 10;
         let t = std::time::Instant::now();
         for _ in 0..n {
-            w.run_iteration(&c).expect("iter");
+            w.run();
         }
         println!("sort rounds={rounds} ms/iter={:.2}", t.elapsed().as_secs_f64() * 1000.0 / f64::from(n));
     }

@@ -48,7 +48,7 @@ pub struct Requirements {
 /// Static description of a workload.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct Descriptor {
-    /// Dotted id, e.g. "cpu.integer-hash".
+    /// Dotted id, e.g. "cpu.heat".
     pub id: String,
     /// Semver of the workload algorithm; bump when results change.
     pub version: String,

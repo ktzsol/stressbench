@@ -167,14 +167,14 @@ fn layout_extremes_do_not_panic() {
 #[test]
 fn builtin_descriptor_is_sane() {
     let d = CombinedFactory::builtin().descriptor();
-    assert_eq!(d.id, "sys.combined");
+    assert_eq!(d.id, "sys.power");
     assert_eq!(d.class, WorkloadClass::Cpu);
     assert_eq!(d.ops_unit, "mixed");
     assert_eq!(d.contract_version, CONTRACT_VERSION);
     let validator = jsonschema::validator_for(&d.params_schema).expect("schema compiles");
     assert!(validator.is_valid(&d.default_params), "defaults must validate");
-    assert_eq!(d.default_params["cpu_workload"], "cpu.fft");
-    assert_eq!(d.default_params["mem_workload"], "mem.pattern");
+    assert_eq!(d.default_params["cpu_workload"], "cpu.heat");
+    assert_eq!(d.default_params["mem_workload"], "mem.stability");
     assert_eq!(d.default_params["gpu_workload"], GPU_DEFAULT);
     assert_eq!(d.default_params["gpu_workload"], "gpu.heat");
 
@@ -213,9 +213,9 @@ fn schema_conditionals_validate_sub_params() {
 
     assert!(!valid(json!({ "cpu_params": { "rounds": 0 } })));
     assert!(valid(json!({ "cpu_params": { "size_log2": 10 } })));
-    // cpu.sort has no size_log2 (only cpu.fft does)
-    assert!(!valid(json!({ "cpu_workload": "cpu.sort", "cpu_params": { "size_log2": 10 } })));
-    assert!(valid(json!({ "cpu_workload": "cpu.sort", "cpu_params": { "rounds": 2 } })));
+    // cpu.clock has no size_log2 (only cpu.heat does)
+    assert!(!valid(json!({ "cpu_workload": "cpu.clock", "cpu_params": { "size_log2": 10 } })));
+    assert!(valid(json!({ "cpu_workload": "cpu.clock", "cpu_params": { "method": "sort", "sort_rounds": 2 } })));
     assert!(valid(json!({ "gpu_workload": "none", "gpu_params": {} })));
     assert!(!valid(json!({ "mem_threads": 300 })));
     assert!(valid(json!({ "mem_threads": 0 })));
@@ -231,6 +231,39 @@ fn schema_conditionals_validate_sub_params() {
 #[test]
 fn gpu_default_is_a_builtin_gpu_workload() {
     assert!(workloads_gpu::factories().iter().any(|f| f.descriptor().id == GPU_DEFAULT), "{GPU_DEFAULT}");
+}
+
+/// Each role's default id names a registered workload of that role, and the built-in descriptor defaults to it.
+#[test]
+fn default_role_ids_resolve() {
+    let has = |fs: Candidates, id: &str| fs.iter().any(|f| f.descriptor().id == id);
+    assert!(has(workloads_cpu::factories(), CPU_DEFAULT), "{CPU_DEFAULT}");
+    assert!(has(workloads_mem::factories(), MEM_DEFAULT), "{MEM_DEFAULT}");
+    assert!(has(workloads_gpu::factories(), GPU_DEFAULT), "{GPU_DEFAULT}");
+    let d = CombinedFactory::builtin().descriptor();
+    assert_eq!(d.default_params["cpu_workload"], CPU_DEFAULT);
+    assert_eq!(d.default_params["mem_workload"], MEM_DEFAULT);
+    assert_eq!(d.default_params["gpu_workload"], GPU_DEFAULT);
+}
+
+#[test]
+fn lineup_ids_and_names() {
+    let got: Vec<(String, String)> = factories()
+        .iter()
+        .map(|f| {
+            let d = f.descriptor();
+            (d.id, d.name)
+        })
+        .collect();
+    assert_eq!(got, [("sys.power".to_string(), "System Power".to_string())]);
+}
+
+#[test]
+fn removed_ids_do_not_exist() {
+    let ids: Vec<String> = factories().iter().map(|f| f.descriptor().id).collect();
+    // Built from parts so the old id never appears as a literal in the tree.
+    let gone = format!("sys.{}", "combined");
+    assert!(!ids.contains(&gone), "{gone} should have been removed");
 }
 
 /// A gpu.compute role reports the unit of its `math` variant (int32 counts IOP, the others FLOP).

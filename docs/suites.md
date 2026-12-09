@@ -50,7 +50,7 @@ Durations are strings in humantime syntax such as `"20s"`, `"3m"`, `"1h 30m"` or
 | Field                | Type    | Default    | Meaning |
 |----------------------|---------|------------|---------|
 | `name`               | string  | none       | Display title. |
-| `workload`           | string  | required   | Workload id, for example `cpu.fft`. |
+| `workload`           | string  | required   | Workload id, for example `cpu.heat`. |
 | `mode`               | string  | `"stress"` | `"stress"` or `"bench"`. |
 | `duration`           | string  | `"60s"`    | Time per repeat. `"0s"` is allowed only with `iterations`. |
 | `iterations`         | integer | none       | Per worker per repeat iteration cap. |
@@ -173,11 +173,11 @@ run, so it shows `not_run`.
 
 | Suite              | Steps | About  | Content |
 |--------------------|-------|--------|---------|
-| `quick-check`      | 4     | 15 min | `cpu.fft` 3 min; `mem.pattern` 5 min; `gpu.compute` (FP32) 3 min (optional); `cpu.fft` core cycle, 4 min at 15 s per core. |
-| `overnight-soak`   | 5     | 8 h    | `cpu.fft` 2 h; `mem.pattern` 2 h; `cpu.int-mix` 1 h; `gpu.compute` (FP32) 1 h (optional); `cpu.fft` core cycle 2 h at 60 s per core. |
-| `baseline`         | 6     | 6 min  | Bench, 3 repeats of 20 s each, label `baseline`, continues after a failure: `cpu.fft`, `cpu.integer-hash`, `mem.bandwidth`, `mem.latency`, `gpu.compute` (FP32, optional), `gpu.vram` (optional). |
-| `transition-check` | 2     | 13 min | Idle↔load schedule (default load 250 ms, idles 2 ms, 20 ms, 200 ms, 2 s): `cpu.fft` all threads 5 min; `cpu.integer-hash` core cycle, 8 min at 30 s per core. |
-| `thermal-soak`     | 2     | 74 min | Label `thermal-soak`; each step 2 min idle baseline, 30 min load, 5 min cooldown: `cpu.fft`; `gpu.compute` (FP32, optional). |
+| `quick-check`      | 4     | 15 min | `cpu.heat` 3 min; `mem.stability` 5 min; `gpu.compute` (FP32) 3 min (optional); `cpu.heat` core cycle, 4 min at 15 s per core. |
+| `overnight-soak`   | 5     | 8 h    | `cpu.heat` 2 h; `mem.stability` 2 h; `cpu.clock` (method `mix`) 1 h; `gpu.compute` (FP32) 1 h (optional); `cpu.heat` core cycle 2 h at 60 s per core. |
+| `baseline`         | 6     | 6 min  | Bench, 3 repeats of 20 s each, label `baseline`, continues after a failure: `cpu.heat`, `cpu.clock` (method `hash`), `mem.bandwidth`, `mem.latency`, `gpu.compute` (FP32, optional), `gpu.vram` (optional). |
+| `transition-check` | 2     | 13 min | Idle↔load schedule (default load 250 ms, idles 2 ms, 20 ms, 200 ms, 2 s): `cpu.heat` all threads 5 min; `cpu.clock` (method `hash`) core cycle, 8 min at 30 s per core. |
+| `thermal-soak`     | 2     | 74 min | Label `thermal-soak`; each step 2 min idle baseline, 30 min load, 5 min cooldown: `cpu.heat`; `gpu.compute` (FP32, optional). |
 
 The 4 minute core cycle of `quick-check` at 15 s per core covers 16 cores. For a CPU with more cores, copy the preset
 into a user suite and raise that step's `duration`.
@@ -195,7 +195,7 @@ counts only when it is at least 90% load), but verify failures and errors are st
   "description": "Ten minutes of FFT with a temperature limit.",
   "abort": { "temp_c": 95, "sustain": 3 },
   "steps": [
-    { "name": "FFT", "workload": "cpu.fft", "duration": "10m" }
+    { "name": "FFT", "workload": "cpu.heat", "duration": "10m" }
   ]
 }
 ```

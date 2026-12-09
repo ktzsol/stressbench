@@ -70,6 +70,16 @@ pub(crate) fn selected_core_ids(ids: &[u32], sel: &[bool]) -> Vec<u32> {
         .collect()
 }
 
+/// Pinning to use after selecting `workload_id`: CPU Clock wants per-core top boost, so it preselects core-cycle
+/// pinning when the core list is known; every other workload keeps the user's `current` choice.
+pub(crate) fn pinning_for_selection(workload_id: &str, current: Pinning, cores_known: bool) -> Pinning {
+    if workload_id == "cpu.clock" && cores_known {
+        Pinning::CoreCycle
+    } else {
+        current
+    }
+}
+
 /// `Some(k)` when a core-cycle run of `duration_s` does not give every one of `n_cores` a full dwell of
 /// `dwell_s`; `k` is how many cores it visits. Mirrors the CLI warning.
 pub(crate) fn cycle_shortfall(duration_s: f64, dwell_s: f64, n_cores: usize) -> Option<usize> {
@@ -422,6 +432,10 @@ impl GuiApp {
             .unzip();
         let default_module_dir = resolve_module_dir(None).display().to_string();
         let (suites, suite_notices) = suite::load_all(suite::user_dir().as_deref());
+        // The initial selection (index 0; descriptors are sorted by id) may be CPU Clock, which wants core-cycle.
+        let pinning = descriptors
+            .first()
+            .map_or(Pinning::None, |d| pinning_for_selection(&d.id, Pinning::None, !core_ids.is_empty()));
         Self {
             ctrl,
             descriptors,
@@ -433,7 +447,7 @@ impl GuiApp {
             threads: 0,
             max_threads,
             repeats: 3,
-            pinning: Pinning::None,
+            pinning,
             core_sel: vec![true; core_ids.len()],
             core_ids,
             core_lps,
@@ -506,6 +520,10 @@ impl GuiApp {
             self.selected = i;
             self.picker_category = None;
         }
+        // Pinning is not persisted: derive it from scratch for the resolved selection (the one `new()` preselected
+        // came from an implicit index 0, not a user choice). The core list is already known (filled in `new`).
+        let id = self.descriptors.get(self.selected).map_or("", |d| d.id.as_str());
+        self.pinning = pinning_for_selection(id, Pinning::None, !self.core_ids.is_empty());
         self.mode = s.mode;
         self.duration_secs = s.duration_secs;
         self.threads = s.threads;
@@ -534,6 +552,18 @@ impl GuiApp {
         self.settings_path = Some(path);
         self.saved = Some(self.settings_snapshot());
         self
+    }
+
+    /// Selects workload `i`; a change of selection may preselect a pinning mode (see `pinning_for_selection`).
+    /// Re-selecting the current workload leaves the user's pinning alone.
+    fn select_workload(&mut self, i: usize) {
+        if i != self.selected {
+            if let Some(d) = self.descriptors.get(i) {
+                self.pinning = pinning_for_selection(&d.id, self.pinning, !self.core_ids.is_empty());
+            }
+        }
+        self.selected = i;
+        self.picker_category = None;
     }
 
     /// Shows `msg` in the nav bar (e.g. a settings file that could not be loaded).
@@ -1521,8 +1551,7 @@ impl GuiApp {
                         }
                         job.wrap.max_width = ui.available_width();
                         if ui.selectable_label(i == self.selected, job).clicked() {
-                            self.selected = i;
-                            self.picker_category = None;
+                            self.select_workload(i);
                         }
                     }
                 });
@@ -1830,6 +1859,115 @@ mod tests {
         GuiApp::new(RunController::new(default_registry().unwrap()), None)
     }
 
+    fn idx(a: &GuiApp, id: &str) -> usize {
+        a.descriptors.iter().position(|d| d.id == id).unwrap()
+    }
+
+    /// App on `from` with the given pinning and a known two-core list.
+    fn app_on(from: &str, pinning: engine::Pinning) -> GuiApp {
+        let mut a = app();
+        a.core_ids = vec![0, 1];
+        a.core_sel = vec![true; 2];
+        a.selected = idx(&a, from);
+        a.pinning = pinning;
+        a
+    }
+
+    #[test]
+    fn selecting_cpu_clock_preselects_core_cycle() {
+        let mut a = app_on("cpu.heat", engine::Pinning::None);
+        let i = idx(&a, "cpu.clock");
+        a.select_workload(i);
+        assert_eq!(a.selected, i);
+        assert_eq!(a.pinning, engine::Pinning::CoreCycle);
+        a.ctrl.shutdown();
+    }
+
+    #[test]
+    fn selecting_another_workload_keeps_the_pinning() {
+        let mut a = app_on("cpu.clock", engine::Pinning::PhysicalFirst);
+        let i = idx(&a, "cpu.heat");
+        a.select_workload(i);
+        assert_eq!(a.pinning, engine::Pinning::PhysicalFirst);
+        // User pinning chosen after the preselect survives leaving CPU Clock.
+        let mut b = app_on("cpu.heat", engine::Pinning::None);
+        let clock = idx(&b, "cpu.clock");
+        b.select_workload(clock);
+        b.pinning = engine::Pinning::Cores;
+        let lat = idx(&b, "mem.latency");
+        b.select_workload(lat);
+        assert_eq!(b.pinning, engine::Pinning::Cores);
+        a.ctrl.shutdown();
+        b.ctrl.shutdown();
+    }
+
+    #[test]
+    fn reselecting_cpu_clock_keeps_the_users_pinning() {
+        let mut a = app_on("cpu.heat", engine::Pinning::None);
+        let i = idx(&a, "cpu.clock");
+        a.select_workload(i);
+        a.pinning = engine::Pinning::None;
+        a.select_workload(i);
+        assert_eq!(a.pinning, engine::Pinning::None);
+        a.ctrl.shutdown();
+    }
+
+    #[test]
+    fn unknown_cores_leave_the_pinning_alone() {
+        let mut a = app_on("cpu.heat", engine::Pinning::None);
+        a.core_ids.clear();
+        a.core_sel.clear();
+        let i = idx(&a, "cpu.clock");
+        a.select_workload(i);
+        assert_eq!(a.pinning, engine::Pinning::None);
+        a.ctrl.shutdown();
+        assert_eq!(
+            super::pinning_for_selection("cpu.clock", engine::Pinning::Cores, false),
+            engine::Pinning::Cores
+        );
+        assert_eq!(
+            super::pinning_for_selection("cpu.heat", engine::Pinning::None, true),
+            engine::Pinning::None
+        );
+    }
+
+    #[test]
+    fn fresh_app_does_not_start_on_cpu_clock_without_core_cycle() {
+        let mut a = app();
+        let on_clock = a.descriptors[a.selected].id == "cpu.clock";
+        if on_clock && !a.core_ids.is_empty() {
+            assert_eq!(a.pinning, engine::Pinning::CoreCycle);
+        } else {
+            // Not on CPU Clock, or no core list to cycle over: the preselect does not apply.
+            assert_eq!(a.pinning, engine::Pinning::None);
+        }
+        a.ctrl.shutdown();
+    }
+
+    #[test]
+    fn restoring_another_workload_drops_the_initial_preselect() {
+        let mut a = app();
+        a.core_ids = vec![0, 1];
+        a.core_sel = vec![true; 2];
+        a.pinning = engine::Pinning::CoreCycle;
+        let path = std::env::temp_dir().join(format!("sb-gui-settings-{}.json", uuid::Uuid::new_v4()));
+        let gs = GuiSettings { workload_id: Some("mem.bandwidth".into()), ..GuiSettings::default() };
+        let mut a = a.with_settings(gs, path);
+        assert_eq!(a.descriptors[a.selected].id, "mem.bandwidth");
+        assert_eq!(a.pinning, engine::Pinning::None);
+        a.ctrl.shutdown();
+    }
+
+    #[test]
+    fn restoring_cpu_clock_preselects_core_cycle() {
+        let path = std::env::temp_dir().join(format!("sb-gui-settings-{}.json", uuid::Uuid::new_v4()));
+        let gs = GuiSettings { workload_id: Some("cpu.clock".into()), ..GuiSettings::default() };
+        let mut a = app().with_settings(gs, path);
+        assert_eq!(a.descriptors[a.selected].id, "cpu.clock");
+        assert_eq!(a.pinning == engine::Pinning::CoreCycle, !a.core_ids.is_empty());
+        a.ctrl.shutdown();
+    }
+
     #[test]
     fn ellipsize_edges() {
         assert!(matches!(ellipsize("short", SETTINGS_ERROR_CHARS), Cow::Borrowed("short")));
@@ -2099,6 +2237,8 @@ mod tests {
     #[test]
     fn advanced_changed_counts() {
         let mut a = app();
+        // A fresh app on CPU Clock preselects core-cycle pinning, which is itself a changed advanced setting.
+        a.pinning = engine::Pinning::None;
         assert_eq!(a.advanced_changed(), 0);
         a.telemetry = crate::controller::TelemetryChoice::None;
         a.ambient_on = true;
@@ -2326,7 +2466,8 @@ mod tests {
         a.store_enabled = false;
         a.run_kind = RunKind::Suite;
         let text = r#"{"name": "hdr", "description": "d", "steps": [
-            {"workload": "cpu.int-mix", "mode": "stress", "duration": "1s", "threads": 1}]}"#;
+            {"workload": "cpu.clock", "params": {"method": "mix"}, "mode": "stress", "duration": "1s",
+             "threads": 1}]}"#;
         let def = suite::SuiteDef::from_json(text, "test").unwrap();
         a.ctrl.start_suite(def, None, None, None, &a.run_options()).unwrap();
         let ctx = egui::Context::default();

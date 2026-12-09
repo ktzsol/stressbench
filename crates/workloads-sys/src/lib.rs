@@ -12,17 +12,17 @@ use workload_api::{
 #[cfg(test)]
 mod tests;
 
-const ID: &str = "sys.combined";
+const ID: &str = "sys.power";
 const MAX_MEM_THREADS: u64 = 256;
 
-/// All built-in system workloads (today only `sys.combined`).
+/// All built-in system workloads (today only `sys.power`).
 pub fn factories() -> Vec<Arc<dyn WorkloadFactory>> {
     vec![Arc::new(CombinedFactory::builtin())]
 }
 
 type Candidates = Vec<Arc<dyn WorkloadFactory>>;
 
-/// Factory for `sys.combined`: CPU + memory + GPU load in one run.
+/// Factory for `sys.power`: CPU + memory + GPU load in one run.
 pub struct CombinedFactory {
     cpu: Candidates,
     mem: Candidates,
@@ -38,8 +38,8 @@ impl CombinedFactory {
 
     /// Explicit candidate lists (for tests). Panics when the CPU or memory list is empty.
     pub fn new(cpu: Candidates, mem: Candidates, gpu: Candidates) -> Self {
-        assert!(!cpu.is_empty(), "sys.combined needs at least one CPU sub-workload");
-        assert!(!mem.is_empty(), "sys.combined needs at least one memory sub-workload");
+        assert!(!cpu.is_empty(), "sys.power needs at least one CPU sub-workload");
+        assert!(!mem.is_empty(), "sys.power needs at least one memory sub-workload");
         let descriptor = build_descriptor(&cpu, &mem, &gpu);
         Self { cpu, mem, gpu, descriptor }
     }
@@ -62,7 +62,11 @@ impl WorkloadFactory for CombinedFactory {
     }
 }
 
-/// The built-in GPU workload `sys.combined` runs unless `gpu_workload` says otherwise.
+/// The built-in CPU workload `sys.power` runs unless `cpu_workload` says otherwise.
+const CPU_DEFAULT: &str = "cpu.heat";
+/// The built-in memory workload `sys.power` runs unless `mem_workload` says otherwise.
+const MEM_DEFAULT: &str = "mem.stability";
+/// The built-in GPU workload `sys.power` runs unless `gpu_workload` says otherwise.
 const GPU_DEFAULT: &str = "gpu.heat";
 
 /// The preferred id when the list has it, else the first id of the list, else `fallback`.
@@ -91,8 +95,8 @@ fn build_descriptor(cpu: &Candidates, mem: &Candidates, gpu: &Candidates) -> Des
     let cd: Vec<Descriptor> = cpu.iter().map(|f| f.descriptor()).collect();
     let md: Vec<Descriptor> = mem.iter().map(|f| f.descriptor()).collect();
     let gd: Vec<Descriptor> = gpu.iter().map(|f| f.descriptor()).collect();
-    let cpu_default = default_id(&cd, "cpu.fft", "");
-    let mem_default = default_id(&md, "mem.pattern", "");
+    let cpu_default = default_id(&cd, CPU_DEFAULT, "");
+    let mem_default = default_id(&md, MEM_DEFAULT, "");
     let gpu_default = default_id(&gd, GPU_DEFAULT, "none");
 
     let mut gpu_ids: Vec<String> = gd.iter().map(|d| d.id.clone()).collect();
@@ -181,8 +185,13 @@ fn build_descriptor(cpu: &Candidates, mem: &Candidates, gpu: &Candidates) -> Des
         id: ID.into(),
         version: "1.0.0".into(),
         class: WorkloadClass::Cpu,
-        name: "Combined load (CPU + memory + GPU)".into(),
-        description: "Loads CPU, memory and GPU at once. Use it to test power delivery and whole-system stability.".into(),
+        name: "System Power".into(),
+        description: "Finds out whether the power supply and the board's VRMs hold with the CPU, RAM and GPU loaded \
+                      at once. A crash, reboot or errors: run CPU Heat, Memory Stability and GPU Heat one at a time \
+                      to isolate the part; if each passes alone, suspect the PSU. Splits the workers into concurrent \
+                      roles: CPU (default CPU Heat), memory (default Memory Stability) and GPU (default GPU Heat); \
+                      each role's workload and parameters can be changed. Not a benchmark (no score)."
+            .into(),
         stresses: vec!["CPU cores".to_string(), "RAM".to_string(), "GPU".to_string(), "power supply (PSU)".to_string(), "maximum heat".to_string()],
         params_schema,
         default_params,
@@ -262,7 +271,7 @@ fn layout(worker_count: u32, mem_threads: u32, gpu: bool) -> Result<Layout, WlEr
     let need = u64::from(gpu_n) + u64::from(mem_threads) + 1;
     if u64::from(worker_count) < need {
         return Err(config_err(format!(
-            "sys.combined needs at least {need} workers ({gpu_n} GPU + {mem_threads} memory + 1 CPU); the run has \
+            "sys.power needs at least {need} workers ({gpu_n} GPU + {mem_threads} memory + 1 CPU); the run has \
              {worker_count} — raise --threads or lower mem_threads"
         )));
     }
@@ -426,7 +435,7 @@ impl Workload for Combined {
         }
         let mine = lay.slot(ctx.worker_index);
         let r = resolved.iter().find(|r| r.role == mine.role).ok_or_else(|| {
-            WlError::new(ErrorKind::Internal, format!("sys.combined: no {} role resolved", mine.role.name()))
+            WlError::new(ErrorKind::Internal, format!("sys.power: no {} role resolved", mine.role.name()))
         })?;
 
         let sub_ctx = WorkerCtx {
@@ -461,7 +470,7 @@ impl Workload for Combined {
 
     fn run_iteration(&mut self, _ctx: &WorkerCtx) -> Result<IterationResult, WlError> {
         let Some(s) = self.sub.as_mut() else {
-            return Err(WlError::new(ErrorKind::Internal, "sys.combined: run_iteration before a successful prepare"));
+            return Err(WlError::new(ErrorKind::Internal, "sys.power: run_iteration before a successful prepare"));
         };
         s.w.run_iteration(&s.ctx).map_err(|e| prefixed(&s.tag, e))
     }

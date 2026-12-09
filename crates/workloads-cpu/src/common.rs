@@ -1,8 +1,18 @@
 //! Helpers shared by the CPU workloads.
 use serde_json::Value;
-use workload_api::{ErrorKind, WlError, WorkerCtx};
+use workload_api::{ErrorKind, Metric, WlError, WorkerCtx};
 
 pub(crate) const FOLD_INIT: u64 = 0xCBF2_9CE4_8422_2325;
+
+/// What one iteration of a `cpu.clock` method reports.
+pub(crate) struct MethodResult {
+    pub ops: u64,
+    pub bytes: u64,
+    pub extra: Vec<Metric>,
+    /// False when the result differed from the golden value (counted in the method's pending errors).
+    #[allow(dead_code)] // read by the method tests; `cpu.clock` reads the pending error counts instead
+    pub ok: bool,
+}
 
 pub(crate) fn xorshift64star(state: &mut u64) -> u64 {
     let mut x = *state;

@@ -95,11 +95,12 @@ pub(crate) fn compare_blocks(
             })
         })
         .collect();
-    let unit = match c.ops_unit.as_str() {
-        "" | "mixed" => "ops",
-        u => u,
+    let (bars_title, unit) = match c.ops_unit.as_str() {
+        store::compare::MIXED_UNITS => ("Mean throughput (units differ between groups, 95% CI)".to_string(), "ops"),
+        "" | "mixed" => ("Mean throughput (ops/s, 95% CI)".to_string(), "ops"),
+        u => (format!("Mean throughput ({u}/s, 95% CI)"), u),
     };
-    b.push(Block::Bars { title: format!("Mean throughput ({unit}/s, 95% CI)"), unit: format!("{unit}/s"), items });
+    b.push(Block::Bars { title: bars_title, unit: format!("{unit}/s"), items });
     b.push(Block::Para(CAVEAT.to_string()));
     if !c.thermal.is_empty() {
         b.push(Block::Heading("Thermal".into()));

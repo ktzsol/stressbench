@@ -5,7 +5,7 @@
   "on_failure": "stop",
   "abort": { "stall": "5m" },
   "steps": [
-    { "name": "CPU FFT thermal soak", "workload": "cpu.fft", "duration": "30m", "idle_before": "2m", "cooldown": "5m" },
+    { "name": "CPU Heat thermal soak", "workload": "cpu.heat", "duration": "30m", "idle_before": "2m", "cooldown": "5m" },
     { "name": "GPU compute (FP32) thermal soak", "workload": "gpu.compute", "params": { "math": "fp32" }, "duration": "30m",
       "idle_before": "2m", "cooldown": "5m", "optional": true }
   ]

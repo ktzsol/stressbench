@@ -3,6 +3,7 @@
 use crate::doc::Block;
 use crate::run::{footer, run_body, system_rows_of};
 use crate::{Meta, SuiteReport, SuiteStepReport};
+use analysis::fps::{derived_fps, with_fps};
 use analysis::units::{fmt_rate, fmt_score};
 use store::score::{NotScored, RunScore, SuiteScore};
 use suite::StepOutcome;
@@ -46,6 +47,7 @@ fn steps_text(r: &SuiteReport) -> String {
 fn step_row(s: &SuiteStepReport) -> Vec<String> {
     let row = s.run.as_ref().map(|r| &r.detail.row);
     let summary = s.run.as_ref().and_then(|r| r.summary.as_ref());
+    let params = s.run.as_ref().and_then(|r| serde_json::from_str::<serde_json::Value>(&r.detail.resolved_params_json).ok());
     let hw = match summary {
         Some(sm) if !sm.hw_sources.is_empty() => {
             let mem = if sm.hw_memory_errors > 0 { format!(" ({} memory)", sm.hw_memory_errors) } else { String::new() };
@@ -59,7 +61,11 @@ fn step_row(s: &SuiteStepReport) -> Vec<String> {
         s.workload.clone(),
         s.outcome_text.clone(),
         row.map_or_else(|| DASH.to_string(), |r| format!("#{}", r.id)),
-        row.and_then(|r| r.ops_per_sec_mean.map(|v| fmt_rate(v, r.unit()))).unwrap_or_else(|| DASH.to_string()),
+        row.and_then(|r| {
+            r.ops_per_sec_mean
+                .map(|v| with_fps(fmt_rate(v, r.unit()), derived_fps(&r.workload_id, params.as_ref(), v)))
+        })
+        .unwrap_or_else(|| DASH.to_string()),
         match &s.score {
             Some(RunScore::NotScored(NotScored::NotABenchmark)) => String::new(),
             Some(sc) => sc.cell(),

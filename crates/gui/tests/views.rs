@@ -38,10 +38,10 @@ fn record(path: &Path, label: &str, cancel: bool) -> i64 {
         store_path: Some(path.to_path_buf()),
         module_dir: None,
     };
-    let mut spec = engine::RunSpec::new("cpu.int-mix", Mode::Stress);
+    let mut spec = engine::RunSpec::new("cpu.clock", Mode::Stress);
     spec.duration = Duration::from_secs(if cancel { 60 } else { 1 });
     spec.threads = 2;
-    spec.params = serde_json::json!({"steps": 100000});
+    spec.params = serde_json::json!({"method": "mix", "mix_steps": 100000});
     spec.telemetry_interval = Duration::from_millis(100);
     spec.label = Some(label.to_string());
     ctrl.start_with(spec, &opts).unwrap();
@@ -155,7 +155,7 @@ fn compare_empty_selection_does_not_touch_the_store() {
 #[test]
 fn views_render_one_frame() {
     let fx = fixture();
-    let workloads = vec![("cpu.int-mix".to_string(), "Integer mix".to_string())];
+    let workloads = vec![("cpu.clock".to_string(), "CPU Clock".to_string())];
     let groups = vec![("CPU", vec![0usize])];
     let mut h = HistoryView::new();
     frame(&mut |ui| {
@@ -237,7 +237,7 @@ fn regression_view_renders_clock_columns() {
 #[test]
 fn history_empty_hints() {
     let fx = fixture();
-    let workloads = vec![("cpu.int-mix".to_string(), "Integer mix".to_string())];
+    let workloads = vec![("cpu.clock".to_string(), "CPU Clock".to_string())];
     let groups = vec![("CPU", vec![0usize])];
     let mut h = HistoryView::new();
     h.refresh(&fx.path);
@@ -265,7 +265,7 @@ fn history_empty_hints() {
 #[test]
 fn views_render_narrow() {
     let fx = fixture();
-    let workloads = vec![("cpu.int-mix".to_string(), "Integer mix".to_string())];
+    let workloads = vec![("cpu.clock".to_string(), "CPU Clock".to_string())];
     let groups = vec![("CPU", vec![0usize])];
     let size = egui::vec2(960.0, 600.0);
     let mut h = HistoryView::new();
@@ -434,10 +434,10 @@ fn record_threads(path: &Path, label: &str, threads: u32) -> i64 {
         store_path: Some(path.to_path_buf()),
         module_dir: None,
     };
-    let mut spec = engine::RunSpec::new("cpu.int-mix", Mode::Stress);
+    let mut spec = engine::RunSpec::new("cpu.clock", Mode::Stress);
     spec.duration = Duration::from_secs(1);
     spec.threads = threads;
-    spec.params = serde_json::json!({"steps": 100000});
+    spec.params = serde_json::json!({"method": "mix", "mix_steps": 100000});
     spec.telemetry_interval = Duration::from_millis(100);
     spec.label = Some(label.to_string());
     ctrl.start_with(spec, &opts).unwrap();
@@ -491,7 +491,7 @@ fn history_detail_renders() {
     assert_eq!(h.detail_id(), Some(fx.a1));
     assert_eq!(h.error(), None);
     frame_sized(egui::vec2(1200.0, 800.0), &mut |ui| {
-        h.ui(ui, &fx.path, &[("cpu.int-mix".to_string(), "Integer mix".to_string())], &[("CPU", vec![0])]);
+        h.ui(ui, &fx.path, &[("cpu.clock".to_string(), "CPU Clock".to_string())], &[("CPU", vec![0])]);
     });
     assert_eq!(h.detail_id(), Some(fx.a1));
     remove_db(&fx.path);

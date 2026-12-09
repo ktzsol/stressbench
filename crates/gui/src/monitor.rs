@@ -78,7 +78,7 @@ fn provider(d: &ChannelDesc) -> &str {
 /// shows on the CPU), so they follow the CPU. The combined system workload loads everything. Synthetic telemetry is
 /// always relevant so the dev/smoke path shows data.
 pub(crate) fn relevant_providers(class: Option<WorkloadClass>, workload_id: &str) -> Option<&'static [&'static str]> {
-    if workload_id == "sys.combined" {
+    if workload_id.starts_with("sys.") {
         return None;
     }
     match class? {
@@ -597,7 +597,7 @@ fn throughput_card(ui: &mut egui::Ui, v: &View<'_>) {
     let live = v.live;
     card(ui, |ui| {
         let now = match live.current_ops_per_sec() {
-            Some(r) => fmt_rate(r, &live.ops_unit),
+            Some(r) => live.rate_text(r),
             None if matches!(live.status, LiveStatus::Running) && v.scratch[0].is_empty() => {
                 "Waiting for data\u{2026}".to_string()
             }
@@ -889,7 +889,7 @@ fn header(ui: &mut egui::Ui, live: &LiveRun, score: Option<&RunScore>) {
                 (LiveStatus::Running, _) => {
                     let now = live
                         .current_ops_per_sec()
-                        .map_or_else(|| "\u{2014}".to_string(), |r| fmt_rate(r, &live.ops_unit));
+                        .map_or_else(|| "\u{2014}".to_string(), |r| live.rate_text(r));
                     tile(ui, "Throughput", &now, None, None, HERO_SIZE);
                 }
             }
@@ -952,7 +952,7 @@ fn header(ui: &mut egui::Ui, live: &LiveRun, score: Option<&RunScore>) {
                         if st.n >= 2 && st.mean != 0.0 {
                             t.push_str(&format!(" \u{b1} {:.1}%", st.ci95_half / st.mean.abs() * 100.0));
                         }
-                        t
+                        analysis::fps::with_fps(t, live.fps(st.mean))
                     }
                     None => "\u{2014}".to_string(),
                 };
@@ -984,7 +984,7 @@ fn repeats_card(ui: &mut egui::Ui, live: &LiveRun, s: &engine::RunSummary, score
             ui.end_row();
             for r in &s.repeats {
                 ui.label((r.repeat + 1).to_string());
-                ui.label(fmt_rate(r.ops_per_sec, &live.ops_unit));
+                ui.label(live.rate_text(r.ops_per_sec));
                 if r.ops_per_sec.is_finite() && r.ops_per_sec > 0.0 {
                     ui.label(scores.get(next).map_or_else(|| "\u{2014}".to_string(), |v| fmt_score(*v)));
                     next += 1;
@@ -1127,6 +1127,11 @@ fn table(
         egui::Grid::new("table-workload-grid").striped(true).num_columns(5).show(ui, |ui| {
             stat_header(ui);
             stat_row(ui, "Throughput", &live.throughput_stats, |v| fmt_rate(v, &live.ops_unit));
+            if live.fps(1.0).is_some() {
+                stat_row(ui, "FPS (wall clock)", &live.throughput_stats, |v| {
+                    live.fps(v).map_or_else(|| "\u{2014}".to_string(), analysis::fps::fmt_fps_number)
+                });
+            }
         });
     });
     for n in notes.into_iter().flatten() {
@@ -1493,9 +1498,11 @@ mod tests {
             assert_eq!(relevant_providers(Some(c), "x.y"), Some(cpu));
         }
         assert_eq!(relevant_providers(Some(WorkloadClass::Gpu), "gpu.rt"), Some(&["nvml", "synthetic"][..]));
-        assert_eq!(relevant_providers(None, "cpu.fft"), None);
+        assert_eq!(relevant_providers(None, "cpu.heat"), None);
         // The combined workload is class Cpu but loads everything.
-        assert_eq!(relevant_providers(Some(WorkloadClass::Cpu), "sys.combined"), None);
+        assert_eq!(relevant_providers(Some(WorkloadClass::Cpu), "sys.power"), None);
+        assert_eq!(relevant_providers(Some(WorkloadClass::Cpu), "sys.other"), None);
+        assert!(relevant_providers(Some(WorkloadClass::Cpu), "cpu.system").is_some());
     }
 
     fn split_titles(d: &[ChannelDesc], relevant: Option<&[&str]>) -> (Vec<String>, Vec<String>) {
@@ -1873,7 +1880,7 @@ mod tests {
         use engine::{RunEvent, RunSpec, RunStatus, RunSummary};
         use telemetry::Reading;
         use workload_api::{Mode, WorkloadClass};
-        let mut spec = RunSpec::new("cpu.int-mix", Mode::Stress);
+        let mut spec = RunSpec::new("cpu.clock", Mode::Stress);
         spec.duration = std::time::Duration::from_secs(30);
         let mut l = LiveRun::new();
         l.apply(&RunEvent::Started {
@@ -1881,10 +1888,10 @@ mod tests {
             started_at: chrono::Utc::now(),
             spec,
             descriptor: workload_api::Descriptor {
-                id: "cpu.int-mix".into(),
+                id: "cpu.clock".into(),
                 version: "1".into(),
                 class: WorkloadClass::Cpu,
-                name: "Int mix".into(),
+                name: "CPU Clock".into(),
                 description: String::new(),
                 stresses: Vec::new(),
                 params_schema: serde_json::json!({}),
@@ -2376,7 +2383,7 @@ mod tests {
         let live = populated(false);
         let lines = page_lines(&live, MonitorPage::Overview, 1200.0);
         assert!(tile_has(&lines, "Status", "Running"), "{lines:?}");
-        assert!(tile_has(&lines, "Workload", "Int mix"), "{lines:?}");
+        assert!(tile_has(&lines, "Workload", "CPU Clock"), "{lines:?}");
         assert!(tile_has(&lines, "Throughput", "\u{2014}"), "{lines:?}");
         assert!(has(&lines, "Errors\n0"), "{lines:?}");
         assert!(has(&lines, "Saved\nno"), "{lines:?}");

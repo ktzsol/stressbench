@@ -28,8 +28,12 @@ impl WorkloadFactory for LatencyFactory {
             id: "mem.latency".into(),
             version: "1.1.0".into(),
             class: WorkloadClass::Memory,
-            name: "Memory latency".into(),
-            description: "Measures how long the CPU waits for each read from RAM. Use it to compare memory timings.".into(),
+            name: "Memory Latency".into(),
+            description: "Measures how long the CPU waits for each RAM read, in nanoseconds, to compare timings and \
+                          gear modes. A high result: check the timings, gear mode and FCLK. A rank-check error means \
+                          unstable memory: run Memory Stability. Follows a random single-cycle pointer chain through \
+                          every 64-byte line of a large buffer, so each load waits for the one before."
+                .into(),
             stresses: vec!["RAM latency".to_string(), "memory controller".to_string(), "Infinity Fabric / uncore".to_string(), "high clocks".to_string(), "moderate heat".to_string()],
             params_schema: json!({
                 "$schema": "https://json-schema.org/draft/2020-12/schema",

@@ -220,7 +220,7 @@ fn storage_is_judged_only_on_storage() {
     ];
     ev.push(iteration(0, &[("pcie_gen", 4.0), ("pcie_width", 4.0)]));
     ev.push(iteration(1, &[("pcie_gen", 3.0), ("pcie_width", 4.0)]));
-    let id = record_as(&mut store, "storage.seq", ev, true);
+    let id = record_as(&mut store, "storage.throughput", ev, true);
     let h = store.link_health(id).unwrap().unwrap();
     assert_eq!(h.subject, LinkSubject::Storage { drives: 3 });
     assert_eq!((h.caps.slot_max_gen, h.caps.slot_max_width), (None, None));
@@ -235,7 +235,7 @@ fn storage_below_capability() {
         storage_info(json!([{"pcie": {"max_gen": 4, "max_width": 4}}])),
         iteration(0, &[("pcie_gen", 3.0), ("pcie_width", 4.0)]),
     ];
-    let id = record_as(&mut store, "storage.seq", ev, true);
+    let id = record_as(&mut store, "storage.throughput", ev, true);
     let h = store.link_health(id).unwrap().unwrap();
     assert_eq!(h.verdict, LinkVerdict::BelowCapability);
     assert!(h.warning().unwrap().contains("(the slot may be the limit)"));
@@ -295,10 +295,10 @@ fn sys_info(roles: Vec<Value>, info: Option<Value>) -> RunEvent {
 fn sys_with_gpu_role_gets_link_health() {
     let mut store = Store::open_in_memory().unwrap();
     let gpu = json!({"kind": "gpu", "name": "RTX", "vulkan_index": 0, "pci_bus_id": PCI, "luid": null});
-    let roles = vec![sys_role("gpu", "gpu.power", 0, 1), sys_role("cpu", "cpu.fft", 1, 2)];
+    let roles = vec![sys_role("gpu", "gpu.power", 0, 1), sys_role("cpu", "cpu.heat", 1, 2)];
     let mut ev = vec![tele_dev(Some(caps((5, 16), (5, 16)))), sys_info(roles, Some(gpu))];
     ev.extend(link_ticks(&[1.0, 5.0, 5.0], 16.0));
-    let id = record_as(&mut store, "sys.combined", ev, true);
+    let id = record_as(&mut store, "sys.power", ev, true);
     let h = store.link_health(id).unwrap().expect("some");
     assert_eq!(h.verdict, LinkVerdict::AtCapability);
     assert_eq!((h.loaded_gen, h.loaded_width), (Some(5), Some(16)));
@@ -307,17 +307,17 @@ fn sys_with_gpu_role_gets_link_health() {
 #[test]
 fn sys_without_gpu_role_has_no_link_health() {
     let mut store = Store::open_in_memory().unwrap();
-    let roles = vec![sys_role("cpu", "cpu.fft", 0, 1), sys_role("mem", "mem.pattern", 1, 1)];
+    let roles = vec![sys_role("cpu", "cpu.heat", 0, 1), sys_role("mem", "mem.stability", 1, 1)];
     let mut ev = vec![tele_dev(Some(caps((5, 16), (5, 16)))), sys_info(roles, None)];
     ev.extend(link_ticks(&[5.0, 5.0], 16.0));
-    let id = record_as(&mut store, "sys.combined", ev, true);
+    let id = record_as(&mut store, "sys.power", ev, true);
     assert_eq!(store.link_health(id).unwrap(), None);
 }
 
 #[test]
 fn storage_without_nvme_drives_has_none() {
     let mut store = Store::open_in_memory().unwrap();
-    let id = record_as(&mut store, "storage.seq", vec![storage_info(json!([]))], true);
+    let id = record_as(&mut store, "storage.throughput", vec![storage_info(json!([]))], true);
     assert_eq!(store.link_health(id).unwrap(), None);
 }
 

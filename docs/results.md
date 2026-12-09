@@ -35,16 +35,32 @@ Every workload reports throughput in its own unit (`ops_unit` in `stressbench de
 A run has one throughput value per repeat. `--mode stress` runs one repeat by default and `--mode bench` runs three
 (`--repeats` changes either). The run's reported mean is the mean of its repeats.
 
+### Derived FPS (GPU Raster and GPU Ray)
+
+`gpu.raster` and `gpu.ray` show a derived FPS next to their pixel/s or ray/s rate: in the GUI live view, the History
+table and run detail, the CLI run summary and `history` list, and in `report run` and suite reports. The History table
+and the `history` list use the short form `N FPS` (the Throughput header tooltip and a legend line below the list say
+it is wall clock). One frame is one full render of the scene: FPS = pixel/s ÷ (width × height) for GPU Raster and
+ray/s ÷ (width × height × rays) for GPU Ray, using the parameters the run used (shown under Parameters).
+
+The FPS is wall-clock: it includes submission, readback and the check pass, so it differs from, and is normally lower
+than, the GPU-only `avg` fps of the [frame-time analysis](#frame-time-analysis). It is derived for display only: never
+stored, scored or compared. Pixel/s and ray/s remain the run's unit. It is not comparable between runs with a
+different resolution or any other scene parameter (for example width, height, rays, objects or detail); the pixel/s
+or ray/s rate holds up better across them, so compare that instead (it is exactly comparable only between runs
+with the same parameters).
+
 ## Looking at runs
 
 ```
 stressbench history
-stressbench history --workload cpu.fft --label A --limit 50
+stressbench history --workload cpu.heat --label A --limit 50
 stressbench show 12
 ```
 
 `history` prints one line per run: id, start time, workload, mode, status, mean ops/s (with a 95% interval when the run
-has at least two repeats), errors and label. `--json` prints JSON. `show <id>` prints the whole run as JSON: spec,
+has at least two repeats, plus a derived `N FPS` for GPU Raster and GPU Ray runs, explained by a legend line under the
+list), errors and label. `--json` prints JSON (without the FPS). `show <id>` prints the whole run as JSON: spec,
 resolved parameters, system information, per-repeat summary, `ops_per_sec` statistics, the counts of events,
 iterations and telemetry readings, and a `crash` object (null unless the run was interrupted). The JSON contains
 hardware identifiers of the machine (CPU model, GPU names, firmware and board strings), so look at it before you
@@ -54,7 +70,7 @@ post it.
 
 ```
 stressbench compare --label A --label B
-stressbench compare --workload cpu.fft --label A --label B --baseline A
+stressbench compare --workload cpu.heat --label A --label B --baseline A
 stressbench compare 3 4 7 9
 ```
 
@@ -104,7 +120,7 @@ GPU from an identified one, so comparing the two needs `--allow-mixed`.
 ## Finding a regression
 
 ```
-stressbench regress --workload cpu.fft --label 4000 --label 4200 --label 4400
+stressbench regress --workload cpu.heat --label 4000 --label 4200 --label 4400
 ```
 
 `regress` walks the labelled configurations in order and compares each with the best result so far (the running
@@ -277,7 +293,7 @@ label and pick the workload:
 ```
 stressbench suite run thermal-soak --label paste-a
 stressbench suite run thermal-soak --label paste-b
-stressbench compare --workload cpu.fft --label paste-a --label paste-b
+stressbench compare --workload cpu.heat --label paste-a --label paste-b
 ```
 
 In the GUI set the suite Label in the Run setup, then compare those labels in the Compare view.
@@ -302,6 +318,9 @@ When the fastest 1% of frames is under half the median, the per-frame timestamps
 query at very small frame times shows this) and the analysis says `not resolvable` instead of printing percentiles; the
 throughput of the batch stays valid. A run with no per-frame data (batches longer than 4096 frames, a device without
 timestamp support, or a run recorded before frame timing existed) shows `not available`.
+
+These are GPU-only frame times, unlike the wall-clock [derived FPS](#derived-fps-gpu-raster-and-gpu-ray) shown next
+to the throughput.
 
 The line appears in the CLI summary of a stored run, as a "Frame times" section of `report run` and in the GUI History
 detail. It is computed when the run ends and stored with the other derived results; older runs are analysed when you
@@ -423,7 +442,7 @@ only: there is no scheduler.
 A `sys.*` run also gets one series per role (cpu, mem, gpu) in the role's own unit, bucketed exactly like its whole-run
 series. The cpu and gpu roles carry clock and ops/MHz; the mem role shows throughput only ("clock not applicable"). Role
 series have no clock stretch or °C/W and never trigger the reminder. The GUI Track tab shows them as extra series headed
-`sys.combined [cpu: cpu.fp64, ops/s]`. The whole-run `sys.*` ops/s sums roles in mixed units.
+`sys.power [cpu: cpu.heat, ops/s]`. The whole-run `sys.*` ops/s sums roles in mixed units.
 
 In the GUI: the Track tab shows the same series as `stressbench track` (label, workload, include-failed, last and the
 thresholds are editable). Each series has a chart of ops/s, clock and ops/MHz as a percentage of its first run. "Remind

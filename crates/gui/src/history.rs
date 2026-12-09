@@ -1,6 +1,7 @@
 //! History view: filtered run table with mean ±CI, multi-select for Compare, and a run detail panel.
 use crate::app::{workload_hover, workload_name};
 use crate::{bundles, core_grid, export, theme};
+use analysis::fps::{derived_fps, with_fps};
 use analysis::units::{fmt_rate, fmt_score};
 use analysis::sample_stats;
 use eframe::egui;
@@ -17,7 +18,7 @@ const COL_WORKLOAD: f32 = 130.0;
 const COL_MODE: f32 = 50.0;
 const COL_STATUS: f32 = 170.0;
 const COL_SCORE: f32 = 70.0;
-const COL_OPS: f32 = 160.0;
+const COL_OPS: f32 = 230.0;
 const COL_ERRORS: f32 = 46.0;
 const TABLE_HEIGHT: f32 = 260.0;
 
@@ -91,14 +92,19 @@ pub enum HistoryAction {
 }
 
 /// "<mean rate> ±9.1%" with at least two repeats, "<mean rate>" with one, "-" without samples (rate in human units).
+/// Scene runs (GPU Raster, GPU Ray) append " · <n> FPS" (derived wall-clock FPS at the same mean).
 pub fn ops_ci_text(row: &RunRow) -> String {
     let Some(st) = sample_stats(&row.repeat_ops_per_sec) else {
         return "-".to_string();
     };
-    if st.n >= 2 && st.mean > 0.0 {
+    let rate = if st.n >= 2 && st.mean > 0.0 {
         format!("{} ±{:.1}%", fmt_rate(st.mean, row.unit()), st.ci95_half / st.mean * 100.0)
     } else {
         fmt_rate(st.mean, row.unit())
+    };
+    match row.fps(st.mean) {
+        Some(fps) => format!("{rate} · {}", analysis::fps::fmt_fps_compact(fps)),
+        None => rate,
     }
 }
 
@@ -167,12 +173,12 @@ struct Detail {
     repeats: Vec<RepeatSummary>,
     /// Run score (shown above the stats).
     score: store::score::RunScore,
-    /// Unit of the run's throughput.
-    unit: String,
     /// Unit of the per-core map (a sys.* run's map covers the CPU role, not the run unit).
     core_unit: String,
     /// Per-repeat score cells aligned with `repeats` ("" when not scored).
     repeat_scores: Vec<String>,
+    /// Per-repeat throughput cells aligned with `repeats` (rate plus the derived FPS of a scene run).
+    repeat_rates: Vec<String>,
     /// Per-role table (header, rows) of a composite (sys.*) run, each role in its own unit.
     roles: Option<(Vec<String>, Vec<Vec<String>>)>,
     hw: Option<String>,
@@ -233,16 +239,20 @@ fn load_detail(db: &Path, id: i64) -> Result<Detail, store::StoreError> {
         status_tone = StatusTone::Pass;
     }
     let label = r.label.clone().filter(|l| !l.is_empty());
+    let resolved_params = serde_json::from_str::<serde_json::Value>(&d.resolved_params_json).ok();
+    let mean_text = |mean: f64| {
+        with_fps(fmt_rate(mean, r.unit()), derived_fps(&r.workload_id, resolved_params.as_ref(), mean))
+    };
     let stats = match sample_stats(&r.repeat_ops_per_sec) {
         Some(st) if st.n >= 2 && st.mean > 0.0 => format!(
             "Mean {} ±{:.1}% (95% CI) · CV {:.2}% · {} repeats",
-            fmt_rate(st.mean, r.unit()),
+            mean_text(st.mean),
             st.ci95_half / st.mean * 100.0,
             st.cv_pct,
             st.n
         ),
         Some(st) => {
-            format!("Mean {} · {} {}", fmt_rate(st.mean, r.unit()), st.n, if st.n == 1 { "repeat" } else { "repeats" })
+            format!("Mean {} · {} {}", mean_text(st.mean), st.n, if st.n == 1 { "repeat" } else { "repeats" })
         }
         None => "No repeats recorded".to_string(),
     };
@@ -378,7 +388,8 @@ fn load_detail(db: &Path, id: i64) -> Result<Detail, store::StoreError> {
         }
     }
     let repeat_ops: Vec<f64> = repeats.iter().map(|x| x.ops_per_sec).collect();
-    let repeat_scores = repeat_score_cells(r, &repeat_ops);
+    let repeat_scores = repeat_score_cells(r, resolved_params.as_ref(), &repeat_ops);
+    let repeat_rates = repeat_rate_cells(r, resolved_params.as_ref(), &repeat_ops);
     let core_unit = if r.workload_id.starts_with("sys.") { "ops".to_string() } else { r.unit().to_string() };
     Ok(Detail {
         run_id: r.id,
@@ -395,9 +406,9 @@ fn load_detail(db: &Path, id: i64) -> Result<Detail, store::StoreError> {
         frame_times,
         repeats,
         score: r.score.clone(),
-        unit: r.unit().to_string(),
         core_unit,
         repeat_scores,
+        repeat_rates,
         roles,
         hw,
         hw_hover,
@@ -425,16 +436,24 @@ fn plain_subject(t: &store::ThermalSubject, channels: &[telemetry::ChannelDesc])
 }
 
 /// Per-repeat score cells aligned with `ops`: the repeat's score when the run is scored and the workload has a
-/// reference, "" otherwise.
-fn repeat_score_cells(row: &RunRow, ops: &[f64]) -> Vec<String> {
+/// reference for its resolved `params` (variant workloads need them to pick the row), "" otherwise.
+fn repeat_score_cells(row: &RunRow, params: Option<&serde_json::Value>, ops: &[f64]) -> Vec<String> {
     let scored = matches!(row.score, store::score::RunScore::Scored { .. });
     ops.iter()
         .map(|&o| {
             scored
-                .then(|| store::score::repeat_score(&row.workload_id, &row.workload_version, o))
+                .then(|| store::score::repeat_score_for(&row.workload_id, &row.workload_version, params, o))
                 .flatten()
                 .map_or(String::new(), fmt_score)
         })
+        .collect()
+}
+
+/// Per-repeat throughput cells aligned with `ops`: the rate in the run's unit, followed by the derived FPS of a scene
+/// run (`gpu.raster`, `gpu.ray`) whose resolved `params` give a frame size.
+fn repeat_rate_cells(row: &RunRow, params: Option<&serde_json::Value>, ops: &[f64]) -> Vec<String> {
+    ops.iter()
+        .map(|&o| with_fps(fmt_rate(o, row.unit()), derived_fps(&row.workload_id, params, o)))
         .collect()
 }
 
@@ -803,7 +822,13 @@ impl HistoryView {
                 (COL_ERRORS, "Errors"),
             ] {
                 if t == "Throughput" {
-                    hover_cell(ui, w, t, "Mean per repeat ± 95% confidence interval");
+                    hover_cell(
+                        ui,
+                        w,
+                        t,
+                        "Mean per repeat ± 95% confidence interval. GPU Raster and GPU Ray runs also show their derived \
+                         wall-clock FPS (frames per second).",
+                    );
                 } else {
                     cell(ui, w, t);
                 }
@@ -914,7 +939,7 @@ impl HistoryView {
                 for (idx, r) in d.repeats.iter().enumerate() {
                     // Counted from 1 for display; stored values, exports and bundles keep the 0-based index.
                     ui.label((r.repeat + 1).to_string());
-                    ui.label(fmt_rate(r.ops_per_sec, &d.unit));
+                    ui.label(d.repeat_rates.get(idx).map_or("", String::as_str));
                     ui.label(d.repeat_scores.get(idx).map_or("", String::as_str));
                     ui.label(r.iterations.to_string());
                     ui.label(r.errors.to_string());
@@ -1214,6 +1239,7 @@ mod tests {
             workload_version: "1.0.0".into(),
             score: store::score::RunScore::NotScored(store::score::NotScored::NoData),
             ops_unit: None,
+            ops_per_frame: None,
         }
     }
 
@@ -1224,6 +1250,25 @@ mod tests {
         let t = ops_ci_text(&row(&[100.0, 110.0, 90.0]));
         let prefix = format!("{} ±", fmt_rate(100.0, "ops"));
         assert!(t.starts_with(&prefix) && t.ends_with('%'), "{t}");
+    }
+
+    #[test]
+    fn ops_ci_text_appends_fps_for_scene_runs_only() {
+        let scene = |samples: &[f64], frame: Option<u64>| {
+            let mut r = row(samples);
+            r.workload_id = "gpu.raster".into();
+            r.ops_per_frame = frame;
+            r
+        };
+        let t = ops_ci_text(&scene(&[1.0e6, 3.0e6], Some(1000)));
+        assert!(t.ends_with(" · 2000 FPS"), "{t}");
+        let one = ops_ci_text(&scene(&[2.0e6], Some(1000)));
+        assert_eq!(one, format!("{} · 2000 FPS", fmt_rate(2.0e6, "ops")));
+        let none = ops_ci_text(&scene(&[1.0e6, 3.0e6], None));
+        assert!(!none.contains("FPS"), "{none}");
+        let cpu = ops_ci_text(&row(&[1.0e6, 3.0e6]));
+        assert!(!cpu.contains("FPS"), "{cpu}");
+        assert_eq!(ops_ci_text(&scene(&[], Some(1000))), "-");
     }
 
     #[test]
@@ -1264,7 +1309,7 @@ mod tests {
     fn repeat_score_cells_only_when_scored() {
         let ops = [1.0e9, 2.0e9];
         let r = row(&ops);
-        assert_eq!(repeat_score_cells(&r, &ops), vec![String::new(), String::new()]);
+        assert_eq!(repeat_score_cells(&r, None, &ops), vec![String::new(), String::new()]);
         let reference = &analysis::score::REFERENCES[0];
         let mut r = row(&ops);
         r.workload_id = reference.workload_id.into();
@@ -1275,13 +1320,58 @@ mod tests {
             ci95_half: None,
             caveats: vec![store::score::Caveat::Errors],
         };
-        let cells = repeat_score_cells(&r, &ops);
+        let cells = repeat_score_cells(&r, None, &ops);
         assert_eq!(cells.len(), 2);
         for (c, o) in cells.iter().zip(ops) {
             let want = fmt_score(store::score::repeat_score(&r.workload_id, &r.workload_version, o).unwrap());
             assert_eq!(c, &want);
             assert!(!c.is_empty());
         }
+    }
+
+    #[test]
+    fn repeat_score_cells_for_a_variant_workload_need_its_params() {
+        let ops = [1.0e10, 2.0e10];
+        let mut r = row(&ops);
+        r.workload_id = "cpu.clock".into();
+        r.workload_version = "1.0.0".into();
+        r.score = store::score::RunScore::Scored {
+            score: 1.0,
+            repeat_scores: vec![1.0, 2.0],
+            ci95_half: None,
+            caveats: Vec::new(),
+        };
+        let params = serde_json::json!({
+            "method": "hash", "hash_buffer_kib": 256, "hash_rounds": 1500, "mix_steps": 3_700_000,
+            "sort_elements": 65536, "sort_rounds": 110, "chase_size_kib": 8192, "chase_hops": 2_000_000
+        });
+        let cells = repeat_score_cells(&r, Some(&params), &ops);
+        assert_eq!(cells.len(), 2);
+        assert!(cells.iter().all(|c| !c.is_empty()), "{cells:?}");
+        assert_ne!(cells[0], cells[1]);
+        // Without the params the selector workload has no per-repeat score.
+        assert_eq!(repeat_score_cells(&r, None, &ops), vec![String::new(), String::new()]);
+    }
+
+    #[test]
+    fn repeat_rate_cells_show_fps_only_for_scene_runs() {
+        let ops = [1.0e6, 2.0e6];
+        let params = serde_json::json!({ "width": 100, "height": 10 });
+        let mut r = row(&ops);
+        r.workload_id = "gpu.raster".into();
+        let cells = repeat_rate_cells(&r, Some(&params), &ops);
+        assert_eq!(cells.len(), 2);
+        assert!(cells[0].starts_with(&fmt_rate(1.0e6, r.unit())), "{cells:?}");
+        assert!(cells[0].contains("1000 FPS (wall clock)"), "{cells:?}");
+        assert!(cells[1].contains("2000 FPS (wall clock)"), "{cells:?}");
+        // No resolved params: the plain rate.
+        let cells = repeat_rate_cells(&r, None, &ops);
+        assert!(cells.iter().all(|c| !c.contains("FPS")), "{cells:?}");
+        assert_eq!(cells[0], fmt_rate(1.0e6, r.unit()));
+        // A non-scene workload ignores width/height params.
+        r.workload_id = "cpu.heat".into();
+        let cells = repeat_rate_cells(&r, Some(&params), &ops);
+        assert!(cells.iter().all(|c| !c.contains("FPS")), "{cells:?}");
     }
 
     fn summary(hw_sources: &[&str]) -> engine::RunSummary {

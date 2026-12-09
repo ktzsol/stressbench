@@ -4,10 +4,10 @@
   "on_failure": "stop",
   "abort": { "stall": "5m" },
   "steps": [
-    { "workload": "cpu.fft", "duration": "2h" },
-    { "workload": "mem.pattern", "duration": "2h" },
-    { "workload": "cpu.int-mix", "duration": "1h" },
+    { "workload": "cpu.heat", "duration": "2h" },
+    { "workload": "mem.stability", "duration": "2h" },
+    { "workload": "cpu.clock", "params": { "method": "mix" }, "duration": "1h" },
     { "workload": "gpu.compute", "params": { "math": "fp32" }, "duration": "1h", "optional": true },
-    { "workload": "cpu.fft", "duration": "2h", "pin": "core_cycle", "dwell": "60s" }
+    { "workload": "cpu.heat", "duration": "2h", "pin": "core_cycle", "dwell": "60s" }
   ]
 }

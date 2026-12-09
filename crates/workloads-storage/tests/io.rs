@@ -51,7 +51,7 @@ fn run_case(id: &str, index: u32, params: Value, ops_unit_check: impl Fn(u64, u6
 
 #[test]
 fn seq_read() {
-    run_case("storage.seq", 100, small(json!({})), |ops, bytes| {
+    run_case("storage.throughput", 100, small(json!({})), |ops, bytes| {
         assert_eq!(ops, 8);
         assert_eq!(bytes, 8 << 20);
     });
@@ -59,7 +59,7 @@ fn seq_read() {
 
 #[test]
 fn seq_write() {
-    run_case("storage.seq", 101, small(json!({ "kernel": "write" })), |ops, bytes| {
+    run_case("storage.throughput", 101, small(json!({ "kernel": "write" })), |ops, bytes| {
         assert_eq!(ops, 8);
         assert_eq!(bytes, 8 << 20);
     });
@@ -67,12 +67,12 @@ fn seq_write() {
 
 #[test]
 fn seq_write_header_check_quick() {
-    run_case("storage.seq", 102, small(json!({ "kernel": "write", "check": "header", "block_kib": 1024 })), |_, _| {});
+    run_case("storage.throughput", 102, small(json!({ "kernel": "write", "check": "header", "block_kib": 1024 })), |_, _| {});
 }
 
 #[test]
 fn random_read() {
-    run_case("storage.random", 103, small(json!({ "block_kib": 4 })), |ops, bytes| {
+    run_case("storage.responsiveness", 103, small(json!({ "block_kib": 4 })), |ops, bytes| {
         assert_eq!(ops, 200);
         assert_eq!(bytes, 200 * 4096);
     });
@@ -80,7 +80,7 @@ fn random_read() {
 
 #[test]
 fn random_write() {
-    run_case("storage.random", 104, small(json!({ "kernel": "write", "block_kib": 4 })), |ops, bytes| {
+    run_case("storage.responsiveness", 104, small(json!({ "kernel": "write", "block_kib": 4 })), |ops, bytes| {
         assert_eq!(ops, 200);
         assert_eq!(bytes, 200 * 4096);
     });
@@ -88,7 +88,7 @@ fn random_write() {
 
 #[test]
 fn random_mixed() {
-    run_case("storage.random", 105, small(json!({ "kernel": "mixed", "block_kib": 8, "read_pct": 50 })), |ops, bytes| {
+    run_case("storage.responsiveness", 105, small(json!({ "kernel": "mixed", "block_kib": 8, "read_pct": 50 })), |ops, bytes| {
         assert!(ops > 0 && ops <= 200);
         assert_eq!(bytes, ops * 8192);
     });
@@ -96,12 +96,12 @@ fn random_mixed() {
 
 #[test]
 fn write_through_runs() {
-    run_case("storage.random", 106, small(json!({ "kernel": "write", "write_through": true })), |_, _| {});
+    run_case("storage.responsiveness", 106, small(json!({ "kernel": "write", "write_through": true })), |_, _| {});
 }
 
 #[test]
 fn cancel_during_iteration_returns_quickly() {
-    for (id, kernel) in [("storage.seq", "read"), ("storage.random", "write")] {
+    for (id, kernel) in [("storage.throughput", "read"), ("storage.responsiveness", "write")] {
         let c = ctx(107);
         let mut w = make(id);
         w.prepare(&c, &small(json!({ "kernel": kernel, "ops": 1_000_000 }))).expect("prepare");
@@ -119,7 +119,7 @@ fn cancel_during_iteration_returns_quickly() {
 fn cancel_during_prepare_is_not_an_error() {
     let c = ctx(108);
     c.cancel.cancel();
-    let mut w = make("storage.seq");
+    let mut w = make("storage.throughput");
     w.prepare(&c, &small(json!({}))).expect("prepare ok when cancelled");
     let r = w.run_iteration(&c).expect("iteration");
     assert_eq!((r.ops, r.bytes), (0, 0));
@@ -133,13 +133,13 @@ fn size_rules_are_config_errors() {
     let c = ctx(109);
     for (id, p) in [
         // 8 MiB is not a multiple of 3 MiB.
-        ("storage.seq", json!({ "file_mib": 8, "block_kib": 3072 })),
+        ("storage.throughput", json!({ "file_mib": 8, "block_kib": 3072 })),
         // Fewer blocks than qd.
-        ("storage.seq", json!({ "file_mib": 8, "block_kib": 4096, "qd": 4 })),
+        ("storage.throughput", json!({ "file_mib": 8, "block_kib": 4096, "qd": 4 })),
         // 2 GiB of I/O buffers.
-        ("storage.seq", json!({ "file_mib": 65536, "block_kib": 65536, "qd": 32 })),
+        ("storage.throughput", json!({ "file_mib": 65536, "block_kib": 65536, "qd": 32 })),
         // Random needs only one block, but the file must still be a multiple of the block.
-        ("storage.random", json!({ "file_mib": 8, "block_kib": 1000 })),
+        ("storage.responsiveness", json!({ "file_mib": 8, "block_kib": 1000 })),
     ] {
         let e = make(id).prepare(&c, &p).expect_err("config");
         assert_eq!(e.kind, ErrorKind::Config, "{p}: {}", e.message);
@@ -157,7 +157,7 @@ fn metric(r: &workload_api::IterationResult, name: &str) -> f64 {
 #[test]
 fn slc_write_pass_then_read_back() {
     let c = ctx(120);
-    let mut w = make("storage.slc");
+    let mut w = make("storage.sustained");
     w.prepare(&c, &slc_params()).expect("prepare");
     let d = w.describe().expect("describe");
     println!("valid_data_preset = {}", d["valid_data_preset"]);
@@ -186,7 +186,7 @@ fn slc_write_pass_then_read_back() {
 fn slc_config_errors() {
     let c = ctx(122);
     let two = WorkerCtx { worker_count: 2, ..ctx(122) };
-    let e = make("storage.slc").prepare(&two, &slc_params()).expect_err("two workers");
+    let e = make("storage.sustained").prepare(&two, &slc_params()).expect_err("two workers");
     assert_eq!(e.kind, ErrorKind::Config);
     assert!(e.message.contains("one worker"), "{}", e.message);
     for (p, needle) in [
@@ -194,7 +194,7 @@ fn slc_config_errors() {
         (json!({ "file_mib": 192, "window_mib": 64, "block_kib": 3072, "qd": 4 }), "multiple of block_kib"),
         (json!({ "kernel": "read" }), "kernel"),
     ] {
-        let e = make("storage.slc").prepare(&c, &p).expect_err("config");
+        let e = make("storage.sustained").prepare(&c, &p).expect_err("config");
         assert_eq!(e.kind, ErrorKind::Config, "{p}: {}", e.message);
         assert!(e.message.contains(needle), "{p}: {}", e.message);
     }
@@ -204,7 +204,7 @@ fn slc_config_errors() {
 #[test]
 fn slc_cancel_returns_quickly_and_verify_passes() {
     let c = ctx(123);
-    let mut w = make("storage.slc");
+    let mut w = make("storage.sustained");
     w.prepare(&c, &json!({ "file_mib": 4096, "window_mib": 2048, "block_kib": 1024, "qd": 4 })).expect("prepare");
     c.cancel.cancel();
     let t = std::time::Instant::now();
@@ -218,7 +218,7 @@ fn slc_cancel_returns_quickly_and_verify_passes() {
 #[test]
 fn nvme_health_monitoring_live() {
     let c = ctx(130);
-    let mut w = make("storage.seq");
+    let mut w = make("storage.throughput");
     w.prepare(&c, &small(json!({}))).expect("prepare");
     let d = w.describe().expect("describe");
     let nvme = &d["nvme"];

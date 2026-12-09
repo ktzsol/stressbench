@@ -575,29 +575,43 @@ fn cmd_history(
         println!("no runs");
     }
     let marked = runs.iter().any(|r| !r.score.caveats().is_empty());
-    for r in runs {
-        let ci = match (r.ops_per_sec_mean, analysis::sample_stats(&r.repeat_ops_per_sec)) {
-            (Some(m), Some(st)) if r.repeat_ops_per_sec.len() >= 2 && m > 0.0 => format!(" ±{:.1}%", st.ci95_half / m * 100.0),
-            _ => String::new(),
-        };
-        println!(
-            "{:>4}  {}  {}  {}  {}  score {}  {}{}  errors {}  {}",
-            r.id,
-            r.started_at,
-            r.workload_id,
-            r.mode,
-            r.status.as_deref().unwrap_or("unfinished"),
-            r.score.cell(),
-            r.ops_per_sec_mean.map_or("-".to_string(), |v| analysis::units::fmt_rate(v, r.unit())),
-            ci,
-            r.errors.map_or("-".to_string(), |v| v.to_string()),
-            r.label.as_deref().unwrap_or(""),
-        );
+    let fps_shown = runs.iter().any(|r| r.ops_per_sec_mean.and_then(|m| r.fps(m)).is_some());
+    for r in &runs {
+        println!("{}", history_line(r));
     }
     if marked {
         println!("{}", store::score::CAVEAT_LEGEND);
     }
+    if fps_shown {
+        println!("{}", analysis::fps::FPS_LEGEND);
+    }
     Ok(0)
+}
+
+/// One text line of the `history` list; scene runs (GPU Raster, GPU Ray) append " · <n> FPS" after the rate.
+fn history_line(r: &store::RunRow) -> String {
+    let ci = match (r.ops_per_sec_mean, analysis::sample_stats(&r.repeat_ops_per_sec)) {
+        (Some(m), Some(st)) if r.repeat_ops_per_sec.len() >= 2 && m > 0.0 => format!(" ±{:.1}%", st.ci95_half / m * 100.0),
+        _ => String::new(),
+    };
+    let fps = r
+        .ops_per_sec_mean
+        .and_then(|m| r.fps(m))
+        .map_or(String::new(), |f| format!(" · {}", analysis::fps::fmt_fps_compact(f)));
+    format!(
+        "{:>4}  {}  {}  {}  {}  score {}  {}{}{}  errors {}  {}",
+        r.id,
+        r.started_at,
+        r.workload_id,
+        r.mode,
+        r.status.as_deref().unwrap_or("unfinished"),
+        r.score.cell(),
+        r.ops_per_sec_mean.map_or("-".to_string(), |v| analysis::units::fmt_rate(v, r.unit())),
+        ci,
+        fps,
+        r.errors.map_or("-".to_string(), |v| v.to_string()),
+        r.label.as_deref().unwrap_or(""),
+    )
 }
 
 fn cmd_compare(db: &std::path::Path, a: &report::CompareArgs) -> Result<u8, String> {
@@ -1937,6 +1951,16 @@ impl Live {
         Some(store::score::evaluate(id, version, Some(spec), Some(resolved), Some(s)))
     }
 
+    /// `ops_per_sec` as a rate in the run's unit, followed by the derived FPS of a scene run (`gpu.raster`, `gpu.ray`)
+    /// whose resolved params, captured on `Started`, give a frame size.
+    fn rate_text(&self, workload_id: &str, ops_per_sec: f64) -> String {
+        let params = self.score_ctx.as_ref().map(|c| &c.3);
+        analysis::fps::with_fps(
+            analysis::units::fmt_rate(ops_per_sec, &self.unit),
+            analysis::fps::derived_fps(workload_id, params, ops_per_sec),
+        )
+    }
+
     fn print_summary(
         &self,
         s: &RunSummary,
@@ -1976,7 +2000,7 @@ impl Live {
             println!(
                 "  repeat {}: {}{part}  ({} iterations, {} errors)",
                 r.repeat + 1,
-                analysis::units::fmt_rate(r.ops_per_sec, &self.unit),
+                self.rate_text(workload_id, r.ops_per_sec),
                 r.iterations,
                 r.errors
             );
@@ -1987,7 +2011,7 @@ impl Live {
                 let ci = if st.mean != 0.0 { st.ci95_half / st.mean.abs() * 100.0 } else { 0.0 };
                 println!(
                     "  mean: {}  ±{:.2}% (95% CI)  CV: {:.2}%",
-                    analysis::units::fmt_rate(st.mean, &self.unit),
+                    self.rate_text(workload_id, st.mean),
                     ci,
                     st.cv_pct
                 );
@@ -2054,6 +2078,41 @@ mod tests {
     };
     use clap::{CommandFactory, Parser};
     use std::sync::atomic::AtomicBool;
+
+    fn history_row(workload_id: &str, ops_per_frame: Option<u64>) -> store::RunRow {
+        store::RunRow {
+            id: 7,
+            uuid: "u".into(),
+            workload_id: workload_id.into(),
+            workload_version: "1.0.0".into(),
+            mode: "bench".into(),
+            label: Some("lbl".into()),
+            started_at: "2026-01-01T00:00:00+00:00".into(),
+            status: Some("completed".into()),
+            ops_per_sec_mean: Some(2.0e6),
+            repeat_ops_per_sec: vec![2.0e6],
+            errors: Some(0),
+            score: store::score::RunScore::NotScored(store::score::NotScored::NoData),
+            ops_unit: None,
+            ops_per_frame,
+        }
+    }
+
+    #[test]
+    fn history_line_shows_fps_for_scene_runs_only() {
+        use super::history_line;
+        let scene = history_line(&history_row("gpu.raster", Some(1000)));
+        assert!(scene.contains("2000 FPS"), "{scene}");
+        let rate = analysis::units::fmt_rate(2.0e6, "ops");
+        assert!(scene.contains(&format!("{rate} · 2000 FPS  errors 0  lbl")), "{scene}");
+        let cpu = history_line(&history_row("cpu.heat", None));
+        assert!(!cpu.contains("FPS"), "{cpu}");
+        let expected = format!(
+            "   7  2026-01-01T00:00:00+00:00  cpu.heat  bench  completed  score {}  {rate}  errors 0  lbl",
+            store::score::RunScore::NotScored(store::score::NotScored::NoData).cell(),
+        );
+        assert_eq!(cpu, expected);
+    }
 
     #[test]
     fn hint_shown_once() {
@@ -2129,8 +2188,15 @@ mod tests {
     /// "" = a workload without a variant selector. gpu.raster and gpu.ray: the default scenes were retuned to 1920x1080
     /// at about 60 FPS on an RTX 4060 class GPU and wait for the user's reference runs. Remove an entry when its row
     /// lands in analysis::score::REFERENCES.
-    const AWAITING_REFERENCE: &[(&str, &str)] =
-        &[("gpu.raster", "d3d12"), ("gpu.raster", "vulkan"), ("gpu.ray", "d3d12"), ("gpu.ray", "vulkan")];
+    const AWAITING_REFERENCE: &[(&str, &str)] = &[
+        // cpu.clock cycle (a new op weighting) and every mem.bandwidth kernel but read: not yet measured.
+        ("cpu.clock", "cycle"),
+        ("mem.bandwidth", "write"),
+        ("mem.bandwidth", "copy"),
+        ("mem.bandwidth", "write_nt"),
+        ("mem.bandwidth", "copy_nt"),
+        ("gpu.raster", "d3d12"), ("gpu.raster", "vulkan"), ("gpu.ray", "d3d12"), ("gpu.ray", "vulkan"),
+    ];
 
     /// Scores are only comparable while the reference matches the workload: a version bump or a changed default
     /// parameter must come with a new measurement. A workload that declares a variant selector needs one reference
@@ -2703,9 +2769,9 @@ mod tests {
     fn live_scores_the_run_it_saw_start() {
         use engine::{RepeatSummary, RunEvent, RunSpec, RunStatus, RunSummary};
         use workload_api::{CONTRACT_VERSION, Descriptor, Mode, Requirements, WorkloadClass};
-        let r = analysis::score::reference("cpu.fft", "1.0.0").unwrap();
+        let r = analysis::score::reference("cpu.heat", "1.0.0").unwrap();
         let descriptor = Descriptor {
-            id: "cpu.fft".into(),
+            id: "cpu.heat".into(),
             version: "1.0.0".into(),
             class: WorkloadClass::Cpu,
             name: "FFT".into(),
@@ -2744,7 +2810,7 @@ mod tests {
         live.on_event(&RunEvent::Started {
             run_id: uuid::Uuid::new_v4(),
             started_at: chrono::Utc::now(),
-            spec: RunSpec::new("cpu.fft", Mode::Bench),
+            spec: RunSpec::new("cpu.heat", Mode::Bench),
             descriptor,
             resolved_params: serde_json::from_str(r.params_json).unwrap(),
             threads: 1,
@@ -2761,5 +2827,74 @@ mod tests {
         let marked = live.score(&bad).unwrap();
         assert!((marked.value().unwrap() - 10_000.0).abs() < 1e-6, "errors are a caveat, not a blocker");
         assert_eq!(marked.caveats(), [store::score::Caveat::Errors]);
+    }
+
+    /// A `Live` that saw `Started` for `id` (unit `unit`) with the given resolved params.
+    fn live_started(id: &str, unit: &str, params: serde_json::Value) -> super::Live {
+        use engine::{RunEvent, RunSpec};
+        use workload_api::{CONTRACT_VERSION, Descriptor, Mode, Requirements, WorkloadClass};
+        let mut live = super::Live::default();
+        live.on_event(&RunEvent::Started {
+            run_id: uuid::Uuid::new_v4(),
+            started_at: chrono::Utc::now(),
+            spec: RunSpec::new(id, Mode::Bench),
+            descriptor: Descriptor {
+                id: id.into(),
+                version: "1.0.0".into(),
+                class: WorkloadClass::Gpu,
+                name: "N".into(),
+                description: "d".into(),
+                stresses: Vec::new(),
+                params_schema: serde_json::json!({"type": "object"}),
+                default_params: serde_json::json!({}),
+                ops_unit: unit.into(),
+                requirements: Requirements::default(),
+                contract_version: CONTRACT_VERSION,
+            },
+            resolved_params: params,
+            threads: 1,
+            channels: Vec::new(),
+            system: engine::SystemInfo::default(),
+            affinity: Vec::new(),
+            cycle: Vec::new(),
+        });
+        live
+    }
+
+    #[test]
+    fn rate_text_adds_the_derived_fps_of_a_scene_run() {
+        let raster = live_started("gpu.raster", "pixel", serde_json::json!({"api": "vulkan", "width": 100, "height": 10}));
+        let t = raster.rate_text("gpu.raster", 2.0e6);
+        assert!(t.starts_with(&analysis::units::fmt_rate(2.0e6, &raster.unit)), "{t}");
+        assert!(t.contains("2000 FPS (wall clock)"), "{t}");
+        let ray = live_started("gpu.ray", "ray", serde_json::json!({"api": "vulkan", "width": 100, "height": 10, "rays": 4}));
+        let t = ray.rate_text("gpu.ray", 8.0e6);
+        assert!(t.contains("2000 FPS (wall clock)"), "{t}");
+        // A ray run without a usable `rays` param shows no FPS.
+        let no_rays = live_started("gpu.ray", "ray", serde_json::json!({"width": 100, "height": 10}));
+        assert!(!no_rays.rate_text("gpu.ray", 8.0e6).contains("FPS"));
+    }
+
+    #[test]
+    fn rate_text_has_no_fps_for_other_workloads() {
+        let cpu = live_started("cpu.heat", "FLOP", serde_json::json!({"width": 100, "height": 10, "rays": 4}));
+        let t = cpu.rate_text("cpu.heat", 2.0e6);
+        assert!(!t.contains("FPS"), "{t}");
+        assert_eq!(t, analysis::units::fmt_rate(2.0e6, &cpu.unit));
+        // Before `Started` nothing is known.
+        assert!(!super::Live::default().rate_text("gpu.raster", 2.0e6).contains("FPS"));
+    }
+
+    #[test]
+    fn scene_defaults_give_a_frame_size() {
+        let mut seen = 0;
+        for f in workloads_gpu::factories() {
+            let d = f.descriptor();
+            if d.id == "gpu.raster" || d.id == "gpu.ray" {
+                assert!(analysis::fps::ops_per_frame(&d.id, &d.default_params).is_some(), "{}: {:?}", d.id, d.default_params);
+                seen += 1;
+            }
+        }
+        assert_eq!(seen, 2, "gpu.raster and gpu.ray are built-in");
     }
 }

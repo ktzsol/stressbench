@@ -278,7 +278,7 @@ mod tests {
         let d = workloads_cpu::factories()
             .into_iter()
             .map(|f| f.descriptor())
-            .find(|d| d.id == "cpu.fft")
+            .find(|d| d.id == "cpu.heat")
             .unwrap();
         FormState::from_descriptor(&d).unwrap()
     }
@@ -426,7 +426,7 @@ mod tests {
         let d = workloads_storage::factories()
             .into_iter()
             .map(|f| f.descriptor())
-            .find(|d| d.id == "storage.random")
+            .find(|d| d.id == "storage.responsiveness")
             .unwrap();
         let storage = FormState::from_descriptor(&d).unwrap();
         let dir = storage.fields.iter().find(|f| f.key == "dir").unwrap();
