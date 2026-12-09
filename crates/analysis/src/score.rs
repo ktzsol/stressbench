@@ -47,7 +47,8 @@ const CLOCK_IGNORE_CHASE: &[&str] = &["hash_buffer_kib", "hash_rounds", "mix_ste
 ///
 /// cpu.clock cycle, mem.bandwidth write/copy/write_nt/copy_nt, gpu.raster and gpu.ray rows: measured 2026-12-09 on the
 /// reference system as the user runs it (GPU tune, PBO Curve Optimizer -25/-20 per CCD, manual memory tune), not at
-/// stock; values as measured.
+/// stock; values as measured. The cpu.clock cycle row was re-measured the same day after cycle mode switched to
+/// lockstep (every worker on the same method, one method per second).
 pub static REFERENCES: &[Reference] = &[
     Reference {
         workload_id: "cpu.heat",
@@ -93,7 +94,7 @@ pub static REFERENCES: &[Reference] = &[
         workload_id: "cpu.clock",
         version: "1.0.0",
         variant: "cycle",
-        ops_per_sec: 4.264e10,
+        ops_per_sec: 3.300e10,
         params_json: r#"{"chase_hops":2000000,"chase_size_kib":8192,"hash_buffer_kib":256,"hash_rounds":1500,"method":"cycle","mix_steps":3700000,"sort_elements":65536,"sort_rounds":110}"#,
         ignore_params: &[],
     },
@@ -461,7 +462,7 @@ mod tests {
         assert_eq!(sel.unit("cycle"), Some("hash-words"));
         let cycle = reference_variant("cpu.clock", "1.0.0", "cycle").expect("cycle");
         assert_eq!(lookup("cpu.clock", "1.0.0", Some("cycle")), RefLookup::Exact(cycle));
-        assert_eq!(cycle.ops_per_sec, 4.264e10);
+        assert_eq!(cycle.ops_per_sec, 3.300e10);
         assert!(cycle.ignore_params.is_empty()); // cycle runs all four methods, so every param counts
         // An unknown method has no row to borrow: the units differ across the methods.
         assert_eq!(lookup("cpu.clock", "1.0.0", None), RefLookup::Missing);

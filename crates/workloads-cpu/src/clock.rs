@@ -6,6 +6,7 @@ use crate::int_mix::{self, MixState};
 use crate::integer_hash::{self, HashState};
 use crate::sort::{self, SortState};
 use serde_json::{Value, json};
+use std::time::{Duration, Instant};
 use workload_api::{
     CONTRACT_VERSION, Descriptor, ErrorKind, IterationResult, Requirements, VerifyLevel, VerifyOutcome, WlError,
     Workload, WorkloadClass, WorkloadFactory, WorkerCtx,
@@ -14,13 +15,26 @@ use workload_api::{
 const METHODS: [&str; 5] = ["hash", "mix", "sort", "chase", "cycle"];
 const DEFAULT_METHOD: &str = "cycle";
 
-/// The scalar methods cycle mode runs, in order (iteration `n` runs `ORDER[n % 4]`).
+/// The scalar methods cycle mode runs, in order, one per [`CYCLE_SLOT`] on every worker at once.
 const ORDER: [Method; 4] = [Method::Hash, Method::Mix, Method::Sort, Method::Chase];
 
-/// Cycle-mode op weights, indexed like [`ORDER`]: reference ops/s of `hash` divided by the reference ops/s of that
-/// method (3.318e10 / 8.803e9, / 2.640e9, / 7.656e8), so one "hash-word" is the work the reference system does in
-/// the time it hashes one word. Changing these changes cycle results: bump the descriptor version.
-const CYCLE_WEIGHT: [f64; 4] = [1.0, 3.769, 12.568, 43.338];
+/// Length of one cycle-mode slot: every worker runs `ORDER[slot % 4]` in it. Lockstep matters because the weights
+/// hold only when every thread runs the same method: methods scale very differently with SMT siblings and shared
+/// L3/memory (hash x1.85 from SMT, mix and chase x1.0 on a 9950X3D), so workers drifting through methods (the old
+/// one-per-iteration order) ran every method faster than its weight assumed and read ~30% high.
+const CYCLE_SLOT: Duration = Duration::from_secs(1);
+
+/// Cycle-mode op weights, indexed like [`ORDER`]: reference ops/s of `hash` divided by that method's ops/s on the
+/// reference system with every thread running the method (mix and sort: the row ratios 3.318e10 / 8.803e9 and
+/// / 2.640e9; chase: hash 32.6 G words/s over chase 910 M loads/s measured back to back on 2026-12-09, because
+/// chase now runs ~18% above its row), so one "hash-word" is the work the reference system does in the time it
+/// hashes one word. Changing these changes cycle results: bump the descriptor version.
+const CYCLE_WEIGHT: [f64; 4] = [1.0, 3.769, 12.568, 35.82];
+
+/// The method of the cycle slot `since_epoch` falls in.
+fn cycle_method(since_epoch: Duration) -> Method {
+    ORDER[((since_epoch.as_nanos() / CYCLE_SLOT.as_nanos()) % ORDER.len() as u128) as usize]
+}
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 enum Method {
@@ -62,8 +76,8 @@ impl WorkloadFactory for ClockFactory {
                           power plan, temperature or power limits. Per-core top boost needs core-cycle pinning (the \
                           GUI selects it for CPU Clock). Methods: hash (serial xor, rotate and multiply chain), mix \
                           (multiply, popcount and 64-bit divide lanes), sort (branchy sort), chase (dependent pointer \
-                          chase through L2/L3) and cycle (all four in turn, one per iteration). Every result is \
-                          checked against a golden value."
+                          chase through L2/L3) and cycle (all four in turn, every worker on the same method, \
+                          switching each second). Every result is checked against a golden value."
                 .into(),
             stresses: vec![
                 "CPU cores".to_string(),
@@ -153,8 +167,9 @@ impl WorkloadFactory for ClockFactory {
 struct Clock {
     /// The one method this run uses; None = cycle (all four).
     single: Option<Method>,
-    /// Iterations run so far (cycle mode picks `ORDER[iter % 4]`).
-    iter: u64,
+    /// Start of this worker's cycle slots, anchored at the first cycle-mode `run_iteration`. The engine starts every
+    /// worker of a repeat through one gate, so all workers' slots line up and each repeat starts at hash.
+    epoch: Option<Instant>,
     hash: Option<HashState>,
     mix: Option<MixState>,
     sort: Option<SortState>,
@@ -173,6 +188,15 @@ impl Clock {
             Method::Sort => self.sort.as_mut().ok_or_else(not_prepared)?.run(),
             Method::Chase => self.chase.as_mut().ok_or_else(not_prepared)?.run(),
         })
+    }
+
+    /// One iteration of `m` in cycle mode, with ops weighted into hash-words.
+    fn run_cycle(&mut self, m: Method) -> Result<IterationResult, WlError> {
+        let r = self.run_method(m)?;
+        // Cycle mode: ops in hash-words, bytes as counted, no latency metric (it would cover a quarter of the
+        // iterations).
+        let ops = (r.ops as f64 * m.weight()).round() as u64;
+        Ok(IterationResult { ops, bytes: r.bytes, extra: Vec::new() })
     }
 }
 
@@ -198,7 +222,7 @@ impl Workload for Clock {
         let sort = if wants(Method::Sort) { Some(SortState::prepare(ctx, params)?) } else { None };
         let chase = if wants(Method::Chase) { Some(ChaseState::prepare(ctx, params)?) } else { None };
         self.single = single;
-        self.iter = 0;
+        self.epoch = None; // prepare runs before the engine's start gate, so it must not anchor the slots
         self.hash = hash;
         self.mix = mix;
         self.sort = sort;
@@ -213,13 +237,10 @@ impl Workload for Clock {
                 Ok(IterationResult { ops: r.ops, bytes: r.bytes, extra: r.extra })
             }
             None => {
-                let m = ORDER[(self.iter % ORDER.len() as u64) as usize];
-                self.iter += 1;
-                let r = self.run_method(m)?;
-                // Cycle mode: ops in hash-words, bytes as counted, no latency metric (it would cover a quarter of the
-                // iterations).
-                let ops = (r.ops as f64 * m.weight()).round() as u64;
-                Ok(IterationResult { ops, bytes: r.bytes, extra: Vec::new() })
+                // An iteration that starts in a slot runs that slot's method to its end (no splitting, no waiting).
+                let epoch = *self.epoch.get_or_insert_with(Instant::now);
+                let m = cycle_method(epoch.elapsed());
+                self.run_cycle(m)
             }
         }
     }
@@ -300,24 +321,63 @@ mod tests {
     }
 
     #[test]
-    fn cycle_runs_the_methods_in_order_with_weights() {
+    fn cycle_method_follows_the_slots() {
+        let ms = Duration::from_millis;
+        assert_eq!(cycle_method(ms(0)), Method::Hash);
+        assert_eq!(cycle_method(ms(999)), Method::Hash);
+        assert_eq!(cycle_method(ms(1000)), Method::Mix);
+        assert_eq!(cycle_method(ms(2500)), Method::Sort);
+        assert_eq!(cycle_method(ms(3999)), Method::Chase);
+        assert_eq!(cycle_method(ms(4000)), Method::Hash);
+        assert_eq!(cycle_method(Duration::from_secs(4 * 1000 + 1)), Method::Mix);
+    }
+
+    #[test]
+    fn cycle_weights_each_method() {
         let c = ctx(0);
         let mut cycle = make("cycle");
         let mut single: Vec<IterationResult> = Vec::new();
         for m in ["hash", "mix", "sort", "chase"] {
             single.push(make(m).run_iteration(&c).expect("single"));
         }
-        for i in 0..8 {
-            let r = cycle.run_iteration(&c).expect("iter");
-            let k = i % 4;
-            assert_eq!(r.ops, weighted(single[k].ops, ORDER[k]), "iteration {i}");
-            assert_eq!(r.bytes, single[k].bytes, "iteration {i}");
-            assert!(r.extra.is_empty(), "iteration {i}");
+        for k in 0..4 {
+            let r = cycle.run_cycle(ORDER[k]).expect("iter");
+            assert_eq!(r.ops, weighted(single[k].ops, ORDER[k]), "method {k}");
+            assert_eq!(r.bytes, single[k].bytes, "method {k}");
+            assert!(r.extra.is_empty(), "method {k}");
         }
         assert_eq!(cycle.verify(&c, VerifyLevel::Full), VerifyOutcome::Pass);
         // hash is unweighted, the others are scaled
         assert_eq!(single[0].ops, 512 * 2);
         assert_eq!(weighted(single[1].ops, Method::Mix), (200.0 * 8.0 * 3.769_f64).round() as u64);
+        assert_eq!(weighted(single[3].ops, Method::Chase), (37.0 * 35.82_f64).round() as u64);
+    }
+
+    #[test]
+    fn cycle_run_iteration_starts_at_hash_and_follows_the_slot() {
+        let c = ctx(0);
+        let mut single: Vec<IterationResult> = Vec::new();
+        for m in ["hash", "mix", "sort", "chase"] {
+            single.push(make(m).run_iteration(&c).expect("single"));
+        }
+        let mut cycle = make("cycle");
+        assert!(cycle.epoch.is_none(), "prepare must not anchor the slots");
+        let r = cycle.run_iteration(&c).expect("first");
+        assert!(cycle.epoch.is_some());
+        assert_eq!(r.ops, weighted(single[0].ops, Method::Hash), "first slot is hash");
+        // The slot can change while the iteration starts, so accept the method read just before or just after.
+        let epoch = cycle.epoch.expect("epoch");
+        let before = cycle_method(epoch.elapsed());
+        let r = cycle.run_iteration(&c).expect("second");
+        let after = cycle_method(epoch.elapsed());
+        let ok = |m: Method| {
+            let k = ORDER.iter().position(|o| *o == m).expect("in order");
+            r.ops == weighted(single[k].ops, m)
+        };
+        assert!(ok(before) || ok(after), "ops {} match neither {before:?} nor {after:?}", r.ops);
+        // Re-preparing starts a new repeat: the epoch is cleared.
+        cycle.prepare(&c, &small("cycle")).expect("prepare");
+        assert!(cycle.epoch.is_none());
     }
 
     #[test]
@@ -363,8 +423,8 @@ mod tests {
         let mut w = make("cycle");
         w.mix.as_mut().expect("mix").corrupt();
         w.sort.as_mut().expect("sort").corrupt();
-        for _ in 0..4 {
-            w.run_iteration(&c).expect("iter");
+        for m in ORDER {
+            w.run_cycle(m).expect("iter");
         }
         match w.verify(&c, VerifyLevel::Full) {
             VerifyOutcome::Fail { errors, detail } => {
