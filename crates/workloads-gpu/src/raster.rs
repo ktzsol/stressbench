@@ -3,7 +3,8 @@
 //! assets); one generic `Raster<B>` serves both backends. The GPU time of the rendered frames is measured with
 //! timestamps. The color logic op is XOR, so the final image is the XOR accumulation of every fragment of every frame;
 //! after each iteration a GPU check pass (`check::EqCheck`) compares that image with a golden frame that lives in GPU
-//! memory, and only the small error report is read back.
+//! memory, and only the small error report is read back. The pixel shader's `shade_iters` rounds feed a chaotic state
+//! whose final value is part of every covered pixel's colour, so the check sees every round.
 use crate::DEVICE_TEXT;
 use crate::api::ApiSwitch;
 use crate::chain::{MAX_SUBMIT_MS, param_i64, param_u64};
@@ -172,7 +173,8 @@ fn parse(params: &Value) -> Result<Params, WlError> {
     })
 }
 
-/// The 32-byte push block; word 0 (the frame index) is overwritten per frame by `Gpu::run_gfx`.
+/// The 32-byte push block; word 0 (the frame index) is overwritten per frame by `Gpu::run_gfx`. Word 7 is the shader's
+/// test-only `fault_round` hook and is always 0 here.
 fn push_block(p: &Params, seed: u32) -> [u8; PUSH_BYTES as usize] {
     let words = [0, p.objects, p.detail, p.shade, p.width, p.height, seed, 0u32];
     let mut b = [0u8; PUSH_BYTES as usize];
@@ -304,6 +306,12 @@ impl<B: GpuBackend> Prepared<B> {
             return Err(too_slow(ms4, objects));
         }
         Ok((target_ms as f64 / ms4.max(1e-6)).round().clamp(1.0, MAX_FRAMES) as u32)
+    }
+
+    /// Test-only fault hook (push word 7): 0 = off; `round` >= 1 perturbs shading round `round` (1-based).
+    #[cfg(test)]
+    fn set_fault_round(&mut self, round: u32) {
+        self.push[28..32].copy_from_slice(&round.to_le_bytes());
     }
 
     /// Replaces the device-resident golden with `words` (via a temporary Upload buffer).
@@ -511,6 +519,7 @@ mod tests {
         let p = parse(&json!({ "width": 640, "height": 360, "objects": 7, "detail": 5, "shade_iters": 3 })).unwrap();
         let b = push_block(&p, 0xDEAD_BEEF);
         let word = |i: usize| u32::from_le_bytes([b[i * 4], b[i * 4 + 1], b[i * 4 + 2], b[i * 4 + 3]]);
+        // word 7 = fault_round, test-only, always 0 here
         assert_eq!([word(0), word(1), word(2), word(3), word(4), word(5), word(6), word(7)], [0, 7, 5, 3, 640, 360, 0xDEAD_BEEF, 0]);
     }
 
@@ -559,6 +568,45 @@ mod tests {
         println!("coverage {pct:.1}%, frames/submit {frames}");
         assert!(pct >= 5.0, "coverage {pct}%");
         w.teardown();
+    }
+
+    /// A fault injected into shading round 1, the middle round or the last round of the default scene must make the
+    /// check fail on most covered pixels: every round reaches the checked image.
+    fn fault_rounds_detected<B: GpuBackend>(api: &str) {
+        let c = ctx();
+        let mut w = Raster::<B> { state: None };
+        w.prepare(&c, &RasterFactory.descriptor().default_params).expect("prepare");
+        w.run_iteration(&c).expect("iteration");
+        assert_eq!(w.verify(&c, VerifyLevel::Full), VerifyOutcome::Pass, "{api}: unfaulted baseline");
+        let covered = {
+            let p = w.state.as_mut().expect("prepared");
+            (p.coverage_pct / 100.0 * f64::from(p.width * p.height)) as u64
+        };
+        for round in [1, DEFAULT_SHADE as u32 / 2, DEFAULT_SHADE as u32] {
+            w.state.as_mut().expect("prepared").set_fault_round(round);
+            w.run_iteration(&c).expect("iteration");
+            match w.verify(&c, VerifyLevel::Full) {
+                VerifyOutcome::Fail { errors, detail } => {
+                    println!("{api} round {round}: {errors} mismatching pixels (frame-0 coverage {covered})");
+                    assert!(detail.contains("GPU-resident golden"), "{api} round {round}: {detail}");
+                    assert!(
+                        errors >= covered / 2,
+                        "{api} round {round}: only {errors} mismatching pixels, frame-0 coverage {covered}"
+                    );
+                }
+                VerifyOutcome::Pass => panic!("{api} round {round}: fault not detected"),
+            }
+            w.state.as_mut().expect("prepared").set_fault_round(0);
+            w.run_iteration(&c).expect("iteration");
+            assert_eq!(w.verify(&c, VerifyLevel::Full), VerifyOutcome::Pass, "{api} round {round}: not reversible");
+        }
+        w.teardown();
+    }
+
+    #[test]
+    #[ignore = "needs a Vulkan GPU"]
+    fn default_scene_fault_in_any_shading_round_is_detected() {
+        fault_rounds_detected::<vk::Gpu>("vulkan");
     }
 
     #[test]
@@ -691,6 +739,12 @@ mod tests {
             let (frames, ops, ms) = run_size(RasterFactory.descriptor().default_params);
             let ms = ms.expect("timestamps");
             println!("gpu.raster (d3d12) defaults: {frames} frames/submit, {:.3} Gpix/s ({ms:.1} ms)", ops as f64 / (ms * 1e6));
+        }
+
+        #[test]
+        #[ignore = "needs a D3D12 GPU"]
+        fn default_scene_fault_in_any_shading_round_is_detected() {
+            fault_rounds_detected::<Dx>("d3d12");
         }
 
         #[test]

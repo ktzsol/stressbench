@@ -1,6 +1,11 @@
 // gpu.raster pixel shader: Blinn-Phong with 4 fixed point lights plus ambient, then shade_iters rounds of procedural
-// ALU work (domain-warped value-noise style) on the world position that modulate the albedo.
+// ALU work (domain-warped value-noise style) on the world position. The rounds evolve a bounded chaotic state (no
+// decay) whose final value sets a quarter of every covered pixel's colour, so a fault in any round changes the
+// checked image.
 #include "raster_common.hlsli"
+
+static const float FAULT_EPS = 1.0 / 1048576.0; // 2^-20: test-only fault perturbation (see Push.fault_round)
+static const float TAU = 6.2831853;
 
 #ifdef RASTER_UINT_RT
 // D3D12: logic ops need an integer render target (R8G8B8A8_UINT); same bytes as the UNORM store would write.
@@ -29,18 +34,22 @@ float4 main(VSOut i) : SV_Target0
         spec += lcol[k] * pow(max(dot(n, hv), 0.0), 48.0) * att;
     }
 
-    float3 p = i.wpos * 0.7;
-    float m = 0.0;
-    float amp = 0.5;
+    // shade_iters rounds of a bounded, non-decaying chaotic state: m carries a perturbation forward additively (mod 1)
+    // and p expands it (x8.56 per round), so nothing decays and a fault in any round changes the final m.
+    float3 p = frac(i.wpos * 0.137) * 8.0; // bounded state in [0, 8)
+    float m = 0.0;                         // wrapped accumulator in [0, 1)
     for (uint it = 0; it < pc.shade_iters; it++)
     {
-        float3 q = p + float3(sin(p.y * 1.7 + m), sin(p.z * 1.3 + m), sin(p.x * 1.9 + m));
-        m += amp * frac(sin(dot(q, float3(12.9898, 78.233, 37.719))) * 43758.5453);
-        amp *= 0.93;
-        p = p * 1.07 + q * 0.1;
+        float mt = m * TAU;
+        float3 q = p + float3(sin(p.y * 1.7 + mt), sin(p.z * 1.3 + mt), sin(p.x * 1.9 + mt));
+        float h = frac(sin(dot(q, float3(12.9898, 78.233, 37.719))) * 43758.5453);
+        float f = (it + 1 == pc.fault_round) ? FAULT_EPS : 0.0;
+        m = frac(m + 0.5 * h + f);
+        p = frac(p * 1.07 + q * 0.1) * 8.0;
     }
-    float tex = lerp(0.7, 1.3, frac(m));
-    float3 c = i.albedo * lit * tex + spec * 0.4;
+    // Integer hash of m's bits: any bit change of m changes hf, so every round reaches the checked colour.
+    float hf = (float)(lowbias32(asuint(m)) >> 8) * (1.0 / 16777216.0);
+    float3 c = saturate(i.albedo * lit + spec * 0.4) * 0.75 + 0.25 * hf;
 #ifdef RASTER_UINT_RT
     return uint4(uint3(round(saturate(c) * 255.0)), 255u);
 #else

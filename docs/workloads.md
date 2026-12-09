@@ -266,7 +266,8 @@ GPU against a golden. Runs on DirectX 12 or Vulkan (`api`).
 The scene is an animated grid of procedurally generated tori with depth testing and a Blinn-Phong pixel shader with
 extra procedural ALU work, rendered frame after frame without a window. The color logic op is XOR (on an R8G8B8A8_UINT
 render target in Direct3D 12), so the final image accumulates every fragment of every frame; it is compared with a
-golden held in GPU memory by a check pass after every iteration and only a small error report is read back.
+golden held in GPU memory by a check pass after every iteration and only a small error report is read back. Every
+`shade_iters` round of the pixel shader feeds a quarter of each pixel's colour, so the check covers all of them.
 
 The default scene is 2560x1440 and runs at about 110 FPS on the reference RTX 5080. It has no reference yet:
 the score shows "no reference" until it is measured.

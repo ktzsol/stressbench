@@ -19,7 +19,7 @@ All notable changes to Stressbench are documented here. The format follows Keep 
   same GPU in Direct3D 12 and Vulkan. The default (`-1`) is the first GPU the workload can use.
 - The default raster and ray scenes render at 2560x1440 (about 100 to 135 FPS on the reference RTX 5080). Their
   scores show "no reference" until a new reference is measured. `gpu.compute` keeps its scores, one reference per
-  `math`.
+  `math`. Every shading round of `gpu.raster` now reaches the checked image.
 
 ## [0.1.1] - 2026-12-08
 

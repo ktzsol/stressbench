@@ -9,7 +9,7 @@ struct Push
     uint width;
     uint height;
     uint seed;
-    uint pad;
+    uint fault_round; // test-only fault hook: 0 = off; r >= 1 perturbs shading round r (1-based). Always 0 in production.
 };
 
 #ifdef __spirv__
