@@ -2126,9 +2126,9 @@ mod tests {
     }
 
     /// Built-in (workload id, variant) pairs that wait for a reference the user measures on the reference system;
-    /// "" = a workload without a variant selector. gpu.raster and gpu.ray: the default scenes were retuned to
-    /// 2560x1440 at about 120 FPS and wait for the user's reference runs. Remove an entry when its row lands in
-    /// analysis::score::REFERENCES.
+    /// "" = a workload without a variant selector. gpu.raster and gpu.ray: the default scenes were retuned to 1920x1080
+    /// at about 60 FPS on an RTX 4060 class GPU and wait for the user's reference runs. Remove an entry when its row
+    /// lands in analysis::score::REFERENCES.
     const AWAITING_REFERENCE: &[(&str, &str)] =
         &[("gpu.raster", "d3d12"), ("gpu.raster", "vulkan"), ("gpu.ray", "d3d12"), ("gpu.ray", "vulkan")];
 

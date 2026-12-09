@@ -46,17 +46,17 @@ const MAX_RECORDS: u32 = 64;
 const DEFAULT_TARGET_MS: u64 = 100;
 const MIN_WIDTH: u64 = 64;
 const MAX_WIDTH: u64 = 7680;
-const DEFAULT_WIDTH: u64 = 2560;
+const DEFAULT_WIDTH: u64 = 1920;
 const MIN_HEIGHT: u64 = 64;
 const MAX_HEIGHT: u64 = 4320;
-const DEFAULT_HEIGHT: u64 = 1440;
+const DEFAULT_HEIGHT: u64 = 1080;
 const MAX_OBJECTS: u64 = 262_144;
 const DEFAULT_OBJECTS: u64 = 4096;
 const MIN_DETAIL: u64 = 3;
 const MAX_DETAIL: u64 = 512;
 const DEFAULT_DETAIL: u64 = 64;
 const MAX_RAYS: u64 = 64;
-const DEFAULT_RAYS: u64 = 26;
+const DEFAULT_RAYS: u64 = 15;
 const MAX_TARGET_MS: u64 = 2000;
 const MAX_FRAMES: f64 = 4096.0;
 /// Pixel strides of the calibration ramp, coarsest first.
@@ -80,7 +80,7 @@ const INSTANCE_SEED: u64 = 0x5EED_7007;
 /// created run at Vulkan speed (and stay fast to their end), later PSOs in the same process are slow immediately, and
 /// rebuilding the AS does not restore it. Cause unconfirmed (consistent with the driver swapping shader variants);
 /// the D3D12 background-processing switch is untested (SetBackgroundProcessingMode -> 0x887A002D, Developer Mode
-/// off). At the 2560x1440, 26-ray defaults (2026-12-08, same GPU) D3D12 measured faster instead: 133 vs 98 FPS.
+/// off). At the then-default 2560x1440, 26-ray scene (2026-12-08, same GPU) D3D12 measured faster instead: 133 vs 98 FPS.
 pub(crate) struct RtFactory;
 
 impl WorkloadFactory for RtFactory {
@@ -773,11 +773,11 @@ mod tests {
         assert_eq!(
             p,
             Params {
-                width: 2560,
-                height: 1440,
+                width: 1920,
+                height: 1080,
                 objects: 4096,
                 detail: 64,
-                rays: 26,
+                rays: 15,
                 target_ms: 100,
                 device: -1,
                 visible: false

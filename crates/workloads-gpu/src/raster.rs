@@ -53,17 +53,17 @@ const MAX_RECORDS: u32 = 64;
 const DEFAULT_TARGET_MS: u64 = 100;
 const MIN_WIDTH: u64 = 64;
 const MAX_WIDTH: u64 = 7680;
-const DEFAULT_WIDTH: u64 = 2560;
+const DEFAULT_WIDTH: u64 = 1920;
 const MIN_HEIGHT: u64 = 64;
 const MAX_HEIGHT: u64 = 4320;
-const DEFAULT_HEIGHT: u64 = 1440;
+const DEFAULT_HEIGHT: u64 = 1080;
 const MAX_OBJECTS: u64 = 65_536;
 const DEFAULT_OBJECTS: u64 = 1024;
 const MIN_DETAIL: u64 = 3;
 const MAX_DETAIL: u64 = 256;
 const DEFAULT_DETAIL: u64 = 48;
 const MAX_SHADE: u64 = 1024;
-const DEFAULT_SHADE: u64 = 320;
+const DEFAULT_SHADE: u64 = 300;
 const MAX_FRAMES: f64 = 4096.0;
 
 pub(crate) struct RasterFactory;
@@ -577,11 +577,11 @@ mod tests {
         assert_eq!(
             p,
             Params {
-                width: 2560,
-                height: 1440,
+                width: 1920,
+                height: 1080,
                 objects: 1024,
                 detail: 48,
-                shade: 320,
+                shade: 300,
                 target_ms: 100,
                 device: -1,
                 visible: false

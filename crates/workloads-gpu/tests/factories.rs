@@ -231,19 +231,19 @@ fn raster_schema() {
     let props = &d.params_schema["properties"];
     let bounds = |k: &str| (props[k]["minimum"].clone(), props[k]["maximum"].clone(), props[k]["default"].clone());
     let j = |a: u64, b: u64, c: u64| (serde_json::json!(a), serde_json::json!(b), serde_json::json!(c));
-    // 2560x1440; shade_iters 320 (FPS measured on the reference RTX 5080, see docs/workloads.md).
-    assert_eq!(bounds("width"), j(64, 7680, 2560));
-    assert_eq!(bounds("height"), j(64, 4320, 1440));
+    // 1920x1080; shade_iters 300 (about 60 FPS estimated on an RTX 4060, see docs/workloads.md).
+    assert_eq!(bounds("width"), j(64, 7680, 1920));
+    assert_eq!(bounds("height"), j(64, 4320, 1080));
     assert_eq!(bounds("objects"), j(1, 65_536, 1024));
     assert_eq!(bounds("detail"), j(3, 256, 48));
-    assert_eq!(bounds("shade_iters"), j(0, 1024, 320));
+    assert_eq!(bounds("shade_iters"), j(0, 1024, 300));
     assert_eq!(bounds("target_ms"), j(10, 250, 100));
     assert!(props.get("threads").is_none(), "must not clash with the engine run-level threads");
     assert_eq!(
         d.default_params,
         serde_json::json!({
-            "api": "d3d12", "width": 2560u64, "height": 1440u64, "objects": 1024u64, "detail": 48u64,
-            "shade_iters": 320u64, "target_ms": 100u64, "device": -1, "visible": false
+            "api": "d3d12", "width": 1920u64, "height": 1080u64, "objects": 1024u64, "detail": 48u64,
+            "shade_iters": 300u64, "target_ms": 100u64, "device": -1, "visible": false
         })
     );
     let v = jsonschema::validator_for(&d.params_schema).expect("schema");
@@ -264,17 +264,17 @@ fn ray_schema() {
     let props = &d.params_schema["properties"];
     let bounds = |k: &str| (props[k]["minimum"].clone(), props[k]["maximum"].clone(), props[k]["default"].clone());
     let j = |a: u64, b: u64, c: u64| (serde_json::json!(a), serde_json::json!(b), serde_json::json!(c));
-    assert_eq!(bounds("width"), j(64, 7680, 2560));
-    assert_eq!(bounds("height"), j(64, 4320, 1440));
+    assert_eq!(bounds("width"), j(64, 7680, 1920));
+    assert_eq!(bounds("height"), j(64, 4320, 1080));
     assert_eq!(bounds("objects"), j(1, 262_144, 4096));
     assert_eq!(bounds("detail"), j(3, 512, 64));
-    assert_eq!(bounds("rays"), j(1, 64, 26));
+    assert_eq!(bounds("rays"), j(1, 64, 15));
     assert_eq!(bounds("target_ms"), j(10, 2000, 100));
     assert!(props.get("threads").is_none(), "must not clash with the engine run-level threads");
     assert_eq!(
         d.default_params,
         serde_json::json!({
-            "api": "d3d12", "width": 2560u64, "height": 1440u64, "objects": 4096u64, "detail": 64u64, "rays": 26u64,
+            "api": "d3d12", "width": 1920u64, "height": 1080u64, "objects": 4096u64, "detail": 64u64, "rays": 15u64,
             "target_ms": 100u64, "device": -1, "visible": false
         })
     );
