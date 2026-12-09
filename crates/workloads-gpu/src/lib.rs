@@ -17,6 +17,7 @@ mod pcie;
 mod power;
 mod raster;
 mod rt;
+mod visible;
 #[allow(unsafe_code)]
 mod vk;
 mod vram;

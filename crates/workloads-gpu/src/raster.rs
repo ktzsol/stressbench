@@ -1,15 +1,18 @@
 //! `gpu.raster` (Vulkan 1.3 dynamic rendering or Direct3D 12, chosen by the `api` param; D3D12 on Windows only): an
-//! offscreen, procedurally generated, animated 3D scene drawn with a graphics pipeline (no window, no swapchain, no
-//! assets); one generic `Raster<B>` serves both backends. The GPU time of the rendered frames is measured with
-//! timestamps. The color logic op is XOR, so the final image is the XOR accumulation of every fragment of every frame;
-//! after each iteration a GPU check pass (`check::EqCheck`) compares that image with a golden frame that lives in GPU
-//! memory, and only the small error report is read back. The pixel shader's `shade_iters` rounds feed a chaotic state
-//! whose final value is part of every covered pixel's colour, so the check sees every round.
+//! offscreen, procedurally generated, animated 3D scene drawn with a graphics pipeline (no window or swapchain unless
+//! the `visible` param is on, no assets); one generic `Raster<B>` serves both backends. The GPU time of the rendered
+//! frames is measured with timestamps. The color logic op is XOR, so the final image is the XOR accumulation of every
+//! fragment of every frame; after each iteration a GPU check pass (`check::EqCheck`) compares that image with a golden
+//! frame that lives in GPU memory, and only the small error report is read back. The pixel shader's `shade_iters`
+//! rounds feed a chaotic state whose final value is part of every covered pixel's colour, so the check sees every round.
 use crate::DEVICE_TEXT;
 use crate::api::ApiSwitch;
-use crate::chain::{MAX_SUBMIT_MS, param_i64, param_u64};
+use crate::chain::{MAX_SUBMIT_MS, param_bool, param_i64, param_u64};
 use crate::check::{EqCheck, describe_report};
-use crate::backend::{BufCopy, BufKind, GfxJob, GfxPass, GpuBackend, ImageKind, MAX_TIMED_FRAMES, QueueNeed, Shader};
+use crate::backend::{
+    BufCopy, BufKind, DisplayFrame, GfxJob, GfxPass, GpuBackend, ImageKind, MAX_TIMED_FRAMES, QueueNeed, Shader,
+};
+use crate::visible::{FpsMeter, raster_title};
 use crate::vk;
 use serde_json::{Value, json};
 use std::time::{Duration, Instant};
@@ -83,7 +86,7 @@ impl WorkloadFactory for RasterFactory {
                 "$schema": "https://json-schema.org/draft/2020-12/schema",
                 "type": "object",
                 "additionalProperties": false,
-                "x-order": ["api", "width", "height", "objects", "detail", "shade_iters", "device", "target_ms"],
+                "x-order": ["api", "width", "height", "objects", "detail", "shade_iters", "device", "target_ms", "visible"],
                 "x-variant": { "param": "api", "units": { "d3d12": "pixel", "vulkan": "pixel" } },
                 "properties": {
                     "api": {
@@ -118,13 +121,17 @@ impl WorkloadFactory for RasterFactory {
                     "device": {
                         "type": "integer", "minimum": -1, "maximum": 15, "default": -1,
                         "description": DEVICE_TEXT
+                    },
+                    "visible": {
+                        "type": "boolean", "default": false,
+                        "description": "Show the scene in a window while it runs (slower; the score gets a caveat)"
                     }
                 }
             }),
             default_params: json!({
                 "api": "d3d12", "width": DEFAULT_WIDTH, "height": DEFAULT_HEIGHT, "objects": DEFAULT_OBJECTS,
                 "detail": DEFAULT_DETAIL, "shade_iters": DEFAULT_SHADE, "target_ms": DEFAULT_TARGET_MS,
-                "device": -1
+                "device": -1, "visible": false
             }),
             ops_unit: "pixel".into(),
             requirements: Requirements::default(),
@@ -151,6 +158,7 @@ struct Params {
     shade: u32,
     target_ms: u64,
     device: i64,
+    visible: bool,
 }
 
 fn parse(params: &Value) -> Result<Params, WlError> {
@@ -161,6 +169,7 @@ fn parse(params: &Value) -> Result<Params, WlError> {
     let shade = param_u64(params, "shade_iters", DEFAULT_SHADE, 0, MAX_SHADE)?;
     let target_ms = param_u64(params, "target_ms", DEFAULT_TARGET_MS, 10, 250)?;
     let device = param_i64(params, "device", -1, -1, 15)?;
+    let visible = param_bool(params, "visible", false)?;
     // Every value is bounded by the limits above.
     Ok(Params {
         width: width as u32,
@@ -170,6 +179,7 @@ fn parse(params: &Value) -> Result<Params, WlError> {
         shade: shade as u32,
         target_ms,
         device,
+        visible,
     })
 }
 
@@ -199,9 +209,71 @@ enum Mode {
     Check,
 }
 
+/// The window and the resources of the untimed display frame (visible mode). The display kernel has the logic op off, so
+/// the frame is one opaque image; it has its own images, so the checked stress pass is never touched.
+struct Visible<B: GpuBackend> {
+    display: B::Display,
+    kernel: B::GfxKernel,
+    color: B::Image,
+    depth: B::Image,
+    /// The push block with shade_iters = 0 (a clean, cheap display image); word 0 is the animation frame.
+    push: [u8; PUSH_BYTES as usize],
+    /// Animation clock: the display frame index is 60 per second since this instant.
+    start: Instant,
+    meter: FpsMeter,
+    /// Display frames actually presented (not skipped because the window was closed or minimized).
+    shown: u64,
+}
+
+impl<B: GpuBackend> Visible<B> {
+    /// Builds the display kernel, images and window and presents one frame (a smoke test: any error fails prepare).
+    fn open(gpu: &mut B, pr: &Params, seed: u32, vertex_count: u32, timeout: Duration) -> Result<Self, WlError> {
+        let (w, h) = (pr.width, pr.height);
+        let kernel = gpu.gfx_kernel(&VS, &PS, PUSH_BYTES, w, h, false)?;
+        let color = gpu.image(w, h, ImageKind::Color)?;
+        let depth = gpu.image(w, h, ImageKind::Depth)?;
+        let mut push = push_block(pr, seed);
+        // Word 3 = shade_iters: the display frame skips the shading rounds (the stress pass keeps them).
+        push[12..16].copy_from_slice(&0u32.to_le_bytes());
+        let display = gpu.display(&raster_title(B::API_NAME, w, h, None), w, h)?;
+        let mut v = Visible {
+            display,
+            kernel,
+            color,
+            depth,
+            push,
+            start: Instant::now(),
+            meter: FpsMeter::new(),
+            shown: 0,
+        };
+        v.show(gpu, pr.objects, vertex_count, timeout)?;
+        Ok(v)
+    }
+
+    /// Presents one display frame at the current wall-clock animation time.
+    fn show(&mut self, gpu: &mut B, objects: u32, vertex_count: u32, timeout: Duration) -> Result<(), WlError> {
+        let frame_index = (self.start.elapsed().as_secs_f64() * 60.0) as u32;
+        self.push[0..4].copy_from_slice(&frame_index.to_le_bytes());
+        let frame = DisplayFrame::Gfx {
+            kernel: &self.kernel,
+            color: &self.color,
+            depth: &self.depth,
+            push: &self.push,
+            vertex_count,
+            instance_count: objects,
+        };
+        if gpu.present(&mut self.display, &frame, timeout)? {
+            self.shown += 1;
+        }
+        Ok(())
+    }
+}
+
 /// Everything prepare creates. `gpu` is declared first so it drops (and idles the device) before the rest.
 struct Prepared<B: GpuBackend> {
     gpu: B,
+    /// Declared right after `gpu`, so the window goes down after the device is idle.
+    visible: Option<Visible<B>>,
     kernel: B::GfxKernel,
     eq: EqCheck<B>,
     color: B::Image,
@@ -332,7 +404,12 @@ impl<B: GpuBackend> Workload for Raster<B> {
     fn prepare(&mut self, ctx: &WorkerCtx, params: &Value) -> Result<(), WlError> {
         let pr = parse(params)?;
         let timeout = Duration::from_millis((20 * pr.target_ms).max(2000));
-        let gpu = B::open_with(u32::try_from(pr.device).ok(), QueueNeed::Graphics)?;
+        let dev = u32::try_from(pr.device).ok();
+        let gpu = if pr.visible {
+            B::open_present(dev, QueueNeed::Graphics)?
+        } else {
+            B::open_with(dev, QueueNeed::Graphics)?
+        };
         let (w, h) = (pr.width, pr.height);
         let info = gpu.caps();
         let cfg = |m: String| WlError::new(ErrorKind::Config, m);
@@ -349,7 +426,7 @@ impl<B: GpuBackend> Workload for Raster<B> {
 
         let color = gpu.image(w, h, ImageKind::Color)?;
         let depth = gpu.image(w, h, ImageKind::Depth)?;
-        let kernel = gpu.gfx_kernel(&VS, &PS, PUSH_BYTES, w, h)?;
+        let kernel = gpu.gfx_kernel(&VS, &PS, PUSH_BYTES, w, h, true)?;
         let words = w * h;
         let bytes = u64::from(words) * 4;
         let readback = gpu.buffer(bytes, BufKind::Device)?;
@@ -360,6 +437,7 @@ impl<B: GpuBackend> Workload for Raster<B> {
 
         let mut p = Prepared {
             gpu,
+            visible: None,
             kernel,
             eq,
             color,
@@ -419,11 +497,16 @@ impl<B: GpuBackend> Workload for Raster<B> {
                 format!("raster check self-test failed: {}", describe_report(&r)),
             ));
         }
+        if pr.visible {
+            let vertex_count = p.vertex_count;
+            p.visible = Some(Visible::open(&mut p.gpu, &pr, seed, vertex_count, p.timeout)?);
+        }
         self.state = Some(p);
         Ok(())
     }
 
     fn run_iteration(&mut self, _ctx: &WorkerCtx) -> Result<IterationResult, WlError> {
+        let start = Instant::now();
         let p = self.state.as_mut().ok_or_else(|| WlError::new(ErrorKind::Internal, "run_iteration before prepare"))?;
         let ns = p.submit(p.frames, p.objects, Mode::Check)?;
         let report = p.eq.read(&p.gpu)?;
@@ -442,6 +525,12 @@ impl<B: GpuBackend> Workload for Raster<B> {
         extra.push(Metric { name: "frames".into(), unit: "count".into(), value: f64::from(p.frames) });
         extra.push(Metric { name: "triangles".into(), unit: "count".into(), value: triangles });
         extra.extend(workload_api::frametime::encode(p.gpu.frame_ns()));
+        // Visible mode: one untimed display frame after the measured and checked pass (frame_ns was read above).
+        if let Some(v) = p.visible.as_mut() {
+            v.show(&mut p.gpu, p.objects, p.vertex_count, p.timeout)?;
+            let fps = v.meter.tick(start, p.frames);
+            B::set_display_title(&v.display, &raster_title(B::API_NAME, p.width, p.height, Some(fps)));
+        }
         Ok(IterationResult { ops, bytes: 0, extra })
     }
 
@@ -487,7 +576,16 @@ mod tests {
         let p = parse(&json!({})).unwrap();
         assert_eq!(
             p,
-            Params { width: 2560, height: 1440, objects: 1024, detail: 48, shade: 320, target_ms: 100, device: -1 }
+            Params {
+                width: 2560,
+                height: 1440,
+                objects: 1024,
+                detail: 48,
+                shade: 320,
+                target_ms: 100,
+                device: -1,
+                visible: false
+            }
         );
         let d = RasterFactory.descriptor();
         assert_eq!(parse(&d.default_params).unwrap(), p);
@@ -507,6 +605,8 @@ mod tests {
             json!({ "shade_iters": 1025 }),
             json!({ "target_ms": 5 }),
             json!({ "device": 16 }),
+            json!({ "visible": 1 }),
+            json!({ "visible": "yes" }),
         ] {
             assert_eq!(parse(&bad).expect_err(&bad.to_string()).kind, ErrorKind::Config, "{bad}");
         }
@@ -545,6 +645,7 @@ mod tests {
         let c = ctx();
         let mut w = Raster::<vk::Gpu> { state: None };
         w.prepare(&c, &json!({ "width": 640, "height": 360, "target_ms": 20 })).expect("prepare");
+        assert!(prepared(&mut w).visible.is_none(), "visible=false must not create a window");
         let frames = u64::from(prepared(&mut w).frames);
         for _ in 0..3 {
             let r = w.run_iteration(&c).expect("iteration");
@@ -607,6 +708,100 @@ mod tests {
     #[ignore = "needs a Vulkan GPU"]
     fn default_scene_fault_in_any_shading_round_is_detected() {
         fault_rounds_detected::<vk::Gpu>("vulkan");
+    }
+
+    const VISIBLE_SMALL: fn() -> Value =
+        || json!({ "width": 640, "height": 360, "target_ms": 20, "visible": true });
+
+    /// Visible mode: the stress, the check and the ops are as without a window, every display frame is presented, and
+    /// the display source image is a recognisable scene (not noise, not XOR-accumulated).
+    fn visible_runs_presents_and_verifies<B: GpuBackend>(api: &str) {
+        let c = ctx();
+        let mut w = Raster::<B> { state: None };
+        w.prepare(&c, &VISIBLE_SMALL()).expect("prepare");
+        let frames = u64::from(w.state.as_ref().expect("prepared").frames);
+        for _ in 0..3 {
+            let r = w.run_iteration(&c).expect("iteration");
+            assert_eq!(r.ops, frames * 640 * 360, "{api}");
+        }
+        {
+            let p = w.state.as_ref().expect("prepared");
+            let v = p.visible.as_ref().expect("visible state");
+            assert!(v.shown >= 3, "{api}: only {} display frames presented", v.shown);
+        }
+        assert_eq!(w.verify(&c, VerifyLevel::Full), VerifyOutcome::Pass, "{api}");
+        // Render the display source once more and read it back: opaque (an XOR accumulation would break alpha), with a
+        // covered fraction near the stress scene's frame-0 coverage (the same geometry at animation frame 0).
+        let p = w.state.as_mut().expect("prepared");
+        let v = p.visible.as_ref().expect("visible state");
+        let stress = GfxPass {
+            kernel: &v.kernel,
+            color: &v.color,
+            depth: &v.depth,
+            push: &v.push,
+            vertex_count: p.vertex_count,
+            instance_count: p.objects,
+            frames: 1,
+            frame_times: false,
+        };
+        let outs = [BufCopy { src: &p.readback, dst: &p.out }];
+        let job = GfxJob { zero: &[], stress, readback: &p.readback, check: None, copies_out: &outs };
+        p.gpu.run_gfx(&job, p.timeout).expect("display source frame");
+        let mut px = vec![0u32; (p.width * p.height) as usize];
+        p.gpu.read(&p.out, &mut px).expect("read");
+        assert!(px.iter().all(|&v| v >> 24 == 0xFF), "{api}: display image is not opaque");
+        let covered = px.iter().filter(|&&v| v != 0xFF00_0000).count();
+        let pct = covered as f64 * 100.0 / px.len() as f64;
+        println!("{api}: display coverage {pct:.1}% (stress frame 0: {:.1}%)", p.coverage_pct);
+        assert!(covered > 0, "{api}: display image is empty");
+        assert!(
+            pct >= p.coverage_pct * 0.5 && pct <= p.coverage_pct * 1.5,
+            "{api}: display coverage {pct:.1}% vs stress {:.1}%",
+            p.coverage_pct
+        );
+        w.teardown();
+        #[cfg(windows)]
+        assert_eq!(crate::d3d12::window::live_windows(), 0, "{api}: the window outlived teardown");
+    }
+
+    /// Closing the window hides it; the workload keeps running (no more display frames, same checks, quick teardown).
+    fn visible_window_close_keeps_running<B: GpuBackend>(api: &str) {
+        let c = ctx();
+        let mut w = Raster::<B> { state: None };
+        w.prepare(&c, &VISIBLE_SMALL()).expect("prepare");
+        let shown = {
+            let v = w.state.as_ref().expect("prepared").visible.as_ref().expect("visible state");
+            B::display_request_close(&v.display);
+            let t0 = Instant::now();
+            while B::display_showing(&v.display) {
+                assert!(t0.elapsed() < Duration::from_secs(2), "{api}: the window did not close");
+                std::thread::sleep(Duration::from_millis(10));
+            }
+            v.shown
+        };
+        for _ in 0..2 {
+            w.run_iteration(&c).expect("iteration");
+        }
+        let after = w.state.as_ref().expect("prepared").visible.as_ref().expect("visible state").shown;
+        assert_eq!(after, shown, "{api}: frames were presented to a closed window");
+        assert_eq!(w.verify(&c, VerifyLevel::Full), VerifyOutcome::Pass, "{api}");
+        let t0 = Instant::now();
+        w.teardown();
+        assert!(t0.elapsed() < Duration::from_secs(5), "{api}: teardown took {:?}", t0.elapsed());
+        #[cfg(windows)]
+        assert_eq!(crate::d3d12::window::live_windows(), 0, "{api}: the window outlived teardown");
+    }
+
+    #[test]
+    #[ignore = "needs a Vulkan GPU and a desktop"]
+    fn visible_runs_presents_and_verifies_vulkan() {
+        visible_runs_presents_and_verifies::<vk::Gpu>("vulkan");
+    }
+
+    #[test]
+    #[ignore = "needs a Vulkan GPU and a desktop"]
+    fn visible_window_close_keeps_running_vulkan() {
+        visible_window_close_keeps_running::<vk::Gpu>("vulkan");
     }
 
     #[test]
@@ -720,6 +915,7 @@ mod tests {
             let c = ctx();
             let mut w = Raster::<Dx> { state: None };
             w.prepare(&c, &params).expect("prepare");
+            assert!(prepared(&mut w).visible.is_none(), "visible=false must not create a window");
             let frames = prepared(&mut w).frames;
             let (pw, ph) = (prepared(&mut w).width, prepared(&mut w).height);
             let mut last = (0, None);
@@ -745,6 +941,18 @@ mod tests {
         #[ignore = "needs a D3D12 GPU"]
         fn default_scene_fault_in_any_shading_round_is_detected() {
             fault_rounds_detected::<Dx>("d3d12");
+        }
+
+        #[test]
+        #[ignore = "needs a D3D12 GPU and a desktop"]
+        fn visible_runs_presents_and_verifies_d3d12() {
+            visible_runs_presents_and_verifies::<Dx>("d3d12");
+        }
+
+        #[test]
+        #[ignore = "needs a D3D12 GPU and a desktop"]
+        fn visible_window_close_keeps_running_d3d12() {
+            visible_window_close_keeps_running::<Dx>("d3d12");
         }
 
         #[test]

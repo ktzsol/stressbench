@@ -264,10 +264,11 @@ shows stutter. Renders a scene of animated objects off-screen with depth test an
 GPU against a golden. Runs on DirectX 12 or Vulkan (`api`).
 
 The scene is an animated grid of procedurally generated tori with depth testing and a Blinn-Phong pixel shader with
-extra procedural ALU work, rendered frame after frame without a window. The color logic op is XOR (on an R8G8B8A8_UINT
-render target in Direct3D 12), so the final image accumulates every fragment of every frame; it is compared with a
-golden held in GPU memory by a check pass after every iteration and only a small error report is read back. Every
-`shade_iters` round of the pixel shader feeds a quarter of each pixel's colour, so the check covers all of them.
+extra procedural ALU work, rendered frame after frame off-screen (no window unless `visible` is on). The color logic
+op is XOR (on an R8G8B8A8_UINT render target in Direct3D 12), so the final image accumulates every fragment of every
+frame; it is compared with a golden held in GPU memory by a check pass after every iteration and only a small error
+report is read back. Every `shade_iters` round of the pixel shader feeds a quarter of each pixel's colour, so the
+check covers all of them.
 
 The default scene is 2560x1440 and runs at about 125 FPS on the reference RTX 5080. It has no reference yet:
 the score shows "no reference" until it is measured.
@@ -276,6 +277,14 @@ Each iteration also records the GPU time of every frame as a frame-time histogra
 `ft_max_ms`, `ft_first_ms`, `ft_hist_<i>`; log buckets, 8 per octave from 1 µs) when the GPU supports
 timestamps; frames are rendered offscreen back to back, so this is GPU render time per frame, not display frame
 pacing.
+
+Visible mode (`visible`, off by default): a window shows the scene once per batch (about 1000/`target_ms` updates per
+second) with the FPS (full frames per second at the current resolution) in its title. The shown frame is an extra
+untimed pass outside the checked stress pass: one opaque frame without the XOR op and without the `shade_iters`
+rounds, so the verification and the frame-time histogram are unchanged. Presenting adds wall time, so the score is
+lower and carries the custom-settings caveat. There is no vsync cap (tearing on Direct3D 12, an IMMEDIATE or MAILBOX
+present mode on Vulkan). Closing the window hides it and the run continues. Windows only; if the GPU or driver cannot
+present, the run fails at prepare.
 
 Stresses: GPU 3D pipeline · GPU shader cores · game-like load · high GPU heat.
 
@@ -291,6 +300,7 @@ Throughput unit: `pixel`.
 | `shade_iters` | integer | `320` | 0 to 1024 | Shading work per pixel |
 | `device` | integer | `-1` | -1 to 15 | GPU to use, in Windows high-performance order (-1 = the first GPU this workload can use) |
 | `target_ms` | integer | `100` | 10 to 250 | Target GPU time per batch, in ms |
+| `visible` | boolean | `false` | `true`, `false` | Show the scene in a window while it runs (slower; the score gets a caveat) |
 
 `api` options:
 
@@ -318,6 +328,14 @@ Each iteration also records the GPU time of every frame as a frame-time histogra
 timestamps; frames are rendered offscreen back to back, so this is GPU render time per frame, not display frame
 pacing.
 
+Visible mode (`visible`, off by default): a window shows the scene once per batch (about 1000/`target_ms` updates per
+second) with the FPS (full frames per second at the current resolution and rays) in its title. The shown frame is an
+extra untimed pass outside the checked stress pass: primary-hit shading with one shadow ray per pixel, so the
+verification and the frame-time histogram are unchanged. Presenting adds wall time, so the score is lower and carries
+the custom-settings caveat. There is no vsync cap (tearing on Direct3D 12, an IMMEDIATE or MAILBOX present mode on
+Vulkan). Closing the window hides it and the run continues. Windows only; if the GPU or driver cannot present, the run
+fails at prepare.
+
 Stresses: GPU ray-tracing units · VRAM access · high GPU heat.
 
 Throughput unit: `ray`.
@@ -332,6 +350,7 @@ Throughput unit: `ray`.
 | `detail` | integer | `64` | 3 to 512 | Mesh detail (2 × detail² triangles per object) |
 | `device` | integer | `-1` | -1 to 15 | GPU to use, in Windows high-performance order (-1 = the first GPU this workload can use) |
 | `target_ms` | integer | `100` | 10 to 2000 | Target GPU time per batch, in ms |
+| `visible` | boolean | `false` | `true`, `false` | Show the scene in a window while it runs (slower; the score gets a caveat) |
 
 `api` options:
 

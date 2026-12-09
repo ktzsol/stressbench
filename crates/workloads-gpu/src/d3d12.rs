@@ -23,8 +23,8 @@
 //!   transitioned away from). `Accel` follows the Buffer/Kernel lifetime policy (dropped after the `Dx`; no per-object
 //!   leak).
 use crate::backend::{
-    self, AccelInstance, Bind, BufCopy, BufKind, Caps, GfxJob, GpuAccel, GpuBackend, GpuBuffer, ImageKind, Job, Mesh,
-    Pass, QueueNeed, Shader,
+    self, AccelInstance, Bind, BufCopy, BufKind, Caps, DisplayFrame, GfxJob, GpuAccel, GpuBackend, GpuBuffer, ImageKind,
+    Job, Mesh, Pass, QueueNeed, Shader,
 };
 use std::collections::HashMap;
 use std::ffi::c_void;
@@ -41,13 +41,15 @@ use windows::Win32::Foundation::{
 use windows::Win32::Graphics::Direct3D::{D3D_FEATURE_LEVEL_12_0, D3D_PRIMITIVE_TOPOLOGY_TRIANGLELIST, ID3DBlob};
 use windows::Win32::Graphics::Direct3D12::*;
 use windows::Win32::Graphics::Dxgi::Common::{
-    DXGI_FORMAT_D32_FLOAT, DXGI_FORMAT_R32_UINT, DXGI_FORMAT_R32G32B32_FLOAT, DXGI_FORMAT_R8G8B8A8_TYPELESS,
+    DXGI_ALPHA_MODE_IGNORE, DXGI_FORMAT_D32_FLOAT, DXGI_FORMAT_R32_UINT, DXGI_FORMAT_R32G32B32_FLOAT, DXGI_FORMAT_R8G8B8A8_TYPELESS,
     DXGI_FORMAT_R8G8B8A8_UINT, DXGI_FORMAT_R8G8B8A8_UNORM, DXGI_FORMAT_UNKNOWN, DXGI_SAMPLE_DESC,
 };
 use windows::Win32::Graphics::Dxgi::{
     CreateDXGIFactory2, DXGI_ADAPTER_DESC1, DXGI_ADAPTER_FLAG_SOFTWARE, DXGI_ERROR_DEVICE_HUNG,
-    DXGI_ERROR_DEVICE_REMOVED, DXGI_ERROR_DEVICE_RESET, DXGI_ERROR_NOT_FOUND, DXGI_GPU_PREFERENCE_HIGH_PERFORMANCE,
-    IDXGIAdapter1, IDXGIDevice, IDXGIFactory6,
+    DXGI_ERROR_DEVICE_REMOVED, DXGI_ERROR_DEVICE_RESET, DXGI_ERROR_NOT_FOUND, DXGI_FEATURE_PRESENT_ALLOW_TEARING,
+    DXGI_GPU_PREFERENCE_HIGH_PERFORMANCE, DXGI_MWA_NO_ALT_ENTER, DXGI_PRESENT, DXGI_PRESENT_ALLOW_TEARING,
+    DXGI_SCALING_STRETCH, DXGI_SWAP_CHAIN_DESC1, DXGI_SWAP_CHAIN_FLAG_ALLOW_TEARING, DXGI_SWAP_EFFECT_FLIP_DISCARD,
+    DXGI_USAGE_RENDER_TARGET_OUTPUT, IDXGIAdapter1, IDXGIDevice, IDXGIFactory5, IDXGIFactory6, IDXGIOutput, IDXGISwapChain3,
 };
 use windows::Win32::System::Threading::{CreateEventW, WaitForSingleObject};
 use windows::core::{BOOL, Interface, PCWSTR};
@@ -197,6 +199,21 @@ pub(crate) struct Dx {
     info_queue: Option<ID3D12InfoQueue>,
     poisoned: Option<WlError>,
     in_flight: bool,
+    /// Opened with `open_present`: `display` may create a window and swapchain.
+    present: bool,
+}
+
+/// The visible-mode window and its flip-model swapchain. Field order: the swapchain and its buffers are released before
+/// the window is destroyed.
+pub(crate) struct Display {
+    swapchain: IDXGISwapChain3,
+    buffers: Vec<ID3D12Resource>,
+    /// DXGI_FEATURE_PRESENT_ALLOW_TEARING is supported (the swapchain was created with the flag).
+    tearing: bool,
+    /// Size of the back buffers (= the frames shown).
+    w: u32,
+    h: u32,
+    window: window::Window,
 }
 
 const _: fn() = || {
@@ -207,6 +224,7 @@ const _: fn() = || {
     s::<Image>();
     s::<GfxKernel>();
     s::<Accel>();
+    s::<Display>();
     fn y<T: Sync>() {}
     y::<Accel>();
 };
@@ -435,12 +453,17 @@ impl Rec {
 
     /// Queues an explicit transition of an image (not tracked in `states`; see the module doc invariant).
     fn image_to(&mut self, img: &Image, before: D3D12_RESOURCE_STATES, after: D3D12_RESOURCE_STATES) {
+        self.transition(&img.res, before, after);
+    }
+
+    /// Queues an explicit transition of any resource (images, swapchain back buffers); not tracked in `states`.
+    fn transition(&mut self, res: &ID3D12Resource, before: D3D12_RESOURCE_STATES, after: D3D12_RESOURCE_STATES) {
         self.pending.push(D3D12_RESOURCE_BARRIER {
             Type: D3D12_RESOURCE_BARRIER_TYPE_TRANSITION,
             Flags: D3D12_RESOURCE_BARRIER_FLAG_NONE,
             Anonymous: D3D12_RESOURCE_BARRIER_0 {
                 Transition: ManuallyDrop::new(D3D12_RESOURCE_TRANSITION_BARRIER {
-                    pResource: ManuallyDrop::new(Some(img.res.clone())),
+                    pResource: ManuallyDrop::new(Some(res.clone())),
                     Subresource: D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES,
                     StateBefore: before,
                     StateAfter: after,
@@ -605,6 +628,92 @@ fn copy_image_to_buffer(list: &ID3D12GraphicsCommandList4, img: &Image, dst: &ID
     // Release the references cloned into the locations (each taken exactly once; the locations are not used again).
     drop(ManuallyDrop::into_inner(dst_loc.pResource));
     drop(ManuallyDrop::into_inner(src_loc.pResource));
+}
+
+/// Records a whole-texture copy (subresource 0, `w` x `h`) of the Color image `src` (in COPY_SOURCE, TYPELESS) into the
+/// swapchain back buffer `dst` (in COPY_DEST, UNORM: the same format group).
+fn copy_image_to_backbuffer(list: &ID3D12GraphicsCommandList4, src: &Image, dst: &ID3D12Resource) {
+    let dst_loc = D3D12_TEXTURE_COPY_LOCATION {
+        pResource: ManuallyDrop::new(Some(dst.clone())),
+        Type: D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX,
+        Anonymous: D3D12_TEXTURE_COPY_LOCATION_0 { SubresourceIndex: 0 },
+    };
+    let src_loc = D3D12_TEXTURE_COPY_LOCATION {
+        pResource: ManuallyDrop::new(Some(src.res.clone())),
+        Type: D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX,
+        Anonymous: D3D12_TEXTURE_COPY_LOCATION_0 { SubresourceIndex: 0 },
+    };
+    // SAFETY: both locations live on the stack across the call; the source texture is in COPY_SOURCE and the back
+    // buffer in COPY_DEST (the caller flushed those barriers) and both are `src.w` x `src.h` (validated by `present`).
+    unsafe { list.CopyTextureRegion(&dst_loc, 0, 0, 0, &src_loc, None) };
+    // Release the references cloned into the locations (each taken exactly once; the locations are not used again).
+    drop(ManuallyDrop::into_inner(dst_loc.pResource));
+    drop(ManuallyDrop::into_inner(src_loc.pResource));
+}
+
+/// Records a copy of a `w` x `h` image of RGBA8 words (rows `pitch_bytes` apart, from offset 0 of `src`, in
+/// COPY_SOURCE) into the swapchain back buffer `dst` (in COPY_DEST, UNORM).
+fn copy_buffer_to_backbuffer(
+    list: &ID3D12GraphicsCommandList4,
+    src: &ID3D12Resource,
+    pitch_bytes: u32,
+    w: u32,
+    h: u32,
+    dst: &ID3D12Resource,
+) {
+    let dst_loc = D3D12_TEXTURE_COPY_LOCATION {
+        pResource: ManuallyDrop::new(Some(dst.clone())),
+        Type: D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX,
+        Anonymous: D3D12_TEXTURE_COPY_LOCATION_0 { SubresourceIndex: 0 },
+    };
+    let src_loc = D3D12_TEXTURE_COPY_LOCATION {
+        pResource: ManuallyDrop::new(Some(src.clone())),
+        Type: D3D12_TEXTURE_COPY_TYPE_PLACED_FOOTPRINT,
+        Anonymous: D3D12_TEXTURE_COPY_LOCATION_0 {
+            PlacedFootprint: D3D12_PLACED_SUBRESOURCE_FOOTPRINT {
+                Offset: 0,
+                Footprint: D3D12_SUBRESOURCE_FOOTPRINT {
+                    Format: DXGI_FORMAT_R8G8B8A8_UNORM,
+                    Width: w,
+                    Height: h,
+                    Depth: 1,
+                    RowPitch: pitch_bytes,
+                },
+            },
+        },
+    };
+    // SAFETY: both locations live on the stack across the call; the source buffer is in COPY_SOURCE and the back
+    // buffer in COPY_DEST (the caller flushed those barriers); `present` validated that the buffer holds
+    // pitch_bytes * h bytes, that pitch_bytes is a multiple of 256 and >= w * 4, and that the back buffer is w x h.
+    unsafe { list.CopyTextureRegion(&dst_loc, 0, 0, 0, &src_loc, None) };
+    // Release the references cloned into the locations (each taken exactly once; the locations are not used again).
+    drop(ManuallyDrop::into_inner(dst_loc.pResource));
+    drop(ManuallyDrop::into_inner(src_loc.pResource));
+}
+
+/// Binds the graphics pipeline of `k` and sets viewport, scissor, the UINT render target + depth view and the full push
+/// block (`words`, push_bytes / 4 of them).
+///
+/// # Safety
+/// `l` must be a command list in the recording state; `k`, `color` and `depth` belong to its device, `k` was built for
+/// the images' extent, the images are in RENDER_TARGET / DEPTH_WRITE (flushed), and `words` holds the kernel's
+/// push_bytes / 4 (<= 32) values.
+unsafe fn set_draw_state(l: &ID3D12GraphicsCommandList4, k: &GfxKernel, color: &Image, depth: &Image, words: &[u32; 32]) {
+    let (w, h) = (k.w, k.h);
+    let viewport = D3D12_VIEWPORT { TopLeftX: 0.0, TopLeftY: 0.0, Width: w as f32, Height: h as f32, MinDepth: 0.0, MaxDepth: 1.0 };
+    let scissor = RECT { left: 0, top: 0, right: w as i32, bottom: h as i32 };
+    // SAFETY: per the contract the list is recording and everything bound belongs to its device; the UINT RTV (cpu[1])
+    // matches the pipeline's RTV format and the depth DSV its DSV format; the root layout is one root-constants
+    // parameter of push_bytes / 4 values.
+    unsafe {
+        l.SetPipelineState(&k.pso);
+        l.SetGraphicsRootSignature(&k.root);
+        l.IASetPrimitiveTopology(D3D_PRIMITIVE_TOPOLOGY_TRIANGLELIST);
+        l.RSSetViewports(&[viewport]);
+        l.RSSetScissorRects(&[scissor]);
+        l.OMSetRenderTargets(1, Some(&color.cpu[1] as *const _), false, Some(&depth.cpu[0] as *const _));
+        l.SetGraphicsRoot32BitConstants(0, k.push_bytes / 4, words.as_ptr().cast::<c_void>(), 0);
+    }
 }
 
 impl Dx {
@@ -969,6 +1078,16 @@ impl GpuBackend for Dx {
     type Image = Image;
     type GfxKernel = GfxKernel;
     type Accel = Accel;
+    type Display = Display;
+
+    const API_NAME: &'static str = "Direct3D 12";
+
+    fn open_present(device: Option<u32>, need: QueueNeed) -> Result<Dx, WlError> {
+        // The queue is DIRECT for every `need`, so every Dx can present once a window exists.
+        let mut dx = Dx::open_with(device, need)?;
+        dx.present = true;
+        Ok(dx)
+    }
 
     fn open_with(device: Option<u32>, need: QueueNeed) -> Result<Dx, WlError> {
         let mut debug = false;
@@ -1118,6 +1237,7 @@ impl GpuBackend for Dx {
             info_queue,
             poisoned: None,
             in_flight: false,
+            present: false,
         })
     }
 
@@ -1330,7 +1450,15 @@ impl GpuBackend for Dx {
         Ok(Image { res, kind, w, h, _heap: heap, cpu, staging, row_pitch })
     }
 
-    fn gfx_kernel(&self, vs: &Shader, ps: &Shader, push_bytes: u32, w: u32, h: u32) -> Result<GfxKernel, WlError> {
+    fn gfx_kernel(
+        &self,
+        vs: &Shader,
+        ps: &Shader,
+        push_bytes: u32,
+        w: u32,
+        h: u32,
+        xor: bool,
+    ) -> Result<GfxKernel, WlError> {
         self.check()?;
         if self.need != QueueNeed::Graphics {
             return Err(internal("gfx_kernel requires a Dx opened with QueueNeed::Graphics"));
@@ -1401,17 +1529,18 @@ impl GpuBackend for Dx {
             ..Default::default()
         };
         // The XOR logic op makes the final image the XOR accumulation of every fragment of every frame, so an error in
-        // any frame changes the verified image. It needs an integer render target (R8G8B8A8_UINT).
+        // any frame changes the verified image. It needs an integer render target (R8G8B8A8_UINT). Without `xor` (the
+        // visible-mode display frame) the logic op is off and the fragments are written as they are.
         desc.BlendState.RenderTarget[0] = D3D12_RENDER_TARGET_BLEND_DESC {
             BlendEnable: BOOL::from(false),
-            LogicOpEnable: BOOL::from(true),
+            LogicOpEnable: BOOL::from(xor),
             SrcBlend: D3D12_BLEND_ONE,
             DestBlend: D3D12_BLEND_ZERO,
             BlendOp: D3D12_BLEND_OP_ADD,
             SrcBlendAlpha: D3D12_BLEND_ONE,
             DestBlendAlpha: D3D12_BLEND_ZERO,
             BlendOpAlpha: D3D12_BLEND_OP_ADD,
-            LogicOp: D3D12_LOGIC_OP_XOR,
+            LogicOp: if xor { D3D12_LOGIC_OP_XOR } else { D3D12_LOGIC_OP_NOOP },
             RenderTargetWriteMask: D3D12_COLOR_WRITE_ENABLE_ALL.0 as u8,
         };
         desc.RTVFormats[0] = DXGI_FORMAT_R8G8B8A8_UINT;
@@ -1660,8 +1789,6 @@ impl GpuBackend for Dx {
         rec.image_to(depth, D3D12_RESOURCE_STATE_COMMON, D3D12_RESOURCE_STATE_DEPTH_WRITE);
         rec.flush();
         let words = push_words(p.push);
-        let viewport = D3D12_VIEWPORT { TopLeftX: 0.0, TopLeftY: 0.0, Width: w as f32, Height: h as f32, MinDepth: 0.0, MaxDepth: 1.0 };
-        let scissor = RECT { left: 0, top: 0, right: w as i32, bottom: h as i32 };
         let use_ts = self.ts_freq.is_some();
         // One timestamp after every frame (slots 1..=n) instead of a single one after the last frame (slot 1).
         let per_frame = use_ts && p.frame_times;
@@ -1669,20 +1796,13 @@ impl GpuBackend for Dx {
         // SAFETY: the list is recording; the pipeline, root signature and both images belong to this device and
         // outlive the submit (the caller holds them and `submit_wait` completes before returning). validate_gfx
         // checked that image extents match the pipeline and that push.len() == push_bytes (<= 128, so <= 32 words);
-        // the images were transitioned to RENDER_TARGET / DEPTH_WRITE (flushed above); the UINT RTV (cpu[1]) matches
-        // the pipeline's RTV format and the depth DSV its DSV format; the root layout is one root-constants
-        // parameter. Clears go through the UNORM view of the same resource in the same state. The query heap has
+        // the images were transitioned to RENDER_TARGET / DEPTH_WRITE (flushed above), which is what set_draw_state
+        // requires. Clears go through the UNORM view of the same resource in the same state. The query heap has
         // MAX_TIMED_FRAMES + 1 slots and validate_gfx bounded `frames` by MAX_TIMED_FRAMES when `frame_times`, so slots
         // 0..=n (n = frames when per_frame, else 1) are in range.
         unsafe {
             let l = &rec.list;
-            l.SetPipelineState(&p.kernel.pso);
-            l.SetGraphicsRootSignature(&p.kernel.root);
-            l.IASetPrimitiveTopology(D3D_PRIMITIVE_TOPOLOGY_TRIANGLELIST);
-            l.RSSetViewports(&[viewport]);
-            l.RSSetScissorRects(&[scissor]);
-            l.OMSetRenderTargets(1, Some(&color.cpu[1] as *const _), false, Some(&depth.cpu[0] as *const _));
-            l.SetGraphicsRoot32BitConstants(0, p.kernel.push_bytes / 4, words.as_ptr().cast::<c_void>(), 0);
+            set_draw_state(l, p.kernel, color, depth, &words);
             if use_ts {
                 l.EndQuery(&self.ts_heap, D3D12_QUERY_TYPE_TIMESTAMP, 0);
             }
@@ -1764,6 +1884,181 @@ impl GpuBackend for Dx {
     fn frame_ns(&self) -> &[f64] {
         &self.frame_ns
     }
+
+    fn display(&mut self, title: &str, w: u32, h: u32) -> Result<Display, WlError> {
+        self.check()?;
+        let vm = |what: &str, e: &windows::core::Error| {
+            WlError::new(ErrorKind::Unsupported, format!("visible mode: {what}: {e}"))
+        };
+        if !self.present {
+            return Err(WlError::new(ErrorKind::Unsupported, "visible mode: the device was not opened for presentation"));
+        }
+        // Dropped (and joined) on every error path below.
+        let window = window::Window::open(title, w, h)?;
+        // SAFETY: plain factory creation.
+        let factory: IDXGIFactory5 =
+            unsafe { CreateDXGIFactory2(windows::Win32::Graphics::Dxgi::DXGI_CREATE_FACTORY_FLAGS(0)) }
+                .map_err(|e| vm("CreateDXGIFactory2", &e))?;
+        let mut allow = BOOL::from(false);
+        // SAFETY: valid factory; `allow` is a BOOL of exactly the size passed, as DXGI_FEATURE_PRESENT_ALLOW_TEARING
+        // requires.
+        let tearing = unsafe {
+            factory.CheckFeatureSupport(
+                DXGI_FEATURE_PRESENT_ALLOW_TEARING,
+                (&mut allow as *mut BOOL).cast::<c_void>(),
+                std::mem::size_of::<BOOL>() as u32,
+            )
+        }
+        .is_ok()
+            && allow.as_bool();
+        let desc = DXGI_SWAP_CHAIN_DESC1 {
+            Width: w,
+            Height: h,
+            Format: DXGI_FORMAT_R8G8B8A8_UNORM,
+            Stereo: BOOL::from(false),
+            SampleDesc: DXGI_SAMPLE_DESC { Count: 1, Quality: 0 },
+            BufferUsage: DXGI_USAGE_RENDER_TARGET_OUTPUT,
+            BufferCount: 2,
+            Scaling: DXGI_SCALING_STRETCH,
+            SwapEffect: DXGI_SWAP_EFFECT_FLIP_DISCARD,
+            AlphaMode: DXGI_ALPHA_MODE_IGNORE,
+            Flags: if tearing { DXGI_SWAP_CHAIN_FLAG_ALLOW_TEARING.0 as u32 } else { 0 },
+        };
+        // SAFETY: valid factory, a DIRECT command queue of the device (the swapchain presents on it) and a window that
+        // outlives the swapchain (`Display` drops the swapchain before the window); `desc` lives across the call.
+        let sc1 = unsafe { factory.CreateSwapChainForHwnd(&self.queue, window.hwnd(), &desc, None, None::<&IDXGIOutput>) }
+            .map_err(|e| vm("CreateSwapChainForHwnd", &e))?;
+        let swapchain: IDXGISwapChain3 = sc1.cast().map_err(|e| vm("IDXGISwapChain3 unavailable", &e))?;
+        // SAFETY: valid factory and window; alt-enter fullscreen switching is switched off.
+        unsafe { factory.MakeWindowAssociation(window.hwnd(), DXGI_MWA_NO_ALT_ENTER) }
+            .map_err(|e| vm("MakeWindowAssociation", &e))?;
+        let mut buffers = Vec::with_capacity(2);
+        for i in 0..2 {
+            // SAFETY: valid swapchain with 2 buffers; i is in range.
+            let b: ID3D12Resource = unsafe { swapchain.GetBuffer(i) }.map_err(|e| vm("IDXGISwapChain::GetBuffer", &e))?;
+            buffers.push(b);
+        }
+        Ok(Display { swapchain, buffers, tearing, w, h, window })
+    }
+
+    fn present(&mut self, display: &mut Display, frame: &DisplayFrame<'_, Dx>, timeout: Duration) -> Result<bool, WlError> {
+        // Never touches frame_ns / the timestamp heap: the display frame is not part of any measurement.
+        self.check()?;
+        if !display.window.showing() {
+            return Ok(false);
+        }
+        let (dw, dh) = (display.w, display.h);
+        match frame {
+            DisplayFrame::Gfx { kernel, color, depth, push, vertex_count, instance_count } => {
+                if self.need != QueueNeed::Graphics {
+                    return Err(internal("a Gfx display frame requires a Dx opened with QueueNeed::Graphics"));
+                }
+                if color.kind != ImageKind::Color || depth.kind != ImageKind::Depth {
+                    return Err(internal("display frame needs a Color image and a Depth image"));
+                }
+                if [(color.w, color.h), (depth.w, depth.h), (kernel.w, kernel.h)].iter().any(|&e| e != (dw, dh)) {
+                    return Err(internal("display frame images and kernel must match the window's frame size"));
+                }
+                if push.len() != kernel.push_bytes as usize {
+                    return Err(internal(format!("push is {} bytes, kernel expects {}", push.len(), kernel.push_bytes)));
+                }
+                if *vertex_count == 0 || *instance_count == 0 {
+                    return Err(internal("display frame with zero vertices or instances"));
+                }
+            }
+            DisplayFrame::Compute { pass, pixels, pitch, width, height } => {
+                self.validate_pass(pass)?;
+                if pass.dispatches != 1 || pass.frame_times {
+                    return Err(internal("a Compute display frame is one untimed dispatch"));
+                }
+                if (*width, *height) != (dw, dh) || *pitch < *width || !(u64::from(*pitch) * 4).is_multiple_of(256) {
+                    return Err(internal("display pixel rows must be 256-byte aligned and match the frame size"));
+                }
+                if pixels.kind != BufKind::Device || pixels.bytes < u64::from(*pitch) * u64::from(*height) * 4 {
+                    return Err(internal("display pixels must be a Device buffer of pitch * height words"));
+                }
+                if !pass.buffers.iter().any(|b| std::ptr::eq(*b, *pixels)) {
+                    return Err(internal("the display pass must bind the pixel buffer"));
+                }
+            }
+        }
+        // SAFETY: valid swapchain (plain query).
+        let idx = unsafe { display.swapchain.GetCurrentBackBufferIndex() } as usize;
+        let back = display.buffers.get(idx).ok_or_else(|| internal("swapchain back buffer index out of range"))?.clone();
+        let mut rec = self.begin()?;
+        match frame {
+            DisplayFrame::Gfx { kernel, color, depth, push, vertex_count, instance_count } => {
+                let (color, depth) = (*color, *depth);
+                rec.image_to(color, D3D12_RESOURCE_STATE_COMMON, D3D12_RESOURCE_STATE_RENDER_TARGET);
+                rec.image_to(depth, D3D12_RESOURCE_STATE_COMMON, D3D12_RESOURCE_STATE_DEPTH_WRITE);
+                rec.flush();
+                let words = push_words(push);
+                // SAFETY: the list is recording; the pipeline, root signature and both images belong to this device and
+                // outlive the submit (the caller holds them and `submit_wait` completes before returning). `present`
+                // checked the image extents against the pipeline and push.len() == push_bytes (<= 128, so <= 32
+                // words); the images were transitioned to RENDER_TARGET / DEPTH_WRITE (flushed above), which
+                // set_draw_state requires. The clear goes through the UNORM view of the same resource in the same
+                // state, like run_gfx's.
+                unsafe {
+                    let l = &rec.list;
+                    set_draw_state(l, kernel, color, depth, &words);
+                    l.ClearRenderTargetView(color.cpu[0], &[0.0, 0.0, 0.0, 1.0], None);
+                    l.ClearDepthStencilView(depth.cpu[0], D3D12_CLEAR_FLAG_DEPTH, 1.0, 0, None);
+                    l.DrawInstanced(*vertex_count, *instance_count, 0, 0);
+                }
+                rec.image_to(color, D3D12_RESOURCE_STATE_RENDER_TARGET, D3D12_RESOURCE_STATE_COPY_SOURCE);
+                rec.image_to(depth, D3D12_RESOURCE_STATE_DEPTH_WRITE, D3D12_RESOURCE_STATE_COMMON);
+                rec.transition(&back, D3D12_RESOURCE_STATE_PRESENT, D3D12_RESOURCE_STATE_COPY_DEST);
+                rec.flush();
+                copy_image_to_backbuffer(&rec.list, color, &back);
+                rec.transition(&back, D3D12_RESOURCE_STATE_COPY_DEST, D3D12_RESOURCE_STATE_PRESENT);
+                rec.image_to(color, D3D12_RESOURCE_STATE_COPY_SOURCE, D3D12_RESOURCE_STATE_COMMON);
+                rec.flush();
+            }
+            DisplayFrame::Compute { pass, pixels, pitch, width, height } => {
+                rec.pass(pass, None);
+                rec.need(pixels, D3D12_RESOURCE_STATE_COPY_SOURCE);
+                rec.transition(&back, D3D12_RESOURCE_STATE_PRESENT, D3D12_RESOURCE_STATE_COPY_DEST);
+                rec.flush();
+                copy_buffer_to_backbuffer(&rec.list, &pixels.res, pitch * 4, *width, *height, &back);
+                rec.transition(&back, D3D12_RESOURCE_STATE_COPY_DEST, D3D12_RESOURCE_STATE_PRESENT);
+                rec.flush();
+            }
+        }
+        drop(rec);
+        self.submit_wait(timeout)?;
+        let flags = if display.tearing { DXGI_PRESENT_ALLOW_TEARING } else { DXGI_PRESENT(0) };
+        // SAFETY: valid swapchain whose back buffer was just rendered to and left in PRESENT; sync interval 0 never
+        // waits for the vertical blank (tearing is allowed when the swapchain was created for it).
+        let hr = unsafe { display.swapchain.Present(0, flags) };
+        if hr.is_err() {
+            // DXGI_STATUS_OCCLUDED (a success code) is not an error; device removal / reset is a hardware fault.
+            let e = hr_err("IDXGISwapChain::Present", &windows::core::Error::from(hr));
+            let e = self.fail(e);
+            return Err(self.with_debug(e));
+        }
+        if self.debug {
+            let m = self.drain_errors();
+            if !m.is_empty() {
+                return Err(internal(format!("D3D12 debug layer errors: {}", m.join(" | "))));
+            }
+        }
+        Ok(true)
+    }
+
+    fn set_display_title(display: &Display, title: &str) {
+        display.window.set_title(title);
+    }
+
+    #[cfg(test)]
+    fn display_request_close(display: &Display) {
+        display.window.request_close();
+    }
+
+    #[cfg(test)]
+    fn display_showing(display: &Display) -> bool {
+        display.window.showing()
+    }
 }
 
 /// Policy mirrors vk::Gpu: leaking a hung device is preferred over blocking forever. A poisoned Dx with a submit in
@@ -1788,6 +2083,339 @@ impl Drop for Dx {
             std::mem::forget(self.queue.clone());
             std::mem::forget(self.list.clone());
             std::mem::forget(self.alloc.clone());
+        }
+    }
+}
+
+/// The visible-mode window: a raw Win32 window on its own message-pump thread (the only Win32 UI code in this crate;
+/// `vk` uses it on Windows too). The owner only posts messages to it (`PostMessageW`), never sends, so a busy or stuck
+/// pump can never block the worker thread.
+pub(crate) mod window {
+    use crate::visible;
+    use std::cell::RefCell;
+    use std::ffi::c_void;
+    use std::sync::atomic::{AtomicBool, Ordering};
+    use std::sync::{Arc, Mutex, OnceLock, mpsc};
+    use std::thread::JoinHandle;
+    use std::time::Duration;
+    use windows::Win32::Foundation::{HINSTANCE, HWND, LPARAM, LRESULT, RECT, WPARAM};
+    use windows::Win32::Graphics::Gdi::HBRUSH;
+    use windows::Win32::System::LibraryLoader::GetModuleHandleW;
+    use windows::Win32::System::Threading::GetCurrentThreadId;
+    use windows::Win32::UI::WindowsAndMessaging::{
+        AdjustWindowRectEx, CreateWindowExW, DefWindowProcW, DestroyWindow, DispatchMessageW, GetClientRect, GetMessageW,
+        HCURSOR, IDC_ARROW, LoadCursorW, MSG, PostMessageW, PostQuitMessage, PostThreadMessageW, RegisterClassExW,
+        SIZE_MINIMIZED, SPI_GETWORKAREA, SW_HIDE, SW_SHOWNOACTIVATE, SYSTEM_PARAMETERS_INFO_UPDATE_FLAGS,
+        SetWindowTextW, ShowWindow, SystemParametersInfoW, TranslateMessage, WINDOW_EX_STYLE, WM_APP, WM_CLOSE,
+        WM_DESTROY, WM_ERASEBKGND, WM_QUIT, WM_SIZE, WNDCLASSEXW, WS_CAPTION, WS_MINIMIZEBOX, WS_OVERLAPPED, WS_SYSMENU,
+        CW_USEDEFAULT,
+    };
+    use windows::core::{PCWSTR, w};
+    use workload_api::{ErrorKind, WlError};
+
+    /// Posted by `set_title`: the window thread applies the title stored in `WinState`.
+    const WM_SET_TITLE: u32 = WM_APP + 1;
+    /// Posted by `Drop`: the window thread destroys the window (-> WM_DESTROY -> WM_QUIT -> the loop ends).
+    const WM_DESTROY_NOW: u32 = WM_APP + 2;
+    /// How long `open` waits for the window thread to report the created window.
+    const OPEN_WAIT: Duration = Duration::from_secs(10);
+    /// Work area assumed when SPI_GETWORKAREA fails.
+    const FALLBACK_WORK: (u32, u32) = (1920, 1080);
+
+    /// What the window procedure shares with the owner.
+    struct WinState {
+        /// The user closed the window (it is hidden, not destroyed, until `Drop`).
+        closed: AtomicBool,
+        minimized: AtomicBool,
+        /// Title to apply on the next WM_SET_TITLE.
+        title: Mutex<String>,
+    }
+
+    thread_local! {
+        /// The window thread's state, set before the window is created (no raw pointers in GWLP_USERDATA).
+        static STATE: RefCell<Option<Arc<WinState>>> = const { RefCell::new(None) };
+    }
+
+    #[cfg(test)]
+    static LIVE_WINDOWS: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+
+    /// Windows opened and not yet dropped (tests assert 0 after teardown; they run with --test-threads=1).
+    #[cfg(test)]
+    pub(crate) fn live_windows() -> usize {
+        LIVE_WINDOWS.load(Ordering::SeqCst)
+    }
+
+    pub(crate) struct Window {
+        hwnd: HWND,
+        hinstance: HINSTANCE,
+        /// OS id of the window thread (fallback WM_QUIT target of `Drop`).
+        thread_id: u32,
+        state: Arc<WinState>,
+        thread: Option<JoinHandle<()>>,
+    }
+
+    // SAFETY: HWND / HINSTANCE are raw handles without thread affinity for the calls made through `Window`: the owner
+    // only uses PostMessageW, PostThreadMessageW and GetClientRect on the handle, and hands it to surface / swapchain
+    // creation; the window thread owns the window (creates, pumps and destroys it).
+    unsafe impl Send for Window {}
+
+    impl Window {
+        /// Spawns the window thread and waits until it reports the created window: a fixed-size, captioned window
+        /// (shown without stealing the focus) whose client area is `visible::fit_client(w, h, work area)`.
+        pub(crate) fn open(title: &str, w: u32, h: u32) -> Result<Window, WlError> {
+            let fail = |m: String| WlError::new(ErrorKind::Unsupported, format!("visible mode: could not create a window: {m}"));
+            let state = Arc::new(WinState {
+                closed: AtomicBool::new(false),
+                minimized: AtomicBool::new(false),
+                title: Mutex::new(String::new()),
+            });
+            let (tx, rx) = mpsc::channel::<Result<(isize, isize, u32), String>>();
+            let (t_state, t_title) = (Arc::clone(&state), title.to_string());
+            let thread = std::thread::Builder::new()
+                .name("visible-window".into())
+                .spawn(move || window_main(&t_title, w, h, t_state, tx))
+                .map_err(|e| fail(format!("thread: {e}")))?;
+            match rx.recv_timeout(OPEN_WAIT) {
+                Ok(Ok((hwnd, hinstance, thread_id))) => {
+                    #[cfg(test)]
+                    LIVE_WINDOWS.fetch_add(1, Ordering::SeqCst);
+                    Ok(Window {
+                        hwnd: HWND(hwnd as *mut c_void),
+                        hinstance: HINSTANCE(hinstance as *mut c_void),
+                        thread_id,
+                        state,
+                        thread: Some(thread),
+                    })
+                }
+                Ok(Err(e)) => {
+                    let _ = thread.join();
+                    Err(fail(e))
+                }
+                Err(e) => Err(fail(format!("the window thread did not answer: {e}"))),
+            }
+        }
+
+        pub(crate) fn hwnd(&self) -> HWND {
+            self.hwnd
+        }
+
+        pub(crate) fn hinstance(&self) -> HINSTANCE {
+            self.hinstance
+        }
+
+        /// Client size in pixels (0 x 0 if the query fails).
+        pub(crate) fn client_size(&self) -> (u32, u32) {
+            let mut r = RECT::default();
+            // SAFETY: the HWND stays valid until `Drop` (the window thread only destroys it on WM_DESTROY_NOW); `r` is
+            // a valid out struct.
+            if unsafe { GetClientRect(self.hwnd, &mut r) }.is_err() {
+                return (0, 0);
+            }
+            (r.right.saturating_sub(r.left).max(0) as u32, r.bottom.saturating_sub(r.top).max(0) as u32)
+        }
+
+        /// False once the user closed the window or while it is minimized.
+        pub(crate) fn showing(&self) -> bool {
+            !self.state.closed.load(Ordering::SeqCst) && !self.state.minimized.load(Ordering::SeqCst)
+        }
+
+        /// Sets the window title without blocking: the text is stored and the window thread is asked to apply it.
+        pub(crate) fn set_title(&self, title: &str) {
+            *self.state.title.lock().unwrap_or_else(|p| p.into_inner()) = title.to_string();
+            // SAFETY: PostMessageW is thread-safe and never blocks; a failure (window gone) only skips the update.
+            let _ = unsafe { PostMessageW(Some(self.hwnd), WM_SET_TITLE, WPARAM(0), LPARAM(0)) };
+        }
+
+        /// As if the user clicked the close button.
+        #[cfg(test)]
+        pub(crate) fn request_close(&self) {
+            // SAFETY: PostMessageW is thread-safe and never blocks.
+            let _ = unsafe { PostMessageW(Some(self.hwnd), WM_CLOSE, WPARAM(0), LPARAM(0)) };
+        }
+    }
+
+    impl Drop for Window {
+        fn drop(&mut self) {
+            if let Some(t) = self.thread.take() {
+                // SAFETY: PostMessageW / PostThreadMessageW are thread-safe and never block. The window thread
+                // destroys the window itself; if the post fails (the window is already gone) WM_QUIT ends its loop.
+                unsafe {
+                    if PostMessageW(Some(self.hwnd), WM_DESTROY_NOW, WPARAM(0), LPARAM(0)).is_err() {
+                        let _ = PostThreadMessageW(self.thread_id, WM_QUIT, WPARAM(0), LPARAM(0));
+                    }
+                }
+                let _ = t.join();
+            }
+            #[cfg(test)]
+            LIVE_WINDOWS.fetch_sub(1, Ordering::SeqCst);
+        }
+    }
+
+    /// The window thread: create the window, report it, pump messages until WM_QUIT.
+    fn window_main(
+        title: &str,
+        w: u32,
+        h: u32,
+        state: Arc<WinState>,
+        tx: mpsc::Sender<Result<(isize, isize, u32), String>>,
+    ) {
+        STATE.with(|s| *s.borrow_mut() = Some(state));
+        match create(title, w, h) {
+            Err(e) => {
+                let _ = tx.send(Err(e));
+                return;
+            }
+            Ok((hwnd, hinstance)) => {
+                // SAFETY: trivial thread-local query.
+                let tid = unsafe { GetCurrentThreadId() };
+                if tx.send(Ok((hwnd.0 as isize, hinstance.0 as isize, tid))).is_err() {
+                    // The opener gave up waiting: nobody owns this window.
+                    // SAFETY: the window was created on this thread, which destroys it.
+                    let _ = unsafe { DestroyWindow(hwnd) };
+                    return;
+                }
+            }
+        }
+        let mut msg = MSG::default();
+        loop {
+            // SAFETY: `msg` is a valid out struct; the call blocks this thread (which owns the window) until a message
+            // arrives. 0 = WM_QUIT, -1 = error: both end the loop.
+            if unsafe { GetMessageW(&mut msg, None, 0, 0) }.0 <= 0 {
+                break;
+            }
+            // SAFETY: `msg` was filled by GetMessageW just above.
+            unsafe {
+                let _ = TranslateMessage(&msg);
+                DispatchMessageW(&msg);
+            }
+        }
+        STATE.with(|s| *s.borrow_mut() = None);
+    }
+
+    /// Registers the window class once per process.
+    fn register_class(hinstance: HINSTANCE) -> Result<(), String> {
+        static CLASS: OnceLock<Result<(), String>> = OnceLock::new();
+        CLASS
+            .get_or_init(|| {
+                // SAFETY: plain cursor query on a system cursor id.
+                let cursor = unsafe { LoadCursorW(None, IDC_ARROW) }.unwrap_or(HCURSOR(std::ptr::null_mut()));
+                let wc = WNDCLASSEXW {
+                    cbSize: std::mem::size_of::<WNDCLASSEXW>() as u32,
+                    lpfnWndProc: Some(wnd_proc),
+                    hInstance: hinstance,
+                    hCursor: cursor,
+                    hbrBackground: HBRUSH(std::ptr::null_mut()),
+                    lpszClassName: w!("StressbenchVisibleWindow"),
+                    ..Default::default()
+                };
+                // SAFETY: `wc` is fully initialised; the class name is a static string and the window procedure
+                // is a function of this module.
+                if unsafe { RegisterClassExW(&wc) } == 0 {
+                    Err(format!("RegisterClassExW: {}", windows::core::Error::from_thread()))
+                } else {
+                    Ok(())
+                }
+            })
+            .clone()
+    }
+
+    /// Size of the primary monitor's work area.
+    fn work_area() -> (u32, u32) {
+        let mut r = RECT::default();
+        // SAFETY: SPI_GETWORKAREA writes one RECT through the pointer, which is valid for the call.
+        let ok = unsafe {
+            SystemParametersInfoW(
+                SPI_GETWORKAREA,
+                0,
+                Some((&mut r as *mut RECT).cast::<c_void>()),
+                SYSTEM_PARAMETERS_INFO_UPDATE_FLAGS(0),
+            )
+        }
+        .is_ok();
+        let (ww, wh) = (r.right.saturating_sub(r.left), r.bottom.saturating_sub(r.top));
+        if ok && ww > 0 && wh > 0 { (ww as u32, wh as u32) } else { FALLBACK_WORK }
+    }
+
+    fn create(title: &str, w: u32, h: u32) -> Result<(HWND, HINSTANCE), String> {
+        // SAFETY: plain query of this process's module handle.
+        let hinstance: HINSTANCE =
+            unsafe { GetModuleHandleW(None) }.map_err(|e| format!("GetModuleHandleW: {e}"))?.into();
+        register_class(hinstance)?;
+        let (work_w, work_h) = work_area();
+        let (cw, ch) = visible::fit_client(w, h, work_w, work_h);
+        let style = WS_OVERLAPPED | WS_CAPTION | WS_SYSMENU | WS_MINIMIZEBOX;
+        let mut r = RECT { left: 0, top: 0, right: cw as i32, bottom: ch as i32 };
+        // SAFETY: `r` is a valid in/out struct.
+        unsafe { AdjustWindowRectEx(&mut r, style, false, WINDOW_EX_STYLE(0)) }
+            .map_err(|e| format!("AdjustWindowRectEx: {e}"))?;
+        let wide: Vec<u16> = title.encode_utf16().chain(std::iter::once(0)).collect();
+        // SAFETY: the class was registered above; `wide` is NUL-terminated and lives across the call; no parent, menu
+        // or creation parameter. The window procedure finds its state in the thread-local set by `window_main`.
+        let hwnd = unsafe {
+            CreateWindowExW(
+                WINDOW_EX_STYLE(0),
+                w!("StressbenchVisibleWindow"),
+                PCWSTR(wide.as_ptr()),
+                style,
+                CW_USEDEFAULT,
+                CW_USEDEFAULT,
+                r.right - r.left,
+                r.bottom - r.top,
+                None,
+                None,
+                Some(hinstance),
+                None,
+            )
+        }
+        .map_err(|e| format!("CreateWindowExW: {e}"))?;
+        // SAFETY: the window was just created on this thread. Shown without activation: it never steals the focus.
+        let _ = unsafe { ShowWindow(hwnd, SW_SHOWNOACTIVATE) };
+        Ok((hwnd, hinstance))
+    }
+
+    /// The window procedure (always runs on the window thread).
+    unsafe extern "system" fn wnd_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARAM) -> LRESULT {
+        let state = STATE.with(|s| s.borrow().clone());
+        match msg {
+            WM_CLOSE => {
+                if let Some(s) = &state {
+                    s.closed.store(true, Ordering::SeqCst);
+                }
+                // The user closed the window: hide it but keep the HWND valid until `Drop` (surfaces / swapchains
+                // still reference it).
+                // SAFETY: `hwnd` is this thread's window.
+                let _ = unsafe { ShowWindow(hwnd, SW_HIDE) };
+                LRESULT(0)
+            }
+            WM_SIZE => {
+                if let Some(s) = &state {
+                    s.minimized.store(wparam.0 as u32 == SIZE_MINIMIZED, Ordering::SeqCst);
+                }
+                // SAFETY: forwards the arguments of this call unchanged.
+                unsafe { DefWindowProcW(hwnd, msg, wparam, lparam) }
+            }
+            WM_SET_TITLE => {
+                if let Some(s) = &state {
+                    let text = s.title.lock().unwrap_or_else(|p| p.into_inner()).clone();
+                    let wide: Vec<u16> = text.encode_utf16().chain(std::iter::once(0)).collect();
+                    // SAFETY: `hwnd` is this thread's window; `wide` is NUL-terminated and lives across the call.
+                    let _ = unsafe { SetWindowTextW(hwnd, PCWSTR(wide.as_ptr())) };
+                }
+                LRESULT(0)
+            }
+            WM_DESTROY_NOW => {
+                // SAFETY: `hwnd` is this thread's window; DestroyWindow must run on the creating thread.
+                let _ = unsafe { DestroyWindow(hwnd) };
+                LRESULT(0)
+            }
+            WM_DESTROY => {
+                // SAFETY: plain call on the window thread: ends its message loop.
+                unsafe { PostQuitMessage(0) };
+                LRESULT(0)
+            }
+            WM_ERASEBKGND => LRESULT(1),
+            // SAFETY: forwards the arguments of this call unchanged.
+            _ => unsafe { DefWindowProcW(hwnd, msg, wparam, lparam) },
         }
     }
 }
@@ -1821,7 +2449,7 @@ mod tests {
     fn gfx_rig(dx: &Dx, w: u32, h: u32) -> (GfxKernel, Image, Image, Buffer) {
         let vs = Shader { spirv: &[], dxil: crate::raster::VS_DXIL, bindings: &[] };
         let ps = Shader { spirv: &[], dxil: crate::raster::PS_DXIL, bindings: &[] };
-        let k = dx.gfx_kernel(&vs, &ps, 32, w, h).unwrap();
+        let k = dx.gfx_kernel(&vs, &ps, 32, w, h, true).unwrap();
         let c = dx.image(w, h, ImageKind::Color).unwrap();
         let d = dx.image(w, h, ImageKind::Depth).unwrap();
         let rb = dx.buffer(u64::from(w) * u64::from(h) * 4, BufKind::Device).unwrap();
@@ -2125,14 +2753,14 @@ mod tests {
         let vs = Shader { spirv: &[], dxil: crate::raster::VS_DXIL, bindings: &[] };
         let ps = Shader { spirv: &[], dxil: crate::raster::PS_DXIL, bindings: &[] };
         for pb in [0, 3, 132] {
-            assert_eq!(dx.gfx_kernel(&vs, &ps, pb, 64, 64).err().expect("reject").kind, ErrorKind::Internal, "{pb}");
+            assert_eq!(dx.gfx_kernel(&vs, &ps, pb, 64, 64, true).err().expect("reject").kind, ErrorKind::Internal, "{pb}");
         }
-        assert_eq!(dx.gfx_kernel(&vs, &ps, 32, 0, 64).err().expect("reject").kind, ErrorKind::Internal);
+        assert_eq!(dx.gfx_kernel(&vs, &ps, 32, 0, 64, true).err().expect("reject").kind, ErrorKind::Internal);
         let bound = Shader { spirv: &[], dxil: crate::raster::VS_DXIL, bindings: &[Bind::Read] };
-        assert_eq!(dx.gfx_kernel(&bound, &ps, 32, 64, 64).err().expect("reject").kind, ErrorKind::Internal);
+        assert_eq!(dx.gfx_kernel(&bound, &ps, 32, 64, 64, true).err().expect("reject").kind, ErrorKind::Internal);
         let empty = Shader { spirv: &[], dxil: &[], bindings: &[] };
-        assert_eq!(dx.gfx_kernel(&empty, &ps, 32, 64, 64).err().expect("reject").kind, ErrorKind::Internal);
-        assert!(dx.gfx_kernel(&vs, &ps, 32, 64, 64).is_ok());
+        assert_eq!(dx.gfx_kernel(&empty, &ps, 32, 64, 64, true).err().expect("reject").kind, ErrorKind::Internal);
+        assert!(dx.gfx_kernel(&vs, &ps, 32, 64, 64, true).is_ok());
         assert!(dx.poisoned.is_none());
         // A compute-opened Dx has no graphics objects.
         let cdx = open();

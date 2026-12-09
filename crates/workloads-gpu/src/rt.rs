@@ -7,13 +7,16 @@
 //! the small error report is read back.
 use crate::DEVICE_TEXT;
 use crate::api::ApiSwitch;
-use crate::chain::{MAX_SUBMIT_MS, param_i64, param_u64, xorshift64star};
+use crate::chain::{MAX_SUBMIT_MS, param_bool, param_i64, param_u64, xorshift64star};
 use crate::check::{EqCheck, describe_report};
 use crate::backend::{
-    AccelInstance, Bind, BufCopy, BufKind, GpuAccel, GpuBackend, Job, MAX_TIMED_FRAMES, Mesh, Pass, QueueNeed, Shader,
+    AccelInstance, Bind, BufCopy, BufKind, DisplayFrame, GpuAccel, GpuBackend, Job, MAX_TIMED_FRAMES, Mesh, Pass,
+    QueueNeed, Shader,
 };
+use crate::visible::{FpsMeter, ray_title};
 use crate::vk;
 use serde_json::{Value, json};
+use std::sync::Arc;
 use std::time::{Duration, Instant};
 use workload_api::{
     CONTRACT_VERSION, Descriptor, ErrorKind, IterationResult, Metric, Requirements, VerifyLevel, VerifyOutcome,
@@ -24,6 +27,15 @@ pub(crate) const SPIRV: &[u8] = include_bytes!("../shaders/rt_trace.spv");
 /// rt_trace: frame and stats are RWStructuredBuffers; the TLAS is binding 2 (= `bindings.len()`).
 pub(crate) const DXIL: &[u8] = include_bytes!("../shaders/rt_trace.dxil");
 pub(crate) const TRACE: Shader = Shader { spirv: SPIRV, dxil: DXIL, bindings: &[Bind::ReadWrite, Bind::ReadWrite] };
+
+/// rt_display (visible mode): shades the primary hit of every pixel (plus one shadow ray) into an RGBA8 pixel buffer
+/// (binding 0); the TLAS is binding 1 (= `bindings.len()`).
+pub(crate) const DISPLAY_SPIRV: &[u8] = include_bytes!("../shaders/rt_display.spv");
+pub(crate) const DISPLAY_DXIL: &[u8] = include_bytes!("../shaders/rt_display.dxil");
+pub(crate) const DISPLAY: Shader =
+    Shader { spirv: DISPLAY_SPIRV, dxil: DISPLAY_DXIL, bindings: &[Bind::ReadWrite] };
+/// rt_display push constants: width, height, pitch, threads, ext_x, ext_y, frame, pad (8 u32 words).
+const DISPLAY_PUSH_BYTES: u32 = 32;
 
 /// Push constants: 8 u32 words, the same layout as `Push` in rt_trace.hlsl.
 pub(crate) const PUSH_BYTES: u32 = 32;
@@ -89,7 +101,7 @@ impl WorkloadFactory for RtFactory {
                 "$schema": "https://json-schema.org/draft/2020-12/schema",
                 "type": "object",
                 "additionalProperties": false,
-                "x-order": ["api", "width", "height", "rays", "objects", "detail", "device", "target_ms"],
+                "x-order": ["api", "width", "height", "rays", "objects", "detail", "device", "target_ms", "visible"],
                 "x-variant": { "param": "api", "units": { "d3d12": "ray", "vulkan": "ray" } },
                 "properties": {
                     "api": {
@@ -124,12 +136,17 @@ impl WorkloadFactory for RtFactory {
                     "device": {
                         "type": "integer", "minimum": -1, "maximum": 15, "default": -1,
                         "description": DEVICE_TEXT
+                    },
+                    "visible": {
+                        "type": "boolean", "default": false,
+                        "description": "Show the scene in a window while it runs (slower; the score gets a caveat)"
                     }
                 }
             }),
             default_params: json!({
                 "api": "d3d12", "width": DEFAULT_WIDTH, "height": DEFAULT_HEIGHT, "objects": DEFAULT_OBJECTS,
-                "detail": DEFAULT_DETAIL, "rays": DEFAULT_RAYS, "target_ms": DEFAULT_TARGET_MS, "device": -1
+                "detail": DEFAULT_DETAIL, "rays": DEFAULT_RAYS, "target_ms": DEFAULT_TARGET_MS, "device": -1,
+                "visible": false
             }),
             ops_unit: "ray".into(),
             requirements: Requirements::default(),
@@ -156,6 +173,7 @@ struct Params {
     rays: u64,
     target_ms: u64,
     device: i64,
+    visible: bool,
 }
 
 fn parse(params: &Value) -> Result<Params, WlError> {
@@ -167,6 +185,7 @@ fn parse(params: &Value) -> Result<Params, WlError> {
         rays: param_u64(params, "rays", DEFAULT_RAYS, 1, MAX_RAYS)?,
         target_ms: param_u64(params, "target_ms", DEFAULT_TARGET_MS, 10, MAX_TARGET_MS)?,
         device: param_i64(params, "device", -1, -1, 15)?,
+        visible: param_bool(params, "visible", false)?,
     })
 }
 
@@ -266,10 +285,29 @@ enum Mode {
     Check,
 }
 
+/// The window and the resources of the untimed display frame (visible mode): its own kernel over the same TLAS and its
+/// own pixel buffer, so the checked stress pass is never touched.
+struct Visible<B: GpuBackend> {
+    display: B::Display,
+    kernel: B::Kernel,
+    /// RGBA8 pixels, `pitch` words per row (device-local).
+    pixels: B::Buffer,
+    pitch: u32,
+    /// Animation frame (the light angle), one per displayed batch.
+    frame: u32,
+    /// Dispatch size of the display pass (capped like the stress pass).
+    groups_x: u32,
+    meter: FpsMeter,
+    /// Display frames actually presented (not skipped because the window was closed or minimized).
+    shown: u64,
+}
+
 /// Everything prepare creates. `gpu` is declared first so it drops (and idles the device) before the rest; the
-/// acceleration structure is owned by `kernel`.
+/// acceleration structure is owned by `kernel` (and, in visible mode, also by `visible.kernel`).
 struct Prepared<B: GpuBackend> {
     gpu: B,
+    /// Declared right after `gpu`, so the window goes down after the device is idle.
+    visible: Option<Visible<B>>,
     kernel: B::Kernel,
     eq: EqCheck<B>,
     out: B::Buffer,
@@ -405,6 +443,65 @@ impl<B: GpuBackend> Prepared<B> {
         Ok(frames_for(target_ms, per_est))
     }
 
+    /// Visible mode: builds the display kernel, the pixel buffer and the window, and presents one frame (a smoke test:
+    /// any error fails prepare). `accel` is the scene's TLAS.
+    fn open_visible(&mut self, accel: Arc<B::Accel>) -> Result<Visible<B>, WlError> {
+        let (w, h) = (self.params.width as u32, self.params.height as u32);
+        // Rows are padded to 64 words so the row pitch in bytes is a multiple of 256 (D3D12 copy alignment).
+        let pitch = w.div_ceil(64) * 64;
+        let bytes = u64::from(pitch) * u64::from(h) * 4;
+        let limit = self.gpu.caps().max_storage_buffer_range;
+        if bytes > u64::from(limit) {
+            return Err(WlError::new(
+                ErrorKind::Config,
+                format!("visible mode: the {w}x{h} display buffer ({bytes} bytes) exceeds maxStorageBufferRange ({limit})"),
+            ));
+        }
+        let groups_x = u32::try_from(groups_for(self.pixels).min(u64::from(self.max_groups)))
+            .map_err(|_| WlError::new(ErrorKind::Internal, "group count exceeds u32"))?;
+        let kernel = self.gpu.rt_kernel(&DISPLAY, DISPLAY_PUSH_BYTES, accel)?;
+        let pixels = self.gpu.buffer(bytes, BufKind::Device)?;
+        let title = ray_title(B::API_NAME, w, h, self.params.rays as u32, None);
+        let display = self.gpu.display(&title, w, h)?;
+        let mut v = Visible { display, kernel, pixels, pitch, frame: 0, groups_x, meter: FpsMeter::new(), shown: 0 };
+        self.show(&mut v)?;
+        Ok(v)
+    }
+
+    /// Presents one display frame of `v` (one dispatch of rt_display, then the pixels to the window).
+    fn show(&mut self, v: &mut Visible<B>) -> Result<(), WlError> {
+        let (w, h) = (self.params.width as u32, self.params.height as u32);
+        let words = [
+            w,
+            h,
+            v.pitch,
+            v.groups_x * GROUP as u32,
+            self.ext_x.to_bits(),
+            self.ext_y.to_bits(),
+            v.frame,
+            0,
+        ];
+        let mut push = [0u8; DISPLAY_PUSH_BYTES as usize];
+        for (i, word) in words.iter().enumerate() {
+            push[i * 4..i * 4 + 4].copy_from_slice(&word.to_le_bytes());
+        }
+        let bufs = [&v.pixels];
+        let pass = Pass {
+            kernel: &v.kernel,
+            buffers: &bufs,
+            push: &push,
+            groups_x: v.groups_x,
+            dispatches: 1,
+            frame_times: false,
+        };
+        let frame = DisplayFrame::Compute { pass, pixels: &v.pixels, pitch: v.pitch, width: w, height: h };
+        if self.gpu.present(&mut v.display, &frame, self.timeout)? {
+            v.shown += 1;
+        }
+        v.frame = v.frame.wrapping_add(1);
+        Ok(())
+    }
+
     /// Replaces the device-resident golden with `words` (via a temporary Upload buffer).
     /// Test-only: used by the fault-injection test; production copies Device->Device.
     #[cfg(test)]
@@ -423,7 +520,12 @@ impl<B: GpuBackend> Workload for Rt<B> {
     fn prepare(&mut self, _ctx: &WorkerCtx, params: &Value) -> Result<(), WlError> {
         let pr = parse(params)?;
         let timeout = Duration::from_millis((20 * pr.target_ms).max(2000));
-        let mut gpu = B::open_with(u32::try_from(pr.device).ok(), QueueNeed::RayQuery)?;
+        let dev = u32::try_from(pr.device).ok();
+        let mut gpu = if pr.visible {
+            B::open_present(dev, QueueNeed::RayQuery)?
+        } else {
+            B::open_with(dev, QueueNeed::RayQuery)?
+        };
         let cfg = |m: String| WlError::new(ErrorKind::Config, m);
         let pixels = pr.width * pr.height;
         let info = gpu.caps();
@@ -449,6 +551,8 @@ impl<B: GpuBackend> Workload for Rt<B> {
         let triangles = accel.triangles() * u64::from(objects);
         drop((verts, idx));
         let words = pixels as u32;
+        // Visible mode keeps a second reference for the display kernel; otherwise nothing is kept.
+        let display_accel = pr.visible.then(|| Arc::clone(&accel));
         let kernel = gpu.rt_kernel(&TRACE, PUSH_BYTES, accel)?;
         let out = gpu.buffer(bytes, BufKind::Device)?;
         let golden = gpu.buffer(bytes, BufKind::Device)?;
@@ -460,6 +564,7 @@ impl<B: GpuBackend> Workload for Rt<B> {
         let target_ms = pr.target_ms;
         let mut p = Prepared {
             gpu,
+            visible: None,
             kernel,
             eq,
             out,
@@ -522,11 +627,16 @@ impl<B: GpuBackend> Workload for Rt<B> {
                 format!("rt check self-test failed: {}", describe_report(&r)),
             ));
         }
+        if let Some(accel) = display_accel {
+            let v = p.open_visible(accel)?;
+            p.visible = Some(v);
+        }
         self.state = Some(p);
         Ok(())
     }
 
     fn run_iteration(&mut self, _ctx: &WorkerCtx) -> Result<IterationResult, WlError> {
+        let start = Instant::now();
         let p = self.state.as_mut().ok_or_else(|| WlError::new(ErrorKind::Internal, "run_iteration before prepare"))?;
         let ns = p.submit(p.frames, Mode::Check, 0, 1)?;
         let report = p.eq.read(&p.gpu)?;
@@ -545,6 +655,16 @@ impl<B: GpuBackend> Workload for Rt<B> {
         extra.push(Metric { name: "triangles".into(), unit: "count".into(), value: p.triangles as f64 });
         extra.push(Metric { name: "hit_pct".into(), unit: "%".into(), value: p.hit_pct });
         extra.extend(workload_api::frametime::encode(p.gpu.frame_ns()));
+        // Visible mode: one untimed display frame after the measured and checked pass (frame_ns was read above).
+        if let Some(mut v) = p.visible.take() {
+            let shown = p.show(&mut v);
+            let fps = v.meter.tick(start, p.frames);
+            let (w, h, rays) = (p.params.width as u32, p.params.height as u32, p.params.rays as u32);
+            let title = ray_title(B::API_NAME, w, h, rays, Some(fps));
+            B::set_display_title(&v.display, &title);
+            p.visible = Some(v);
+            shown?;
+        }
         Ok(IterationResult { ops, bytes: 0, extra })
     }
 
@@ -580,6 +700,11 @@ mod tests {
     #[test]
     fn trace_dxil_is_signed_container() {
         crate::backend::check_dxil(TRACE.dxil).unwrap();
+    }
+
+    #[test]
+    fn display_dxil_is_signed_container() {
+        crate::backend::check_dxil(DISPLAY.dxil).unwrap();
     }
 
     #[test]
@@ -647,7 +772,16 @@ mod tests {
         let p = parse(&json!({})).unwrap();
         assert_eq!(
             p,
-            Params { width: 2560, height: 1440, objects: 4096, detail: 64, rays: 26, target_ms: 100, device: -1 }
+            Params {
+                width: 2560,
+                height: 1440,
+                objects: 4096,
+                detail: 64,
+                rays: 26,
+                target_ms: 100,
+                device: -1,
+                visible: false
+            }
         );
         let d = RtFactory.descriptor();
         assert_eq!(parse(&d.default_params).unwrap(), p);
@@ -670,6 +804,8 @@ mod tests {
             json!({ "target_ms": 2001 }),
             json!({ "device": -2 }),
             json!({ "device": 16 }),
+            json!({ "visible": 1 }),
+            json!({ "visible": "yes" }),
             json!({ "bogus": 1 }),
         ] {
             let r = parse(&bad);
@@ -803,6 +939,7 @@ mod tests {
         let mut w = Rt::<vk::Gpu> { state: None };
         w.prepare(&c, &json!({ "width": 256, "height": 256, "objects": 16, "detail": 16, "target_ms": 20 }))
             .expect("prepare");
+        assert!(prepared(&mut w).visible.is_none(), "visible=false must not create a window");
         let frames = u64::from(prepared(&mut w).frames);
         for _ in 0..3 {
             let r = w.run_iteration(&c).expect("iteration");
@@ -811,6 +948,64 @@ mod tests {
         }
         assert_eq!(w.verify(&c, VerifyLevel::Full), VerifyOutcome::Pass);
         w.teardown();
+    }
+
+    const VISIBLE_SMALL: fn() -> Value =
+        || json!({ "width": 640, "height": 360, "rays": 4, "target_ms": 20, "visible": true });
+
+    /// Visible mode: the stress, the check and the ops are as without a window, every display frame is presented, and
+    /// the display pixels are a recognisable scene: opaque, with a hit fraction near the stress scene's `hit_pct`.
+    ///
+    /// Classifier: a pixel is a miss when it is on rt_display's miss gradient (r = 13, g = 15, b = round((0.09 + 0.06 *
+    /// row / height) * 255), each within 2), anything else is a hit. (A "channel > 0x30" test alone would miss dark
+    /// hits: the miss gradient's channels stay below 0x27, but a shadowed hit can be as dark.)
+    fn visible_runs_presents_and_verifies<B: GpuBackend>(api: &str) {
+        let c = ctx();
+        let mut w = Rt::<B> { state: None };
+        w.prepare(&c, &VISIBLE_SMALL()).expect("prepare");
+        let frames = u64::from(prepared(&mut w).frames);
+        for _ in 0..3 {
+            let r = w.run_iteration(&c).expect("iteration");
+            assert_eq!(r.ops, frames * 640 * 360 * 4, "{api}");
+        }
+        assert!(prepared(&mut w).visible.as_ref().expect("visible state").shown >= 3, "{api}: too few display frames");
+        assert_eq!(w.verify(&c, VerifyLevel::Full), VerifyOutcome::Pass, "{api}");
+        // Read the last displayed frame back.
+        let p = prepared(&mut w);
+        let v = p.visible.as_ref().expect("visible state");
+        let (pitch, w_px, h_px) = (v.pitch as usize, 640usize, 360usize);
+        let rb = p.gpu.buffer(u64::from(v.pitch) * 360 * 4, BufKind::Readback).expect("readback buffer");
+        p.gpu.transfer(&[], &[BufCopy { src: &v.pixels, dst: &rb }], p.timeout).expect("copy pixels");
+        let mut words = vec![0u32; pitch * h_px];
+        p.gpu.read(&rb, &mut words).expect("read pixels");
+        let mut hits = 0usize;
+        for row in 0..h_px {
+            let expect_b = ((0.09 + 0.06 * row as f64 / h_px as f64) * 255.0).round() as i32;
+            for &px in &words[row * pitch..row * pitch + w_px] {
+                assert_eq!(px >> 24, 0xFF, "{api}: pixel not opaque");
+                let (r, g, b) = ((px & 255) as i32, ((px >> 8) & 255) as i32, ((px >> 16) & 255) as i32);
+                let miss = (r - 13).abs() <= 2 && (g - 15).abs() <= 2 && (b - expect_b).abs() <= 2;
+                hits += usize::from(!miss);
+            }
+        }
+        let pct = hits as f64 * 100.0 / (w_px * h_px) as f64;
+        println!("{api}: display hit {pct:.1}% (stress primary hits: {:.1}%)", p.hit_pct);
+        assert!(hits > 0, "{api}: display image is empty");
+        assert!(
+            pct >= p.hit_pct * 0.5 && pct <= p.hit_pct * 1.5,
+            "{api}: display hit {pct:.1}% vs stress {:.1}%",
+            p.hit_pct
+        );
+        drop(rb);
+        w.teardown();
+        #[cfg(windows)]
+        assert_eq!(crate::d3d12::window::live_windows(), 0, "{api}: the window outlived teardown");
+    }
+
+    #[test]
+    #[ignore = "needs a Vulkan GPU and a desktop"]
+    fn visible_runs_presents_and_verifies_vulkan() {
+        visible_runs_presents_and_verifies::<vk::Gpu>("vulkan");
     }
 
     #[test]
@@ -954,6 +1149,12 @@ mod tests {
             assert!((5.0..=95.0).contains(&pct), "hit_pct {pct}%");
             run3_and_verify(&mut w, &c);
             w.teardown();
+        }
+
+        #[test]
+        #[ignore = "needs a D3D12 GPU and a desktop"]
+        fn visible_runs_presents_and_verifies_d3d12() {
+            visible_runs_presents_and_verifies::<Dx>("d3d12");
         }
 
         #[test]

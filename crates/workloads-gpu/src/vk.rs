@@ -4,7 +4,7 @@
 //! every object created from it whatever the drop order. `Gpu::drop` waits for the device to go idle first; callers that
 //! own a `Gpu` next to its buffers/kernels should declare the `Gpu` field first so it drops (and idles) first.
 use ash::{Device, Entry, Instance, vk};
-use crate::backend::{self, Caps, GpuAccel, GpuBackend, GpuBuffer, Shader, check_frame_times};
+use crate::backend::{self, Caps, DisplayFrame, GpuAccel, GpuBackend, GpuBuffer, Shader, check_frame_times};
 use std::io::Cursor;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
@@ -389,6 +389,12 @@ pub(crate) struct Gpu {
     info: GpuInfo,
     /// The requirement this device was opened with (graphics features are enabled only for `Graphics`).
     need: QueueNeed,
+    /// Queue family of `queue` (the swapchain surface is checked against it).
+    #[cfg_attr(not(windows), allow(dead_code))] // read by the Windows-only display code
+    family: u32,
+    /// Opened with `open_present` (surface + swapchain extensions enabled, Win32-presentation-capable family).
+    #[cfg_attr(not(windows), allow(dead_code))] // read by the Windows-only display code
+    present: bool,
     /// VK_KHR_acceleration_structure entry points; `Some` only for `QueueNeed::RayQuery`.
     accel: Option<ash::khr::acceleration_structure::Device>,
     timestamps: bool,
@@ -493,6 +499,26 @@ fn compute_family(props: &[vk::QueueFamilyProperties]) -> Option<u32> {
     find(true).or_else(|| find(false)).and_then(|i| u32::try_from(i).ok())
 }
 
+/// First graphics+compute family that can present to a Win32 window (visible mode).
+fn present_family(
+    entry: &Entry,
+    instance: &Instance,
+    pd: vk::PhysicalDevice,
+    props: &[vk::QueueFamilyProperties],
+) -> Option<u32> {
+    let win32 = ash::khr::win32_surface::Instance::new(entry, instance);
+    props.iter().enumerate().find_map(|(i, p)| {
+        let i = u32::try_from(i).ok()?;
+        let ok = p.queue_count > 0
+            && p.queue_flags.contains(vk::QueueFlags::GRAPHICS)
+            && p.queue_flags.contains(vk::QueueFlags::COMPUTE)
+            // SAFETY: `pd` came from enumerate_physical_devices on `instance`, which has VK_KHR_win32_surface enabled
+            // (visible mode only), and `i` is a valid queue family index of `pd`.
+            && unsafe { win32.get_physical_device_win32_presentation_support(pd, i) };
+        ok.then_some(i)
+    })
+}
+
 fn graphics_family(props: &[vk::QueueFamilyProperties]) -> Option<u32> {
     props
         .iter()
@@ -526,11 +552,27 @@ impl Gpu {
 
     /// Like `open`, with the queue/feature requirement of the workload (see `QueueNeed`).
     pub(crate) fn open_with(device: Option<u32>, need: QueueNeed) -> Result<Gpu, WlError> {
-        Self::open_inner(device, need, validation_requested())
+        Self::open_inner(device, need, validation_requested(), false)
+    }
+
+    /// Like `open_with`, but the device can present to a Win32 window (visible mode): the instance gets VK_KHR_surface +
+    /// VK_KHR_win32_surface, the device VK_KHR_swapchain, and the queue family is a graphics+compute family that
+    /// supports Win32 presentation, whatever `need` is. Errors are Unsupported with a "visible mode: " message.
+    pub(crate) fn open_present(device: Option<u32>, need: QueueNeed) -> Result<Gpu, WlError> {
+        Self::open_inner(device, need, validation_requested(), true)
     }
 
     /// `open_with` with the validation switch passed in (tests use it instead of the process-wide env var).
-    pub(crate) fn open_inner(device: Option<u32>, need: QueueNeed, validate: bool) -> Result<Gpu, WlError> {
+    pub(crate) fn open_inner(
+        device: Option<u32>,
+        need: QueueNeed,
+        validate: bool,
+        present: bool,
+    ) -> Result<Gpu, WlError> {
+        #[cfg(not(windows))]
+        if present {
+            return Err(WlError::new(ErrorKind::Unsupported, "visible mode needs Windows"));
+        }
         let entry = load_entry()?;
         let v12 = vk::make_api_version(0, 1, 2, 0);
         let v13 = vk::make_api_version(0, 1, 3, 0);
@@ -549,7 +591,21 @@ impl Gpu {
         // A copy chained into the InstanceCreateInfo covers vkCreateInstance/vkDestroyInstance.
         let mut msgr_chain = msgr_info;
         let layer_names = [c"VK_LAYER_KHRONOS_validation".as_ptr()];
-        let ext_names = [ash::ext::debug_utils::NAME.as_ptr()];
+        // Instance extensions to enable: surface + win32_surface (visible mode), debug_utils (validation).
+        let mut ext_names: Vec<*const std::ffi::c_char> = Vec::new();
+        if present {
+            // SAFETY: plain query on a loaded entry; an error is treated as "no extensions".
+            let have = unsafe { entry.enumerate_instance_extension_properties(None) }.unwrap_or_default();
+            for want in [ash::khr::surface::NAME, ash::khr::win32_surface::NAME] {
+                if !have.iter().any(|e| e.extension_name_as_c_str().is_ok_and(|n| n == want)) {
+                    return Err(WlError::new(
+                        ErrorKind::Unsupported,
+                        format!("visible mode: Vulkan loader lacks {}", want.to_string_lossy()),
+                    ));
+                }
+                ext_names.push(want.as_ptr());
+            }
+        }
         let mut create = vk::InstanceCreateInfo::default().application_info(&app);
         if validate {
             // SAFETY: plain query on a loaded entry; an error is treated as "no layers".
@@ -579,11 +635,10 @@ impl Gpu {
                      installed; install the LunarG Vulkan SDK or point VK_ADD_LAYER_PATH at the layer's JSON",
                 ));
             }
-            create = create
-                .enabled_layer_names(&layer_names)
-                .enabled_extension_names(&ext_names)
-                .push_next(&mut msgr_chain);
+            ext_names.push(ash::ext::debug_utils::NAME.as_ptr());
+            create = create.enabled_layer_names(&layer_names).push_next(&mut msgr_chain);
         }
+        create = create.enabled_extension_names(&ext_names);
         // SAFETY: `create` and everything it points to (layer/extension names, the chained messenger info whose
         // user_data is the sink kept alive by `sink`) outlive the call; the only layer and extension requested (when
         // any) were listed as installed above.
@@ -624,6 +679,7 @@ impl Gpu {
                 }
             }
         }
+        let entry_for_surface = entry.clone();
         let mut guard = InstanceGuard(Some((entry, instance, validation)));
         let instance =
             guard.0.as_ref().map(|(_, i, _)| i.clone()).ok_or_else(|| WlError::new(ErrorKind::Internal, "instance"))?;
@@ -634,39 +690,65 @@ impl Gpu {
         if devices.is_empty() {
             return Err(WlError::new(ErrorKind::Unsupported, "no Vulkan physical device found"));
         }
-        // (physical device, properties, queue family, has the device extensions `need` requires)
-        type Candidate = (vk::PhysicalDevice, vk::PhysicalDeviceProperties, u32, bool);
+        // (physical device, properties, queue family, has the device extensions `need` requires, can present: always
+        // true unless `present`, where it needs a Win32-presentation-capable family and VK_KHR_swapchain)
+        type Candidate = (vk::PhysicalDevice, vk::PhysicalDeviceProperties, u32, bool, bool);
         let mut candidates: Vec<Candidate> = Vec::new();
         for &pd in &devices {
             // SAFETY: `pd` came from enumerate_physical_devices on this instance.
             let (props, qprops) = unsafe {
                 (instance.get_physical_device_properties(pd), instance.get_physical_device_queue_family_properties(pd))
             };
-            let family = match need {
-                QueueNeed::Compute | QueueNeed::RayQuery => compute_family(&qprops),
-                QueueNeed::Graphics => graphics_family(&qprops),
+            let win_family = if present { present_family(&entry_for_surface, &instance, pd, &qprops) } else { None };
+            let family = if present {
+                // Visible mode: graphics+compute family with Win32 presentation (fall back to any graphics+compute
+                // family only to tell "no such queue" from "cannot present" in the error).
+                win_family.or_else(|| graphics_family(&qprops))
+            } else {
+                match need {
+                    QueueNeed::Compute | QueueNeed::RayQuery => compute_family(&qprops),
+                    QueueNeed::Graphics => graphics_family(&qprops),
+                }
             };
-            let exts_ok = need != QueueNeed::RayQuery || {
-                // SAFETY: `pd` came from enumerate_physical_devices on this instance; an enumeration error is treated
-                // as "extensions unsupported".
-                let e = unsafe { instance.enumerate_device_extension_properties(pd) }.unwrap_or_default();
-                [
+            // SAFETY: `pd` came from enumerate_physical_devices on this instance; an enumeration error is treated as
+            // "extensions unsupported".
+            let dev_exts = unsafe { instance.enumerate_device_extension_properties(pd) }.unwrap_or_default();
+            let has_dev_ext =
+                |want: &std::ffi::CStr| dev_exts.iter().any(|x| x.extension_name_as_c_str().is_ok_and(|n| n == want));
+            let exts_ok = need != QueueNeed::RayQuery
+                || [
                     ash::khr::acceleration_structure::NAME,
                     ash::khr::ray_query::NAME,
                     ash::khr::deferred_host_operations::NAME,
                 ]
                 .iter()
-                .all(|want| e.iter().any(|x| x.extension_name_as_c_str().is_ok_and(|n| n == *want)))
-            };
-            candidates.push((pd, props, family.unwrap_or(u32::MAX), exts_ok));
+                .all(|want| has_dev_ext(want));
+            let present_ok = !present || (win_family.is_some() && has_dev_ext(ash::khr::swapchain::NAME));
+            candidates.push((pd, props, family.unwrap_or(u32::MAX), exts_ok, present_ok));
         }
-        let usable = |c: &Candidate| match need {
-            QueueNeed::Compute => c.2 != u32::MAX && c.1.api_version >= v12,
-            QueueNeed::Graphics => c.2 != u32::MAX && c.1.api_version >= v13 && inst_version >= v13,
-            QueueNeed::RayQuery => c.2 != u32::MAX && c.1.api_version >= v12 && c.3,
+        let usable = |c: &Candidate| {
+            c.4 && match need {
+                QueueNeed::Compute => c.2 != u32::MAX && c.1.api_version >= v12,
+                QueueNeed::Graphics => c.2 != u32::MAX && c.1.api_version >= v13 && inst_version >= v13,
+                QueueNeed::RayQuery => c.2 != u32::MAX && c.1.api_version >= v12 && c.3,
+            }
         };
         // Why candidate `c` cannot run `need` (an explicitly chosen device that is unusable).
         let unusable_reason = |i: usize, c: &Candidate| {
+            if present {
+                if c.2 == u32::MAX {
+                    return WlError::new(
+                        ErrorKind::Unsupported,
+                        format!("visible mode: GPU {i} has no graphics+compute queue"),
+                    );
+                }
+                if !c.4 {
+                    return WlError::new(
+                        ErrorKind::Unsupported,
+                        format!("visible mode: GPU {i} cannot present to a window"),
+                    );
+                }
+            }
             if need == QueueNeed::RayQuery && c.2 != u32::MAX && c.1.api_version >= v12 && !c.3 {
                 return WlError::new(
                     ErrorKind::Unsupported,
@@ -682,6 +764,12 @@ impl Gpu {
             WlError::new(ErrorKind::Unsupported, msg)
         };
         let none_usable = || {
+            if present {
+                return WlError::new(
+                    ErrorKind::Unsupported,
+                    "visible mode: no Vulkan GPU that can present to a window found",
+                );
+            }
             WlError::new(
                 ErrorKind::Unsupported,
                 match need {
@@ -735,7 +823,7 @@ impl Gpu {
                 (i, candidates[i])
             }
         };
-        let (pd, props, family, _) = chosen;
+        let (pd, props, family, _, _) = chosen;
         // SAFETY: valid physical device of this instance. An enumeration error is treated as "extensions unsupported".
         let exts = unsafe { instance.enumerate_device_extension_properties(pd) }.unwrap_or_default();
         let has_ext = |name: &std::ffi::CStr| {
@@ -861,23 +949,30 @@ impl Gpu {
         let enabled = vk::PhysicalDeviceFeatures::default().logic_op(true);
         let mut en_as = vk::PhysicalDeviceAccelerationStructureFeaturesKHR::default().acceleration_structure(true);
         let mut en_rq = vk::PhysicalDeviceRayQueryFeaturesKHR::default().ray_query(true);
-        let rq_exts = [
-            ash::khr::acceleration_structure::NAME.as_ptr(),
-            ash::khr::ray_query::NAME.as_ptr(),
-            ash::khr::deferred_host_operations::NAME.as_ptr(),
-        ];
+        let mut dev_ext_names: Vec<*const std::ffi::c_char> = Vec::new();
+        if need == QueueNeed::RayQuery {
+            dev_ext_names.extend([
+                ash::khr::acceleration_structure::NAME.as_ptr(),
+                ash::khr::ray_query::NAME.as_ptr(),
+                ash::khr::deferred_host_operations::NAME.as_ptr(),
+            ]);
+        }
+        if present {
+            dev_ext_names.push(ash::khr::swapchain::NAME.as_ptr());
+        }
         let mut dinfo = vk::DeviceCreateInfo::default().queue_create_infos(&qinfo).push_next(&mut en12);
         if need == QueueNeed::Graphics {
             // pEnabledFeatures is valid here because no PhysicalDeviceFeatures2 is chained.
             dinfo = dinfo.push_next(&mut en13).enabled_features(&enabled);
         }
         if need == QueueNeed::RayQuery {
-            dinfo = dinfo.push_next(&mut en_as).push_next(&mut en_rq).enabled_extension_names(&rq_exts);
+            dinfo = dinfo.push_next(&mut en_as).push_next(&mut en_rq);
         }
+        dinfo = dinfo.enabled_extension_names(&dev_ext_names);
         // SAFETY: `pd` is a physical device of `instance`; create info, the chained Vulkan12Features and (Graphics
         // only) Vulkan13Features (dynamicRendering) and logicOp, or (RayQuery only) bufferDeviceAddress,
-        // accelerationStructure, rayQuery and the three extension names (all supported, as queried above) and the
-        // arrays they point to outlive the call.
+        // accelerationStructure, rayQuery, the extension names (RayQuery's three, and VK_KHR_swapchain when `present`;
+        // all supported, as queried above) and the arrays they point to outlive the call.
         let device_h = unsafe { instance.create_device(pd, &dinfo, None) }
             .map_err(|e| WlError::new(ErrorKind::Unsupported, format!("vkCreateDevice: {e:?}")))?;
         let (entry, instance, validation) =
@@ -899,6 +994,8 @@ impl Gpu {
             pd,
             info,
             need,
+            family,
+            present,
             accel,
             timestamps,
             frame_ns: Vec::new(),
@@ -1242,7 +1339,8 @@ impl Gpu {
 
     /// A graphics pipeline over `vs_spv`/`ps_spv` (entry `main`): no vertex input, triangle list, static `w` x `h`
     /// viewport, depth test LESS + write, one RGBA8 color attachment with logic op XOR (see `GfxPass` / `run_gfx`),
-    /// D32 depth, dynamic rendering, `push_bytes` push constants (VERTEX | FRAGMENT) and no descriptor sets.
+    /// D32 depth, dynamic rendering, `push_bytes` push constants (VERTEX | FRAGMENT) and no descriptor sets. With `xor`
+    /// false the logic op is off and the fragments overwrite the color (the visible-mode display kernel).
     pub(crate) fn gfx_kernel(
         &self,
         vs_spv: &[u8],
@@ -1250,6 +1348,7 @@ impl Gpu {
         push_bytes: u32,
         w: u32,
         h: u32,
+        xor: bool,
     ) -> Result<GfxKernel, WlError> {
         self.check()?;
         if self.need != QueueNeed::Graphics {
@@ -1330,8 +1429,8 @@ impl Gpu {
         // The XOR logic op makes the final image the XOR accumulation of every fragment of every frame, so an error in
         // any frame changes the verified image.
         let blend = vk::PipelineColorBlendStateCreateInfo::default()
-            .logic_op_enable(true)
-            .logic_op(vk::LogicOp::XOR)
+            .logic_op_enable(xor)
+            .logic_op(if xor { vk::LogicOp::XOR } else { vk::LogicOp::COPY })
             .attachments(&attachments);
         let color_formats = [vk::Format::R8G8B8A8_UNORM];
         let mut rendering = vk::PipelineRenderingCreateInfo::default()
@@ -2127,11 +2226,34 @@ impl Gpu {
 
     /// Submits the recorded command buffer and waits for its fence; a timeout or device error poisons the Gpu.
     fn submit_wait(&mut self, timeout: Duration) -> Result<(), WlError> {
+        self.submit_wait_sync(timeout, None, None)
+    }
+
+    /// `submit_wait` that can also wait on a binary semaphore (at the given stage) and signal one (visible mode's
+    /// swapchain acquire / present hand-off). Both semaphores belong to this device and are used by nothing else.
+    #[cfg_attr(not(windows), allow(dead_code))] // the semaphores are only used by the Windows-only display code
+    fn submit_wait_sync(
+        &mut self,
+        timeout: Duration,
+        wait: Option<(vk::Semaphore, vk::PipelineStageFlags)>,
+        signal: Option<vk::Semaphore>,
+    ) -> Result<(), WlError> {
         let ctx = self.ctx.clone();
         let d = &ctx.device;
         let cmds = [self.cmd];
-        let submit = [vk::SubmitInfo::default().command_buffers(&cmds)];
-        // SAFETY: queue, fence and command buffer belong to this device; the fence is unsignaled and unused.
+        let wait_sems = [wait.map_or(vk::Semaphore::null(), |w| w.0)];
+        let wait_stages = [wait.map_or(vk::PipelineStageFlags::empty(), |w| w.1)];
+        let signal_sems = [signal.unwrap_or(vk::Semaphore::null())];
+        let mut info = vk::SubmitInfo::default().command_buffers(&cmds);
+        if wait.is_some() {
+            info = info.wait_semaphores(&wait_sems).wait_dst_stage_mask(&wait_stages);
+        }
+        if signal.is_some() {
+            info = info.signal_semaphores(&signal_sems);
+        }
+        let submit = [info];
+        // SAFETY: queue, fence, command buffer and semaphores belong to this device; the fence is unsignaled and
+        // unused; a waited semaphore has a pending signal (acquired image) and a signaled one is unused.
         unsafe { d.queue_submit(self.queue, &submit, self.fence) }.map_err(|e| {
             let e = self.with_validation(vk_err("vkQueueSubmit", e));
             self.poison(e)
@@ -2176,6 +2298,669 @@ impl Gpu {
         }
     }
 }
+
+/// Visible mode (Windows): a Win32 window, a surface and a swapchain, and the per-batch display frame. Everything here is
+/// untimed and unchecked; it never touches `frame_ns` or the timestamp pool.
+#[cfg(windows)]
+mod display {
+    use super::*;
+    use crate::d3d12::window::Window;
+
+    const FRAME_FORMAT: vk::Format = vk::Format::R8G8B8A8_UNORM;
+
+    /// An RGBA8 image the compute display frame is copied into before it is blitted: TRANSFER_DST | TRANSFER_SRC, no
+    /// view. Holds its own `Arc<Ctx>` and honours the leak flag like every other resource.
+    pub(super) struct StagingImage {
+        ctx: Arc<Ctx>,
+        image: vk::Image,
+        memory: vk::DeviceMemory,
+        w: u32,
+        h: u32,
+    }
+
+    impl Drop for StagingImage {
+        fn drop(&mut self) {
+            if self.ctx.leak.load(Ordering::SeqCst) {
+                // Hung device: leak the handles (see Gpu::drop).
+                return;
+            }
+            // SAFETY: the handles belong to this device (kept alive by `ctx`); null handles are valid no-ops. Every
+            // submit that used the image completed (each display frame waits on its fence) or the leak flag is set.
+            unsafe {
+                self.ctx.device.destroy_image(self.image, None);
+                self.ctx.device.free_memory(self.memory, None);
+            }
+        }
+    }
+
+    /// The window, surface and swapchain of one visible workload. `window` is the last field so it is destroyed after
+    /// the surface (which `Drop` destroys first).
+    pub(crate) struct Display {
+        ctx: Arc<Ctx>,
+        surface_fn: ash::khr::surface::Instance,
+        swap_fn: ash::khr::swapchain::Device,
+        surface: vk::SurfaceKHR,
+        swapchain: vk::SwapchainKHR,
+        images: Vec<vk::Image>,
+        extent: vk::Extent2D,
+        /// Signaled by the acquire, waited by the display submit.
+        acquire: vk::Semaphore,
+        /// Per swapchain image: signaled by the display submit, waited by the present.
+        rendered: Vec<vk::Semaphore>,
+        /// The swapchain (and its semaphores) must be rebuilt before the next frame.
+        stale: bool,
+        staging: Option<StagingImage>,
+        /// Frame size the window was opened for.
+        w: u32,
+        h: u32,
+        filter: vk::Filter,
+        window: Window,
+    }
+
+    // SAFETY: see Gpu: the Display is owned by one workload and used from one thread at a time; the handles it holds
+    // are only used through that owner, and the `Window` is Send (see its impl).
+    unsafe impl Send for Display {}
+
+    impl Drop for Display {
+        fn drop(&mut self) {
+            if self.ctx.leak.load(Ordering::SeqCst) {
+                // Hung device: leak the handles (see Gpu::drop).
+                return;
+            }
+            let d = &self.ctx.device;
+            // SAFETY: the handles belong to this device (kept alive by `ctx`); null handles are no-ops. Waiting for
+            // idle first guarantees no submitted work or pending present still uses the semaphores or the swapchain;
+            // an idle error (lost device) is ignored. The surface is destroyed after the swapchain created on it.
+            unsafe {
+                let _ = d.device_wait_idle();
+                for &s in &self.rendered {
+                    d.destroy_semaphore(s, None);
+                }
+                d.destroy_semaphore(self.acquire, None);
+                self.swap_fn.destroy_swapchain(self.swapchain, None);
+                self.surface_fn.destroy_surface(self.surface, None);
+            }
+        }
+    }
+
+    impl Display {
+        #[cfg(test)]
+        pub(super) fn request_close(&self) {
+            self.window.request_close();
+        }
+
+        #[cfg(test)]
+        pub(super) fn showing(&self) -> bool {
+            self.window.showing()
+        }
+
+        pub(super) fn set_title(&self, title: &str) {
+            self.window.set_title(title);
+        }
+    }
+
+    fn unsupported(what: &str, e: impl std::fmt::Debug) -> WlError {
+        WlError::new(ErrorKind::Unsupported, format!("visible mode: {what}: {e:?}"))
+    }
+
+    impl Gpu {
+        /// Opens the window and builds the swapchain (see `GpuBackend::display`).
+        pub(super) fn make_display(&mut self, title: &str, w: u32, h: u32) -> Result<Display, WlError> {
+            self.check()?;
+            if !self.present {
+                return Err(WlError::new(
+                    ErrorKind::Unsupported,
+                    "visible mode: the Vulkan device was not opened with open_present",
+                ));
+            }
+            self.check_extent(w, h)?;
+            // SAFETY: plain physical-device query.
+            let fp = unsafe { self.ctx.instance.get_physical_device_format_properties(self.pd, FRAME_FORMAT) };
+            if !fp.optimal_tiling_features.contains(vk::FormatFeatureFlags::BLIT_SRC) {
+                return Err(WlError::new(ErrorKind::Unsupported, "visible mode: the device cannot blit RGBA8 images"));
+            }
+            let filter = if fp.optimal_tiling_features.contains(vk::FormatFeatureFlags::SAMPLED_IMAGE_FILTER_LINEAR) {
+                vk::Filter::LINEAR
+            } else {
+                vk::Filter::NEAREST
+            };
+            let window = Window::open(title, w, h)?;
+            let ctx = self.ctx.clone();
+            let win32 = ash::khr::win32_surface::Instance::new(&ctx._entry, &ctx.instance);
+            let sci = vk::Win32SurfaceCreateInfoKHR::default()
+                .hinstance(window.hinstance().0 as isize)
+                .hwnd(window.hwnd().0 as isize);
+            // SAFETY: VK_KHR_win32_surface is enabled (open_present); the HINSTANCE / HWND are those of the live window
+            // that `window` keeps alive (and which outlives the surface, see Display).
+            let surface = unsafe { win32.create_win32_surface(&sci, None) }
+                .map_err(|e| unsupported("vkCreateWin32SurfaceKHR", e))?;
+            // From here the Display owns the surface, so every error path below destroys it.
+            let mut disp = Display {
+                surface_fn: ash::khr::surface::Instance::new(&ctx._entry, &ctx.instance),
+                swap_fn: ash::khr::swapchain::Device::new(&ctx.instance, &ctx.device),
+                ctx,
+                surface,
+                swapchain: vk::SwapchainKHR::null(),
+                images: Vec::new(),
+                extent: vk::Extent2D { width: 0, height: 0 },
+                acquire: vk::Semaphore::null(),
+                rendered: Vec::new(),
+                stale: true,
+                staging: None,
+                w,
+                h,
+                filter,
+                window,
+            };
+            // SAFETY: valid physical device, queue family and surface of this instance.
+            let supported = unsafe {
+                disp.surface_fn.get_physical_device_surface_support(self.pd, self.family, disp.surface)
+            }
+            .map_err(|e| unsupported("vkGetPhysicalDeviceSurfaceSupportKHR", e))?;
+            if !supported {
+                return Err(WlError::new(
+                    ErrorKind::Unsupported,
+                    "visible mode: the GPU's graphics queue cannot present to the window",
+                ));
+            }
+            if !self.rebuild_swapchain(&mut disp)? {
+                return Err(WlError::new(ErrorKind::Unsupported, "visible mode: the window has no drawable area"));
+            }
+            disp.stale = false;
+            Ok(disp)
+        }
+
+        /// (Re)creates the swapchain and the semaphores after waiting for the device to go idle. Ok(false) when the
+        /// surface currently has a zero extent (minimized): nothing is changed and the display stays stale.
+        fn rebuild_swapchain(&mut self, d: &mut Display) -> Result<bool, WlError> {
+            let (pd, surface) = (self.pd, d.surface);
+            // SAFETY: valid physical device and surface of this instance.
+            let (caps, formats, modes) = unsafe {
+                (
+                    d.surface_fn
+                        .get_physical_device_surface_capabilities(pd, surface)
+                        .map_err(|e| unsupported("vkGetPhysicalDeviceSurfaceCapabilitiesKHR", e))?,
+                    d.surface_fn
+                        .get_physical_device_surface_formats(pd, surface)
+                        .map_err(|e| unsupported("vkGetPhysicalDeviceSurfaceFormatsKHR", e))?,
+                    d.surface_fn
+                        .get_physical_device_surface_present_modes(pd, surface)
+                        .map_err(|e| unsupported("vkGetPhysicalDeviceSurfacePresentModesKHR", e))?,
+                )
+            };
+            let extent = if caps.current_extent.width == u32::MAX {
+                let (cw, ch) = d.window.client_size();
+                vk::Extent2D {
+                    width: cw.clamp(caps.min_image_extent.width, caps.max_image_extent.width),
+                    height: ch.clamp(caps.min_image_extent.height, caps.max_image_extent.height),
+                }
+            } else {
+                caps.current_extent
+            };
+            if extent.width == 0 || extent.height == 0 {
+                return Ok(false);
+            }
+            // A UNORM format keeps the blit a plain copy of the pixel values (an sRGB target would re-encode them).
+            let format = [vk::Format::B8G8R8A8_UNORM, vk::Format::R8G8B8A8_UNORM]
+                .iter()
+                .find_map(|&f| {
+                    formats
+                        .iter()
+                        .copied()
+                        .find(|sfm| sfm.format == f && sfm.color_space == vk::ColorSpaceKHR::SRGB_NONLINEAR)
+                })
+                .ok_or_else(|| WlError::new(ErrorKind::Unsupported, "visible mode: no UNORM swapchain format"))?;
+            if !caps.supported_usage_flags.contains(vk::ImageUsageFlags::TRANSFER_DST) {
+                return Err(WlError::new(ErrorKind::Unsupported, "visible mode: swapchain images cannot be copied to"));
+            }
+            // SAFETY: plain physical-device query.
+            let ffp = unsafe { self.ctx.instance.get_physical_device_format_properties(pd, format.format) };
+            if !ffp.optimal_tiling_features.contains(vk::FormatFeatureFlags::BLIT_DST) {
+                return Err(WlError::new(
+                    ErrorKind::Unsupported,
+                    "visible mode: the swapchain format cannot be blitted to",
+                ));
+            }
+            // No vblank wait (FIFO would cap the FPS shown at the refresh rate).
+            let present_mode = [vk::PresentModeKHR::IMMEDIATE, vk::PresentModeKHR::MAILBOX]
+                .into_iter()
+                .find(|m| modes.contains(m))
+                .ok_or_else(|| {
+                    WlError::new(
+                        ErrorKind::Unsupported,
+                        "visible mode: no IMMEDIATE or MAILBOX present mode (would be vsync-capped)",
+                    )
+                })?;
+            let alpha = [
+                vk::CompositeAlphaFlagsKHR::OPAQUE,
+                vk::CompositeAlphaFlagsKHR::INHERIT,
+                vk::CompositeAlphaFlagsKHR::PRE_MULTIPLIED,
+                vk::CompositeAlphaFlagsKHR::POST_MULTIPLIED,
+            ]
+            .into_iter()
+            .find(|a| caps.supported_composite_alpha.contains(*a))
+            .unwrap_or(vk::CompositeAlphaFlagsKHR::OPAQUE);
+            let mut count = caps.min_image_count.max(2);
+            if caps.max_image_count != 0 {
+                count = count.min(caps.max_image_count);
+            }
+            let dev = &self.ctx.device;
+            // SAFETY: valid device; waiting for idle makes the old swapchain and semaphores safe to destroy below. An
+            // idle error (lost device) surfaces as the swapchain creation error right after.
+            unsafe {
+                let _ = dev.device_wait_idle();
+            }
+            let ci = vk::SwapchainCreateInfoKHR::default()
+                .surface(surface)
+                .min_image_count(count)
+                .image_format(format.format)
+                .image_color_space(format.color_space)
+                .image_extent(extent)
+                .image_array_layers(1)
+                .image_usage(vk::ImageUsageFlags::TRANSFER_DST)
+                .image_sharing_mode(vk::SharingMode::EXCLUSIVE)
+                .pre_transform(caps.current_transform)
+                .composite_alpha(alpha)
+                .present_mode(present_mode)
+                .clipped(true)
+                .old_swapchain(d.swapchain);
+            // SAFETY: VK_KHR_swapchain is enabled (open_present); the surface supports presentation from this queue
+            // family (checked in make_display); the create info only points to locals that outlive the call; the old
+            // swapchain (or null) belongs to this surface.
+            let new = unsafe { d.swap_fn.create_swapchain(&ci, None) }.map_err(|e| vk_err("vkCreateSwapchainKHR", e))?;
+            // SAFETY: the old swapchain (retired by the create call above) and the semaphores are idle (device idle
+            // above); null handles are no-ops.
+            unsafe {
+                d.swap_fn.destroy_swapchain(d.swapchain, None);
+                d.swapchain = new;
+                for &s in &d.rendered {
+                    dev.destroy_semaphore(s, None);
+                }
+                dev.destroy_semaphore(d.acquire, None);
+            }
+            d.rendered.clear();
+            d.acquire = vk::Semaphore::null();
+            // The stale flag stays set until the whole rebuild succeeded.
+            d.stale = true;
+            // SAFETY: the swapchain was just created on this device.
+            d.images =
+                unsafe { d.swap_fn.get_swapchain_images(new) }.map_err(|e| vk_err("vkGetSwapchainImagesKHR", e))?;
+            let sinfo = vk::SemaphoreCreateInfo::default();
+            // SAFETY: valid device; the handles are stored right away so `Display::drop` destroys them on any error.
+            unsafe {
+                d.acquire = dev.create_semaphore(&sinfo, None).map_err(|e| vk_err("vkCreateSemaphore", e))?;
+                for _ in 0..d.images.len() {
+                    let s = dev.create_semaphore(&sinfo, None).map_err(|e| vk_err("vkCreateSemaphore", e))?;
+                    d.rendered.push(s);
+                }
+            }
+            d.extent = extent;
+            d.stale = false;
+            Ok(true)
+        }
+
+        /// Makes sure `d.staging` is a `w` x `h` image.
+        fn ensure_staging(&self, d: &mut Display, w: u32, h: u32) -> Result<(), WlError> {
+            if d.staging.as_ref().is_some_and(|s| (s.w, s.h) == (w, h)) {
+                return Ok(());
+            }
+            d.staging = None;
+            self.check_extent(w, h)?;
+            let dev = &self.ctx.device;
+            let ii = vk::ImageCreateInfo::default()
+                .image_type(vk::ImageType::TYPE_2D)
+                .format(FRAME_FORMAT)
+                .extent(vk::Extent3D { width: w, height: h, depth: 1 })
+                .mip_levels(1)
+                .array_layers(1)
+                .samples(vk::SampleCountFlags::TYPE_1)
+                .tiling(vk::ImageTiling::OPTIMAL)
+                .usage(vk::ImageUsageFlags::TRANSFER_DST | vk::ImageUsageFlags::TRANSFER_SRC)
+                .sharing_mode(vk::SharingMode::EXCLUSIVE)
+                .initial_layout(vk::ImageLayout::UNDEFINED);
+            // SAFETY: valid device and create info.
+            let image = unsafe { dev.create_image(&ii, None) }.map_err(|e| vk_err("vkCreateImage", e))?;
+            let mut st = StagingImage { ctx: self.ctx.clone(), image, memory: vk::DeviceMemory::null(), w, h };
+            // SAFETY: `image` was just created on this device.
+            let req = unsafe { dev.get_image_memory_requirements(image) };
+            let ty = pick_type(
+                &self.mem,
+                req.memory_type_bits,
+                vk::MemoryPropertyFlags::DEVICE_LOCAL,
+                vk::MemoryPropertyFlags::empty(),
+            )
+            .ok_or_else(|| WlError::new(ErrorKind::Resource, "no suitable Vulkan memory type for the display image"))?;
+            let ai = vk::MemoryAllocateInfo::default().allocation_size(req.size).memory_type_index(ty);
+            // SAFETY: valid device; size and type index come from the image's requirements.
+            st.memory = unsafe { dev.allocate_memory(&ai, None) }.map_err(|e| vk_err("vkAllocateMemory", e))?;
+            // SAFETY: image and memory belong to this device, memory is large enough, offset 0, not yet bound.
+            unsafe { dev.bind_image_memory(image, st.memory, 0) }.map_err(|e| vk_err("vkBindImageMemory", e))?;
+            d.staging = Some(st);
+            Ok(())
+        }
+
+        /// Frame-level checks of `present`; never poisons.
+        fn validate_display_frame(&self, d: &Display, frame: &DisplayFrame<'_, Gpu>) -> Result<(), WlError> {
+            match frame {
+                DisplayFrame::Gfx { kernel, color, depth, push, vertex_count, instance_count } => {
+                    if self.need != QueueNeed::Graphics {
+                        return Err(internal("a Gfx display frame requires a Gpu opened with QueueNeed::Graphics"));
+                    }
+                    if color.kind != ImageKind::Color || depth.kind != ImageKind::Depth {
+                        return Err(internal("display frame needs a Color image and a Depth image"));
+                    }
+                    let want = (d.w, d.h);
+                    if [(color.w, color.h), (depth.w, depth.h), (kernel.w, kernel.h)].iter().any(|&e| e != want) {
+                        return Err(internal("display frame images and kernel must match the window's frame size"));
+                    }
+                    if push.len() != kernel.push_bytes as usize {
+                        return Err(internal(format!(
+                            "push is {} bytes, kernel expects {}",
+                            push.len(),
+                            kernel.push_bytes
+                        )));
+                    }
+                    if *vertex_count == 0 || *instance_count == 0 {
+                        return Err(internal("display frame with zero vertices or instances"));
+                    }
+                }
+                DisplayFrame::Compute { pass, pixels, pitch, width, height } => {
+                    self.validate_pass(pass)?;
+                    if pass.dispatches != 1 || pass.frame_times {
+                        return Err(internal("a Compute display frame is one untimed dispatch"));
+                    }
+                    if (*width, *height) != (d.w, d.h) || *pitch < *width {
+                        return Err(internal("display pixel rows must match the frame size"));
+                    }
+                    if pixels.kind != BufKind::Device || pixels.bytes < u64::from(*pitch) * u64::from(*height) * 4 {
+                        return Err(internal("display pixels must be a Device buffer of pitch * height words"));
+                    }
+                    if !pass.buffers.iter().any(|b| std::ptr::eq(*b, *pixels)) {
+                        return Err(internal("the display pass must bind the pixel buffer"));
+                    }
+                }
+            }
+            Ok(())
+        }
+
+        /// Records the display frame into `self.cmd` (rendering or compute, then a blit into swapchain image `idx`).
+        fn record_display(&self, d: &Display, frame: &DisplayFrame<'_, Gpu>, idx: usize) -> Result<(), WlError> {
+            let dev = &self.ctx.device;
+            let cmd = self.cmd;
+            let (cs, tr) = (vk::PipelineStageFlags::COMPUTE_SHADER, vk::PipelineStageFlags::TRANSFER);
+            let (tw, trd) = (vk::AccessFlags::TRANSFER_WRITE, vk::AccessFlags::TRANSFER_READ);
+            let infos = match frame {
+                DisplayFrame::Compute { pass, .. } => buffer_infos(pass),
+                DisplayFrame::Gfx { .. } => Vec::new(),
+            };
+            let mut writes: Vec<vk::WriteDescriptorSet> = Vec::new();
+            if let DisplayFrame::Compute { pass, .. } = frame {
+                push_writes(&mut writes, pass.kernel.set, &infos);
+            }
+            // The blit source: (image, width, height).
+            let (src, sw, sh) = match frame {
+                DisplayFrame::Gfx { color, .. } => (color.image, color.w, color.h),
+                DisplayFrame::Compute { width, height, .. } => {
+                    let st = d.staging.as_ref().ok_or_else(|| internal("display staging image missing"))?;
+                    (st.image, *width, *height)
+                }
+            };
+            let target = *d.images.get(idx).ok_or_else(|| internal("swapchain image index out of range"))?;
+            // SAFETY: the previous submit on this command buffer / descriptor sets has completed (every submit waits on
+            // its fence, and a timed-out Gpu is poisoned and never gets here); all handles belong to this device;
+            // `writes` points into `infos`, which outlives the call.
+            let rec = unsafe {
+                dev.update_descriptor_sets(&writes, &[]);
+                dev.begin_command_buffer(
+                    cmd,
+                    &vk::CommandBufferBeginInfo::default().flags(vk::CommandBufferUsageFlags::ONE_TIME_SUBMIT),
+                )
+            };
+            rec.map_err(|e| vk_err("vkBeginCommandBuffer", e))?;
+            // SAFETY: `cmd` is recording outside a render pass; the images, kernel, buffers and swapchain image belong
+            // to this device and outlive the submit (the caller holds them and the fence wait completes before
+            // returning). `validate_display_frame` checked the frame (image kinds and extents match the pipeline, the
+            // push size equals the layout's range, the pass is validated), the swapchain image `idx` was acquired and
+            // is transitioned from UNDEFINED, the pipeline is bound before the draw and record_bind precedes
+            // record_dispatches. The blit regions lie inside both images (source w x h, destination the swapchain
+            // extent); the source is in TRANSFER_SRC_OPTIMAL and the destination in TRANSFER_DST_OPTIMAL.
+            let end = unsafe {
+                match frame {
+                    DisplayFrame::Gfx { kernel, color, depth, push, vertex_count, instance_count } => {
+                        cmd_image_barrier(
+                            dev,
+                            cmd,
+                            color.image,
+                            vk::ImageAspectFlags::COLOR,
+                            vk::ImageLayout::UNDEFINED,
+                            vk::ImageLayout::COLOR_ATTACHMENT_OPTIMAL,
+                            (vk::PipelineStageFlags::TOP_OF_PIPE, vk::AccessFlags::empty()),
+                            (vk::PipelineStageFlags::COLOR_ATTACHMENT_OUTPUT, vk::AccessFlags::COLOR_ATTACHMENT_WRITE),
+                        );
+                        cmd_image_barrier(
+                            dev,
+                            cmd,
+                            depth.image,
+                            vk::ImageAspectFlags::DEPTH,
+                            vk::ImageLayout::UNDEFINED,
+                            vk::ImageLayout::DEPTH_STENCIL_ATTACHMENT_OPTIMAL,
+                            (vk::PipelineStageFlags::TOP_OF_PIPE, vk::AccessFlags::empty()),
+                            (
+                                vk::PipelineStageFlags::EARLY_FRAGMENT_TESTS
+                                    | vk::PipelineStageFlags::LATE_FRAGMENT_TESTS,
+                                vk::AccessFlags::DEPTH_STENCIL_ATTACHMENT_READ
+                                    | vk::AccessFlags::DEPTH_STENCIL_ATTACHMENT_WRITE,
+                            ),
+                        );
+                        dev.cmd_bind_pipeline(cmd, vk::PipelineBindPoint::GRAPHICS, kernel.pipeline);
+                        let stages = vk::ShaderStageFlags::VERTEX | vk::ShaderStageFlags::FRAGMENT;
+                        dev.cmd_push_constants(cmd, kernel.pipeline_layout, stages, 0, push);
+                        let color_att = [vk::RenderingAttachmentInfo::default()
+                            .image_view(color.view)
+                            .image_layout(vk::ImageLayout::COLOR_ATTACHMENT_OPTIMAL)
+                            .load_op(vk::AttachmentLoadOp::CLEAR)
+                            .store_op(vk::AttachmentStoreOp::STORE)
+                            .clear_value(vk::ClearValue {
+                                color: vk::ClearColorValue { float32: [0.0, 0.0, 0.0, 1.0] },
+                            })];
+                        let depth_att = vk::RenderingAttachmentInfo::default()
+                            .image_view(depth.view)
+                            .image_layout(vk::ImageLayout::DEPTH_STENCIL_ATTACHMENT_OPTIMAL)
+                            .load_op(vk::AttachmentLoadOp::CLEAR)
+                            .store_op(vk::AttachmentStoreOp::DONT_CARE)
+                            .clear_value(vk::ClearValue {
+                                depth_stencil: vk::ClearDepthStencilValue { depth: 1.0, stencil: 0 },
+                            });
+                        let area = vk::Rect2D {
+                            offset: vk::Offset2D { x: 0, y: 0 },
+                            extent: vk::Extent2D { width: kernel.w, height: kernel.h },
+                        };
+                        let ri = vk::RenderingInfo::default()
+                            .render_area(area)
+                            .layer_count(1)
+                            .color_attachments(&color_att)
+                            .depth_attachment(&depth_att);
+                        dev.cmd_begin_rendering(cmd, &ri);
+                        dev.cmd_draw(cmd, *vertex_count, *instance_count, 0, 0);
+                        dev.cmd_end_rendering(cmd);
+                        cmd_image_barrier(
+                            dev,
+                            cmd,
+                            color.image,
+                            vk::ImageAspectFlags::COLOR,
+                            vk::ImageLayout::COLOR_ATTACHMENT_OPTIMAL,
+                            vk::ImageLayout::TRANSFER_SRC_OPTIMAL,
+                            (vk::PipelineStageFlags::COLOR_ATTACHMENT_OUTPUT, vk::AccessFlags::COLOR_ATTACHMENT_WRITE),
+                            (tr, trd),
+                        );
+                    }
+                    DisplayFrame::Compute { pass, pixels, pitch, width, height } => {
+                        record_bind(dev, cmd, pass);
+                        record_dispatches(dev, cmd, pass, None);
+                        cmd_barrier(dev, cmd, cs, tr, vk::AccessFlags::SHADER_WRITE, trd);
+                        cmd_image_barrier(
+                            dev,
+                            cmd,
+                            src,
+                            vk::ImageAspectFlags::COLOR,
+                            vk::ImageLayout::UNDEFINED,
+                            vk::ImageLayout::TRANSFER_DST_OPTIMAL,
+                            (tr, vk::AccessFlags::empty()),
+                            (tr, tw),
+                        );
+                        let region = [vk::BufferImageCopy::default()
+                            .buffer_row_length(*pitch)
+                            .image_subresource(
+                                vk::ImageSubresourceLayers::default()
+                                    .aspect_mask(vk::ImageAspectFlags::COLOR)
+                                    .layer_count(1),
+                            )
+                            .image_extent(vk::Extent3D { width: *width, height: *height, depth: 1 })];
+                        dev.cmd_copy_buffer_to_image(
+                            cmd,
+                            pixels.buffer,
+                            src,
+                            vk::ImageLayout::TRANSFER_DST_OPTIMAL,
+                            &region,
+                        );
+                        cmd_image_barrier(
+                            dev,
+                            cmd,
+                            src,
+                            vk::ImageAspectFlags::COLOR,
+                            vk::ImageLayout::TRANSFER_DST_OPTIMAL,
+                            vk::ImageLayout::TRANSFER_SRC_OPTIMAL,
+                            (tr, tw),
+                            (tr, trd),
+                        );
+                    }
+                }
+                // The acquire semaphore is waited at the TRANSFER stage, so the transition below (stage TRANSFER) is
+                // ordered after the swapchain image is available.
+                cmd_image_barrier(
+                    dev,
+                    cmd,
+                    target,
+                    vk::ImageAspectFlags::COLOR,
+                    vk::ImageLayout::UNDEFINED,
+                    vk::ImageLayout::TRANSFER_DST_OPTIMAL,
+                    (tr, vk::AccessFlags::empty()),
+                    (tr, tw),
+                );
+                let layers =
+                    vk::ImageSubresourceLayers::default().aspect_mask(vk::ImageAspectFlags::COLOR).layer_count(1);
+                let blit = [vk::ImageBlit::default()
+                    .src_subresource(layers)
+                    .src_offsets([
+                        vk::Offset3D { x: 0, y: 0, z: 0 },
+                        vk::Offset3D { x: sw as i32, y: sh as i32, z: 1 },
+                    ])
+                    .dst_subresource(layers)
+                    .dst_offsets([
+                        vk::Offset3D { x: 0, y: 0, z: 0 },
+                        vk::Offset3D { x: d.extent.width as i32, y: d.extent.height as i32, z: 1 },
+                    ])];
+                dev.cmd_blit_image(
+                    cmd,
+                    src,
+                    vk::ImageLayout::TRANSFER_SRC_OPTIMAL,
+                    target,
+                    vk::ImageLayout::TRANSFER_DST_OPTIMAL,
+                    &blit,
+                    d.filter,
+                );
+                cmd_image_barrier(
+                    dev,
+                    cmd,
+                    target,
+                    vk::ImageAspectFlags::COLOR,
+                    vk::ImageLayout::TRANSFER_DST_OPTIMAL,
+                    vk::ImageLayout::PRESENT_SRC_KHR,
+                    (tr, tw),
+                    (vk::PipelineStageFlags::BOTTOM_OF_PIPE, vk::AccessFlags::empty()),
+                );
+                dev.end_command_buffer(cmd)
+            };
+            end.map_err(|e| vk_err("vkEndCommandBuffer", e))
+        }
+
+        /// See `GpuBackend::present`.
+        pub(super) fn present_frame(
+            &mut self,
+            d: &mut Display,
+            frame: &DisplayFrame<'_, Gpu>,
+            timeout: Duration,
+        ) -> Result<bool, WlError> {
+            // Never touches frame_ns / the timestamp pool: the display frame is not part of any measurement.
+            self.check()?;
+            if !d.window.showing() {
+                return Ok(false);
+            }
+            self.validate_display_frame(d, frame)?;
+            if let DisplayFrame::Compute { width, height, .. } = frame {
+                self.ensure_staging(d, *width, *height)?;
+            }
+            // Every `Ok(false)` below is reached before an image was acquired, so no semaphore is left signaled.
+            if d.stale && !self.rebuild_swapchain(d)? {
+                return Ok(false);
+            }
+            let wait_ns = u64::try_from(timeout.as_nanos()).unwrap_or(u64::MAX);
+            // SAFETY: valid swapchain and unsignaled semaphore of this device; the previous use of the semaphore was
+            // waited by a submit that completed (each display frame waits on its fence).
+            let got = unsafe { d.swap_fn.acquire_next_image(d.swapchain, wait_ns, d.acquire, vk::Fence::null()) };
+            let idx = match got {
+                Ok((i, suboptimal)) => {
+                    d.stale = suboptimal;
+                    i as usize
+                }
+                Err(vk::Result::TIMEOUT | vk::Result::NOT_READY) => return Ok(false),
+                Err(vk::Result::ERROR_OUT_OF_DATE_KHR) => {
+                    d.stale = true;
+                    return Ok(false);
+                }
+                Err(e) => return Err(self.with_validation(vk_err("vkAcquireNextImageKHR", e))),
+            };
+            // The image is acquired: from here any error leaves the acquire semaphore in an unknown state, so the next
+            // frame rebuilds the swapchain and its semaphores.
+            let sent = self.record_display(d, frame, idx).and_then(|()| {
+                let wait = Some((d.acquire, vk::PipelineStageFlags::TRANSFER));
+                self.submit_wait_sync(timeout, wait, Some(d.rendered[idx]))
+            });
+            if let Err(e) = sent {
+                d.stale = true;
+                return Err(e);
+            }
+            let (swapchains, indices, waits) = ([d.swapchain], [idx as u32], [d.rendered[idx]]);
+            let pi =
+                vk::PresentInfoKHR::default().wait_semaphores(&waits).swapchains(&swapchains).image_indices(&indices);
+            // SAFETY: the queue belongs to this device; the swapchain and the semaphore (signaled by the submit that
+            // just completed) are valid, and the image `idx` was acquired and is in PRESENT_SRC_KHR.
+            let presented = unsafe { d.swap_fn.queue_present(self.queue, &pi) };
+            match presented {
+                Ok(suboptimal) => d.stale |= suboptimal,
+                // The swapchain is out of date: this frame is lost with it, the next one rebuilds.
+                Err(vk::Result::ERROR_OUT_OF_DATE_KHR) => d.stale = true,
+                Err(e) => {
+                    d.stale = true;
+                    return Err(self.with_validation(vk_err("vkQueuePresentKHR", e)));
+                }
+            }
+            // Dev-only validation: errors raised by the present itself.
+            if let Some(text) = self.ctx.validation.as_ref().and_then(|v| v.sink.drain()) {
+                d.stale = true;
+                return Err(internal(format!("Vulkan validation errors: {text}")));
+            }
+            Ok(true)
+        }
+    }
+}
+
+#[cfg(windows)]
+pub(crate) use display::Display;
+
+/// Visible mode needs the Win32 window code; elsewhere `display` always fails.
+#[cfg(not(windows))]
+pub(crate) struct Display;
 
 /// Policy: leaking a hung device is preferred over blocking the worker thread forever or destroying objects the GPU
 /// may still be using (UB). A poisoned Gpu with a submit still in flight first waits a bounded time on its fence; if
@@ -2381,9 +3166,16 @@ impl GpuBackend for Gpu {
     type Image = Image;
     type GfxKernel = GfxKernel;
     type Accel = Accel;
+    type Display = Display;
+
+    const API_NAME: &'static str = "Vulkan";
 
     fn open_with(device: Option<u32>, need: QueueNeed) -> Result<Gpu, WlError> {
         Gpu::open_with(device, need)
+    }
+
+    fn open_present(device: Option<u32>, need: QueueNeed) -> Result<Gpu, WlError> {
+        Gpu::open_present(device, need)
     }
 
     fn caps(&self) -> Caps {
@@ -2425,8 +3217,16 @@ impl GpuBackend for Gpu {
         Gpu::image(self, w, h, kind)
     }
 
-    fn gfx_kernel(&self, vs: &Shader, ps: &Shader, push_bytes: u32, w: u32, h: u32) -> Result<GfxKernel, WlError> {
-        Gpu::gfx_kernel(self, vs.spirv, ps.spirv, push_bytes, w, h)
+    fn gfx_kernel(
+        &self,
+        vs: &Shader,
+        ps: &Shader,
+        push_bytes: u32,
+        w: u32,
+        h: u32,
+        xor: bool,
+    ) -> Result<GfxKernel, WlError> {
+        Gpu::gfx_kernel(self, vs.spirv, ps.spirv, push_bytes, w, h, xor)
     }
 
     fn build_accel(
@@ -2452,6 +3252,57 @@ impl GpuBackend for Gpu {
 
     fn frame_ns(&self) -> &[f64] {
         &self.frame_ns
+    }
+
+    #[cfg(windows)]
+    fn display(&mut self, title: &str, w: u32, h: u32) -> Result<Display, WlError> {
+        self.make_display(title, w, h)
+    }
+
+    #[cfg(not(windows))]
+    fn display(&mut self, _title: &str, _w: u32, _h: u32) -> Result<Display, WlError> {
+        Err(WlError::new(ErrorKind::Unsupported, "visible mode needs Windows"))
+    }
+
+    #[cfg(windows)]
+    fn present(
+        &mut self,
+        display: &mut Display,
+        frame: &DisplayFrame<'_, Gpu>,
+        timeout: Duration,
+    ) -> Result<bool, WlError> {
+        self.present_frame(display, frame, timeout)
+    }
+
+    #[cfg(not(windows))]
+    fn present(&mut self, _display: &mut Display, _frame: &DisplayFrame<'_, Gpu>, _timeout: Duration) -> Result<bool, WlError> {
+        Err(WlError::new(ErrorKind::Unsupported, "visible mode needs Windows"))
+    }
+
+    #[cfg(windows)]
+    fn set_display_title(display: &Display, title: &str) {
+        display.set_title(title);
+    }
+
+    #[cfg(not(windows))]
+    fn set_display_title(_display: &Display, _title: &str) {}
+
+    #[cfg(all(test, windows))]
+    fn display_request_close(display: &Display) {
+        display.request_close();
+    }
+
+    #[cfg(all(test, not(windows)))]
+    fn display_request_close(_display: &Display) {}
+
+    #[cfg(all(test, windows))]
+    fn display_showing(display: &Display) -> bool {
+        display.showing()
+    }
+
+    #[cfg(all(test, not(windows)))]
+    fn display_showing(_display: &Display) -> bool {
+        false
     }
 }
 
@@ -2577,7 +3428,7 @@ mod tests {
     fn gfx_kernel_requires_graphics_open() {
         let gpu = Gpu::open(None).unwrap();
         let e = gpu
-            .gfx_kernel(crate::raster::VS_SPIRV, crate::raster::PS_SPIRV, 32, 64, 64)
+            .gfx_kernel(crate::raster::VS_SPIRV, crate::raster::PS_SPIRV, 32, 64, 64, true)
             .err()
             .expect("compute-opened gpu must refuse gfx_kernel");
         assert_eq!(e.kind, ErrorKind::Internal);
@@ -2671,7 +3522,7 @@ mod tests {
     #[test]
     #[ignore = "needs a Vulkan GPU and the Khronos validation layer (LunarG SDK)"]
     fn validation_reports_invalid_usage() {
-        let mut gpu = Gpu::open_inner(None, QueueNeed::Compute, true).unwrap();
+        let mut gpu = Gpu::open_inner(None, QueueNeed::Compute, true, false).unwrap();
         // An empty usage mask violates VUID-VkBufferCreateInfo-usage-requiredbitmask (the VUID number varies by layer
         // version, so the assertion below only pins the structure name).
         let bad = vk::BufferCreateInfo::default().size(256).usage(vk::BufferUsageFlags::empty());
@@ -2698,7 +3549,7 @@ mod tests {
     #[test]
     #[ignore = "needs a Vulkan GPU and the Khronos validation layer (LunarG SDK)"]
     fn validation_clean_run() {
-        let mut gpu = Gpu::open_inner(None, QueueNeed::Compute, true).unwrap();
+        let mut gpu = Gpu::open_inner(None, QueueNeed::Compute, true, false).unwrap();
         let data = pattern();
         let dev = device_with(&mut gpu, &data);
         let rb = gpu.buffer(WORDS as u64 * 4, BufKind::Readback).unwrap();

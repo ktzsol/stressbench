@@ -13,6 +13,8 @@ All notable changes to Stressbench are documented here. The format follows Keep 
   count of 32-bit values for every `math`). `gpu.heat` replaces `gpu.power`. `gpu.raster` and `gpu.ray` replace
   `gpu.raster`, `gpu.raster.d3d12`, `gpu.rt` and `gpu.rt.d3d12`. The old ids are removed, with no aliases: update
   saved suites, scripts and `sys.combined` settings (its GPU default is now `gpu.heat`).
+- `gpu.raster` and `gpu.ray`: optional `visible` window showing the scene with live FPS in its title (D3D12 and
+  Vulkan).
 - `gpu.raster` and `gpu.ray` take an `api` parameter: `d3d12` (the default) or `vulkan`. When the chosen API cannot
   run, the workload fails with an Unsupported error that names the other API; it does not fall back.
 - One `device` order for every GPU workload and both APIs: Windows high-performance order, so the same index is the

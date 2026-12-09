@@ -243,7 +243,7 @@ fn raster_schema() {
         d.default_params,
         serde_json::json!({
             "api": "d3d12", "width": 2560u64, "height": 1440u64, "objects": 1024u64, "detail": 48u64,
-            "shade_iters": 320u64, "target_ms": 100u64, "device": -1
+            "shade_iters": 320u64, "target_ms": 100u64, "device": -1, "visible": false
         })
     );
     let v = jsonschema::validator_for(&d.params_schema).expect("schema");
@@ -253,6 +253,7 @@ fn raster_schema() {
     assert!(!v.is_valid(&serde_json::json!({ "width": 63 })));
     assert!(!v.is_valid(&serde_json::json!({ "detail": 2 })));
     assert!(!v.is_valid(&serde_json::json!({ "threads": 4 })));
+    check_visible(&d);
 }
 
 #[test]
@@ -274,7 +275,7 @@ fn ray_schema() {
         d.default_params,
         serde_json::json!({
             "api": "d3d12", "width": 2560u64, "height": 1440u64, "objects": 4096u64, "detail": 64u64, "rays": 26u64,
-            "target_ms": 100u64, "device": -1
+            "target_ms": 100u64, "device": -1, "visible": false
         })
     );
     let v = jsonschema::validator_for(&d.params_schema).expect("schema");
@@ -284,6 +285,21 @@ fn ray_schema() {
     assert!(!v.is_valid(&serde_json::json!({ "rays": 65 })));
     assert!(!v.is_valid(&serde_json::json!({ "objects": 262_145 })));
     assert!(!v.is_valid(&serde_json::json!({ "threads": 4 })));
+    check_visible(&d);
+}
+
+/// The optional `visible` window of gpu.raster and gpu.ray: a boolean, off by default, last in the display order.
+fn check_visible(d: &workload_api::Descriptor) {
+    let p = &d.params_schema["properties"]["visible"];
+    assert_eq!(p["type"], "boolean", "{}", d.id);
+    assert_eq!(p["default"], false, "{}", d.id);
+    assert_eq!(d.default_params["visible"], false, "{}", d.id);
+    assert_eq!(d.params_schema["x-order"].as_array().and_then(|o| o.last()), Some(&serde_json::json!("visible")));
+    let v = jsonschema::validator_for(&d.params_schema).expect("schema");
+    assert!(v.is_valid(&serde_json::json!({ "visible": true })));
+    assert!(v.is_valid(&serde_json::json!({ "visible": false })));
+    assert!(!v.is_valid(&serde_json::json!({ "visible": 1 })));
+    assert!(!v.is_valid(&serde_json::json!({ "visible": "yes" })));
 }
 
 /// A bad `api` is a Config error on every platform, before any GPU is touched.

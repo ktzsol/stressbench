@@ -64,6 +64,24 @@ fn ray_d3d12_runs_and_verifies() {
     assert!(run_five_with("gpu.ray", &serde_json::json!({ "api": "d3d12" })) > 0);
 }
 
+/// `visible` opens a window on its own thread and presents one untimed frame per batch; the timed, checked work is
+/// unchanged, so the same five iterations and the golden check must pass.
+#[test]
+#[ignore = "needs a D3D12 GPU and a desktop"]
+fn raster_visible_runs_and_verifies() {
+    let o = serde_json::json!({ "api": "d3d12", "visible": true, "width": 640, "height": 360, "target_ms": 20 });
+    assert!(run_five_with("gpu.raster", &o) > 0);
+}
+
+#[test]
+#[ignore = "needs a D3D12 GPU and a desktop"]
+fn ray_visible_runs_and_verifies() {
+    let o = serde_json::json!({
+        "api": "d3d12", "visible": true, "width": 640, "height": 360, "rays": 4, "target_ms": 20
+    });
+    assert!(run_five_with("gpu.ray", &o) > 0);
+}
+
 #[test]
 #[ignore = "needs a Vulkan GPU"]
 fn raster_vulkan_runs_and_verifies() {

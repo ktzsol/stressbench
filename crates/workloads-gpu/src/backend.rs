@@ -196,15 +196,44 @@ pub(crate) struct GfxJob<'a, B: GpuBackend> {
     pub copies_out: &'a [BufCopy<'a, B>],
 }
 
+/// What the visible-mode window shows once per batch. Never timed, never checked, never touches frame_ns.
+#[cfg_attr(not(windows), allow(dead_code))] // the backends read the fields only on Windows
+pub(crate) enum DisplayFrame<'a, B: GpuBackend> {
+    /// gpu.raster: one frame of `kernel` (built with xor = false) into `color`/`depth`, color cleared to (0,0,0,1) and
+    /// depth cleared first; `push` is the full push block (len == kernel push_bytes) pushed as is (no per-frame word-0
+    /// rewrite). `color` (w x h) is then shown.
+    Gfx {
+        kernel: &'a B::GfxKernel,
+        color: &'a B::Image,
+        depth: &'a B::Image,
+        push: &'a [u8],
+        vertex_count: u32,
+        instance_count: u32,
+    },
+    /// gpu.ray: `pass` (dispatches == 1, frame_times == false) writes one RGBA8 word per pixel (R = low byte, A = 255)
+    /// into `pixels`, row r at word r * pitch; pitch = align_up(w, 64) words, so the row pitch in bytes is a multiple of
+    /// 256. Pixels (w x h) are then shown.
+    Compute { pass: Pass<'a, B>, pixels: &'a B::Buffer, pitch: u32, width: u32, height: u32 },
+}
+
 pub(crate) trait GpuBackend: Sized + Send + 'static {
     type Buffer: GpuBuffer + Send + 'static;
     type Kernel: Send + 'static;
     type Image: Send + 'static;
     type GfxKernel: Send + 'static;
     type Accel: GpuAccel + Send + Sync + 'static;
+    /// The visible-mode window and swapchain (see `display`).
+    type Display: Send + 'static;
+
+    /// Display name of the API for window titles: "Direct3D 12" / "Vulkan".
+    const API_NAME: &'static str;
 
     /// `device` = backend-specific enumeration index, None = auto.
     fn open_with(device: Option<u32>, need: QueueNeed) -> Result<Self, WlError>;
+    /// Like `open_with`, but the device can present to a Win32 window (Vulkan: surface + swapchain extensions and a
+    /// graphics+compute queue family with Win32 presentation support, whatever `need` is; D3D12: unchanged).
+    /// Errors: ErrorKind::Unsupported, message starting "visible mode: ".
+    fn open_present(device: Option<u32>, need: QueueNeed) -> Result<Self, WlError>;
     fn caps(&self) -> Caps;
     /// Device identity for `Workload::describe`.
     fn describe(&self) -> serde_json::Value;
@@ -222,6 +251,7 @@ pub(crate) trait GpuBackend: Sized + Send + 'static {
         push_bytes: u32,
         w: u32,
         h: u32,
+        xor: bool,
     ) -> Result<Self::GfxKernel, WlError>;
     fn build_accel(
         &mut self,
@@ -237,6 +267,28 @@ pub(crate) trait GpuBackend: Sized + Send + 'static {
     /// empty when the last run did not ask for them, timestamps are unavailable, or the timestamps were not
     /// monotonic. Cleared at the start of every `run` / `run_gfx`.
     fn frame_ns(&self) -> &[f64];
+    /// Opens the window (crate::d3d12::window::Window, title `title`, frames w x h) and a swapchain on it that presents
+    /// without waiting for vblank. Fails (ErrorKind::Unsupported, "visible mode: ...") if the Gpu was not opened with
+    /// `open_present` or presentation is not possible; no headless fallback.
+    fn display(&mut self, title: &str, w: u32, h: u32) -> Result<Self::Display, WlError>;
+    /// Records `frame`, copies/scales its image into the next swapchain image, submits, waits (`timeout`, same
+    /// hang/poison/debug-layer/validation handling as `run`) and presents. Returns Ok(false) without touching the GPU
+    /// when the window was closed by the user or is minimized (or, Vulkan, the surface extent is 0 or acquire timed
+    /// out); Ok(true) when a frame was presented. Must not modify frame_ns.
+    fn present(
+        &mut self,
+        display: &mut Self::Display,
+        frame: &DisplayFrame<'_, Self>,
+        timeout: Duration,
+    ) -> Result<bool, WlError>;
+    /// Sets the window title without blocking (posted to the window thread).
+    fn set_display_title(display: &Self::Display, title: &str);
+    /// Test hook forwarding to the Display's window: `Window::request_close`.
+    #[cfg(test)]
+    fn display_request_close(display: &Self::Display);
+    /// Test hook forwarding to the Display's window: `Window::showing`.
+    #[cfg(test)]
+    fn display_showing(display: &Self::Display) -> bool;
 }
 
 /// Live-test helper (M10f1): checks one iteration's metrics carry a sane frame-time histogram and prints the numbers.

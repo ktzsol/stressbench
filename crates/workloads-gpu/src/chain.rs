@@ -172,6 +172,15 @@ pub(crate) fn param_i64(params: &Value, key: &str, default: i64, min: i64, max: 
     }
 }
 
+/// A boolean param: absent = `default`; a JSON bool is taken as is; anything else is a Config error.
+pub(crate) fn param_bool(params: &Value, key: &str, default: bool) -> Result<bool, WlError> {
+    match params.get(key) {
+        None => Ok(default),
+        Some(Value::Bool(b)) => Ok(*b),
+        Some(_) => Err(WlError::new(ErrorKind::Config, format!("{key} must be true or false"))),
+    }
+}
+
 pub(crate) fn xorshift64star(state: &mut u64) -> u64 {
     let mut x = *state;
     x ^= x >> 12;
@@ -568,6 +577,19 @@ mod tests {
                 assert!(detail.contains("first at index 7"), "{detail}");
             }
             VerifyOutcome::Pass => panic!("expected Fail"),
+        }
+    }
+
+    #[test]
+    fn param_bool_defaults_and_rejects_non_bools() {
+        assert!(!param_bool(&json!({}), "visible", false).unwrap());
+        assert!(param_bool(&json!({}), "visible", true).unwrap());
+        assert!(param_bool(&json!({ "visible": true }), "visible", false).unwrap());
+        assert!(!param_bool(&json!({ "visible": false }), "visible", true).unwrap());
+        for bad in [json!(1), json!("yes"), json!(null), json!([true])] {
+            let e = param_bool(&json!({ "visible": bad }), "visible", false).expect_err("not a bool");
+            assert_eq!(e.kind, ErrorKind::Config, "{bad}");
+            assert_eq!(e.message, "visible must be true or false");
         }
     }
 

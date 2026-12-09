@@ -23,6 +23,9 @@ $shaders = @(
     @{ name = 'raster_ps'; profile = 'ps_6_6'; extra = @(); dxil = $true; dxil_extra = @('-D', 'RASTER_UINT_RT'); required = @('PushConstant')
        forbidden = @('OpCapability Int64', 'OpCapability Float64', 'OpCapability Float16', 'OpCapability Int16') },
     @{ name = 'rt_trace'; extra = @(); dxil = $true; required = @('OpCapability RayQueryKHR', 'PushConstant')
+       forbidden = @('OpCapability Int64', 'OpCapability Float64', 'OpCapability Float16', 'OpCapability Int16') },
+    # gpu.ray visible-mode display kernel (shaded primary hit + one shadow ray into an RGBA8 pixel buffer).
+    @{ name = 'rt_display'; extra = @(); dxil = $true; required = @('OpCapability RayQueryKHR', 'PushConstant')
        forbidden = @('OpCapability Int64', 'OpCapability Float64', 'OpCapability Float16', 'OpCapability Int16') }
 )
 foreach ($s in $shaders) {
