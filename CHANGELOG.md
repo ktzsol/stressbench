@@ -7,6 +7,17 @@ All notable changes to Stressbench are documented here. The format follows Keep 
 
 ### Changed
 
+- **Nine non-GPU workloads.** The twelve non-GPU workloads are now nine, each with a description that says what it
+  checks and what to do when it fails: `cpu.heat` (was `cpu.fft`), `cpu.clock` (replaces `cpu.integer-hash`,
+  `cpu.int-mix`, `cpu.sort` and `cpu.cache-latency`), `mem.bandwidth`, `mem.latency`, `mem.stability` (was
+  `mem.pattern`), `storage.throughput` (was `storage.seq`), `storage.responsiveness` (was `storage.random`),
+  `storage.sustained` (was `storage.slc`) and `sys.power` (was `sys.combined`). `cpu.clock` picks its load with
+  `method`: `hash`, `mix`, `sort`, `chase` or `cycle` (the default: all four in turn); its parameters are prefixed
+  with the method (`hash_buffer_kib`, `hash_rounds`, `mix_steps`, `sort_elements`, `sort_rounds`, `chase_size_kib`,
+  `chase_hops`). Each method is scored against its own reference; `cycle` counts hash-words and awaits a reference.
+  `mem.bandwidth` is now scored per `kernel`: `read` has its reference and the other kernels score against it, with a
+  custom-settings caveat, until they are measured. The old ids are removed, with no aliases: update saved suites and
+  scripts. `sys.power` runs `cpu.heat`, `mem.stability` and `gpu.heat` by default.
 - **Six GPU workloads.** The ten GPU workloads are now `gpu.compute`, `gpu.heat`, `gpu.raster`, `gpu.ray`, `gpu.vram`
   and `gpu.pcie`, each with a description that says what it checks and what to do when it fails. `gpu.compute`
   replaces `gpu.fp32`, `gpu.fp16` and `gpu.int` (pick one with `math`: `fp32`, `fp16` or `int32`; `elements` is now a

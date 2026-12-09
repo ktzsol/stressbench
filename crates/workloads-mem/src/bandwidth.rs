@@ -28,14 +28,23 @@ impl WorkloadFactory for BandwidthFactory {
             id: "mem.bandwidth".into(),
             version: "1.1.0".into(),
             class: WorkloadClass::Memory,
-            name: "Memory bandwidth".into(),
-            description: "Measures how fast data moves to and from RAM. Use it to compare memory settings.".into(),
+            name: "Memory Bandwidth".into(),
+            description: "Measures how fast data moves between the CPU and RAM, to compare EXPO/XMP profiles, FCLK \
+                          and channel setups. A low result: check that the memory profile is enabled and the DIMMs \
+                          sit in the recommended slots. A checksum error means unstable memory: run Memory \
+                          Stability. Kernels: read (sum), write (fill), copy, and SSE2 non-temporal write and copy \
+                          that bypass the cache; buffers sit on each thread's NUMA node, optionally on large pages."
+                .into(),
             stresses: vec!["RAM bandwidth".to_string(), "memory controller".to_string(), "Infinity Fabric / uncore".to_string(), "moderate heat".to_string()],
             params_schema: json!({
                 "$schema": "https://json-schema.org/draft/2020-12/schema",
                 "type": "object",
                 "additionalProperties": false,
                 "x-order": ["kernel", "size_mib", "passes", "pages", "numa"],
+                "x-variant": {
+                    "param": "kernel",
+                    "units": { "read": "MiB", "write": "MiB", "copy": "MiB", "write_nt": "MiB", "copy_nt": "MiB" }
+                },
                 "properties": {
                     "kernel": { "type": "string", "enum": ["read", "write", "copy", "write_nt", "copy_nt"], "default": "read" },
                     "size_mib": { "type": "integer", "minimum": 1, "maximum": MAX_SIZE_MIB, "default": DEFAULT_SIZE_MIB },

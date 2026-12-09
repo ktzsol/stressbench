@@ -499,7 +499,7 @@ mod tests {
     #[test]
     fn storage_has_no_reference_clock() {
         let p = points(&HEAT, &[Some(4500.0); 5]);
-        let d = run_drift("storage.seq", &summary(&HEAT), Some(&p), &dflt());
+        let d = run_drift("storage.throughput", &summary(&HEAT), Some(&p), &dflt());
         assert_eq!(d.kind, Some(DriftKind::ClockUnknown));
         assert!(!needs_points(&d));
         assert!(drift_warning(&d).unwrap().contains("(no reference clock for storage workloads)"));
@@ -523,21 +523,21 @@ mod tests {
     #[test]
     fn role_drift_flags_falling_role_only() {
         let s = summary(&STEADY);
-        let roles = [role("cpu", "cpu.fft", &HEAT), role("mem", "mem.pattern", &STEADY)];
+        let roles = [role("cpu", "cpu.heat", &HEAT), role("mem", "mem.stability", &STEADY)];
         let ds = role_drifts(&s, &roles, None, &dflt());
         assert_eq!(ds.len(), 2);
         let w = role_drift_warning(&ds[0]).unwrap();
-        assert!(w.starts_with("cpu role (cpu.fft): Throughput fell"), "{w}");
+        assert!(w.starts_with("cpu role (cpu.heat): Throughput fell"), "{w}");
         assert!(w.ends_with("(clock not checked)"), "{w}");
         assert!(role_drift_warning(&ds[1]).is_none());
         let l = role_drift_summary(&ds[1], 5).unwrap();
-        assert!(l.starts_with("mem role (mem.pattern): No drift"), "{l}");
+        assert!(l.starts_with("mem role (mem.stability): No drift"), "{l}");
     }
 
     #[test]
     fn role_drift_mem_drop_has_no_clock_text() {
         let s = summary(&STEADY);
-        let ds = role_drifts(&s, &[role("mem", "mem.pattern", &HEAT)], None, &dflt());
+        let ds = role_drifts(&s, &[role("mem", "mem.stability", &HEAT)], None, &dflt());
         let w = role_drift_warning(&ds[0]).unwrap();
         assert!(w.contains("no reference clock for mem workloads") && !w.contains("per-role clock"), "{w}");
     }
@@ -545,7 +545,7 @@ mod tests {
     #[test]
     fn role_drift_summary_silent_below_three_usable() {
         let s = summary(&[100.0, 90.0]);
-        let roles = [role("cpu", "cpu.fft", &[100.0, 90.0]), role("mem", "mem.pattern", &[100.0, 90.0])];
+        let roles = [role("cpu", "cpu.heat", &[100.0, 90.0]), role("mem", "mem.stability", &[100.0, 90.0])];
         for d in role_drifts(&s, &roles, None, &dflt()) {
             assert!(role_drift_summary(&d, 2).is_none());
         }
@@ -555,7 +555,7 @@ mod tests {
     fn role_drift_excludes_run_error_repeat_and_partial_last() {
         let mut s = summary_with(RunStatus::Cancelled, &HEAT);
         s.repeats[1].errors = 1;
-        let ds = role_drifts(&s, &[role("cpu", "cpu.fft", &HEAT)], None, &dflt());
+        let ds = role_drifts(&s, &[role("cpu", "cpu.heat", &HEAT)], None, &dflt());
         assert_eq!(ds[0].drift.excluded, vec![1, 4]);
         assert_eq!(ds[0].drift.usable, vec![0, 2, 3]);
     }
@@ -563,7 +563,7 @@ mod tests {
     #[test]
     fn role_drift_missing_role_entry_is_excluded() {
         let s = summary(&HEAT);
-        let mut r = role("cpu", "cpu.fft", &HEAT);
+        let mut r = role("cpu", "cpu.heat", &HEAT);
         r.repeats.retain(|x| x.repeat != 2);
         let ds = role_drifts(&s, &[r], None, &dflt());
         assert_eq!(ds[0].drift.excluded, vec![2]);
@@ -572,7 +572,7 @@ mod tests {
 
     #[test]
     fn sys_total_warning_points_to_roles() {
-        let d = run_drift("sys.combined", &summary(&HEAT), None, &dflt());
+        let d = run_drift("sys.power", &summary(&HEAT), None, &dflt());
         let w = drift_warning(&d).unwrap();
         assert!(w.contains("mixed-unit total; see per-role drift") && !w.contains("no reference clock"), "{w}");
     }
@@ -588,20 +588,20 @@ mod tests {
     #[test]
     fn role_drift_cpu_steady_clock_is_same_clock() {
         let s = summary(&STEADY);
-        let roles = [role("cpu", "cpu.fft", &HEAT)];
-        let rp = [role_pts("cpu", "cpu.fft", &HEAT, &[4500.0; 5])];
+        let roles = [role("cpu", "cpu.heat", &HEAT)];
+        let rp = [role_pts("cpu", "cpu.heat", &HEAT, &[4500.0; 5])];
         let ds = role_drifts(&s, &roles, Some(&rp), &dflt());
         assert_eq!(ds[0].drift.kind, Some(DriftKind::SameClock));
         assert!(ds[0].drift.points_loaded);
         let w = role_drift_warning(&ds[0]).unwrap();
-        assert!(w.starts_with("cpu role (cpu.fft): ") && w.contains("steady effective clock"), "{w}");
+        assert!(w.starts_with("cpu role (cpu.heat): ") && w.contains("steady effective clock"), "{w}");
     }
 
     #[test]
     fn role_drift_cpu_falling_clock_is_clock_driven() {
         let s = summary(&STEADY);
-        let roles = [role("cpu", "cpu.fft", &HEAT)];
-        let rp = [role_pts("cpu", "cpu.fft", &HEAT, &[4500.0, 4440.0, 4400.0, 4380.0, 4365.0])];
+        let roles = [role("cpu", "cpu.heat", &HEAT)];
+        let rp = [role_pts("cpu", "cpu.heat", &HEAT, &[4500.0, 4440.0, 4400.0, 4380.0, 4365.0])];
         let ds = role_drifts(&s, &roles, Some(&rp), &dflt());
         assert_eq!(ds[0].drift.kind, Some(DriftKind::ClockDriven));
         assert!(role_drift_warning(&ds[0]).unwrap().contains("drop in effective clock"));
@@ -621,9 +621,9 @@ mod tests {
     fn role_needs_points_only_for_down_clock_roles() {
         let s = summary(&STEADY);
         let down = |name: &str, wl: &str| role_drifts(&s, &[role(name, wl, &HEAT)], None, &dflt());
-        assert!(role_needs_points(&down("cpu", "cpu.fft")));
+        assert!(role_needs_points(&down("cpu", "cpu.heat")));
         assert!(role_needs_points(&down("gpu", "gpu.power")));
-        assert!(!role_needs_points(&down("mem", "mem.pattern")));
-        assert!(!role_needs_points(&role_drifts(&s, &[role("cpu", "cpu.fft", &STEADY)], None, &dflt())));
+        assert!(!role_needs_points(&down("mem", "mem.stability")));
+        assert!(!role_needs_points(&role_drifts(&s, &[role("cpu", "cpu.heat", &STEADY)], None, &dflt())));
     }
 }

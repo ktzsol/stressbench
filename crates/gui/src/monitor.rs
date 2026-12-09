@@ -78,7 +78,7 @@ fn provider(d: &ChannelDesc) -> &str {
 /// shows on the CPU), so they follow the CPU. The combined system workload loads everything. Synthetic telemetry is
 /// always relevant so the dev/smoke path shows data.
 pub(crate) fn relevant_providers(class: Option<WorkloadClass>, workload_id: &str) -> Option<&'static [&'static str]> {
-    if workload_id == "sys.combined" {
+    if workload_id.starts_with("sys.") {
         return None;
     }
     match class? {
@@ -1493,9 +1493,11 @@ mod tests {
             assert_eq!(relevant_providers(Some(c), "x.y"), Some(cpu));
         }
         assert_eq!(relevant_providers(Some(WorkloadClass::Gpu), "gpu.rt"), Some(&["nvml", "synthetic"][..]));
-        assert_eq!(relevant_providers(None, "cpu.fft"), None);
+        assert_eq!(relevant_providers(None, "cpu.heat"), None);
         // The combined workload is class Cpu but loads everything.
-        assert_eq!(relevant_providers(Some(WorkloadClass::Cpu), "sys.combined"), None);
+        assert_eq!(relevant_providers(Some(WorkloadClass::Cpu), "sys.power"), None);
+        assert_eq!(relevant_providers(Some(WorkloadClass::Cpu), "sys.other"), None);
+        assert!(relevant_providers(Some(WorkloadClass::Cpu), "cpu.system").is_some());
     }
 
     fn split_titles(d: &[ChannelDesc], relevant: Option<&[&str]>) -> (Vec<String>, Vec<String>) {
@@ -1873,7 +1875,7 @@ mod tests {
         use engine::{RunEvent, RunSpec, RunStatus, RunSummary};
         use telemetry::Reading;
         use workload_api::{Mode, WorkloadClass};
-        let mut spec = RunSpec::new("cpu.int-mix", Mode::Stress);
+        let mut spec = RunSpec::new("cpu.clock", Mode::Stress);
         spec.duration = std::time::Duration::from_secs(30);
         let mut l = LiveRun::new();
         l.apply(&RunEvent::Started {
@@ -1881,10 +1883,10 @@ mod tests {
             started_at: chrono::Utc::now(),
             spec,
             descriptor: workload_api::Descriptor {
-                id: "cpu.int-mix".into(),
+                id: "cpu.clock".into(),
                 version: "1".into(),
                 class: WorkloadClass::Cpu,
-                name: "Int mix".into(),
+                name: "CPU Clock".into(),
                 description: String::new(),
                 stresses: Vec::new(),
                 params_schema: serde_json::json!({}),
@@ -2376,7 +2378,7 @@ mod tests {
         let live = populated(false);
         let lines = page_lines(&live, MonitorPage::Overview, 1200.0);
         assert!(tile_has(&lines, "Status", "Running"), "{lines:?}");
-        assert!(tile_has(&lines, "Workload", "Int mix"), "{lines:?}");
+        assert!(tile_has(&lines, "Workload", "CPU Clock"), "{lines:?}");
         assert!(tile_has(&lines, "Throughput", "\u{2014}"), "{lines:?}");
         assert!(has(&lines, "Errors\n0"), "{lines:?}");
         assert!(has(&lines, "Saved\nno"), "{lines:?}");

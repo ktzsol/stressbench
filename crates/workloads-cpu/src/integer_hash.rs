@@ -1,50 +1,13 @@
-//! `cpu.integer-hash`: deterministic, self-verifying integer hash over a buffer.
-use crate::common::{param_u64, xorshift64star};
-use serde_json::{Value, json};
+//! `cpu.clock` method `hash`: a serial xor, rotate and multiply chain over a buffer, checked against a golden value.
+use crate::common::{MethodResult, param_u64, xorshift64star};
+use serde_json::Value;
 use std::hint::black_box;
-use workload_api::{
-    CONTRACT_VERSION, Descriptor, ErrorKind, IterationResult, Requirements, VerifyLevel, VerifyOutcome, WlError,
-    Workload, WorkloadClass, WorkloadFactory, WorkerCtx,
-};
+use workload_api::{ErrorKind, WlError, WorkerCtx};
 
-const DEFAULT_BUFFER_KIB: u64 = 256;
-const DEFAULT_ROUNDS: u64 = 1500;
-const MAX_BUFFER_KIB: u64 = 65536;
-const MAX_ROUNDS: u64 = 65536;
-
-/// Factory for the integer-hash workload.
-pub struct IntegerHashFactory;
-
-impl WorkloadFactory for IntegerHashFactory {
-    fn descriptor(&self) -> Descriptor {
-        Descriptor {
-            id: "cpu.integer-hash".into(),
-            version: "1.0.0".into(),
-            class: WorkloadClass::Cpu,
-            name: "Integer hash".into(),
-            description: "Simple integer math on every core. A cooler CPU stability test than FFT.".into(),
-            stresses: vec!["CPU cores".to_string(), "integer math".to_string(), "L2 cache".to_string(), "high heat".to_string()],
-            params_schema: json!({
-                "$schema": "https://json-schema.org/draft/2020-12/schema",
-                "type": "object",
-                "additionalProperties": false,
-                "x-order": ["buffer_kib", "rounds"],
-                "properties": {
-                    "buffer_kib": { "type": "integer", "minimum": 4, "maximum": MAX_BUFFER_KIB, "default": DEFAULT_BUFFER_KIB },
-                    "rounds": { "type": "integer", "minimum": 1, "maximum": MAX_ROUNDS, "default": DEFAULT_ROUNDS }
-                }
-            }),
-            default_params: json!({ "buffer_kib": DEFAULT_BUFFER_KIB, "rounds": DEFAULT_ROUNDS }),
-            ops_unit: "words".into(),
-            requirements: Requirements::default(),
-            contract_version: CONTRACT_VERSION,
-        }
-    }
-
-    fn create(&self) -> Box<dyn Workload> {
-        Box::new(IntegerHash::default())
-    }
-}
+pub(crate) const DEFAULT_BUFFER_KIB: u64 = 256;
+pub(crate) const DEFAULT_ROUNDS: u64 = 1500;
+pub(crate) const MAX_BUFFER_KIB: u64 = 65536;
+pub(crate) const MAX_ROUNDS: u64 = 65536;
 
 #[inline(never)]
 fn kernel(buf: &[u64], rounds: u32) -> u64 {
@@ -59,22 +22,21 @@ fn kernel(buf: &[u64], rounds: u32) -> u64 {
     black_box(acc)
 }
 
+/// Per-worker state of the hash method.
 #[derive(Default)]
-struct IntegerHash {
+pub(crate) struct HashState {
     buf: Vec<u64>,
     rounds: u32,
-    golden: u64,
+    pub(crate) golden: u64,
     pending_errors: u64,
     first_bad: Option<u64>,
 }
 
-impl Workload for IntegerHash {
-    fn prepare(&mut self, ctx: &WorkerCtx, params: &Value) -> Result<(), WlError> {
-        if !params.is_object() {
-            return Err(WlError::new(ErrorKind::Config, "params must be an object"));
-        }
-        let kib = param_u64(params, "buffer_kib", DEFAULT_BUFFER_KIB, 4, MAX_BUFFER_KIB)?;
-        let rounds = param_u64(params, "rounds", DEFAULT_ROUNDS, 1, MAX_ROUNDS)?;
+impl HashState {
+    /// Reads `hash_buffer_kib` and `hash_rounds`, fills the buffer and computes the golden value.
+    pub(crate) fn prepare(ctx: &WorkerCtx, params: &Value) -> Result<Self, WlError> {
+        let kib = param_u64(params, "hash_buffer_kib", DEFAULT_BUFFER_KIB, 4, MAX_BUFFER_KIB)?;
+        let rounds = param_u64(params, "hash_rounds", DEFAULT_ROUNDS, 1, MAX_ROUNDS)?;
         let words = (kib * 1024 / 8) as usize;
         let mut state = ctx.seed ^ 0x9E37_79B9_7F4A_7C15u64.wrapping_mul(u64::from(ctx.worker_index) + 1);
         if state == 0 {
@@ -84,17 +46,16 @@ impl Workload for IntegerHash {
         buf.try_reserve_exact(words)
             .map_err(|e| WlError::new(ErrorKind::Resource, format!("buffer allocation failed: {e}")))?;
         buf.extend((0..words).map(|_| xorshift64star(&mut state)));
-        self.rounds = rounds as u32;
-        self.golden = kernel(&buf, self.rounds);
-        self.buf = buf;
-        self.pending_errors = 0;
-        self.first_bad = None;
-        Ok(())
+        let rounds = rounds as u32;
+        let golden = kernel(&buf, rounds);
+        Ok(Self { buf, rounds, golden, pending_errors: 0, first_bad: None })
     }
 
-    fn run_iteration(&mut self, _ctx: &WorkerCtx) -> Result<IterationResult, WlError> {
+    /// One pass of the kernel, compared with the golden value.
+    pub(crate) fn run(&mut self) -> MethodResult {
         let h = kernel(&self.buf, self.rounds);
-        if h != self.golden {
+        let ok = h == self.golden;
+        if !ok {
             self.pending_errors += 1;
             if self.first_bad.is_none() {
                 self.first_bad = Some(h);
@@ -102,36 +63,39 @@ impl Workload for IntegerHash {
         }
         let words = self.buf.len() as u64;
         let rounds = u64::from(self.rounds);
-        Ok(IterationResult { ops: words * rounds, bytes: words * 8 * rounds, extra: Vec::new() })
+        MethodResult { ops: words * rounds, bytes: words * 8 * rounds, extra: Vec::new(), ok }
     }
 
-    fn verify(&mut self, _ctx: &WorkerCtx, _level: VerifyLevel) -> VerifyOutcome {
-        let out = if self.pending_errors == 0 {
-            VerifyOutcome::Pass
-        } else {
-            VerifyOutcome::Fail {
-                errors: self.pending_errors,
-                detail: format!(
-                    "hash mismatch in {} iteration(s): expected {:#018x}, first bad {:#018x}",
-                    self.pending_errors,
-                    self.golden,
-                    self.first_bad.unwrap_or(0)
-                ),
-            }
-        };
+    /// Test hook: damage the input so the next pass mismatches the golden value.
+    #[cfg(test)]
+    pub(crate) fn corrupt(&mut self) {
+        self.buf[0] ^= 1;
+    }
+
+    /// The mismatches since the last call (count and detail text), or None; resets the counters.
+    pub(crate) fn take_failure(&mut self) -> Option<(u64, String)> {
+        if self.pending_errors == 0 {
+            return None;
+        }
+        let out = (
+            self.pending_errors,
+            format!(
+                "hash mismatch in {} iteration(s): expected {:#018x}, first bad {:#018x}",
+                self.pending_errors,
+                self.golden,
+                self.first_bad.unwrap_or(0)
+            ),
+        );
         self.pending_errors = 0;
         self.first_bad = None;
-        out
-    }
-
-    fn teardown(&mut self) {
-        self.buf = Vec::new();
+        Some(out)
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use serde_json::json;
     use workload_api::CancelToken;
 
     fn ctx(worker: u32) -> WorkerCtx {
@@ -139,19 +103,11 @@ mod tests {
     }
 
     fn small() -> Value {
-        json!({ "buffer_kib": 4, "rounds": 2 })
+        json!({ "hash_buffer_kib": 4, "hash_rounds": 2 })
     }
 
-    fn make(worker: u32) -> IntegerHash {
-        let mut w = IntegerHash::default();
-        w.prepare(&ctx(worker), &small()).expect("prepare");
-        w
-    }
-
-    impl IntegerHash {
-        fn corrupt(&mut self) {
-            self.buf[0] ^= 1;
-        }
+    fn make(worker: u32) -> HashState {
+        HashState::prepare(&ctx(worker), &small()).expect("prepare")
     }
 
     #[test]
@@ -167,34 +123,32 @@ mod tests {
     #[test]
     fn iteration_then_verify_passes() {
         let mut w = make(0);
-        let c = ctx(0);
-        let r = w.run_iteration(&c).expect("iter");
+        let r = w.run();
         assert_eq!(r.ops, 512 * 2);
-        assert_eq!(w.verify(&c, VerifyLevel::Full), VerifyOutcome::Pass);
+        assert!(r.ok);
+        assert!(w.take_failure().is_none());
     }
 
     #[test]
     fn corruption_fails_verify() {
         let mut w = make(0);
-        let c = ctx(0);
         w.corrupt();
-        w.run_iteration(&c).expect("iter");
-        assert!(matches!(w.verify(&c, VerifyLevel::Full), VerifyOutcome::Fail { errors: 1, .. }));
+        assert!(!w.run().ok);
+        assert!(matches!(w.take_failure(), Some((1, _))));
     }
 
     #[test]
     fn errors_are_sticky_until_verify() {
         let mut w = make(0);
-        let c = ctx(0);
-        w.run_iteration(&c).expect("iter 1");
+        w.run();
         w.corrupt();
-        w.run_iteration(&c).expect("iter 2");
+        w.run();
         w.corrupt(); // restore
-        w.run_iteration(&c).expect("iter 3");
-        w.run_iteration(&c).expect("iter 4");
-        assert!(matches!(w.verify(&c, VerifyLevel::Full), VerifyOutcome::Fail { errors: 1, .. }));
-        w.run_iteration(&c).expect("iter 5");
-        assert_eq!(w.verify(&c, VerifyLevel::Full), VerifyOutcome::Pass);
+        w.run();
+        w.run();
+        assert!(matches!(w.take_failure(), Some((1, _))));
+        w.run();
+        assert!(w.take_failure().is_none());
     }
 
     #[test]
@@ -206,10 +160,9 @@ mod tests {
 
     #[test]
     fn bad_params_rejected() {
-        let mut w = IntegerHash::default();
-        let e = w.prepare(&ctx(0), &json!({ "rounds": "x" })).expect_err("type");
+        let e = HashState::prepare(&ctx(0), &json!({ "hash_rounds": "x" })).err().expect("type");
         assert_eq!(e.kind, ErrorKind::Config);
-        let e = w.prepare(&ctx(0), &json!({ "rounds": 0 })).expect_err("range");
+        let e = HashState::prepare(&ctx(0), &json!({ "hash_rounds": 0 })).err().expect("range");
         assert_eq!(e.kind, ErrorKind::Config);
     }
 
@@ -217,14 +170,12 @@ mod tests {
     #[test]
     #[ignore]
     fn calibrate() {
-        let mut w = IntegerHash::default();
         let rounds = std::env::var("ROUNDS").ok().and_then(|s| s.parse().ok()).unwrap_or(DEFAULT_ROUNDS);
-        w.prepare(&ctx(0), &json!({ "rounds": rounds })).expect("prepare");
-        let c = ctx(0);
+        let mut w = HashState::prepare(&ctx(0), &json!({ "hash_rounds": rounds })).expect("prepare");
         let n = 10;
         let t = std::time::Instant::now();
         for _ in 0..n {
-            w.run_iteration(&c).expect("iter");
+            w.run();
         }
         println!("rounds={rounds} ms/iter={:.2}", t.elapsed().as_secs_f64() * 1000.0 / f64::from(n));
     }

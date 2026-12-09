@@ -308,7 +308,7 @@ mod tests {
 
     fn progress(with_summary: bool) -> SuiteProgress {
         let steps = vec![
-            rec(1, "cpu.fft", StepOutcome::Completed),
+            rec(1, "cpu.heat", StepOutcome::Completed),
             rec(2, "cpu.matmul", StepOutcome::Completed),
             rec(3, "gpu.fft", StepOutcome::Skipped("x".into())),
         ];

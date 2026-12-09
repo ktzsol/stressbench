@@ -1,4 +1,4 @@
-//! `storage.seq`: sequential full-file passes of unbuffered reads or writes at a fixed queue depth.
+//! `storage.throughput`: sequential full-file passes of unbuffered reads or writes at a fixed queue depth.
 use crate::common::{
     Common, DEFAULT_FILE_MIB, Disk, SchemaSpec, check_sizes, io_metrics, parse_common, param_str, schema,
 };
@@ -20,11 +20,15 @@ impl WorkloadFactory for SeqFactory {
         let order = ["dir", "kernel", "block_kib", "qd", "file_mib", "check", "write_through"];
         let (params_schema, default_params) = schema(&SPEC, Value::Null, &order);
         Descriptor {
-            id: "storage.seq".into(),
+            id: "storage.throughput".into(),
             version: "0.1.0".into(),
             class: WorkloadClass::Storage,
-            name: "Sequential storage I/O".into(),
-            description: "Reads or writes a large test file from start to end. Measures top transfer speed.".into(),
+            name: "Storage Throughput".into(),
+            description: "Measures the drive's top sequential read or write speed. A low result: check the PCIe link \
+                          speed and slot, or whether the drive is hot. A verify error means a drive, cable or \
+                          controller fault. Reads or writes a large test file from start to end with unbuffered I/O \
+                          at a fixed queue depth; every 4 KiB chunk carries a header that is checked."
+                .into(),
             stresses: vec!["SSD sequential speed".to_string(), "drive controller".to_string(), "moderate drive heat".to_string()],
             params_schema,
             default_params,

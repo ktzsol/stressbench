@@ -2129,8 +2129,15 @@ mod tests {
     /// "" = a workload without a variant selector. gpu.raster and gpu.ray: the default scenes were retuned to
     /// 2560x1440 at about 120 FPS and wait for the user's reference runs. Remove an entry when its row lands in
     /// analysis::score::REFERENCES.
-    const AWAITING_REFERENCE: &[(&str, &str)] =
-        &[("gpu.raster", "d3d12"), ("gpu.raster", "vulkan"), ("gpu.ray", "d3d12"), ("gpu.ray", "vulkan")];
+    const AWAITING_REFERENCE: &[(&str, &str)] = &[
+        // cpu.clock cycle (a new op weighting) and every mem.bandwidth kernel but read: not yet measured.
+        ("cpu.clock", "cycle"),
+        ("mem.bandwidth", "write"),
+        ("mem.bandwidth", "copy"),
+        ("mem.bandwidth", "write_nt"),
+        ("mem.bandwidth", "copy_nt"),
+        ("gpu.raster", "d3d12"), ("gpu.raster", "vulkan"), ("gpu.ray", "d3d12"), ("gpu.ray", "vulkan"),
+    ];
 
     /// Scores are only comparable while the reference matches the workload: a version bump or a changed default
     /// parameter must come with a new measurement. A workload that declares a variant selector needs one reference
@@ -2703,9 +2710,9 @@ mod tests {
     fn live_scores_the_run_it_saw_start() {
         use engine::{RepeatSummary, RunEvent, RunSpec, RunStatus, RunSummary};
         use workload_api::{CONTRACT_VERSION, Descriptor, Mode, Requirements, WorkloadClass};
-        let r = analysis::score::reference("cpu.fft", "1.0.0").unwrap();
+        let r = analysis::score::reference("cpu.heat", "1.0.0").unwrap();
         let descriptor = Descriptor {
-            id: "cpu.fft".into(),
+            id: "cpu.heat".into(),
             version: "1.0.0".into(),
             class: WorkloadClass::Cpu,
             name: "FFT".into(),
@@ -2744,7 +2751,7 @@ mod tests {
         live.on_event(&RunEvent::Started {
             run_id: uuid::Uuid::new_v4(),
             started_at: chrono::Utc::now(),
-            spec: RunSpec::new("cpu.fft", Mode::Bench),
+            spec: RunSpec::new("cpu.heat", Mode::Bench),
             descriptor,
             resolved_params: serde_json::from_str(r.params_json).unwrap(),
             threads: 1,

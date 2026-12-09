@@ -235,6 +235,7 @@ fn render_json(r: &CompareReport) -> Value {
                 "vs_baseline": g.vs_baseline,
                 "score": g.score,
                 "score_caveats": g.score_caveats,
+                "ops_unit": g.ops_unit,
             })
         })
         .collect();
@@ -1145,6 +1146,7 @@ mod tests {
                 group: g,
                 score: Some(10_000.0 + i as f64 * 1_000.0),
                 score_caveats: Vec::new(),
+                ops_unit: "MiB".into(),
             })
             .collect();
         CompareReport {
@@ -1170,6 +1172,19 @@ mod tests {
         assert_eq!(csv_field("a\nb"), "\"a\nb\"");
         assert_eq!(csv_field("a\rb"), "\"a\rb\"");
         assert_eq!(csv_field(""), "");
+    }
+
+    #[test]
+    fn compare_groups_carry_their_own_unit() {
+        let mut r = report(&[(1, "x", &[100.0, 101.0, 99.0]), (2, "y", &[110.0, 111.0, 109.0])]);
+        r.ops_unit = store::compare::MIXED_UNITS.into();
+        r.groups[1].ops_unit = "IOP".into();
+        r.groups[1].vs_baseline = None;
+        let j = render_json(&r);
+        assert_eq!(j["ops_unit"], json!("mixed units"));
+        assert_eq!((j["groups"][0]["ops_unit"].as_str(), j["groups"][1]["ops_unit"].as_str()), (Some("MiB"), Some("IOP")));
+        let text = render_text(&r);
+        assert!(text.contains("units differ") && text.contains("100 MiB/s") && text.contains("110 IOP/s"), "{text}");
     }
 
     #[test]
@@ -1730,11 +1745,11 @@ mod tests {
     #[test]
     fn track_text_role_series_header() {
         let mut se = track_series(5, false);
-        se.workload_id = "sys.combined".into();
+        se.workload_id = "sys.power".into();
         se.role = Some(store::SeriesRole { role: "cpu".into(), workload: "cpu.fp64".into(), ops_unit: "ops".into() });
         let r = track_report(vec![se]);
         let t = track_text(&r, None);
-        assert!(t.starts_with("sys.combined [cpu: cpu.fp64, ops/s] · bench · threads 4\n"), "{t}");
+        assert!(t.starts_with("sys.power [cpu: cpu.fp64, ops/s] · bench · threads 4\n"), "{t}");
         let j: Value = serde_json::from_str(&serde_json::to_string(&r).unwrap()).unwrap();
         assert_eq!(j["series"][0]["role"]["workload"], "cpu.fp64");
     }
@@ -1843,7 +1858,7 @@ mod tests {
         RunRow {
             id: 1,
             uuid: "u".into(),
-            workload_id: "cpu.fft".into(),
+            workload_id: "cpu.heat".into(),
             mode: "bench".into(),
             label: None,
             started_at: "2026-01-01T00:00:00+00:00".into(),

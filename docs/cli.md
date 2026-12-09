@@ -54,7 +54,7 @@ Print one workload descriptor as JSON: name, version, class, description, `ops_u
 | `--plugin` | absolute path | | Load a plugin DLL (repeatable). |
 
 ```
-stressbench describe cpu.fft
+stressbench describe cpu.heat
 ```
 
 ## run
@@ -147,8 +147,8 @@ Store and label:
 | `--no-store` | | | Do not store the run. |
 
 ```
-stressbench run cpu.fft --duration 10s --no-store
-stressbench run cpu.fft --mode bench --label baseline
+stressbench run cpu.heat --duration 10s --no-store
+stressbench run cpu.heat --mode bench --label baseline
 stressbench run mem.bandwidth -p kernel=copy -p size_mib=512 --threads 4 --pin physical-first
 ```
 
@@ -165,7 +165,7 @@ Show recent runs.
 | `--json` | | | Print JSON instead of text. |
 
 ```
-stressbench history --workload cpu.fft --limit 10
+stressbench history --workload cpu.heat --limit 10
 ```
 
 ## compare
@@ -186,7 +186,7 @@ ids as arguments, or select runs with filters.
 
 ```
 stressbench compare --label A --label B
-stressbench compare --workload cpu.fft --label A --label B --baseline A
+stressbench compare --workload cpu.heat --label A --label B --baseline A
 ```
 
 `compare --json` includes a `notes` array of strings (as `regress --json` does). When the compared GPU or NVMe runs saw
@@ -213,7 +213,7 @@ flags is the progression order.
 | `--json` | | | Print JSON instead of a table. |
 
 ```
-stressbench regress --workload cpu.fft --label 4000 --label 4200 --label 4400
+stressbench regress --workload cpu.heat --label 4000 --label 4200 --label 4400
 ```
 
 ## track
@@ -225,7 +225,7 @@ ops/MHz and clock stretch, and for runs with a soak idle baseline also of the th
 
 `sys.*` runs additionally get one series per role (cpu, mem, gpu) next to the whole-run series, in the role's own unit
 and split by the same whole-run configuration. The header shows the role, sub-workload and unit, for example
-`sys.combined [cpu: cpu.fp64, ops/s]`. The cpu and gpu roles carry clock and ops/MHz; role series have no clock stretch or
+`sys.power [cpu: cpu.heat, ops/s]`. The cpu and gpu roles carry clock and ops/MHz; role series have no clock stretch or
 °C/W, and never trigger the overdue reminder. In JSON, role series carry a `role` object. The whole-run `sys.*` ops/s sums
 roles that count in different units.
 
@@ -246,7 +246,7 @@ roles that count in different units.
 
 ```
 stressbench track
-stressbench track --label baseline --workload cpu.fft --max-age-days 14
+stressbench track --label baseline --workload cpu.heat --max-age-days 14
 ```
 
 ## export

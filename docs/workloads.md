@@ -28,7 +28,7 @@ Every workload has parameters with defaults. Override them with `-p key=value` (
 with `--params-file <file>`:
 
 ```
-stressbench run cpu.fft -p size_log2=14 -p rounds=800 --duration 10s --no-store
+stressbench run cpu.heat -p size_log2=14 -p rounds=800 --duration 10s --no-store
 ```
 
 Unknown parameters and out-of-range values are rejected. The tables below list the type, default and allowed range
@@ -36,24 +36,56 @@ of each parameter, as reported by `stressbench describe`.
 
 ## CPU
 
-### `cpu.cache-latency` — Cache/memory load latency
+Two CPU workloads: `cpu.heat` loads every core with floating-point SIMD math to the CPU's peak power and heat, and
+`cpu.clock` runs light integer loads that keep each core at its top boost clock.
 
-Dependent pointer chase through a random single-cycle permutation, one slot per cache line; the final index is
-compared with a golden value.
+### `cpu.clock` — CPU Clock
 
-Stresses: L3 cache · RAM latency · high clocks · moderate heat.
+Use it to find out whether each core stays stable at its top boost clock under light integer loads, where per-core
+undervolts usually fail first. Errors mean that core's undervolt or Curve Optimizer step is too aggressive: loosen it.
+A low score means boost is held back by the power plan, temperature or power limits. Per-core top boost needs
+core-cycle pinning (`--pin core-cycle`; the GUI selects it when you pick CPU Clock). Every result is checked against a
+golden value, so a core that computes wrongly is reported as an error.
 
-Throughput unit: `loads`.
+The `method` parameter picks the load:
+
+- `hash`: a serial xor, rotate and multiply hash over a per-worker buffer (`hash_buffer_kib`, `hash_rounds`).
+- `mix`: eight independent integer lanes mixing multiply, rotate, popcount and a 64-bit divide (`mix_steps`).
+- `sort`: repeated branchy sorts of a per-worker array of random u32 values (`sort_elements`, `sort_rounds`).
+- `chase`: a dependent pointer chase through a random single-cycle permutation, one slot per cache line, sized with
+  `chase_size_kib` to sit in L2, L3 or RAM (`chase_hops`). It also reports the per-load latency as the `latency`
+  metric.
+- `cycle` (the default): all four in turn, one per iteration, starting with `hash` on every worker.
+
+Only the parameters of the chosen method are used; the others are still validated but ignored (cycle uses all of
+them). The Stresses line is the union over the methods.
+
+Stresses: CPU cores · high clocks · integer math and division · branch prediction · L2/L3 cache · high heat.
+
+Throughput unit: per method `words` (hash), `lane-steps` (mix), `elements` (sort), `loads` (chase) and `hash-words`
+(cycle). A hash-word is the work the reference system does in the time it hashes one word: cycle counts each method's
+operations times 1 / 3.769 / 12.568 / 43.338 (hash / mix / sort / chase), so the four methods add up to one comparable
+number. Scores are per method; `cycle` has no reference yet and is not scored.
 
 | Parameter | Type | Default | Allowed values | Description |
 |---|---|---|---|---|
-| `size_kib` | integer | `8192` | 4 to 1048576 |  |
-| `hops` | integer | `2000000` | 1 to 2147483648 |  |
+| `method` | string | `cycle` | `hash`, `mix`, `sort`, `chase`, `cycle` | Load: hash, mix, sort, chase, or cycle (all four in turn) |
+| `hash_buffer_kib` | integer | `256` | 4 to 65536 | hash: buffer per worker in KiB |
+| `hash_rounds` | integer | `1500` | 1 to 65536 | hash: passes over the buffer per iteration |
+| `mix_steps` | integer | `3700000` | 1 to 1073741824 | mix: steps of the eight lanes per iteration |
+| `sort_elements` | integer | `65536` | 16 to 67108864 | sort: array length (32-bit values) |
+| `sort_rounds` | integer | `110` | 1 to 65536 | sort: sorts per iteration |
+| `chase_size_kib` | integer | `8192` | 4 to 1048576 | chase: buffer per worker in KiB (picks the cache level) |
+| `chase_hops` | integer | `2000000` | 1 to 2147483648 | chase: dependent loads per iteration |
 
-### `cpu.fft` — FFT (FP SIMD)
+### `cpu.heat` — CPU Heat
 
-Forward/inverse radix-2 FFT round-trips in f64 with runtime SSE2/AVX2/AVX-512 dispatch; the output is compared bit-
-for-bit with a golden result.
+Use it to find out whether cooling, power limits and an undervolt hold at the CPU's peak power and heat. Errors mean the
+undervolt or Curve Optimizer is too aggressive: back it off and retest. Throttling or a low score points to cooling:
+check the cooler mount, paste and fan curve.
+
+Forward/inverse radix-2 FFT round-trips in f64 on every thread, with runtime SSE2/AVX2/AVX-512 dispatch (`isa`) and a
+size that stays in L2; the output is compared bit-for-bit with a golden result.
 
 Stresses: CPU cores · floating-point SIMD (SSE2/AVX2/AVX-512) · L2 cache · maximum heat.
 
@@ -65,54 +97,18 @@ Throughput unit: `flop`.
 | `size_log2` | integer | `13` | 4 to 22 |  |
 | `rounds` | integer | `1400` | 1 to 65536 |  |
 
-### `cpu.int-mix` — Integer mix
-
-Eight-lane integer multiply/rotate/popcount/divide mix; the folded lane state is compared with a golden value to
-detect faults.
-
-Stresses: CPU cores · integer math and division · high heat.
-
-Throughput unit: `lane-steps`.
-
-| Parameter | Type | Default | Allowed values | Description |
-|---|---|---|---|---|
-| `steps` | integer | `3700000` | 1 to 1073741824 |  |
-
-### `cpu.integer-hash` — Integer hash
-
-Serial integer multiply/xor hash over a per-worker buffer; the result is compared with a golden value to detect
-faults.
-
-Stresses: CPU cores · integer math · L2 cache · high heat.
-
-Throughput unit: `words`.
-
-| Parameter | Type | Default | Allowed values | Description |
-|---|---|---|---|---|
-| `buffer_kib` | integer | `256` | 4 to 65536 |  |
-| `rounds` | integer | `1500` | 1 to 65536 |  |
-
-### `cpu.sort` — Integer sort
-
-Repeatedly sorts a per-worker array of random u32 values (branch-heavy); the folded sorted output is compared with a
-golden value.
-
-Stresses: CPU cores · branch prediction · L2 cache · high heat.
-
-Throughput unit: `elements`.
-
-| Parameter | Type | Default | Allowed values | Description |
-|---|---|---|---|---|
-| `elements` | integer | `65536` | 16 to 67108864 |  |
-| `rounds` | integer | `110` | 1 to 65536 |  |
-
 ## Memory
 
 Memory workloads allocate a buffer per worker. `size_mib` and `memory_pct` decide how much memory is used. Close other
-applications before running `mem.pattern`. Large pages (`pages=large`) need the Windows "Lock pages in memory" right
+applications before running `mem.stability`. Large pages (`pages=large`) need the Windows "Lock pages in memory" right
 and a new logon after it is granted.
 
-### `mem.bandwidth` — Memory bandwidth
+### `mem.bandwidth` — Memory Bandwidth
+
+Use it to measure how fast data moves between the CPU and RAM, to compare EXPO/XMP profiles, FCLK and channel setups. A
+low result: check that the memory profile is enabled and the DIMMs sit in the recommended slots. A checksum error means
+unstable memory: run `mem.stability`. Only the `read` kernel has a reference so far; the other kernels are scored
+against it, with a custom-settings note, until their own reference is measured.
 
 Streaming memory bandwidth over a per-worker buffer. read: 64-bit loads summed and checked against a golden checksum.
 write: slice fill with regular stores (write-allocate, so DRAM traffic can exceed the reported bytes). copy: the
@@ -134,7 +130,10 @@ Throughput unit: `MiB`.
 | `pages` | string | `auto` | `auto`, `large`, `normal` | Page size; large needs the "Lock pages in memory" right and a new sign-in |
 | `numa` | string | `auto` | `auto`, `local`, `remote` | RAM placement: auto, the worker's NUMA node (local) or the next one (remote) |
 
-### `mem.latency` — Memory latency
+### `mem.latency` — Memory Latency
+
+Use it to measure how long the CPU waits for each RAM read, in nanoseconds, to compare timings and gear modes. A high
+result: check the timings, gear mode and FCLK. A rank-check error means unstable memory: run `mem.stability`.
 
 Dependent pointer chase around one random cycle through every 64-byte line of a per-worker buffer (large pages by
 default to keep TLB misses out). The walk continues across iterations so the whole buffer is covered, and each line
@@ -153,7 +152,11 @@ Throughput unit: `loads`.
 | `pages` | string | `auto` | `auto`, `large`, `normal` | Page size; large needs the "Lock pages in memory" right and a new sign-in |
 | `numa` | string | `auto` | `auto`, `local`, `remote` | RAM placement: auto, the worker's NUMA node (local) or the next one (remote) |
 
-### `mem.pattern` — Memory pattern test
+### `mem.stability` — Memory Stability
+
+Use it to find out whether RAM returns bit errors after tuning. Any error means the memory is unstable: loosen the
+timings or raise the voltage, then retest one DIMM per slot to find a bad module. It is a test, not a benchmark: it has
+no score.
 
 Clean-room pattern tester in the TM5/Karhu class; no compatibility or score parity with those tools is claimed. Tests:
 moving inversions over fixed and walking-one 64-bit patterns, random data from a per-round seed, and own-address.
@@ -241,7 +244,7 @@ checks the results on the GPU every pass.
 
 The load is a sustained maximum-power Vulkan compute kernel. The full state is compared with a golden held in GPU
 memory by a check pass after every iteration; only a small error report is read back. It is the GPU workload that
-`sys.combined` runs by default.
+`sys.power` runs by default.
 
 Stresses: GPU power delivery · GPU cooling · GPU shader cores · maximum GPU heat.
 
@@ -402,7 +405,11 @@ Throughput unit: `MiB`.
 
 System workloads load several components at once by delegating to the workloads above.
 
-### `sys.combined` — Combined CPU + memory + GPU load
+### `sys.power` — System Power
+
+Use it to find out whether the power supply and the board's VRMs hold with the CPU, RAM and GPU loaded at once. A crash,
+reboot or errors: run `cpu.heat`, `mem.stability` and `gpu.heat` one at a time to isolate the part; if each passes
+alone, suspect the PSU. It is a test, not a benchmark: it has no score.
 
 Loads the CPU, the memory and the GPU at the same time. Single-component tests can miss power-supply and
 voltage-regulator transients that only appear when all of them draw load together. Every engine worker gets a role:
@@ -457,15 +464,15 @@ Example with a params file (`sys.json`):
 ```
 
 ```
-stressbench run sys.combined --params-file sys.json --duration 10m
-stressbench run sys.combined -p mem_threads=4 -p gpu_device=1 --duration 10m
-stressbench run sys.combined -p gpu_workload=none --threads 8 --duration 60s
+stressbench run sys.power --params-file sys.json --duration 10m
+stressbench run sys.power -p mem_threads=4 -p gpu_device=1 --duration 10m
+stressbench run sys.power -p gpu_workload=none --threads 8 --duration 60s
 ```
 
 | Parameter | Type | Default | Allowed values | Description |
 |---|---|---|---|---|
-| `cpu_workload` | string | `cpu.fft` | any `cpu.*` workload | CPU workload |
-| `mem_workload` | string | `mem.pattern` | any `mem.*` workload | Memory workload |
+| `cpu_workload` | string | `cpu.heat` | any `cpu.*` workload | CPU workload |
+| `mem_workload` | string | `mem.stability` | any `mem.*` workload | Memory workload |
 | `gpu_workload` | string | `gpu.heat` | any `gpu.*` workload, `none` | GPU workload (none = no GPU load) |
 | `mem_threads` | integer | `2` | 0 to 256 | Memory workload threads (0 = no memory load) |
 | `gpu_device` | integer | `-1` | -1 to 15 | GPU to use, in Windows high-performance order (-1 = auto) |
@@ -483,7 +490,10 @@ accepts any folder.
 The file is deleted when the workload closes. `file_mib` is per worker, and the engine defaults storage workloads to
 one worker. Write kernels consume drive endurance. Make sure the drive has enough free space for `file_mib`.
 
-### `storage.random` — Random storage I/O
+### `storage.responsiveness` — Storage Responsiveness
+
+Use it to measure small random reads and writes (IOPS), the speed that makes everyday use feel snappy. A low result:
+check the drive temperature, or free up space on a nearly full drive. A verify error means a drive fault.
 
 File-based unbuffered random I/O: each iteration issues ops block-sized reads and/or writes at random aligned offsets
 of the test file at queue depth qd (kernel read, write or mixed with read_pct). Every 4 KiB chunk carries a header
@@ -511,7 +521,10 @@ Throughput unit: `IO`.
 | `check` | string | `full` | `full`, `header` | Verify every word (full) or only each 4 KiB header |
 | `write_through` | boolean | false |  | Force writes to the media (slower on drives with a write cache) |
 
-### `storage.seq` — Sequential storage I/O
+### `storage.throughput` — Storage Throughput
+
+Use it to measure the drive's top sequential read or write speed. A low result: check the PCIe link speed and slot, or
+whether the drive is hot. A verify error means a drive, cable or controller fault.
 
 File-based unbuffered sequential I/O: each iteration is one pass over the whole test file in block_kib blocks at queue
 depth qd, read or write. Every 4 KiB chunk carries a header (file offset + write generation + seed) so misdirected,
@@ -535,7 +548,11 @@ Throughput unit: `MiB`.
 | `check` | string | `full` | `full`, `header` | Verify every word (full) or only each 4 KiB header |
 | `write_through` | boolean | false |  | Force writes to the media (slower on drives with a write cache) |
 
-### `storage.slc` — SLC cache cliff
+### `storage.sustained` — Storage Sustained
+
+Use it to find where the drive's fast SLC write cache runs out and how fast it writes after that. It writes 64 GiB per
+repeat by default, which wears the drive. An early drop is normal for DRAM-less and QLC drives; a verify error means a
+drive fault. It is a test, not a benchmark: it has no score.
 
 Writes a large test file that is NOT prefilled sequentially exactly ONCE, in window_mib windows (one iteration per
 window), and records the MiB/s of every window to find the SLC-cache cliff: the first sustained drop (confirm

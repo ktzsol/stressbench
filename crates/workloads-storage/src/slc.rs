@@ -1,4 +1,4 @@
-//! `storage.slc`: one sustained sequential write pass over a large, not prefilled file in fixed windows, with
+//! `storage.sustained`: one sustained sequential write pass over a large, not prefilled file in fixed windows, with
 //! detection of the SLC-cache cliff (a sustained drop of the per-window MiB/s below a fraction of the plateau).
 use crate::cliff::CliffTracker;
 use crate::common::{Common, Disk, MIB, SchemaSpec, check_sizes, io_metrics, param_str, param_u64, parse_common, schema};
@@ -41,11 +41,16 @@ impl WorkloadFactory for SlcFactory {
         ];
         let (params_schema, default_params) = schema(&SPEC, extra_schema(), &order);
         Descriptor {
-            id: "storage.slc".into(),
+            id: "storage.sustained".into(),
             version: "0.1.0".into(),
             class: WorkloadClass::Storage,
-            name: "SLC cache cliff".into(),
-            description: "Finds where the drive's fast write cache runs out. Writes 64 GiB per repeat by default, wearing the drive.".into(),
+            name: "Storage Sustained".into(),
+            description: "Finds where the drive's fast SLC write cache runs out and how fast it writes after that. \
+                          It writes 64 GiB per repeat by default, which wears the drive. An early drop is normal for \
+                          DRAM-less and QLC drives; a verify error means a drive fault. Writes sequentially in \
+                          windows, detects the speed cliff, then reads the data back and checks it. Not a benchmark \
+                          (no score)."
+                .into(),
             stresses: vec!["SSD write cache (SLC)".to_string(), "sustained writes".to_string(), "high drive heat".to_string()],
             params_schema,
             default_params,
@@ -114,7 +119,7 @@ fn parse(ctx: &WorkerCtx, params: &Value) -> Result<Parsed, WlError> {
         return Err(cfg("file_mib must be a multiple of window_mib"));
     }
     if ctx.worker_count > 1 {
-        return Err(cfg("storage.slc runs with one worker (the drive's cache is shared)"));
+        return Err(cfg("storage.sustained runs with one worker (the drive's cache is shared)"));
     }
     Ok(Parsed { window_blocks: window_mib * MIB / u64::from(c.block), c, drop_pct, confirm })
 }

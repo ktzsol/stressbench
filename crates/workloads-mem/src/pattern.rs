@@ -1,4 +1,4 @@
-//! `mem.pattern`: clean-room DRAM pattern tester (moving inversions, random data, own-address), checked inline.
+//! `mem.stability`: clean-room DRAM pattern tester (moving inversions, random data, own-address), checked inline.
 use crate::common::{
     alloc_buffer, check_budget, large_pages_metric, numa_metrics, numa_mode, page_policy, param_str, param_u64,
     per_worker_mib, placement, worker_state, xorshift64star,
@@ -23,11 +23,16 @@ pub(crate) struct PatternFactory;
 impl WorkloadFactory for PatternFactory {
     fn descriptor(&self) -> Descriptor {
         Descriptor {
-            id: "mem.pattern".into(),
+            id: "mem.stability".into(),
             version: "1.0.0".into(),
             class: WorkloadClass::Memory,
-            name: "Memory pattern test".into(),
-            description: "Writes patterns to RAM and reads them back to find errors. Use it after tuning memory.".into(),
+            name: "Memory Stability".into(),
+            description: "Finds out whether RAM returns bit errors after tuning. Any error means the memory is \
+                          unstable: loosen the timings or raise the voltage, then retest one DIMM per slot to find a \
+                          bad module. Tests: moving inversions (71 patterns), random data and each word's own \
+                          address, written with non-temporal stores and every word checked; cycle runs them in turn. \
+                          Not a benchmark (no score)."
+                .into(),
             stresses: vec!["RAM stability".to_string(), "memory controller".to_string(), "Infinity Fabric / uncore".to_string(), "moderate heat".to_string()],
             params_schema: json!({
                 "$schema": "https://json-schema.org/draft/2020-12/schema",

@@ -347,6 +347,7 @@ mod tests {
                 group: g,
                 score: Some(10_000.0 + i as f64 * 500.0),
                 score_caveats: Vec::new(),
+                ops_unit: "FLOP".into(),
             })
             .collect();
         CompareReport {
@@ -416,6 +417,17 @@ mod tests {
             assert_eq!(out.matches(store::score::CAVEAT_LEGEND).count(), 1, "{out}");
             assert!(out.contains("b: scored with caveats: incomplete"), "{out}");
         }
+    }
+
+    #[test]
+    fn mixed_units_get_a_neutral_bar_title() {
+        let mut c = compare_report(None);
+        let out = render_compare(&c, None, Format::Html, &meta());
+        assert!(out.contains("Mean throughput (FLOP/s, 95% CI)"), "{out}");
+        c.ops_unit = store::compare::MIXED_UNITS.into();
+        c.groups[1].ops_unit = "IOP".into();
+        let out = render_compare(&c, None, Format::Html, &meta());
+        assert!(out.contains("Mean throughput (units differ between groups, 95% CI)"), "{out}");
     }
 
     #[test]
@@ -706,7 +718,7 @@ mod tests {
         let mut r = gather_run(&store, 1).unwrap();
         let cpu_out = render_run(&r, Format::Markdown, &meta());
         assert!(cpu_out.contains("clock MHz") && !cpu_out.contains("Per-role throughput"), "{cpu_out}");
-        r.detail.row.workload_id = "sys.combined".into();
+        r.detail.row.workload_id = "sys.power".into();
         r.summary.as_mut().unwrap().repeats.push(repeat(2, 105.0));
         r.roles = Some(vec![
             role_tp("mem", "mem.stream", "B", &[2000.0, 2200.0, 2100.0]),
@@ -1038,13 +1050,13 @@ mod tests {
         assert!(light.steps[0].run.as_ref().is_some_and(|r| r.points.is_none() && r.summary.is_some()));
     }
 
-    /// A one-step run of the scored workload `cpu.fft` at its reference settings, `factor` times the reference speed.
+    /// A one-step run of the scored workload `cpu.heat` at its reference settings, `factor` times the reference speed.
     fn record_scored_step(store: &mut store::Store, suite_id: i64, step: u32, factor: f64) -> RunId {
-        let r = analysis::score::reference("cpu.fft", "1.0.0").unwrap();
+        let r = analysis::score::reference("cpu.heat", "1.0.0").unwrap();
         let mut ev = started("score", step_system());
         if let RunEvent::Started { spec, descriptor, resolved_params, .. } = &mut ev {
-            spec.workload_id = "cpu.fft".into();
-            descriptor.id = "cpu.fft".into();
+            spec.workload_id = "cpu.heat".into();
+            descriptor.id = "cpu.heat".into();
             descriptor.version = "1.0.0".into();
             descriptor.ops_unit = "FLOP".into();
             *resolved_params = serde_json::from_str(r.params_json).unwrap();
@@ -1061,13 +1073,13 @@ mod tests {
     #[test]
     fn scored_run_and_suite_reports_show_scores_and_units() {
         let mut store = store::Store::open_in_memory().unwrap();
-        let json = r#"{"name":"burn","steps":[{"workload":"cpu.fft","duration":"1s"},{"workload":"cpu.fft","duration":"1s"}]}"#;
+        let json = r#"{"name":"burn","steps":[{"workload":"cpu.heat","duration":"1s"},{"workload":"cpu.heat","duration":"1s"}]}"#;
         let id = begin_suite(&mut store, json, 2);
         let r1 = record_scored_step(&mut store, id, 1, 1.0);
         let r2 = record_scored_step(&mut store, id, 2, 4.0);
         let rec = |step, run| suite::StepRecord {
             step,
-            workload: "cpu.fft".into(),
+            workload: "cpu.heat".into(),
             run_id: Some(run),
             outcome: suite::StepOutcome::Completed,
         };

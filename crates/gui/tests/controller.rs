@@ -6,10 +6,10 @@ use std::time::{Duration, Instant};
 use workload_api::Mode;
 
 fn spec(mode: Mode, secs: u64, repeats: Option<u32>) -> RunSpec {
-    let mut s = RunSpec::new("cpu.int-mix", mode);
+    let mut s = RunSpec::new("cpu.clock", mode);
     s.duration = Duration::from_secs(secs);
     s.threads = 2;
-    s.params = serde_json::json!({"steps": 100000});
+    s.params = serde_json::json!({"method": "mix", "mix_steps": 100000});
     s.telemetry_interval = Duration::from_millis(100);
     if let Some(r) = repeats {
         s.repeats = r;
@@ -72,8 +72,8 @@ fn memory_workloads_complete() {
         ("mem.bandwidth", small("copy_nt")),
         ("mem.latency", serde_json::json!({"size_mib": 1, "hops": 1000, "pages": "normal"})),
         ("mem.latency", serde_json::json!({"size_mib": 1, "hops": 1000, "pages": "normal", "numa": "local"})),
-        ("mem.pattern", serde_json::json!({"size_mib": 1, "pages": "normal"})),
-        ("mem.pattern", serde_json::json!({"size_mib": 1, "pages": "normal", "test": "random"})),
+        ("mem.stability", serde_json::json!({"size_mib": 1, "pages": "normal"})),
+        ("mem.stability", serde_json::json!({"size_mib": 1, "pages": "normal", "test": "random"})),
     ];
     for (id, params) in cases {
         let mut ctrl = RunController::new(default_registry().unwrap());
@@ -256,7 +256,7 @@ fn store_opts(path: Option<&std::path::Path>) -> RunOptions {
     }
 }
 
-/// A suite of `cpu.int-mix` stress steps of `secs` seconds each, plus raw JSON fragments for extra steps.
+/// A suite of `cpu.clock` stress steps of `secs` seconds each, plus raw JSON fragments for extra steps.
 fn suite_def(steps: &[String]) -> suite::SuiteDef {
     let text = format!(r#"{{"name": "gui-test", "description": "t", "steps": [{}]}}"#, steps.join(","));
     suite::SuiteDef::from_json(&text, "test").expect("suite json")
@@ -264,8 +264,8 @@ fn suite_def(steps: &[String]) -> suite::SuiteDef {
 
 fn cpu_step(secs: u32) -> String {
     format!(
-        r#"{{"workload": "cpu.int-mix", "mode": "stress", "duration": "{secs}s", "threads": 2,
-            "params": {{"steps": 100000}}, "telemetry_interval": "100ms"}}"#
+        r#"{{"workload": "cpu.clock", "mode": "stress", "duration": "{secs}s", "threads": 2,
+            "params": {{"method": "mix", "mix_steps": 100000}}, "telemetry_interval": "100ms"}}"#
     )
 }
 
@@ -373,14 +373,16 @@ fn suite_optional_missing_workload_is_skipped() {
     assert_eq!(g.suite_id, None);
     assert_eq!(g.steps.len(), 3);
     assert_eq!(g.planned, 3);
-    assert_eq!(g.titles, ["cpu.int-mix", "gpu.nonexistent", "cpu.int-mix"]);
+    assert_eq!(g.titles, ["cpu.clock", "gpu.nonexistent", "cpu.clock"]);
 }
 
 #[test]
 fn suite_invalid_preflight_errs_and_stores_nothing() {
     let path = temp_db();
     let mut ctrl = RunController::new(default_registry().unwrap());
-    let bad = r#"{"workload": "cpu.int-mix", "pin": "cores", "cores": [100000], "duration": "1s"}"#.to_string();
+    let bad = r#"{"workload": "cpu.clock", "params": {"method": "mix"}, "pin": "cores", "cores": [100000],
+        "duration": "1s"}"#
+        .to_string();
     let def = suite_def(&[bad, cpu_step(1)]);
     let err = ctrl.start_suite(def, None, None, None, &store_opts(Some(&path))).unwrap_err();
     assert!(err.contains("Step 1"), "{err}");

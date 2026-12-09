@@ -13,6 +13,9 @@ pub const MULTIPLE_WORKLOADS: &str = "runs span multiple workloads";
 /// Start of the `StoreError::Compare` text raised when the requested baseline label is not among the groups.
 pub const BASELINE_NOT_FOUND: &str = "baseline label '";
 
+/// Unit text of a group or report whose runs disagree about their throughput unit.
+pub const MIXED_UNITS: &str = "mixed units";
+
 /// Compare table header (11 columns), same as the CLI text table.
 pub const GROUP_COLUMNS: [&str; 11] =
     ["label", "runs", "n", "errors", "score", "mean", "±CI95", "CV", "min", "max", "vs baseline"];
@@ -24,19 +27,24 @@ pub const CAVEAT: &str = "* in vs baseline = significant (p<0.05). CIs are optim
 pub fn group_cells(r: &CompareReport, i: usize) -> Vec<String> {
     let g = &r.groups[i];
     let dash = || "-".to_string();
+    let mixed = g.ops_unit == MIXED_UNITS;
+    let rate = |v: f64| if mixed { MIXED_UNITS.to_string() } else { fmt_rate(v, &g.ops_unit) };
     let (n, mean, ci, cv, min, max) = match &g.group.stats {
+        Some(st) if mixed => (st.n, rate(st.mean), dash(), dash(), rate(st.min), rate(st.max)),
         Some(st) => (
             st.n,
-            fmt_rate(st.mean, &r.ops_unit),
+            rate(st.mean),
             if st.n >= 2 && st.mean != 0.0 { format!("±{:.1}%", st.ci95_half / st.mean.abs() * 100.0) } else { dash() },
             if st.n >= 2 { format!("{:.2}%", st.cv_pct) } else { dash() },
-            fmt_rate(st.min, &r.ops_unit),
-            fmt_rate(st.max, &r.ops_unit),
+            rate(st.min),
+            rate(st.max),
         ),
         None => (0, dash(), dash(), dash(), dash(), dash()),
     };
     let vs = if i == r.baseline {
         "baseline".to_string()
+    } else if units_differ(&g.ops_unit, &r.groups[r.baseline].ops_unit) {
+        "units differ".to_string()
     } else {
         match &g.vs_baseline {
             Some(w) => format!("{:+.2}%{}", w.diff_pct, if w.significant_95 { " *" } else { "" }),
@@ -56,6 +64,11 @@ pub fn group_cells(r: &CompareReport, i: usize) -> Vec<String> {
         max,
         vs,
     ]
+}
+
+/// Whether two groups' throughput units cannot be compared (they differ, or either is mixed).
+fn units_differ(a: &str, b: &str) -> bool {
+    a != b || a == MIXED_UNITS
 }
 
 /// Thermal table header (11 columns).
@@ -173,6 +186,9 @@ pub struct GroupReport {
     pub score: Option<f64>,
     /// Caveat shorts of the pooled score (`pooled_caveats`); empty when score is None or no member has caveats.
     pub score_caveats: Vec<String>,
+    /// Throughput unit of the group: the members' common stored unit, [`MIXED_UNITS`] when they disagree, else the
+    /// report's common unit ("ops" when that is mixed or nothing stores one).
+    pub ops_unit: String,
 }
 
 /// Thermal fit of one compared run and subject.
@@ -205,13 +221,32 @@ pub struct CompareReport {
     pub mixed: Option<String>,
     /// Thermal fits of the compared runs (empty when no run has one).
     pub thermal: Vec<ThermalRow>,
-    /// First non-None `RunRow.ops_unit` of the compared runs, else "ops".
+    /// Common non-None `RunRow.ops_unit` of the compared runs, "ops" when none has one, [`MIXED_UNITS`] when they
+    /// disagree. Per-group units are in [`GroupReport::ops_unit`].
     pub ops_unit: String,
 }
 
-/// First stored ops unit of `rows`, else "ops".
+/// First stored ops unit of `rows`, else "ops". Only for regression input, where one configuration is one unit.
 pub(crate) fn first_ops_unit(rows: &[RunRow]) -> String {
     rows.iter().find_map(|r| r.ops_unit.clone()).unwrap_or_else(|| "ops".to_string())
+}
+
+/// The one stored ops unit of `rows`: None when no row has one, [`MIXED_UNITS`] when known units differ.
+fn known_ops_unit<'a>(rows: impl IntoIterator<Item = &'a RunRow>) -> Option<String> {
+    let mut unit: Option<&str> = None;
+    for u in rows.into_iter().filter_map(|r| r.ops_unit.as_deref()) {
+        match unit {
+            None => unit = Some(u),
+            Some(prev) if prev != u => return Some(MIXED_UNITS.to_string()),
+            Some(_) => {}
+        }
+    }
+    unit.map(str::to_string)
+}
+
+/// Common ops unit of `rows`: their one stored unit, "ops" when none has one, [`MIXED_UNITS`] when they disagree.
+pub(crate) fn common_ops_unit(rows: &[RunRow]) -> String {
+    known_ops_unit(rows).unwrap_or_else(|| "ops".to_string())
 }
 
 /// Error of [`Store::compare`]; `notes` are the drop notes gathered before the failure (may be empty).
@@ -521,6 +556,13 @@ fn build_report(rows: &[RunRow], labels: &[String], baseline: Option<&str>) -> R
         None => 0,
     };
     let base_stats = groups[base].stats;
+    let report_unit = common_ops_unit(rows);
+    // A group without any stored unit adopts the report's unit unless that is itself mixed.
+    let fallback = if report_unit == MIXED_UNITS { "ops".to_string() } else { report_unit };
+    let units: Vec<String> = groups
+        .iter()
+        .map(|g| known_ops_unit(rows.iter().filter(|r| g.run_ids.contains(&r.id))).unwrap_or_else(|| fallback.clone()))
+        .collect();
     let groups = groups
         .into_iter()
         .enumerate()
@@ -533,12 +575,12 @@ fn build_report(rows: &[RunRow], labels: &[String], baseline: Option<&str>) -> R
                 .collect();
             let errors = members.iter().filter_map(|r| r.errors).sum();
             let vs_baseline = match (i == base, &base_stats, &g.stats) {
-                (false, Some(a), Some(b)) => welch(a, b),
+                (false, Some(a), Some(b)) if !units_differ(&units[i], &units[base]) => welch(a, b),
                 _ => None,
             };
             let score = pooled_score(members.iter().map(|r| &r.score));
             let score_caveats = if score.is_some() { pooled_caveats(members.iter().map(|r| &r.score)) } else { Vec::new() };
-            GroupReport { group: g, run_means, errors, vs_baseline, score, score_caveats }
+            GroupReport { group: g, run_means, errors, vs_baseline, score, score_caveats, ops_unit: units[i].clone() }
         })
         .collect();
     Ok((rows[0].workload_id.clone(), base, groups, notes))
@@ -684,7 +726,7 @@ impl Store {
             notes.push(CompareNote::LinkChanged(c));
         }
         let thermal = self.thermal_rows(&groups, baseline);
-        let ops_unit = first_ops_unit(&rows);
+        let ops_unit = common_ops_unit(&rows);
         Ok(CompareReport { workload_id, baseline, groups, notes, mixed, thermal, ops_unit })
     }
 
@@ -845,7 +887,7 @@ mod tests {
             notes,
             mixed: None,
             thermal: Vec::new(),
-            ops_unit: first_ops_unit(&rows),
+            ops_unit: common_ops_unit(&rows),
         };
         assert_eq!(group_cells(&r, 0)[4], "10,000 *");
     }
@@ -868,13 +910,77 @@ mod tests {
             notes,
             mixed: None,
             thermal: Vec::new(),
-            ops_unit: first_ops_unit(&rows),
+            ops_unit: common_ops_unit(&rows),
         };
         assert_eq!(r.ops_unit, "FLOP");
         assert_eq!(group_cells(&r, 0)[4], "10,000");
         assert_eq!(group_cells(&r, 1)[4], "—");
         assert_eq!(group_cells(&r, 0)[5], "1.00 GFLOP/s");
-        assert_eq!(first_ops_unit(&[row(1, None, &[])]), "ops");
+        assert_eq!(common_ops_unit(&[row(1, None, &[])]), "ops");
+    }
+
+    fn report_of(rows: &[RunRow]) -> CompareReport {
+        let (workload_id, baseline, groups, notes) = build_report(rows, &[], None).unwrap();
+        CompareReport {
+            workload_id,
+            baseline,
+            groups,
+            notes,
+            mixed: None,
+            thermal: Vec::new(),
+            ops_unit: common_ops_unit(rows),
+        }
+    }
+
+    #[test]
+    fn common_ops_unit_rules() {
+        let flop = |id| scored_row(id, None, &[1.0], Some("FLOP"));
+        assert_eq!(common_ops_unit(&[flop(1), flop(2), row(3, None, &[1.0])]), "FLOP");
+        assert_eq!(common_ops_unit(&[flop(1), scored_row(2, None, &[1.0], Some("IOP"))]), MIXED_UNITS);
+        assert_eq!(common_ops_unit(&[]), "ops");
+    }
+
+    #[test]
+    fn groups_with_different_units_show_their_own_units_and_no_test() {
+        let rows = vec![
+            scored_row(1, Some("a"), &[1.0e9, 1.1e9, 0.9e9], Some("FLOP")),
+            scored_row(2, Some("b"), &[2.0e9, 2.1e9, 1.9e9], Some("IOP")),
+        ];
+        let r = report_of(&rows);
+        assert_eq!(r.ops_unit, MIXED_UNITS);
+        assert_eq!((r.groups[0].ops_unit.as_str(), r.groups[1].ops_unit.as_str()), ("FLOP", "IOP"));
+        assert!(r.groups[1].vs_baseline.is_none());
+        let (a, b) = (group_cells(&r, 0), group_cells(&r, 1));
+        assert_eq!(a[5], "1.00 GFLOP/s");
+        assert_eq!(b[5], "2.00 GIOP/s");
+        assert_eq!((a[10].as_str(), b[10].as_str()), ("baseline", "units differ"));
+    }
+
+    #[test]
+    fn a_group_without_a_unit_adopts_the_common_one() {
+        let rows = vec![
+            scored_row(1, Some("a"), &[1.0e9, 1.1e9, 0.9e9], Some("FLOP")),
+            row(2, Some("b"), &[2.0e9, 2.1e9, 1.9e9]),
+        ];
+        let r = report_of(&rows);
+        assert_eq!(r.groups[1].ops_unit, "FLOP");
+        assert!(r.groups[1].vs_baseline.is_some());
+        assert_eq!(group_cells(&r, 1)[5], "2.00 GFLOP/s");
+    }
+
+    #[test]
+    fn a_group_mixing_units_shows_mixed_units() {
+        let rows = vec![
+            scored_row(1, Some("a"), &[1.0e9, 1.1e9], Some("FLOP")),
+            scored_row(2, Some("a"), &[1.0e9, 1.1e9], Some("IOP")),
+            scored_row(3, Some("b"), &[1.0e9, 1.1e9], Some("FLOP")),
+        ];
+        let r = report_of(&rows);
+        assert_eq!(r.groups[0].ops_unit, MIXED_UNITS);
+        let a = group_cells(&r, 0);
+        assert_eq!((a[5].as_str(), a[8].as_str(), a[9].as_str()), (MIXED_UNITS, MIXED_UNITS, MIXED_UNITS));
+        assert_eq!((a[6].as_str(), a[7].as_str(), a[10].as_str()), ("-", "-", "baseline"));
+        assert_eq!(group_cells(&r, 1)[10], "units differ");
     }
 
     #[test]

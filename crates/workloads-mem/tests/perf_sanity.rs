@@ -45,7 +45,7 @@ fn defaults_report() {
     }
 }
 
-/// mem.pattern with an explicit 512 MiB buffer (the defaults would derive a share of all RAM): one warmup iteration,
+/// mem.stability with an explicit 512 MiB buffer (the defaults would derive a share of all RAM): one warmup iteration,
 /// then 10 timed iterations (one full test cycle for the `cycle` case; each fixed test runs 2-3 full tests).
 #[test]
 #[ignore]
@@ -53,7 +53,7 @@ fn pattern_report() {
     let ctx = WorkerCtx { worker_index: 0, worker_count: 1, seed: 0x5EED, cancel: CancelToken::new() };
     for test in ["moving_inversions", "random", "address"] {
         let factories = workloads_mem::factories();
-        let f = factories.iter().find(|f| f.descriptor().id == "mem.pattern").expect("factory");
+        let f = factories.iter().find(|f| f.descriptor().id == "mem.stability").expect("factory");
         let mut w = f.create();
         w.prepare(&ctx, &serde_json::json!({ "size_mib": 512, "test": test })).expect("prepare");
         w.run_iteration(&ctx).expect("warmup");
@@ -69,7 +69,7 @@ fn pattern_report() {
             pages = r.extra.iter().find(|m| m.name == "large_pages").map_or(pages, |m| m.value);
         }
         eprintln!(
-            "mem.pattern {test} large_pages={pages} {:.1} ms/iter {:.0} MiB/s (per iteration MiB/s: {})",
+            "mem.stability {test} large_pages={pages} {:.1} ms/iter {:.0} MiB/s (per iteration MiB/s: {})",
             secs * 100.0,
             mib / secs,
             per_phase.join(" ")

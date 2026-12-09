@@ -44,3 +44,30 @@ fn bad_params_are_config_errors() {
         }
     }
 }
+
+#[test]
+fn lineup_ids_and_names() {
+    let got: Vec<(String, String)> = workloads_storage::factories()
+        .iter()
+        .map(|f| {
+            let d = f.descriptor();
+            (d.id, d.name)
+        })
+        .collect();
+    let want = [
+        ("storage.throughput", "Storage Throughput"),
+        ("storage.responsiveness", "Storage Responsiveness"),
+        ("storage.sustained", "Storage Sustained"),
+    ];
+    assert_eq!(got, want.iter().map(|(i, n)| (i.to_string(), n.to_string())).collect::<Vec<_>>());
+}
+
+#[test]
+fn removed_ids_do_not_exist() {
+    let ids: Vec<String> = workloads_storage::factories().iter().map(|f| f.descriptor().id).collect();
+    // Built from parts so the old ids never appear as literals in the tree.
+    for tail in ["seq", "random", "slc"] {
+        let gone = format!("storage.{tail}");
+        assert!(!ids.contains(&gone), "{gone} should have been removed");
+    }
+}

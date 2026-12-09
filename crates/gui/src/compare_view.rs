@@ -469,8 +469,12 @@ fn report_ui(ui: &mut egui::Ui, r: &CompareReport, workloads: &[(String, String)
         ui.weak(store::score::CAVEAT_LEGEND);
     }
     let unit = if r.ops_unit.is_empty() || r.ops_unit == "mixed" { "ops" } else { r.ops_unit.as_str() };
-    ui.weak(format!("Throughput per repeat ({unit}/s), higher is better"))
-        .on_hover_text("Dots: repeats. Large dot: mean. Bars: 95% CI.");
+    let caption = if r.ops_unit == store::compare::MIXED_UNITS {
+        "Throughput per repeat (units differ between groups, see the table), higher is better".to_string()
+    } else {
+        format!("Throughput per repeat ({unit}/s), higher is better")
+    };
+    ui.weak(caption).on_hover_text("Dots: repeats. Large dot: mean. Bars: 95% CI.");
     chart(ui, r);
     if !r.thermal.is_empty() {
         ui.strong("Thermal").on_hover_text(

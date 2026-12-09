@@ -39,10 +39,10 @@ Start the GUI with `stressbench-gui`. Or use the CLI from an elevated terminal:
 
 ```
 stressbench list
-stressbench describe cpu.fft
-stressbench run cpu.fft --duration 10s --no-store
-stressbench run cpu.fft --mode bench --duration 10s --label A
-stressbench run cpu.fft --mode bench --duration 10s --label B
+stressbench describe cpu.heat
+stressbench run cpu.heat --duration 10s --no-store
+stressbench run cpu.heat --mode bench --duration 10s --label A
+stressbench run cpu.heat --mode bench --duration 10s --label B
 stressbench history
 stressbench compare --label A --label B
 stressbench report run <id>
@@ -64,23 +64,20 @@ The built-in workloads are listed below. Details, parameters and defaults are in
 
 | Class | Workload | What it does |
 |---|---|---|
-| CPU | `cpu.cache-latency` | Dependent pointer chase through a random permutation. |
-| CPU | `cpu.fft` | Forward and inverse FFT round-trips in f64 with SIMD dispatch. |
-| CPU | `cpu.int-mix` | Eight-lane integer multiply, rotate, popcount and divide mix. |
-| CPU | `cpu.integer-hash` | Serial integer multiply and xor hash over a buffer. |
-| CPU | `cpu.sort` | Repeated sort of random u32 values. |
+| CPU | `cpu.clock` | Light integer loads that hold each core at its top boost clock (`method`: hash, mix, sort, chase or cycle). |
+| CPU | `cpu.heat` | Forward and inverse FFT round-trips in f64 with SIMD dispatch: peak CPU power and heat. |
 | Memory | `mem.bandwidth` | Streaming read, write and copy bandwidth. |
 | Memory | `mem.latency` | Dependent pointer chase through a large buffer. |
-| Memory | `mem.pattern` | Pattern tester with inline checking of every word. |
+| Memory | `mem.stability` | Pattern tester with inline checking of every word. |
 | GPU | `gpu.compute` | Shader-core math chains, bit-checked: FP32, FP16 or INT32 (`math`, Vulkan). |
 | GPU | `gpu.heat` | Sustained maximum-power load: FMA, integer hash and VRAM reads (Vulkan). |
 | GPU | `gpu.raster` | Game-like 3D scene rendered off-screen, with frame times (DirectX 12 or Vulkan, `api`). |
 | GPU | `gpu.ray` | Ray-tracing load with inline ray queries (DirectX 12 or Vulkan, `api`). |
 | GPU | `gpu.vram` | VRAM pattern test (Vulkan). |
 | GPU | `gpu.pcie` | Host↔GPU copy bandwidth over PCIe (Vulkan). |
-| Storage | `storage.random` | Unbuffered random file I/O with verification. |
-| Storage | `storage.seq` | Unbuffered sequential file I/O with verification. |
-| Storage | `storage.slc` | Finds the SLC cache cliff of a drive. |
+| Storage | `storage.responsiveness` | Unbuffered random file I/O with verification. |
+| Storage | `storage.sustained` | Finds where the drive's SLC write cache runs out. |
+| Storage | `storage.throughput` | Unbuffered sequential file I/O with verification. |
 
 Plugins can add more workloads. See [docs/plugins.md](docs/plugins.md).
 

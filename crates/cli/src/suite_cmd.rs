@@ -546,7 +546,7 @@ mod tests {
     }
 
     fn sys_combined_spec(threads: u32) -> engine::RunSpec {
-        let mut spec = engine::RunSpec::new("sys.combined", workload_api::Mode::Stress);
+        let mut spec = engine::RunSpec::new("sys.power", workload_api::Mode::Stress);
         spec.params = serde_json::json!({
             "gpu_workload": "none",
             "mem_threads": 1,
@@ -607,10 +607,10 @@ mod tests {
         let fft_version = workloads_cpu::factories()
             .iter()
             .map(|f| f.descriptor())
-            .find(|d| d.id == "cpu.fft")
-            .expect("cpu.fft descriptor")
+            .find(|d| d.id == "cpu.heat")
+            .expect("cpu.heat descriptor")
             .version;
-        assert_eq!(roles[1]["workload"].as_str(), Some("cpu.fft"));
+        assert_eq!(roles[1]["workload"].as_str(), Some("cpu.heat"));
         assert_eq!(roles[1]["version"].as_str(), Some(fft_version.as_str()));
 
         // The per-role throughput computed from the stored iterations adds up to the engine's run total.
@@ -645,7 +645,7 @@ mod tests {
             .iter()
             .find_map(|ev| if let RunEvent::WorkloadError { error, .. } = ev { Some(error.message.clone()) } else { None })
             .expect("a workload error");
-        assert!(msg.contains("sys.combined needs at least"), "{msg}");
+        assert!(msg.contains("sys.power needs at least"), "{msg}");
 
         // Sub-params are validated against the chosen sub-workload's schema.
         let mut bad = sys_combined_spec(3);
@@ -660,7 +660,7 @@ mod tests {
     fn sys_combined_live_gpu() {
         use engine::{RunEvent, RunStatus};
         let e = engine();
-        let mut spec = engine::RunSpec::new("sys.combined", workload_api::Mode::Stress);
+        let mut spec = engine::RunSpec::new("sys.power", workload_api::Mode::Stress);
         spec.params = serde_json::json!({
             "gpu_workload": "gpu.heat",
             "mem_threads": 1,
@@ -729,7 +729,7 @@ mod tests {
         let def = suite::builtin().remove(0);
         let (text, valid) = render_validate(&def, &def.validate(&e), true);
         assert!(valid, "{text}");
-        assert!(text.contains("  1  cpu.fft  ok"), "{text}");
+        assert!(text.contains("  1  cpu.heat  ok"), "{text}");
         assert!(text.contains("is detected when its step starts"), "{text}");
         assert!(text.ends_with("suite 'quick-check': valid (0 skipped)"), "{text}");
 
@@ -855,8 +855,8 @@ mod tests {
     #[test]
     fn summary_text_is_exact() {
         let def = SuiteDef::from_json(
-            r#"{"name": "demo", "steps": [{"name": "CPU FFT", "workload": "cpu.fft"}, {"workload": "gpu.compute"},
-                {"workload": "mem.pattern"}]}"#,
+            r#"{"name": "demo", "steps": [{"name": "CPU FFT", "workload": "cpu.heat"}, {"workload": "gpu.compute"},
+                {"workload": "mem.stability"}]}"#,
             "t",
         )
         .expect("parse");
@@ -864,14 +864,14 @@ mod tests {
             status: engine::RunStatus::Failed,
             wall_s: 125.4,
             steps: vec![
-                StepRecord { step: 1, workload: "cpu.fft".into(), run_id: Some(12), outcome: StepOutcome::Completed },
+                StepRecord { step: 1, workload: "cpu.heat".into(), run_id: Some(12), outcome: StepOutcome::Completed },
                 StepRecord {
                     step: 2,
                     workload: "gpu.compute".into(),
                     run_id: None,
                     outcome: StepOutcome::Skipped("no gpu".into()),
                 },
-                StepRecord { step: 3, workload: "mem.pattern".into(), run_id: None, outcome: StepOutcome::NotRun },
+                StepRecord { step: 3, workload: "mem.stability".into(), run_id: None, outcome: StepOutcome::NotRun },
             ],
         };
         let scored = RunScore::Scored { score: 12_345.6, repeat_scores: vec![12_345.6], ci95_half: None, caveats: Vec::new() };
@@ -880,7 +880,7 @@ mod tests {
             "suite demo: failed in 2m 5s (suite id 4)\n\
              \x20   1  CPU FFT                  completed  run 12  score 12,346\n\
              \x20   2  gpu.compute              skipped: no gpu\n\
-             \x20   3  mem.pattern              not_run\n\
+             \x20   3  mem.stability            not_run\n\
              suite score: 12,346 (geomean of 1 step; {})",
             reference_note()
         );
@@ -903,12 +903,12 @@ mod tests {
     #[test]
     fn caveated_steps_are_scored_starred_and_named() {
         let def =
-            SuiteDef::from_json(r#"{"name": "demo", "steps": [{"name": "CPU FFT", "workload": "cpu.fft"}]}"#, "t")
+            SuiteDef::from_json(r#"{"name": "demo", "steps": [{"name": "CPU FFT", "workload": "cpu.heat"}]}"#, "t")
                 .expect("parse");
         let s = SuiteSummary {
             status: engine::RunStatus::Completed,
             wall_s: 1.0,
-            steps: vec![StepRecord { step: 1, workload: "cpu.fft".into(), run_id: Some(1), outcome: StepOutcome::Completed }],
+            steps: vec![StepRecord { step: 1, workload: "cpu.heat".into(), run_id: Some(1), outcome: StepOutcome::Completed }],
         };
         let marked = RunScore::Scored {
             score: 9_000.0,
@@ -968,8 +968,8 @@ mod tests {
     }
 
     const RUN_SUITE: &str = r#"{"name": "it", "steps": [
-        {"workload": "cpu.int-mix", "duration": "1s", "threads": 1},
-        {"workload": "cpu.int-mix", "duration": "1s", "threads": 1},
+        {"workload": "cpu.clock", "params": {"method": "mix"}, "duration": "1s", "threads": 1},
+        {"workload": "cpu.clock", "params": {"method": "mix"}, "duration": "1s", "threads": 1},
         {"workload": "cpu.no-such-workload", "optional": true}]}"#;
 
     #[test]

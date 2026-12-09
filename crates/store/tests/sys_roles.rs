@@ -271,7 +271,7 @@ fn assert_expected_roles(rt: &[store::RoleThroughput]) {
 #[test]
 fn role_throughput_is_persisted_and_equals_scan() {
     let mut db = Db::new();
-    let id = record_as(&mut db.store, "sys.combined", "a", json!({}), sys_events(), &[2200.0, 3200.0]);
+    let id = record_as(&mut db.store, "sys.power", "a", json!({}), sys_events(), &[2200.0, 3200.0]);
     let persisted = db.store.role_throughput(id).unwrap().expect("roles");
     assert_expected_roles(&persisted);
 
@@ -311,7 +311,7 @@ fn role_throughput_none_without_roles() {
     let plain = record_as(&mut store, "cpu.mock", "p", json!({}), vec![iter(0, 0, 0, 1, 1000, None)], &[1.0]);
     assert!(store.role_throughput(plain).unwrap().is_none());
     // A sys run whose devices_json has no roles[] (e.g. recorded before WorkloadInfo) has none either.
-    let bare = record_as(&mut store, "sys.combined", "b", json!({}), vec![iter(0, 0, 0, 1, 1000, None)], &[1.0]);
+    let bare = record_as(&mut store, "sys.power", "b", json!({}), vec![iter(0, 0, 0, 1, 1000, None)], &[1.0]);
     assert!(store.role_throughput(bare).unwrap().is_none());
     assert!(matches!(store.role_throughput(999), Err(StoreError::NotFound(999))));
 }
@@ -321,7 +321,7 @@ fn role_throughput_none_without_roles() {
 #[test]
 fn sys_run_has_no_clock() {
     let mut store = Store::open_in_memory().unwrap();
-    let id = record_as(&mut store, "sys.combined", "a", json!({}), sys_events(), &[2200.0, 3200.0]);
+    let id = record_as(&mut store, "sys.power", "a", json!({}), sys_events(), &[2200.0, 3200.0]);
     let p = store.repeat_points(id).unwrap();
     assert_eq!(p.repeats.len(), 2);
     for r in &p.repeats {
@@ -363,13 +363,13 @@ fn compare_uses_resolved_role_params() {
     };
     let ev = || vec![info_event(roles(), Value::Null), iter(0, 0, 0, 1, 1000, None)];
     // Raw user cpu_params differ ({} vs the explicit default) but the resolved role params are equal.
-    record_as(&mut store, "sys.combined", "a", top_params(json!({}), -1), ev(), &[10.0]);
-    record_as(&mut store, "sys.combined", "b", top_params(json!({"width": 4}), -1), ev(), &[11.0]);
+    record_as(&mut store, "sys.power", "a", top_params(json!({}), -1), ev(), &[10.0]);
+    record_as(&mut store, "sys.power", "b", top_params(json!({"width": 4}), -1), ev(), &[11.0]);
     assert!(store.compare(&by_labels()).expect("compare").mixed.is_none());
 
     // A different resolved role param is a different configuration.
     let mut store = Store::open_in_memory().unwrap();
-    record_as(&mut store, "sys.combined", "a", top_params(json!({}), -1), ev(), &[10.0]);
+    record_as(&mut store, "sys.power", "a", top_params(json!({}), -1), ev(), &[10.0]);
     let other = vec![
         info_event(
             vec![
@@ -380,7 +380,7 @@ fn compare_uses_resolved_role_params() {
         ),
         iter(0, 0, 0, 1, 1000, None),
     ];
-    record_as(&mut store, "sys.combined", "b", top_params(json!({}), -1), other, &[11.0]);
+    record_as(&mut store, "sys.power", "b", top_params(json!({}), -1), other, &[11.0]);
     let d = mixed_desc(store.compare(&by_labels()).expect_err("mixed"));
     assert!(d.contains("params"), "{d}");
 }
@@ -408,13 +408,13 @@ fn gpu_top_params(gpu_device: i64) -> Value {
 #[test]
 fn compare_uses_stressed_gpu_identity() {
     let mut store = Store::open_in_memory().unwrap();
-    record_as(&mut store, "sys.combined", "a", gpu_top_params(-1), gpu_run_events(-1, "00000000:01:00.0"), &[10.0]);
-    record_as(&mut store, "sys.combined", "b", gpu_top_params(0), gpu_run_events(0, "00000000:01:00.0"), &[11.0]);
+    record_as(&mut store, "sys.power", "a", gpu_top_params(-1), gpu_run_events(-1, "00000000:01:00.0"), &[10.0]);
+    record_as(&mut store, "sys.power", "b", gpu_top_params(0), gpu_run_events(0, "00000000:01:00.0"), &[11.0]);
     assert!(store.compare(&by_labels()).expect("same gpu").mixed.is_none());
 
     let mut store = Store::open_in_memory().unwrap();
-    record_as(&mut store, "sys.combined", "a", gpu_top_params(0), gpu_run_events(0, "00000000:01:00.0"), &[10.0]);
-    record_as(&mut store, "sys.combined", "b", gpu_top_params(0), gpu_run_events(0, "00000000:0A:00.0"), &[11.0]);
+    record_as(&mut store, "sys.power", "a", gpu_top_params(0), gpu_run_events(0, "00000000:01:00.0"), &[10.0]);
+    record_as(&mut store, "sys.power", "b", gpu_top_params(0), gpu_run_events(0, "00000000:0A:00.0"), &[11.0]);
     let d = mixed_desc(store.compare(&by_labels()).expect_err("different gpu"));
     assert!(d.contains("stressed GPU"), "{d}");
     assert!(d.contains("RTX @ 0000:0a:00.0"), "{d}");
@@ -437,15 +437,15 @@ fn mem_pages_events(large: Option<f64>) -> Vec<RunEvent> {
 #[test]
 fn compare_uses_memory_role_page_kind() {
     let mut store = Store::open_in_memory().unwrap();
-    record_as(&mut store, "sys.combined", "a", top_params(json!({}), -1), mem_pages_events(Some(1.0)), &[10.0]);
-    record_as(&mut store, "sys.combined", "b", top_params(json!({}), -1), mem_pages_events(Some(0.0)), &[11.0]);
+    record_as(&mut store, "sys.power", "a", top_params(json!({}), -1), mem_pages_events(Some(1.0)), &[10.0]);
+    record_as(&mut store, "sys.power", "b", top_params(json!({}), -1), mem_pages_events(Some(0.0)), &[11.0]);
     let d = mixed_desc(store.compare(&by_labels()).expect_err("page kinds differ"));
     assert!(d.contains("effective page kind"), "{d}");
 
     // A run without large_pages samples is wildcard-filled from the other one.
     let mut store = Store::open_in_memory().unwrap();
-    record_as(&mut store, "sys.combined", "a", top_params(json!({}), -1), mem_pages_events(Some(1.0)), &[10.0]);
-    record_as(&mut store, "sys.combined", "b", top_params(json!({}), -1), mem_pages_events(None), &[11.0]);
+    record_as(&mut store, "sys.power", "a", top_params(json!({}), -1), mem_pages_events(Some(1.0)), &[10.0]);
+    record_as(&mut store, "sys.power", "b", top_params(json!({}), -1), mem_pages_events(None), &[11.0]);
     assert!(store.compare(&by_labels()).expect("wildcard").mixed.is_none());
 }
 
@@ -511,7 +511,7 @@ fn record_pinned_as(
     events: Vec<RunEvent>,
     ops_per_sec: &[f64],
 ) -> i64 {
-    let mut spec = RunSpec::new("sys.combined", Mode::Bench);
+    let mut spec = RunSpec::new("sys.power", Mode::Bench);
     spec.label = Some(label.into());
     spec.pinning = pinning;
     let mut rec = store.recorder();
@@ -520,7 +520,7 @@ fn record_pinned_as(
             run_id: uuid::Uuid::new_v4(),
             started_at: chrono::Utc::now(),
             spec,
-            descriptor: descriptor("sys.combined"),
+            descriptor: descriptor("sys.power"),
             resolved_params: json!({}),
             threads: 3,
             channels: Vec::new(),
@@ -662,11 +662,11 @@ fn role_points_none_without_roles_or_repeats() {
     let mut store = Store::open_in_memory().unwrap();
     let plain = record_as(&mut store, "cpu.mock", "p", json!({}), vec![iter(0, 0, 0, 1, 1000, None)], &[1.0]);
     assert!(store.role_points(plain).unwrap().is_none());
-    let bare = record_as(&mut store, "sys.combined", "b", json!({}), vec![iter(0, 0, 0, 1, 1000, None)], &[1.0]);
+    let bare = record_as(&mut store, "sys.power", "b", json!({}), vec![iter(0, 0, 0, 1, 1000, None)], &[1.0]);
     assert!(store.role_points(bare).unwrap().is_none());
     // A sys run with only a memory role: roles, no clock-applicable role -> Some(empty).
     let ev = vec![info_event(vec![role("mem", "mem.stream", 0, 1, "B", json!({}))], Value::Null), iter(0, 0, 0, 1, 1000, None)];
-    let mem = record_as(&mut store, "sys.combined", "m", json!({}), ev, &[1.0]);
+    let mem = record_as(&mut store, "sys.power", "m", json!({}), ev, &[1.0]);
     assert_eq!(store.role_points(mem).unwrap(), Some(Vec::new()));
 }
 
@@ -683,7 +683,7 @@ fn sys_core_map_cpu_role_only() {
     ev.push(vf(1, lp(2)));
     let id = record_pinned(&mut db.store, topo(), engine::Pinning::PhysicalFirst, ev, &[10.0, 11.0]);
     let m = db.store.core_map(id).unwrap().expect("core map");
-    assert_eq!(m.workload_id, "sys.combined");
+    assert_eq!(m.workload_id, "sys.power");
     let core = |n: u32| m.cores.iter().find(|c| c.core == n).expect("core");
     assert_eq!((core(0).iterations, core(0).verify_failures, core(0).verify_errors), (0, 0, 0));
     assert!(core(1).iterations > 0 && core(2).iterations > 0);
@@ -751,7 +751,7 @@ fn unpinned_cpu_role_drop_text() {
         ev.push(iter(r, 1, 0, (*ops) as u64 * 10, 1_000_000_000, None));
     }
     let mut store = Store::open_in_memory().unwrap();
-    let id = record_as(&mut store, "sys.combined", "a", json!({}), ev, &[200.0; 5]);
+    let id = record_as(&mut store, "sys.power", "a", json!({}), ev, &[200.0; 5]);
     let summary = store.summary(id).unwrap().expect("summary");
     let tp = store.role_throughput(id).unwrap().expect("roles");
     let ds = role_drifts(&summary, &tp, None, &DriftParams::default());
@@ -791,7 +791,7 @@ fn track(store: &Store, r: &TrackRequest) -> TrackReport {
 }
 
 fn sys_at(store: &mut Store, day: i64, ev: Vec<RunEvent>, ops: f64) -> i64 {
-    record_at(store, "sys.combined", "baseline", json!({}), ev, &[ops, ops], day0() + Duration::days(day))
+    record_at(store, "sys.power", "baseline", json!({}), ev, &[ops, ops], day0() + Duration::days(day))
 }
 
 fn role_of(s: &store::Series) -> Option<&str> {
@@ -812,7 +812,7 @@ fn track_adds_one_series_per_role() {
     let roles: Vec<Option<&str>> = r.series.iter().map(role_of).collect();
     assert_eq!(roles, vec![None, Some("cpu"), Some("mem")]);
     for s in &r.series {
-        assert_eq!(s.workload_id, "sys.combined");
+        assert_eq!(s.workload_id, "sys.power");
         assert_eq!(s.runs.len(), 2);
     }
     let whole = &r.series[0];

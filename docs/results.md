@@ -39,7 +39,7 @@ A run has one throughput value per repeat. `--mode stress` runs one repeat by de
 
 ```
 stressbench history
-stressbench history --workload cpu.fft --label A --limit 50
+stressbench history --workload cpu.heat --label A --limit 50
 stressbench show 12
 ```
 
@@ -54,7 +54,7 @@ post it.
 
 ```
 stressbench compare --label A --label B
-stressbench compare --workload cpu.fft --label A --label B --baseline A
+stressbench compare --workload cpu.heat --label A --label B --baseline A
 stressbench compare 3 4 7 9
 ```
 
@@ -104,7 +104,7 @@ GPU from an identified one, so comparing the two needs `--allow-mixed`.
 ## Finding a regression
 
 ```
-stressbench regress --workload cpu.fft --label 4000 --label 4200 --label 4400
+stressbench regress --workload cpu.heat --label 4000 --label 4200 --label 4400
 ```
 
 `regress` walks the labelled configurations in order and compares each with the best result so far (the running
@@ -277,7 +277,7 @@ label and pick the workload:
 ```
 stressbench suite run thermal-soak --label paste-a
 stressbench suite run thermal-soak --label paste-b
-stressbench compare --workload cpu.fft --label paste-a --label paste-b
+stressbench compare --workload cpu.heat --label paste-a --label paste-b
 ```
 
 In the GUI set the suite Label in the Run setup, then compare those labels in the Compare view.
@@ -423,7 +423,7 @@ only: there is no scheduler.
 A `sys.*` run also gets one series per role (cpu, mem, gpu) in the role's own unit, bucketed exactly like its whole-run
 series. The cpu and gpu roles carry clock and ops/MHz; the mem role shows throughput only ("clock not applicable"). Role
 series have no clock stretch or °C/W and never trigger the reminder. The GUI Track tab shows them as extra series headed
-`sys.combined [cpu: cpu.fp64, ops/s]`. The whole-run `sys.*` ops/s sums roles in mixed units.
+`sys.power [cpu: cpu.heat, ops/s]`. The whole-run `sys.*` ops/s sums roles in mixed units.
 
 In the GUI: the Track tab shows the same series as `stressbench track` (label, workload, include-failed, last and the
 thresholds are editable). Each series has a chart of ops/s, clock and ops/MHz as a percentage of its first run. "Remind

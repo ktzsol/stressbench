@@ -378,7 +378,8 @@ fn load_detail(db: &Path, id: i64) -> Result<Detail, store::StoreError> {
         }
     }
     let repeat_ops: Vec<f64> = repeats.iter().map(|x| x.ops_per_sec).collect();
-    let repeat_scores = repeat_score_cells(r, &repeat_ops);
+    let resolved_params = serde_json::from_str::<serde_json::Value>(&d.resolved_params_json).ok();
+    let repeat_scores = repeat_score_cells(r, resolved_params.as_ref(), &repeat_ops);
     let core_unit = if r.workload_id.starts_with("sys.") { "ops".to_string() } else { r.unit().to_string() };
     Ok(Detail {
         run_id: r.id,
@@ -425,13 +426,13 @@ fn plain_subject(t: &store::ThermalSubject, channels: &[telemetry::ChannelDesc])
 }
 
 /// Per-repeat score cells aligned with `ops`: the repeat's score when the run is scored and the workload has a
-/// reference, "" otherwise.
-fn repeat_score_cells(row: &RunRow, ops: &[f64]) -> Vec<String> {
+/// reference for its resolved `params` (variant workloads need them to pick the row), "" otherwise.
+fn repeat_score_cells(row: &RunRow, params: Option<&serde_json::Value>, ops: &[f64]) -> Vec<String> {
     let scored = matches!(row.score, store::score::RunScore::Scored { .. });
     ops.iter()
         .map(|&o| {
             scored
-                .then(|| store::score::repeat_score(&row.workload_id, &row.workload_version, o))
+                .then(|| store::score::repeat_score_for(&row.workload_id, &row.workload_version, params, o))
                 .flatten()
                 .map_or(String::new(), fmt_score)
         })
@@ -1264,7 +1265,7 @@ mod tests {
     fn repeat_score_cells_only_when_scored() {
         let ops = [1.0e9, 2.0e9];
         let r = row(&ops);
-        assert_eq!(repeat_score_cells(&r, &ops), vec![String::new(), String::new()]);
+        assert_eq!(repeat_score_cells(&r, None, &ops), vec![String::new(), String::new()]);
         let reference = &analysis::score::REFERENCES[0];
         let mut r = row(&ops);
         r.workload_id = reference.workload_id.into();
@@ -1275,13 +1276,37 @@ mod tests {
             ci95_half: None,
             caveats: vec![store::score::Caveat::Errors],
         };
-        let cells = repeat_score_cells(&r, &ops);
+        let cells = repeat_score_cells(&r, None, &ops);
         assert_eq!(cells.len(), 2);
         for (c, o) in cells.iter().zip(ops) {
             let want = fmt_score(store::score::repeat_score(&r.workload_id, &r.workload_version, o).unwrap());
             assert_eq!(c, &want);
             assert!(!c.is_empty());
         }
+    }
+
+    #[test]
+    fn repeat_score_cells_for_a_variant_workload_need_its_params() {
+        let ops = [1.0e10, 2.0e10];
+        let mut r = row(&ops);
+        r.workload_id = "cpu.clock".into();
+        r.workload_version = "1.0.0".into();
+        r.score = store::score::RunScore::Scored {
+            score: 1.0,
+            repeat_scores: vec![1.0, 2.0],
+            ci95_half: None,
+            caveats: Vec::new(),
+        };
+        let params = serde_json::json!({
+            "method": "hash", "hash_buffer_kib": 256, "hash_rounds": 1500, "mix_steps": 3_700_000,
+            "sort_elements": 65536, "sort_rounds": 110, "chase_size_kib": 8192, "chase_hops": 2_000_000
+        });
+        let cells = repeat_score_cells(&r, Some(&params), &ops);
+        assert_eq!(cells.len(), 2);
+        assert!(cells.iter().all(|c| !c.is_empty()), "{cells:?}");
+        assert_ne!(cells[0], cells[1]);
+        // Without the params the selector workload has no per-repeat score.
+        assert_eq!(repeat_score_cells(&r, None, &ops), vec![String::new(), String::new()]);
     }
 
     fn summary(hw_sources: &[&str]) -> engine::RunSummary {

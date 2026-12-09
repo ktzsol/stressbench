@@ -607,7 +607,7 @@ mod tests {
 
     #[test]
     fn default_params_score_ten_thousand() {
-        let s = eval("cpu.fft", "1.0.0", &spec("cpu.fft"), &ref_params("cpu.fft"), &ok_summary("cpu.fft", 3));
+        let s = eval("cpu.heat", "1.0.0", &spec("cpu.heat"), &ref_params("cpu.heat"), &ok_summary("cpu.heat", 3));
         let (score, n, ci) = scored(&s);
         assert!((score - 10_000.0).abs() < 1e-6);
         assert_eq!(n, 3);
@@ -621,7 +621,7 @@ mod tests {
 
     #[test]
     fn score_is_linear_in_ops() {
-        let id = "cpu.sort";
+        let id = "cpu.heat";
         let sum = summary(RunStatus::Completed, 0, &[refr(id).ops_per_sec * 1.5]);
         let s = eval(id, "1.0.0", &spec(id), &ref_params(id), &sum);
         assert!((scored(&s).0 - 15_000.0).abs() < 1e-6);
@@ -629,9 +629,9 @@ mod tests {
 
     #[test]
     fn threads_make_the_run_custom_but_still_scored() {
-        let mut sp = spec("cpu.fft");
+        let mut sp = spec("cpu.heat");
         sp.threads = 8;
-        let s = eval("cpu.fft", "1.0.0", &sp, &ref_params("cpu.fft"), &ok_summary("cpu.fft", 1));
+        let s = eval("cpu.heat", "1.0.0", &sp, &ref_params("cpu.heat"), &ok_summary("cpu.heat", 1));
         let [Caveat::CustomSettings(list)] = s.caveats() else { panic!("{s:?}") };
         assert!(list.iter().any(|l| l.contains("threads 8")), "{list:?}");
         assert!((scored(&s).0 - 10_000.0).abs() < 1e-6);
@@ -642,24 +642,24 @@ mod tests {
 
     #[test]
     fn engine_resolved_threads_stay_at_reference() {
-        let mut sp = spec("cpu.fft");
+        let mut sp = spec("cpu.heat");
         sp.threads = 32;
         sp.threads_auto = true;
-        assert!(custom_settings(refr("cpu.fft"), &sp, &ref_params("cpu.fft")).is_empty());
+        assert!(custom_settings(refr("cpu.heat"), &sp, &ref_params("cpu.heat")).is_empty());
         let json = serde_json::to_string(&sp).unwrap();
-        let params = refr("cpu.fft").params_json;
-        let sum = serde_json::to_string(&ok_summary("cpu.fft", 1)).unwrap();
-        let s = evaluate_json("cpu.fft", "1.0.0", Some(&json), Some(params), Some(&sum));
+        let params = refr("cpu.heat").params_json;
+        let sum = serde_json::to_string(&ok_summary("cpu.heat", 1)).unwrap();
+        let s = evaluate_json("cpu.heat", "1.0.0", Some(&json), Some(params), Some(&sum));
         assert!((scored(&s).0 - 10_000.0).abs() < 1e-6);
         sp.threads_auto = false;
         sp.threads = 8;
-        let list = custom_settings(refr("cpu.fft"), &sp, &ref_params("cpu.fft"));
+        let list = custom_settings(refr("cpu.heat"), &sp, &ref_params("cpu.heat"));
         assert!(list.iter().any(|l| l.contains("threads 8")), "{list:?}");
     }
 
     #[test]
     fn spec_json_without_threads_auto_reads_false() {
-        let mut v = serde_json::to_value(spec("cpu.fft")).unwrap();
+        let mut v = serde_json::to_value(spec("cpu.heat")).unwrap();
         assert!(v.get("threads_auto").is_none());
         v["threads"] = json!(8);
         let sp: RunSpec = serde_json::from_value(v).unwrap();
@@ -669,12 +669,12 @@ mod tests {
 
     #[test]
     fn other_engine_settings_make_the_run_custom() {
-        let mut sp = spec("cpu.fft");
+        let mut sp = spec("cpu.heat");
         sp.pinning = Pinning::PhysicalFirst;
         sp.cores = vec![0, 1];
         sp.max_iterations = Some(5);
         sp.load_schedule = Some(engine::LoadSchedule::default());
-        let list = custom_settings(refr("cpu.fft"), &sp, &ref_params("cpu.fft"));
+        let list = custom_settings(refr("cpu.heat"), &sp, &ref_params("cpu.heat"));
         assert_eq!(
             list,
             vec![
@@ -688,7 +688,7 @@ mod tests {
 
     #[test]
     fn rate_irrelevant_settings_stay_scored() {
-        let mut sp = spec("cpu.fft");
+        let mut sp = spec("cpu.heat");
         sp.mode = Mode::Stress;
         sp.duration = std::time::Duration::from_secs(5);
         sp.repeats = 7;
@@ -697,16 +697,16 @@ mod tests {
         sp.label = Some("x".into());
         sp.ambient_c = Some(21.0);
         sp.soak = Some(engine::Soak { idle_before_ms: 1000, cooldown_ms: 1000 });
-        let s = eval("cpu.fft", "1.0.0", &sp, &ref_params("cpu.fft"), &ok_summary("cpu.fft", 1));
+        let s = eval("cpu.heat", "1.0.0", &sp, &ref_params("cpu.heat"), &ok_summary("cpu.heat", 1));
         assert!((scored(&s).0 - 10_000.0).abs() < 1e-6);
     }
 
     #[test]
     fn a_changed_param_names_the_key() {
-        let mut p = ref_params("cpu.fft");
+        let mut p = ref_params("cpu.heat");
         p["size_log2"] = json!(12);
         p["isa"] = json!("avx2");
-        let s = eval("cpu.fft", "1.0.0", &spec("cpu.fft"), &p, &ok_summary("cpu.fft", 1));
+        let s = eval("cpu.heat", "1.0.0", &spec("cpu.heat"), &p, &ok_summary("cpu.heat", 1));
         let [c @ Caveat::CustomSettings(list)] = s.caveats() else { panic!("{s:?}") };
         assert_eq!(list, &vec!["isa avx2 (reference auto)".to_string(), "size_log2 12 (reference 13)".to_string()]);
         assert!(list.iter().any(|l| l.starts_with("isa")));
@@ -721,43 +721,43 @@ mod tests {
 
     #[test]
     fn missing_and_extra_params_are_reported() {
-        let mut p = ref_params("cpu.fft");
+        let mut p = ref_params("cpu.heat");
         p.as_object_mut().unwrap().remove("rounds");
         p["extra"] = json!(true);
-        let d = params_diff(refr("cpu.fft"), &p);
+        let d = params_diff(refr("cpu.heat"), &p);
         assert_eq!(d, vec!["extra true (reference unset)".to_string(), "rounds unset (reference 1400)".to_string()]);
-        assert_eq!(params_diff(refr("cpu.fft"), &json!([1])), vec!["params unreadable".to_string()]);
+        assert_eq!(params_diff(refr("cpu.heat"), &json!([1])), vec!["params unreadable".to_string()]);
     }
 
     #[test]
     fn ignored_params_do_not_matter() {
-        let mut p = ref_params("storage.seq");
+        let mut p = ref_params("storage.throughput");
         p["dir"] = json!("D:\\sbtest");
-        let s = eval("storage.seq", "0.1.0", &spec("storage.seq"), &p, &ok_summary("storage.seq", 2));
+        let s = eval("storage.throughput", "0.1.0", &spec("storage.throughput"), &p, &ok_summary("storage.throughput", 2));
         assert!((scored(&s).0 - 10_000.0).abs() < 1e-6);
         let mut g = ref_params("gpu.compute");
         g["device"] = json!(1);
         let s = eval("gpu.compute", "0.3.0", &spec("gpu.compute"), &g, &ok_summary("gpu.compute", 1));
         assert!((scored(&s).0 - 10_000.0).abs() < 1e-6);
         // The ignore list is per reference: "dir" is a real param for a workload that does not ignore it.
-        let mut m = ref_params("cpu.fft");
+        let mut m = ref_params("cpu.heat");
         m["dir"] = json!("x");
-        assert!(!params_diff(refr("cpu.fft"), &m).is_empty());
+        assert!(!params_diff(refr("cpu.heat"), &m).is_empty());
     }
 
     #[test]
     fn numbers_compare_by_value() {
-        let mut p = ref_params("cpu.fft");
+        let mut p = ref_params("cpu.heat");
         p["rounds"] = json!(1400.0);
-        let s = eval("cpu.fft", "1.0.0", &spec("cpu.fft"), &p, &ok_summary("cpu.fft", 1));
+        let s = eval("cpu.heat", "1.0.0", &spec("cpu.heat"), &p, &ok_summary("cpu.heat", 1));
         assert!((scored(&s).0 - 10_000.0).abs() < 1e-6);
         p["rounds"] = json!(1400.5);
-        assert!(!params_diff(refr("cpu.fft"), &p).is_empty());
+        assert!(!params_diff(refr("cpu.heat"), &p).is_empty());
     }
 
     #[test]
     fn errors_are_a_caveat_not_a_blocker() {
-        let id = "cpu.fft";
+        let id = "cpu.heat";
         let sum = summary(RunStatus::CompletedWithErrors, 1, &[refr(id).ops_per_sec]);
         let s = eval(id, "1.0.0", &spec(id), &ref_params(id), &sum);
         assert!((scored(&s).0 - 10_000.0).abs() < 1e-6);
@@ -774,7 +774,7 @@ mod tests {
 
     #[test]
     fn caveats_keep_their_order() {
-        let id = "cpu.fft";
+        let id = "cpu.heat";
         let mut sp = spec(id);
         sp.threads = 8;
         let sum = summary(RunStatus::Cancelled, 2, &[refr(id).ops_per_sec]);
@@ -791,7 +791,7 @@ mod tests {
 
     #[test]
     fn unfinished_statuses_with_repeats_are_scored_with_a_caveat() {
-        let id = "cpu.fft";
+        let id = "cpu.heat";
         for status in [RunStatus::Failed, RunStatus::Cancelled, RunStatus::Aborted] {
             let sum = summary(status, 0, &[refr(id).ops_per_sec]);
             let s = eval(id, "1.0.0", &spec(id), &ref_params(id), &sum);
@@ -812,7 +812,7 @@ mod tests {
 
     #[test]
     fn completed_run_at_reference_settings_has_no_caveats() {
-        let id = "cpu.fft";
+        let id = "cpu.heat";
         let mut sp = spec(id);
         sp.threads = 16;
         sp.threads_auto = true;
@@ -832,9 +832,9 @@ mod tests {
 
     #[test]
     fn unknown_versions_and_ids_have_no_reference() {
-        let s = evaluate("cpu.fft", "9.9.9", None, None, None);
+        let s = evaluate("cpu.heat", "9.9.9", None, None, None);
         let RunScore::NotScored(n) = &s else { panic!("{s:?}") };
-        let want = NotScored::NoReference { workload_id: "cpu.fft".into(), version: "9.9.9".into(), variant: None };
+        let want = NotScored::NoReference { workload_id: "cpu.heat".into(), version: "9.9.9".into(), variant: None };
         assert_eq!(*n, want);
         assert_eq!(n.short(), "no reference (v9.9.9)");
         let plugin = evaluate("cpu.sample.xorshift", "1.2.3", None, None, None);
@@ -847,13 +847,13 @@ mod tests {
 
     #[test]
     fn single_repeat_has_no_interval() {
-        let s = eval("cpu.fft", "1.0.0", &spec("cpu.fft"), &ref_params("cpu.fft"), &ok_summary("cpu.fft", 1));
+        let s = eval("cpu.heat", "1.0.0", &spec("cpu.heat"), &ref_params("cpu.heat"), &ok_summary("cpu.heat", 1));
         assert_eq!(scored(&s).2, None);
     }
 
     #[test]
     fn interval_covers_the_spread() {
-        let id = "cpu.fft";
+        let id = "cpu.heat";
         let o = refr(id).ops_per_sec;
         let sum = summary(RunStatus::Completed, 0, &[o * 0.9, o * 1.1]);
         let (score, n, ci) = scored(&eval(id, "1.0.0", &spec(id), &ref_params(id), &sum));
@@ -864,7 +864,7 @@ mod tests {
 
     #[test]
     fn bad_repeats_are_dropped_not_averaged() {
-        let id = "cpu.fft";
+        let id = "cpu.heat";
         let o = refr(id).ops_per_sec;
         let sum = summary(RunStatus::Completed, 0, &[o, f64::NAN, 0.0, o]);
         let (score, n, _) = scored(&eval(id, "1.0.0", &spec(id), &ref_params(id), &sum));
@@ -874,7 +874,7 @@ mod tests {
 
     #[test]
     fn all_bad_or_no_repeats_is_no_data() {
-        let id = "cpu.fft";
+        let id = "cpu.heat";
         let sum = summary(RunStatus::Completed, 0, &[0.0, 0.0, -1.0]);
         let s = eval(id, "1.0.0", &spec(id), &ref_params(id), &sum);
         assert_eq!(s, RunScore::NotScored(NotScored::NoData));
@@ -885,7 +885,7 @@ mod tests {
 
     #[test]
     fn missing_spec_or_params_is_a_settings_caveat() {
-        let id = "cpu.fft";
+        let id = "cpu.heat";
         let sum = ok_summary(id, 1);
         let unavailable = [Caveat::CustomSettings(vec!["settings unavailable".to_string()])];
         let s = evaluate(id, "1.0.0", None, Some(&ref_params(id)), Some(&sum));
@@ -897,7 +897,7 @@ mod tests {
 
     #[test]
     fn json_parse_failures_are_no_data_or_a_settings_caveat() {
-        let id = "cpu.fft";
+        let id = "cpu.heat";
         let spec_json = serde_json::to_string(&spec(id)).unwrap();
         let params = refr(id).params_json;
         let sum = serde_json::to_string(&ok_summary(id, 1)).unwrap();
@@ -913,7 +913,7 @@ mod tests {
         let unfinished = evaluate_json(id, "1.0.0", Some(&spec_json), Some(params), None);
         assert_eq!(unfinished, RunScore::NotScored(NotScored::Incomplete));
         // Unscorable ids are reported as such even with garbage columns.
-        let tests = evaluate_json("mem.pattern", "1.0.0", Some("{"), Some("{"), Some("{"));
+        let tests = evaluate_json("mem.stability", "1.0.0", Some("{"), Some("{"), Some("{"));
         assert_eq!(tests, RunScore::NotScored(NotScored::NotABenchmark));
     }
 
@@ -948,10 +948,10 @@ mod tests {
     /// The reference box persisted these exact params strings; replaying them must score as the reference.
     #[test]
     fn replayed_reference_runs_score_ten_thousand() {
-        for id in ["cpu.fft", "mem.bandwidth", "storage.seq"] {
+        for id in ["cpu.heat", "mem.bandwidth", "storage.throughput"] {
             let r = refr(id);
             let mut params = r.params_json.to_string();
-            if id == "storage.seq" {
+            if id == "storage.throughput" {
                 params = params.replace(r#""dir":"""#, r#""dir":"D:\\sbtest""#);
                 assert!(params.contains("sbtest"));
             }
@@ -1013,7 +1013,7 @@ mod tests {
     #[test]
     fn composite_is_the_geomean_of_scored_steps() {
         let (a, b) = (scored_at(1_000.0), scored_at(100_000.0));
-        let steps = [step("a", "cpu.fft", false, Some(&a)), step("b", "cpu.sort", false, Some(&b))];
+        let steps = [step("a", "cpu.heat", false, Some(&a)), step("b", "cpu.clock", false, Some(&b))];
         let SuiteScore::Scored { score, steps, caveat_steps } = suite_composite(&steps) else { panic!() };
         assert!((score - 10_000.0).abs() < 1e-6);
         assert_eq!(steps, 2);
@@ -1026,7 +1026,7 @@ mod tests {
         let b = caveated(100_000.0, vec![Caveat::Errors]);
         let c = caveated(10_000.0, vec![Caveat::Unfinished]);
         let steps =
-            [step("a", "cpu.fft", false, Some(&a)), step("b", "cpu.sort", false, Some(&b)), step("c", "cpu.fft", false, Some(&c))];
+            [step("a", "cpu.heat", false, Some(&a)), step("b", "cpu.clock", false, Some(&b)), step("c", "cpu.heat", false, Some(&c))];
         let SuiteScore::Scored { score, steps, caveat_steps } = suite_composite(&steps) else { panic!() };
         assert!((score - 10_000.0).abs() < 1e-6);
         assert_eq!(steps, 3);
@@ -1038,11 +1038,11 @@ mod tests {
         let (a, nb) = (scored_at(8_000.0), RunScore::NotScored(NotScored::NotABenchmark));
         let custom = RunScore::NotScored(NotScored::NoData);
         let steps = [
-            step("a", "cpu.fft", false, Some(&a)),
+            step("a", "cpu.heat", false, Some(&a)),
             step("skipped", "gpu.compute", true, None),
             step("skipped2", "gpu.compute", true, Some(&custom)),
-            step("pattern", "mem.pattern", false, None),
-            step("pattern2", "mem.pattern", false, Some(&custom)),
+            step("pattern", "mem.stability", false, None),
+            step("pattern2", "mem.stability", false, Some(&custom)),
             step("nb", "cpu.other", false, Some(&nb)),
         ];
         let SuiteScore::Scored { score, steps, .. } = suite_composite(&steps) else { panic!() };
@@ -1053,17 +1053,17 @@ mod tests {
     #[test]
     fn composite_is_blocked_by_an_unscored_step() {
         let a = scored_at(8_000.0);
-        let steps = [step("a", "cpu.fft", false, Some(&a)), step("b", "cpu.sort", false, None)];
+        let steps = [step("a", "cpu.heat", false, Some(&a)), step("b", "cpu.clock", false, None)];
         assert_eq!(suite_composite(&steps), SuiteScore::NotScored("b: no result".into()));
         let bad = RunScore::NotScored(NotScored::NoData);
-        let steps = [step("a", "cpu.fft", false, Some(&a)), step("c", "cpu.sort", false, Some(&bad))];
+        let steps = [step("a", "cpu.heat", false, Some(&a)), step("c", "cpu.clock", false, Some(&bad))];
         assert_eq!(suite_composite(&steps), SuiteScore::NotScored("c: no data".into()));
     }
 
     #[test]
     fn composite_without_benchmark_steps() {
         assert_eq!(suite_composite(&[]), SuiteScore::NotScored("no benchmark steps".into()));
-        let steps = [step("p", "mem.pattern", false, None), step("v", "gpu.vram", false, None)];
+        let steps = [step("p", "mem.stability", false, None), step("v", "gpu.vram", false, None)];
         assert_eq!(suite_composite(&steps), SuiteScore::NotScored("no benchmark steps".into()));
     }
 
@@ -1104,10 +1104,10 @@ mod tests {
 
     #[test]
     fn repeat_score_uses_the_reference() {
-        let o = refr("cpu.fft").ops_per_sec;
-        assert!((repeat_score("cpu.fft", "1.0.0", o * 2.0).unwrap() - 20_000.0).abs() < 1e-6);
-        assert_eq!(repeat_score("mem.pattern", "1.0.0", 1.0), None);
-        assert_eq!(repeat_score("cpu.fft", "9.9.9", 1.0), None);
+        let o = refr("cpu.heat").ops_per_sec;
+        assert!((repeat_score("cpu.heat", "1.0.0", o * 2.0).unwrap() - 20_000.0).abs() < 1e-6);
+        assert_eq!(repeat_score("mem.stability", "1.0.0", 1.0), None);
+        assert_eq!(repeat_score("cpu.heat", "9.9.9", 1.0), None);
     }
 
     static T_SELECTORS: &[VariantSelector] = &[
@@ -1222,6 +1222,65 @@ mod tests {
         assert!(matches!(bad, RunScore::NotScored(NotScored::NoReference { .. })), "{bad:?}");
     }
 
+    /// cpu.clock scores per `method` (cycle has no reference yet); mem.bandwidth scores per `kernel`.
+    #[test]
+    fn cpu_clock_and_mem_bandwidth_score_per_variant() {
+        let row = |id: &str, variant: &str| {
+            let version = if id == "cpu.clock" { "1.0.0" } else { "1.1.0" };
+            analysis::score::reference_variant(id, version, variant).unwrap()
+        };
+        // A cpu.clock run with every param at its default and method "sort" is the sort row: no custom-settings
+        // caveat, and the other methods' params do not matter.
+        let sort = row("cpu.clock", "sort");
+        let mut p: Value = serde_json::from_str(sort.params_json).unwrap();
+        let sum = summary(RunStatus::Completed, 0, &[sort.ops_per_sec; 2]);
+        let s = eval("cpu.clock", "1.0.0", &spec("cpu.clock"), &p, &sum);
+        assert!((scored(&s).0 - 10_000.0).abs() < 1e-6, "{s:?}");
+        assert!(s.caveats().is_empty(), "{s:?}");
+        p["hash_rounds"] = json!(7);
+        p["chase_size_kib"] = json!(64);
+        let s = eval("cpu.clock", "1.0.0", &spec("cpu.clock"), &p, &sum);
+        assert!(s.caveats().is_empty(), "{s:?}");
+        // ... but a param of its own method does.
+        p["sort_rounds"] = json!(7);
+        let s = eval("cpu.clock", "1.0.0", &spec("cpu.clock"), &p, &sum);
+        assert_eq!(s.caveats(), [Caveat::CustomSettings(vec!["sort_rounds 7 (reference 110)".to_string()])]);
+        // Each method is scored against its own row.
+        for (m, unit) in [("hash", "words"), ("mix", "lane-steps"), ("chase", "loads")] {
+            let r = row("cpu.clock", m);
+            let params: Value = serde_json::from_str(r.params_json).unwrap();
+            let sum = summary(RunStatus::Completed, 0, &[r.ops_per_sec * 2.0]);
+            let s = eval("cpu.clock", "1.0.0", &spec("cpu.clock"), &params, &sum);
+            assert!((scored(&s).0 - 20_000.0).abs() < 1e-6, "{m} ({unit}): {s:?}");
+            assert!(s.caveats().is_empty(), "{m}: {s:?}");
+        }
+        // cycle (the default, so also an absent method) awaits its reference.
+        let mut cycle: Value = serde_json::from_str(sort.params_json).unwrap();
+        cycle["method"] = json!("cycle");
+        let s = eval("cpu.clock", "1.0.0", &spec("cpu.clock"), &cycle, &sum);
+        let want = NotScored::NoReference {
+            workload_id: "cpu.clock".into(),
+            version: "1.0.0".into(),
+            variant: Some("method cycle".into()),
+        };
+        assert_eq!(s, RunScore::NotScored(want));
+        cycle.as_object_mut().unwrap().remove("method");
+        let s = eval("cpu.clock", "1.0.0", &spec("cpu.clock"), &cycle, &sum);
+        assert!(matches!(s, RunScore::NotScored(NotScored::NoReference { .. })), "{s:?}");
+
+        // mem.bandwidth: the read kernel is the row; another kernel scores against it (same unit) with a caveat.
+        let read = row("mem.bandwidth", "read");
+        let sum = summary(RunStatus::Completed, 0, &[read.ops_per_sec]);
+        let s = eval("mem.bandwidth", "1.1.0", &spec("mem.bandwidth"), &ref_params("mem.bandwidth"), &sum);
+        assert!((scored(&s).0 - 10_000.0).abs() < 1e-6, "{s:?}");
+        assert!(s.caveats().is_empty(), "{s:?}");
+        let mut copy = ref_params("mem.bandwidth");
+        copy["kernel"] = json!("copy");
+        let s = eval("mem.bandwidth", "1.1.0", &spec("mem.bandwidth"), &copy, &sum);
+        assert!((scored(&s).0 - 10_000.0).abs() < 1e-6, "{s:?}");
+        assert_eq!(s.caveats(), [Caveat::CustomSettings(vec!["kernel copy (reference read)".to_string()])]);
+    }
+
     #[test]
     fn variant_unknown_params() {
         let unavailable = [Caveat::CustomSettings(vec!["settings unavailable".to_string()])];
@@ -1255,19 +1314,19 @@ mod tests {
         assert_eq!(rs(Some(&json!({"math": "int32"})), 1.0e12), None);
         assert_eq!(rs(None, 1.0e12), None);
         // Without a selector the params do not matter, and the statics agree with repeat_score.
-        let o = refr("cpu.fft").ops_per_sec;
-        let want = repeat_score("cpu.fft", "1.0.0", o).unwrap();
+        let o = refr("cpu.heat").ops_per_sec;
+        let want = repeat_score("cpu.heat", "1.0.0", o).unwrap();
         assert!((want - 10_000.0).abs() < 1e-6);
-        assert_eq!(repeat_score_for("cpu.fft", "1.0.0", Some(&json!({"anything": 1})), o), Some(want));
-        assert_eq!(repeat_score_for("cpu.fft", "1.0.0", None, o), Some(want));
-        assert_eq!(repeat_score_for("mem.pattern", "1.0.0", None, 1.0), None);
-        assert_eq!(repeat_score_for("cpu.fft", "9.9.9", None, 1.0), None);
+        assert_eq!(repeat_score_for("cpu.heat", "1.0.0", Some(&json!({"anything": 1})), o), Some(want));
+        assert_eq!(repeat_score_for("cpu.heat", "1.0.0", None, o), Some(want));
+        assert_eq!(repeat_score_for("mem.stability", "1.0.0", None, 1.0), None);
+        assert_eq!(repeat_score_for("cpu.heat", "9.9.9", None, 1.0), None);
     }
 
     #[test]
     fn run_rows_carry_version_and_score() {
         let mut store = crate::Store::open_in_memory().unwrap();
-        let id = "cpu.fft";
+        let id = "cpu.heat";
         let ops = refr(id).ops_per_sec;
         let good = record(&mut store, id, "1.0.0", ref_params(id), summary(RunStatus::Completed, 0, &[ops, ops]));
         let errored = record(

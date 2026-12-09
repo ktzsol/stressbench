@@ -32,9 +32,9 @@ the first one reached stops the run.
 Examples (the numbers are placeholders, not recommendations):
 
 ```
-stressbench run cpu.fft --abort-temp <C>
+stressbench run cpu.heat --abort-temp <C>
 stressbench run gpu.compute --abort-power <W> --abort-sustain 3
-stressbench run cpu.fft --abort-channel <ID>=<MAX>
+stressbench run cpu.heat --abort-channel <ID>=<MAX>
 ```
 
 Channel ids come from telemetry. The "telemetry summary" at the end of a run lists them (per-core channels are
@@ -187,10 +187,10 @@ when it grows past 1 MiB. Attach it to a bug report.
 Storage workloads create a test file in the directory set by the `dir` parameter (the temp directory by default) and
 delete it when the workload closes. Write tests consume drive endurance, and the file needs free space:
 
-- `file_mib` is per worker. The default is 1024 MiB for `storage.random` and `storage.seq`, and 65536 MiB (64 GiB) for
-  `storage.slc`.
-- `storage.slc` writes that file once per repeat and runs with one worker.
-- After a crash or power loss the test file can remain in the directory. For `storage.slc`, the unwritten tail of a
+- `file_mib` is per worker. The default is 1024 MiB for `storage.responsiveness` and `storage.throughput`, and
+  65536 MiB (64 GiB) for `storage.sustained`.
+- `storage.sustained` writes that file once per repeat and runs with one worker.
+- After a crash or power loss the test file can remain in the directory. For `storage.sustained`, the unwritten tail of a
   leftover file can hold stale disk contents when the process was elevated; delete it. See
   [workloads.md](workloads.md).
 
