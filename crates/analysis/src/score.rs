@@ -50,7 +50,8 @@ const CLOCK_IGNORE_CHASE: &[&str] = &["hash_buffer_kib", "hash_rounds", "mix_ste
 /// memory tune), not at stock; values as measured. The cpu.clock cycle row was re-measured the same day after cycle
 /// mode switched to lockstep (every worker on the same method, one method per second). The cpu.clock chase row
 /// replaced an older one (7.656e8) that ran ~18% below the reference system. The gpu.ray vulkan row was re-measured
-/// the same day after prepare began warming NVIDIA Vulkan devices up (1.409e10 before: a blend of slow and fast phases).
+/// the same day after prepare began warming NVIDIA Vulkan devices up (1.409e10 before: a blend of slow and fast
+/// phases).
 pub static REFERENCES: &[Reference] = &[
     Reference {
         workload_id: "cpu.heat",

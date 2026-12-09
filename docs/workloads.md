@@ -117,8 +117,8 @@ Use it to measure how fast data moves between the CPU and RAM, to compare EXPO/X
 low result: check that the memory profile is enabled and the DIMMs sit in the recommended slots. A checksum error means
 unstable memory: run `mem.stability`. Each kernel is scored against its own reference. The references for the
 `cpu.clock` `cycle` and `chase` methods, the `mem.bandwidth` `write`, `copy`, `write_nt` and `copy_nt` kernels,
-`gpu.raster` and `gpu.ray` were measured on the reference system with the owner's tuning (GPU tune, PBO Curve Optimizer
--25/-20 per CCD, manual memory tune), not at stock.
+`gpu.raster` and `gpu.ray` were measured on the reference system with the owner's tuning (GPU tune, PBO Curve
+Optimizer -25/-20 per CCD, manual memory tune), not at stock.
 
 Streaming memory bandwidth over a per-worker buffer. read: 64-bit loads summed and checked against a golden checksum.
 write: slice fill with regular stores (write-allocate, so DRAM traffic can exceed the reported bytes). copy: the
