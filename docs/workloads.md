@@ -269,7 +269,7 @@ render target in Direct3D 12), so the final image accumulates every fragment of 
 golden held in GPU memory by a check pass after every iteration and only a small error report is read back. Every
 `shade_iters` round of the pixel shader feeds a quarter of each pixel's colour, so the check covers all of them.
 
-The default scene is 2560x1440 and runs at about 110 FPS on the reference RTX 5080. It has no reference yet:
+The default scene is 2560x1440 and runs at about 125 FPS on the reference RTX 5080. It has no reference yet:
 the score shows "no reference" until it is measured.
 
 Each iteration also records the GPU time of every frame as a frame-time histogram (metrics `ft_min_ms`,
