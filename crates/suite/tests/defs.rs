@@ -506,7 +506,7 @@ fn thermal_soak_preset_sets_soak_and_label() {
     assert_eq!(d.estimated(), (Duration::from_secs(74 * 60), false));
 }
 
-/// The presets that use `cpu.clock` pin its method: the default (cycle) has no score reference.
+/// The presets that use `cpu.clock` pin its method instead of running the default (cycle).
 #[test]
 fn clock_steps_in_presets_pin_a_method() {
     let method_of = |preset: &str| -> Vec<Option<String>> {

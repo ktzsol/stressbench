@@ -164,7 +164,8 @@ First public release.
 #### Plugins
 
 - Third-party workloads can be added as plugin DLLs: placed in the `plugins` folder next to the executable (only if
-  that folder and the program folder are writable by administrators only), or loaded with `--plugin <absolute path>` on `list`, `describe` and `run`.
+  that folder and the program folder are writable by administrators only), or loaded with `--plugin <absolute path>`
+  on `list`, `describe` and `run`.
 - A reference plugin and a written contract for plugin authors.
 
 #### Packaging
