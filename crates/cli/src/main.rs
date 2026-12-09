@@ -1937,6 +1937,16 @@ impl Live {
         Some(store::score::evaluate(id, version, Some(spec), Some(resolved), Some(s)))
     }
 
+    /// `ops_per_sec` as a rate in the run's unit, followed by the derived FPS of a scene run (`gpu.raster`, `gpu.ray`)
+    /// whose resolved params, captured on `Started`, give a frame size.
+    fn rate_text(&self, workload_id: &str, ops_per_sec: f64) -> String {
+        let params = self.score_ctx.as_ref().map(|c| &c.3);
+        analysis::fps::with_fps(
+            analysis::units::fmt_rate(ops_per_sec, &self.unit),
+            analysis::fps::derived_fps(workload_id, params, ops_per_sec),
+        )
+    }
+
     fn print_summary(
         &self,
         s: &RunSummary,
@@ -1976,7 +1986,7 @@ impl Live {
             println!(
                 "  repeat {}: {}{part}  ({} iterations, {} errors)",
                 r.repeat + 1,
-                analysis::units::fmt_rate(r.ops_per_sec, &self.unit),
+                self.rate_text(workload_id, r.ops_per_sec),
                 r.iterations,
                 r.errors
             );
@@ -1987,7 +1997,7 @@ impl Live {
                 let ci = if st.mean != 0.0 { st.ci95_half / st.mean.abs() * 100.0 } else { 0.0 };
                 println!(
                     "  mean: {}  ±{:.2}% (95% CI)  CV: {:.2}%",
-                    analysis::units::fmt_rate(st.mean, &self.unit),
+                    self.rate_text(workload_id, st.mean),
                     ci,
                     st.cv_pct
                 );
@@ -2768,5 +2778,74 @@ mod tests {
         let marked = live.score(&bad).unwrap();
         assert!((marked.value().unwrap() - 10_000.0).abs() < 1e-6, "errors are a caveat, not a blocker");
         assert_eq!(marked.caveats(), [store::score::Caveat::Errors]);
+    }
+
+    /// A `Live` that saw `Started` for `id` (unit `unit`) with the given resolved params.
+    fn live_started(id: &str, unit: &str, params: serde_json::Value) -> super::Live {
+        use engine::{RunEvent, RunSpec};
+        use workload_api::{CONTRACT_VERSION, Descriptor, Mode, Requirements, WorkloadClass};
+        let mut live = super::Live::default();
+        live.on_event(&RunEvent::Started {
+            run_id: uuid::Uuid::new_v4(),
+            started_at: chrono::Utc::now(),
+            spec: RunSpec::new(id, Mode::Bench),
+            descriptor: Descriptor {
+                id: id.into(),
+                version: "1.0.0".into(),
+                class: WorkloadClass::Gpu,
+                name: "N".into(),
+                description: "d".into(),
+                stresses: Vec::new(),
+                params_schema: serde_json::json!({"type": "object"}),
+                default_params: serde_json::json!({}),
+                ops_unit: unit.into(),
+                requirements: Requirements::default(),
+                contract_version: CONTRACT_VERSION,
+            },
+            resolved_params: params,
+            threads: 1,
+            channels: Vec::new(),
+            system: engine::SystemInfo::default(),
+            affinity: Vec::new(),
+            cycle: Vec::new(),
+        });
+        live
+    }
+
+    #[test]
+    fn rate_text_adds_the_derived_fps_of_a_scene_run() {
+        let raster = live_started("gpu.raster", "pixel", serde_json::json!({"api": "vulkan", "width": 100, "height": 10}));
+        let t = raster.rate_text("gpu.raster", 2.0e6);
+        assert!(t.starts_with(&analysis::units::fmt_rate(2.0e6, &raster.unit)), "{t}");
+        assert!(t.contains("2000 FPS (wall clock)"), "{t}");
+        let ray = live_started("gpu.ray", "ray", serde_json::json!({"api": "vulkan", "width": 100, "height": 10, "rays": 4}));
+        let t = ray.rate_text("gpu.ray", 8.0e6);
+        assert!(t.contains("2000 FPS (wall clock)"), "{t}");
+        // A ray run without a usable `rays` param shows no FPS.
+        let no_rays = live_started("gpu.ray", "ray", serde_json::json!({"width": 100, "height": 10}));
+        assert!(!no_rays.rate_text("gpu.ray", 8.0e6).contains("FPS"));
+    }
+
+    #[test]
+    fn rate_text_has_no_fps_for_other_workloads() {
+        let cpu = live_started("cpu.heat", "FLOP", serde_json::json!({"width": 100, "height": 10, "rays": 4}));
+        let t = cpu.rate_text("cpu.heat", 2.0e6);
+        assert!(!t.contains("FPS"), "{t}");
+        assert_eq!(t, analysis::units::fmt_rate(2.0e6, &cpu.unit));
+        // Before `Started` nothing is known.
+        assert!(!super::Live::default().rate_text("gpu.raster", 2.0e6).contains("FPS"));
+    }
+
+    #[test]
+    fn scene_defaults_give_a_frame_size() {
+        let mut seen = 0;
+        for f in workloads_gpu::factories() {
+            let d = f.descriptor();
+            if d.id == "gpu.raster" || d.id == "gpu.ray" {
+                assert!(analysis::fps::ops_per_frame(&d.id, &d.default_params).is_some(), "{}: {:?}", d.id, d.default_params);
+                seen += 1;
+            }
+        }
+        assert_eq!(seen, 2, "gpu.raster and gpu.ray are built-in");
     }
 }

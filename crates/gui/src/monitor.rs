@@ -597,7 +597,7 @@ fn throughput_card(ui: &mut egui::Ui, v: &View<'_>) {
     let live = v.live;
     card(ui, |ui| {
         let now = match live.current_ops_per_sec() {
-            Some(r) => fmt_rate(r, &live.ops_unit),
+            Some(r) => live.rate_text(r),
             None if matches!(live.status, LiveStatus::Running) && v.scratch[0].is_empty() => {
                 "Waiting for data\u{2026}".to_string()
             }
@@ -889,7 +889,7 @@ fn header(ui: &mut egui::Ui, live: &LiveRun, score: Option<&RunScore>) {
                 (LiveStatus::Running, _) => {
                     let now = live
                         .current_ops_per_sec()
-                        .map_or_else(|| "\u{2014}".to_string(), |r| fmt_rate(r, &live.ops_unit));
+                        .map_or_else(|| "\u{2014}".to_string(), |r| live.rate_text(r));
                     tile(ui, "Throughput", &now, None, None, HERO_SIZE);
                 }
             }
@@ -952,7 +952,7 @@ fn header(ui: &mut egui::Ui, live: &LiveRun, score: Option<&RunScore>) {
                         if st.n >= 2 && st.mean != 0.0 {
                             t.push_str(&format!(" \u{b1} {:.1}%", st.ci95_half / st.mean.abs() * 100.0));
                         }
-                        t
+                        analysis::fps::with_fps(t, live.fps(st.mean))
                     }
                     None => "\u{2014}".to_string(),
                 };
@@ -984,7 +984,7 @@ fn repeats_card(ui: &mut egui::Ui, live: &LiveRun, s: &engine::RunSummary, score
             ui.end_row();
             for r in &s.repeats {
                 ui.label((r.repeat + 1).to_string());
-                ui.label(fmt_rate(r.ops_per_sec, &live.ops_unit));
+                ui.label(live.rate_text(r.ops_per_sec));
                 if r.ops_per_sec.is_finite() && r.ops_per_sec > 0.0 {
                     ui.label(scores.get(next).map_or_else(|| "\u{2014}".to_string(), |v| fmt_score(*v)));
                     next += 1;
@@ -1127,6 +1127,11 @@ fn table(
         egui::Grid::new("table-workload-grid").striped(true).num_columns(5).show(ui, |ui| {
             stat_header(ui);
             stat_row(ui, "Throughput", &live.throughput_stats, |v| fmt_rate(v, &live.ops_unit));
+            if live.fps(1.0).is_some() {
+                stat_row(ui, "FPS (wall clock)", &live.throughput_stats, |v| {
+                    live.fps(v).map_or_else(|| "\u{2014}".to_string(), analysis::fps::fmt_fps_number)
+                });
+            }
         });
     });
     for n in notes.into_iter().flatten() {

@@ -35,6 +35,20 @@ Every workload reports throughput in its own unit (`ops_unit` in `stressbench de
 A run has one throughput value per repeat. `--mode stress` runs one repeat by default and `--mode bench` runs three
 (`--repeats` changes either). The run's reported mean is the mean of its repeats.
 
+### Derived FPS (GPU Raster and GPU Ray)
+
+`gpu.raster` and `gpu.ray` show a derived FPS next to their pixel/s or ray/s rate: in the GUI live view and History
+detail, in the CLI run summary and in `report run` and suite reports. One frame is one full render of the scene:
+FPS = pixel/s ÷ (width × height) for GPU Raster and ray/s ÷ (width × height × rays) for GPU Ray, using the parameters
+the run used (shown under Parameters).
+
+The FPS is wall-clock: it includes submission, readback and the check pass, so it differs from, and is normally lower
+than, the GPU-only `avg` fps of the [frame-time analysis](#frame-time-analysis). It is derived for display only: never
+stored, scored or compared. Pixel/s and ray/s remain the run's unit. It is not comparable between runs with a
+different resolution or any other scene parameter (for example width, height, rays, objects or detail); the pixel/s
+or ray/s rate holds up better across them, so compare that instead (it is exactly comparable only between runs
+with the same parameters).
+
 ## Looking at runs
 
 ```
@@ -302,6 +316,9 @@ When the fastest 1% of frames is under half the median, the per-frame timestamps
 query at very small frame times shows this) and the analysis says `not resolvable` instead of printing percentiles; the
 throughput of the batch stays valid. A run with no per-frame data (batches longer than 4096 frames, a device without
 timestamp support, or a run recorded before frame timing existed) shows `not available`.
+
+These are GPU-only frame times, unlike the wall-clock [derived FPS](#derived-fps-gpu-raster-and-gpu-ray) shown next
+to the throughput.
 
 The line appears in the CLI summary of a stored run, as a "Frame times" section of `report run` and in the GUI History
 detail. It is computed when the run ends and stored with the other derived results; older runs are analysed when you

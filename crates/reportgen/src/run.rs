@@ -2,6 +2,7 @@
 
 use crate::doc::{Bar, Block};
 use crate::{Meta, RunReport};
+use analysis::fps::{derived_fps, fmt_fps, with_fps};
 use analysis::units::{fmt_rate, fmt_score};
 use serde_json::Value;
 use store::score::RunScore;
@@ -304,6 +305,7 @@ pub(crate) fn run_body(r: &RunReport, system: bool) -> Vec<Block> {
     b.push(Block::KeyValues(flatten(&r.detail.resolved_params_json)));
 
     b.push(Block::Heading("Throughput".into()));
+    let resolved = serde_json::from_str::<Value>(&r.detail.resolved_params_json).ok();
     match &r.summary {
         None => b.push(Block::Para("Run did not finish; no per-repeat data.".into())),
         Some(s) => {
@@ -321,6 +323,9 @@ pub(crate) fn run_body(r: &RunReport, system: bool) -> Vec<Block> {
                     ("n".to_string(), st.n.to_string()),
                     ("mean".into(), fmt_rate(st.mean, unit)),
                 ];
+                if let Some(fps) = derived_fps(&row.workload_id, resolved.as_ref(), st.mean) {
+                    kv.push(("mean FPS".into(), fmt_fps(fps)));
+                }
                 if st.n >= 2 {
                     kv.push(("stddev".into(), fmt_rate(st.stddev, unit)));
                     kv.push(("CV".into(), format!("{:.2}%", st.cv_pct)));
@@ -351,7 +356,6 @@ pub(crate) fn run_body(r: &RunReport, system: bool) -> Vec<Block> {
             }
             let mut rows = Vec::new();
             let mut bars = Vec::new();
-            let resolved = serde_json::from_str::<serde_json::Value>(&r.detail.resolved_params_json).ok();
             for rep in &s.repeats {
                 let point = r.points.as_ref().and_then(|p| p.repeats.iter().find(|p| p.repeat == rep.repeat));
                 let (clock, per_mhz) = match point {
@@ -375,7 +379,10 @@ pub(crate) fn run_body(r: &RunReport, system: bool) -> Vec<Block> {
                 };
                 let mut cells = vec![
                     (rep.repeat + 1).to_string(),
-                    fmt_rate(rep.ops_per_sec, row.unit()),
+                    with_fps(
+                        fmt_rate(rep.ops_per_sec, row.unit()),
+                        derived_fps(&row.workload_id, resolved.as_ref(), rep.ops_per_sec),
+                    ),
                     rep_score.map_or_else(String::new, fmt_score),
                     rep.ops.to_string(),
                     rep.iterations.to_string(),
@@ -871,5 +878,96 @@ mod tests {
         let want = store::core_suspect_text(&[0]).unwrap();
         let blocks = core_quality_blocks(&m, "ops");
         assert!(blocks.iter().any(|b| matches!(b, Block::Warn(t) if *t == want)), "{blocks:?}");
+    }
+
+    /// A finished run of `workload_id` with the resolved params `params_json` and one repeat per entry of `ops`.
+    fn rated_run(workload_id: &str, params_json: &str, ops: &[f64]) -> RunReport {
+        let row = store::RunRow {
+            id: 1,
+            uuid: "u".into(),
+            workload_id: workload_id.into(),
+            mode: "bench".into(),
+            label: None,
+            started_at: "2026-01-01T00:00:00Z".into(),
+            status: Some("completed".into()),
+            ops_per_sec_mean: Some(ops.iter().sum::<f64>() / ops.len() as f64),
+            repeat_ops_per_sec: ops.to_vec(),
+            errors: None,
+            workload_version: "1.0.0".into(),
+            score: store::score::RunScore::NotScored(store::score::NotScored::NoData),
+            ops_unit: None,
+        };
+        let detail = store::RunDetail {
+            row,
+            spec_json: SPEC.into(),
+            resolved_params_json: params_json.into(),
+            summary_json: None,
+            system_json: None,
+            affinity_json: None,
+            channels_json: "[]".into(),
+            devices_json: None,
+            crash: None,
+            derived_json: None,
+        };
+        let repeats = ops
+            .iter()
+            .enumerate()
+            .map(|(i, &ops_per_sec)| engine::RepeatSummary {
+                repeat: i as u32,
+                wall_ns: 1_000_000_000,
+                busy_ns: 1_000_000_000,
+                ops: ops_per_sec as u64,
+                bytes: 0,
+                ops_per_sec,
+                iterations: 2,
+                errors: 0,
+            })
+            .collect();
+        let summary = engine::RunSummary {
+            status: engine::RunStatus::Completed,
+            wall_ns: 1,
+            iterations: 2,
+            errors: 0,
+            repeats,
+            failure: None,
+            hw_errors: 0,
+            hw_memory_errors: 0,
+            hw_sources: Vec::new(),
+            abort: None,
+            abandoned_workers: 0,
+        };
+        RunReport {
+            detail,
+            summary: Some(summary),
+            points: None,
+            core_map: None,
+            link: None,
+            roles: None,
+            role_points: None,
+            thermal: None,
+            frame_times: None,
+            frame_times_unavailable: false,
+        }
+    }
+
+    #[test]
+    fn scene_run_shows_the_derived_fps() {
+        let r = rated_run("gpu.raster", r#"{"api":"vulkan","width":100,"height":10}"#, &[1.0e6, 3.0e6]);
+        let md = crate::render_run(&r, crate::Format::Markdown, &crate::Meta::now());
+        assert!(md.contains("mean FPS"), "{md}");
+        assert!(md.contains("2000 FPS (wall clock)"), "{md}");
+        assert!(md.contains("1000 FPS (wall clock)"), "{md}");
+        assert!(md.contains("3000 FPS (wall clock)"), "{md}");
+    }
+
+    #[test]
+    fn other_runs_show_no_fps() {
+        let r = rated_run("cpu.mock", r#"{"width":100,"height":10}"#, &[1.0e6, 3.0e6]);
+        let md = crate::render_run(&r, crate::Format::Markdown, &crate::Meta::now());
+        assert!(!md.contains("FPS"), "{md}");
+        // A scene run whose params are unusable shows none either.
+        let r = rated_run("gpu.raster", "{}", &[1.0e6, 3.0e6]);
+        let md = crate::render_run(&r, crate::Format::Markdown, &crate::Meta::now());
+        assert!(!md.contains("FPS"), "{md}");
     }
 }

@@ -551,7 +551,7 @@ impl LiveRun {
                 self.push_log(format!("repeat {} started", repeat + 1))
             }
             RunEvent::RepeatFinished(r) => {
-                let line = format!("repeat {}: {}", r.repeat + 1, fmt_rate(r.ops_per_sec, &self.ops_unit));
+                let line = format!("repeat {}: {}", r.repeat + 1, self.rate_text(r.ops_per_sec));
                 self.push_log(line);
             }
             RunEvent::Finished(summary) => {
@@ -619,6 +619,16 @@ impl LiveRun {
         n.checked_sub(1)
             .and_then(|i| self.throughput.get(i))
             .map(|p| p[1])
+    }
+
+    /// Derived wall-clock FPS of a scene workload (`gpu.raster`, `gpu.ray`) at `ops_per_sec`; `None` otherwise.
+    pub fn fps(&self, ops_per_sec: f64) -> Option<f64> {
+        analysis::fps::derived_fps(&self.workload_id, Some(&self.resolved_params), ops_per_sec)
+    }
+
+    /// `ops_per_sec` as a rate in the run's unit, followed by the derived FPS of a scene run.
+    pub fn rate_text(&self, ops_per_sec: f64) -> String {
+        analysis::fps::with_fps(fmt_rate(ops_per_sec, &self.ops_unit), self.fps(ops_per_sec))
     }
 }
 
@@ -1113,6 +1123,51 @@ mod tests {
         };
         l.apply(&RunEvent::RepeatFinished(r));
         assert_eq!(l.log.back().map(String::as_str), Some("repeat 2: 1.23 M op/s"));
+    }
+
+    /// A `RepeatFinished` event of `ops_per_sec` for repeat index 0.
+    fn repeat_finished(ops_per_sec: f64) -> RunEvent {
+        RunEvent::RepeatFinished(engine::RepeatSummary {
+            repeat: 0,
+            wall_ns: 1_000_000_000,
+            busy_ns: 1_000_000_000,
+            ops: ops_per_sec as u64,
+            bytes: 0,
+            ops_per_sec,
+            iterations: 3,
+            errors: 0,
+        })
+    }
+
+    #[test]
+    fn repeat_log_shows_the_derived_fps_of_a_scene_run() {
+        let mut l = LiveRun::new();
+        let mut ev = started(&[]);
+        if let RunEvent::Started { spec, resolved_params, .. } = &mut ev {
+            spec.workload_id = "gpu.raster".into();
+            *resolved_params = serde_json::json!({ "api": "vulkan", "width": 100, "height": 10 });
+        }
+        l.apply(&ev);
+        l.apply(&repeat_finished(2.0e6));
+        let line = l.log.back().cloned().unwrap_or_default();
+        assert!(line.contains("2000 FPS (wall clock)"), "{line}");
+        assert_eq!(l.fps(2.0e6), Some(2000.0));
+        assert!(l.rate_text(2.0e6).starts_with(&fmt_rate(2.0e6, &l.ops_unit)));
+    }
+
+    #[test]
+    fn repeat_log_has_no_fps_for_other_workloads() {
+        let mut l = LiveRun::new();
+        let mut ev = started(&[]);
+        if let RunEvent::Started { spec, resolved_params, .. } = &mut ev {
+            spec.workload_id = "cpu.heat".into();
+            *resolved_params = serde_json::json!({ "width": 100, "height": 10 });
+        }
+        l.apply(&ev);
+        l.apply(&repeat_finished(2.0e6));
+        let line = l.log.back().cloned().unwrap_or_default();
+        assert!(!line.contains("FPS"), "{line}");
+        assert_eq!(l.fps(2.0e6), None);
     }
 
     #[test]
