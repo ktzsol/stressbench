@@ -288,7 +288,7 @@ Throughput unit: `pixel`.
 | `height` | integer | `1440` | 64 to 4320 | Render height in pixels |
 | `objects` | integer | `1024` | 1 to 65536 | Objects in the scene |
 | `detail` | integer | `48` | 3 to 256 | Mesh detail (2 × detail² triangles per object) |
-| `shade_iters` | integer | `640` | 0 to 1024 | Shading work per pixel |
+| `shade_iters` | integer | `320` | 0 to 1024 | Shading work per pixel |
 | `device` | integer | `-1` | -1 to 15 | GPU to use, in Windows high-performance order (-1 = the first GPU this workload can use) |
 | `target_ms` | integer | `100` | 10 to 250 | Target GPU time per batch, in ms |
 

@@ -60,7 +60,7 @@ const MIN_DETAIL: u64 = 3;
 const MAX_DETAIL: u64 = 256;
 const DEFAULT_DETAIL: u64 = 48;
 const MAX_SHADE: u64 = 1024;
-const DEFAULT_SHADE: u64 = 640;
+const DEFAULT_SHADE: u64 = 320;
 const MAX_FRAMES: f64 = 4096.0;
 
 pub(crate) struct RasterFactory;
@@ -487,7 +487,7 @@ mod tests {
         let p = parse(&json!({})).unwrap();
         assert_eq!(
             p,
-            Params { width: 2560, height: 1440, objects: 1024, detail: 48, shade: 640, target_ms: 100, device: -1 }
+            Params { width: 2560, height: 1440, objects: 1024, detail: 48, shade: 320, target_ms: 100, device: -1 }
         );
         let d = RasterFactory.descriptor();
         assert_eq!(parse(&d.default_params).unwrap(), p);
