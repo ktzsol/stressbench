@@ -1,6 +1,7 @@
 //! Score arithmetic and the frozen reference table. A run's score is its mean ops/s divided by the reference ops/s of
-//! the same (workload, version), times 10,000: linear in the work done. Pure; the run-level rules (what counts as a
-//! scorable run) live in `store::score`.
+//! the same (workload, version, variant), times 10,000: linear in the work done. A workload that declares a variant
+//! selector param is scored against the row of the variant the run used; any other workload has variant "". Pure; the
+//! run-level rules (what counts as a scorable run) live in `store::score`.
 
 /// Score of a run that matches the reference system's throughput.
 pub const SCORE_SCALE: f64 = 10_000.0;
@@ -15,13 +16,15 @@ pub const SCORE_HELP: &str = "Score = work done per second relative to a fixed r
     at default settings. Runs at other settings, with errors or unfinished are scored too and marked *, \
     so scores stay comparable and the marked ones can be read with care.";
 
-/// The frozen reference measurement of one (workload, version).
-#[derive(Debug, Clone, Copy)]
+/// The frozen reference measurement of one (workload, version, variant).
+#[derive(Debug, Clone, Copy, PartialEq)]
 pub struct Reference {
     /// Workload id.
     pub workload_id: &'static str,
     /// `Descriptor.version` the reference was measured with.
     pub version: &'static str,
+    /// The selector value this row was measured at; "" for a workload that declares no selector.
+    pub variant: &'static str,
     /// Reference mean ops/s (score 10,000).
     pub ops_per_sec: f64,
     /// The reference run's resolved params (JSON object).
@@ -39,6 +42,7 @@ pub static REFERENCES: &[Reference] = &[
     Reference {
         workload_id: "cpu.fft",
         version: "1.0.0",
+        variant: "",
         ops_per_sec: 5.632e11,
         params_json: r#"{"isa":"auto","rounds":1400,"size_log2":13}"#,
         ignore_params: &[],
@@ -46,6 +50,7 @@ pub static REFERENCES: &[Reference] = &[
     Reference {
         workload_id: "cpu.integer-hash",
         version: "1.0.0",
+        variant: "",
         ops_per_sec: 3.318e10,
         params_json: r#"{"buffer_kib":256,"rounds":1500}"#,
         ignore_params: &[],
@@ -53,6 +58,7 @@ pub static REFERENCES: &[Reference] = &[
     Reference {
         workload_id: "cpu.int-mix",
         version: "1.0.0",
+        variant: "",
         ops_per_sec: 8.803e9,
         params_json: r#"{"steps":3700000}"#,
         ignore_params: &[],
@@ -60,6 +66,7 @@ pub static REFERENCES: &[Reference] = &[
     Reference {
         workload_id: "cpu.sort",
         version: "1.0.0",
+        variant: "",
         ops_per_sec: 2.640e9,
         params_json: r#"{"elements":65536,"rounds":110}"#,
         ignore_params: &[],
@@ -67,6 +74,7 @@ pub static REFERENCES: &[Reference] = &[
     Reference {
         workload_id: "cpu.cache-latency",
         version: "1.0.0",
+        variant: "",
         ops_per_sec: 7.656e8,
         params_json: r#"{"hops":2000000,"size_kib":8192}"#,
         ignore_params: &[],
@@ -74,6 +82,7 @@ pub static REFERENCES: &[Reference] = &[
     Reference {
         workload_id: "mem.bandwidth",
         version: "1.1.0",
+        variant: "",
         ops_per_sec: 7.839e4,
         params_json: r#"{"kernel":"read","numa":"auto","pages":"auto","passes":4,"size_mib":256}"#,
         ignore_params: &[],
@@ -81,6 +90,7 @@ pub static REFERENCES: &[Reference] = &[
     Reference {
         workload_id: "mem.latency",
         version: "1.1.0",
+        variant: "",
         ops_per_sec: 3.607e8,
         params_json: r#"{"hops":1000000,"numa":"auto","pages":"auto","size_mib":256}"#,
         ignore_params: &[],
@@ -88,6 +98,7 @@ pub static REFERENCES: &[Reference] = &[
     Reference {
         workload_id: "gpu.fp32",
         version: "0.2.0",
+        variant: "",
         ops_per_sec: 4.013e13,
         params_json: r#"{"device":-1,"elements":4194304,"inner_iters":1024,"target_ms":50}"#,
         ignore_params: GPU_IGNORE,
@@ -95,6 +106,7 @@ pub static REFERENCES: &[Reference] = &[
     Reference {
         workload_id: "gpu.fp16",
         version: "0.1.0",
+        variant: "",
         ops_per_sec: 4.813e13,
         params_json: r#"{"device":-1,"elements":8388608,"inner_iters":1024,"target_ms":50}"#,
         ignore_params: GPU_IGNORE,
@@ -102,6 +114,7 @@ pub static REFERENCES: &[Reference] = &[
     Reference {
         workload_id: "gpu.int",
         version: "0.1.0",
+        variant: "",
         ops_per_sec: 4.540e13,
         params_json: r#"{"device":-1,"elements":4194304,"inner_iters":1024,"target_ms":50}"#,
         ignore_params: GPU_IGNORE,
@@ -109,6 +122,7 @@ pub static REFERENCES: &[Reference] = &[
     Reference {
         workload_id: "gpu.raster",
         version: "0.1.0",
+        variant: "",
         ops_per_sec: 4.610e9,
         params_json: r#"{"detail":48,"device":-1,"height":1080,"objects":1024,"shade_iters":16,"target_ms":100,"width":1920}"#,
         ignore_params: GPU_IGNORE,
@@ -116,6 +130,7 @@ pub static REFERENCES: &[Reference] = &[
     Reference {
         workload_id: "gpu.raster.d3d12",
         version: "0.1.0",
+        variant: "",
         ops_per_sec: 4.673e9,
         params_json: r#"{"detail":48,"device":-1,"height":1080,"objects":1024,"shade_iters":16,"target_ms":100,"width":1920}"#,
         ignore_params: GPU_IGNORE,
@@ -123,6 +138,7 @@ pub static REFERENCES: &[Reference] = &[
     Reference {
         workload_id: "gpu.rt.d3d12",
         version: "0.1.0",
+        variant: "",
         ops_per_sec: 1.116e10,
         params_json: r#"{"detail":64,"device":-1,"height":1080,"objects":4096,"rays":4,"target_ms":100,"width":1920}"#,
         ignore_params: GPU_IGNORE,
@@ -130,6 +146,7 @@ pub static REFERENCES: &[Reference] = &[
     Reference {
         workload_id: "storage.seq",
         version: "0.1.0",
+        variant: "",
         ops_per_sec: 7.075e3,
         params_json: r#"{"block_kib":1024,"check":"full","dir":"","file_mib":1024,"kernel":"read","qd":8,"write_through":false}"#,
         ignore_params: STORAGE_IGNORE,
@@ -137,6 +154,7 @@ pub static REFERENCES: &[Reference] = &[
     Reference {
         workload_id: "storage.random",
         version: "0.1.0",
+        variant: "",
         ops_per_sec: 2.010e5,
         params_json: r#"{"block_kib":4,"check":"full","dir":"","file_mib":1024,"kernel":"read","ops":65536,"qd":32,"read_pct":70,"write_through":false}"#,
         ignore_params: STORAGE_IGNORE,
@@ -146,9 +164,101 @@ pub static REFERENCES: &[Reference] = &[
 /// Workloads that are tests or stressors, never scored.
 pub const NOT_BENCHMARKS: &[&str] = &["mem.pattern", "gpu.vram", "gpu.power", "gpu.pcie", "storage.slc", "sys.combined"];
 
-/// The reference for exactly this workload id and version.
+/// Mirror of a built-in descriptor's variant selector (params_schema "x-variant"); scoring runs at read time
+/// without descriptors. The cli test `every_builtin_benchmark_has_a_current_reference` checks it equals the
+/// descriptor's declaration.
+#[derive(Debug, Clone, Copy)]
+pub struct VariantSelector {
+    /// Workload id that declares the selector.
+    pub workload_id: &'static str,
+    /// Name of the selector param.
+    pub param: &'static str,
+    /// The default variant (`default_params[param]`).
+    pub default: &'static str,
+    /// Every declared variant with its ops unit, in the descriptor's enum order.
+    pub variants: &'static [(&'static str, &'static str)],
+}
+
+impl VariantSelector {
+    /// The ops unit of `variant`; None when it is not declared.
+    pub fn unit(&self, variant: &str) -> Option<&'static str> {
+        self.variants.iter().find(|(v, _)| *v == variant).map(|(_, u)| *u)
+    }
+}
+
+/// Built-in workloads that declare a variant selector. Empty until a workload declares one.
+pub static VARIANT_SELECTORS: &[VariantSelector] = &[];
+
+/// The mirrored selector of a workload, if it declares one.
+pub fn selector(workload_id: &str) -> Option<&'static VariantSelector> {
+    VARIANT_SELECTORS.iter().find(|s| s.workload_id == workload_id)
+}
+
+/// How a run's reference was found.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub enum RefLookup {
+    /// The row for exactly this id, version and variant ("" for a workload without a selector).
+    Exact(&'static Reference),
+    /// The run's variant has no row (or is unknown); the default variant's row, which is in the same unit.
+    DefaultVariant(&'static Reference),
+    /// No usable reference.
+    Missing,
+}
+
+/// The reference of a run: `variant` is the run's selector value, None when it is unknown (params missing or
+/// unparsable); it is ignored for a workload without a selector.
+pub fn lookup(workload_id: &str, version: &str, variant: Option<&str>) -> RefLookup {
+    lookup_in(REFERENCES, VARIANT_SELECTORS, workload_id, version, variant)
+}
+
+/// `lookup` over explicit tables (tests use test-only tables). First matching rule wins:
+/// a workload without a selector uses its row with variant ""; with a selector, the run's variant row, else the
+/// default variant's row when the run's variant is declared and has the default's unit; with an unknown variant, the
+/// default variant's row when every declared variant has the default's unit. Never a reference in another unit.
+pub fn lookup_in(
+    refs: &'static [Reference],
+    selectors: &'static [VariantSelector],
+    workload_id: &str,
+    version: &str,
+    variant: Option<&str>,
+) -> RefLookup {
+    let row = |variant: &str| {
+        refs.iter().find(|r| r.workload_id == workload_id && r.version == version && r.variant == variant)
+    };
+    let Some(sel) = selectors.iter().find(|s| s.workload_id == workload_id) else {
+        return row("").map_or(RefLookup::Missing, RefLookup::Exact);
+    };
+    let default_unit = sel.unit(sel.default);
+    match variant {
+        Some(v) => {
+            if let Some(r) = row(v) {
+                return RefLookup::Exact(r);
+            }
+            let same_unit = v != sel.default && sel.unit(v).is_some() && sel.unit(v) == default_unit;
+            match row(sel.default) {
+                Some(r) if same_unit => RefLookup::DefaultVariant(r),
+                _ => RefLookup::Missing,
+            }
+        }
+        None => {
+            let all_same = default_unit.is_some() && sel.variants.iter().all(|(_, u)| Some(*u) == default_unit);
+            match row(sel.default) {
+                Some(r) if all_same => RefLookup::DefaultVariant(r),
+                _ => RefLookup::Missing,
+            }
+        }
+    }
+}
+
+/// The row for exactly (id, version, variant).
+pub fn reference_variant(workload_id: &str, version: &str, variant: &str) -> Option<&'static Reference> {
+    REFERENCES.iter().find(|r| r.workload_id == workload_id && r.version == version && r.variant == variant)
+}
+
+/// The reference for exactly this workload id and version of a workload without a selector
+/// (`reference_variant(id, version, "")`).
 pub fn reference(workload_id: &str, version: &str) -> Option<&'static Reference> {
-    REFERENCES.iter().find(|r| r.workload_id == workload_id && r.version == version)
+    reference_variant(workload_id, version, "")
 }
 
 /// True when some version of the workload has a reference.
@@ -214,12 +324,120 @@ mod tests {
             assert!(!NOT_BENCHMARKS.contains(&r.workload_id), "{} is in NOT_BENCHMARKS", r.workload_id);
             assert!(!r.version.is_empty());
         }
-        // (id, version) pairs are unique.
+        // (id, version, variant) triples are unique.
         for (i, a) in REFERENCES.iter().enumerate() {
             for b in &REFERENCES[i + 1..] {
-                assert!(a.workload_id != b.workload_id || a.version != b.version, "duplicate {}", a.workload_id);
+                let same = a.workload_id == b.workload_id && a.version == b.version && a.variant == b.variant;
+                assert!(!same, "duplicate {} v{} variant {:?}", a.workload_id, a.version, a.variant);
             }
         }
+        // A row names a variant exactly when its workload declares a selector, and the variant is a declared one.
+        for r in REFERENCES {
+            match selector(r.workload_id) {
+                None => assert_eq!(r.variant, "", "{} declares no selector but its row has a variant", r.workload_id),
+                Some(sel) => {
+                    let declared = sel.unit(r.variant).is_some();
+                    assert!(declared, "{} row variant {:?} is not declared", r.workload_id, r.variant);
+                    assert!(
+                        !r.ignore_params.contains(&sel.param),
+                        "{} ignores its selector param {}",
+                        r.workload_id,
+                        sel.param
+                    );
+                }
+            }
+        }
+        for (i, s) in VARIANT_SELECTORS.iter().enumerate() {
+            let unique = VARIANT_SELECTORS[i + 1..].iter().all(|o| o.workload_id != s.workload_id);
+            assert!(unique, "duplicate {}", s.workload_id);
+            assert!(!s.param.is_empty(), "{} param", s.workload_id);
+            assert!(s.unit(s.default).is_some(), "{} default is not a declared variant", s.workload_id);
+            assert!(!s.variants.is_empty(), "{} variants", s.workload_id);
+            for (j, (v, _)) in s.variants.iter().enumerate() {
+                assert!(s.variants[j + 1..].iter().all(|(o, _)| o != v), "{} lists variant {v} twice", s.workload_id);
+            }
+        }
+    }
+
+    static TEST_SELECTORS: &[VariantSelector] = &[
+        VariantSelector {
+            workload_id: "x.variant",
+            param: "math",
+            default: "fp32",
+            variants: &[("fp32", "FLOP"), ("fp16", "FLOP"), ("bf16", "FLOP"), ("int32", "IOP")],
+        },
+        VariantSelector {
+            workload_id: "x.same",
+            param: "api",
+            default: "d3d12",
+            variants: &[("d3d12", "frames"), ("vulkan", "frames")],
+        },
+    ];
+
+    const fn test_row(id: &'static str, variant: &'static str, ops_per_sec: f64) -> Reference {
+        Reference { workload_id: id, version: "1.0.0", variant, ops_per_sec, params_json: "{}", ignore_params: &[] }
+    }
+
+    static TEST_REFS: &[Reference] = &[
+        test_row("x.variant", "fp32", 1.0e12),
+        test_row("x.variant", "fp16", 2.0e12),
+        test_row("x.same", "d3d12", 1.0e3),
+        test_row("cpu.plain", "", 5.0),
+    ];
+
+    fn test_lookup(id: &str, version: &str, variant: Option<&str>) -> RefLookup {
+        lookup_in(TEST_REFS, TEST_SELECTORS, id, version, variant)
+    }
+
+    fn test_row_of(id: &str, variant: &str) -> &'static Reference {
+        TEST_REFS.iter().find(|r| r.workload_id == id && r.variant == variant).unwrap()
+    }
+
+    #[test]
+    fn variant_lookup_exact_hit() {
+        assert_eq!(test_lookup("x.variant", "1.0.0", Some("fp16")), RefLookup::Exact(test_row_of("x.variant", "fp16")));
+        assert_eq!(test_lookup("x.variant", "1.0.0", Some("fp32")), RefLookup::Exact(test_row_of("x.variant", "fp32")));
+        assert_eq!(test_lookup("x.variant", "9.9.9", Some("fp32")), RefLookup::Missing);
+    }
+
+    #[test]
+    fn variant_lookup_same_unit_falls_back_to_default() {
+        assert_eq!(
+            test_lookup("x.variant", "1.0.0", Some("bf16")),
+            RefLookup::DefaultVariant(test_row_of("x.variant", "fp32"))
+        );
+        assert_eq!(
+            test_lookup("x.same", "1.0.0", Some("vulkan")),
+            RefLookup::DefaultVariant(test_row_of("x.same", "d3d12"))
+        );
+    }
+
+    #[test]
+    fn variant_lookup_different_unit_has_no_reference() {
+        assert_eq!(test_lookup("x.variant", "1.0.0", Some("int32")), RefLookup::Missing);
+        // Not a declared variant: no unit, so no reference.
+        assert_eq!(test_lookup("x.variant", "1.0.0", Some("fp64")), RefLookup::Missing);
+        assert_eq!(test_lookup("x.same", "1.0.0", Some("metal")), RefLookup::Missing);
+    }
+
+    #[test]
+    fn variant_lookup_unknown_variant() {
+        // Units differ across variants: an unknown variant cannot be scored.
+        assert_eq!(test_lookup("x.variant", "1.0.0", None), RefLookup::Missing);
+        // Every variant shares the default's unit: the default row applies.
+        assert_eq!(test_lookup("x.same", "1.0.0", None), RefLookup::DefaultVariant(test_row_of("x.same", "d3d12")));
+    }
+
+    #[test]
+    fn variant_lookup_without_selector_is_unchanged() {
+        let want = reference("cpu.fft", "1.0.0").unwrap();
+        assert_eq!(lookup("cpu.fft", "1.0.0", Some("anything")), RefLookup::Exact(want));
+        assert_eq!(lookup("cpu.fft", "1.0.0", None), RefLookup::Exact(want));
+        assert_eq!(lookup("cpu.fft", "9.9.9", Some("anything")), RefLookup::Missing);
+        assert_eq!(test_lookup("cpu.plain", "1.0.0", Some("fp32")), RefLookup::Exact(test_row_of("cpu.plain", "")));
+        // reference() only sees rows without a variant.
+        assert!(reference("cpu.fft", "1.0.0").is_some());
+        assert!(reference_variant("cpu.fft", "1.0.0", "fp32").is_none());
     }
 
     #[test]

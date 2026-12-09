@@ -75,6 +75,116 @@ pub struct Descriptor {
     pub contract_version: u32,
 }
 
+/// The params_schema keyword that declares a workload's variant selector (see [`Descriptor::variant_selector`]).
+pub const VARIANT_KEYWORD: &str = "x-variant";
+
+/// The variant selector a descriptor declares: one string param whose value picks a variant that is scored
+/// against its own reference, in its own ops unit.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct VariantSelector {
+    /// Name of the selector param.
+    pub param: String,
+    /// The default variant (`default_params[param]`).
+    pub default: String,
+    /// Every declared variant (the property's `enum`, in order) with its ops unit.
+    pub variants: Vec<(String, String)>,
+}
+
+impl VariantSelector {
+    /// The ops unit of `variant`; None when it is not declared.
+    pub fn unit(&self, variant: &str) -> Option<&str> {
+        self.variants.iter().find(|(v, _)| v == variant).map(|(_, u)| u.as_str())
+    }
+}
+
+impl Descriptor {
+    /// The declared selector: Ok(None) without the keyword, Err(reason) when the declaration is malformed.
+    pub fn variant_selector(&self) -> Result<Option<VariantSelector>, String> {
+        let Some(decl) = self.params_schema.get(VARIANT_KEYWORD) else { return Ok(None) };
+        let decl = decl.as_object().ok_or_else(|| format!("{VARIANT_KEYWORD} must be an object"))?;
+        let param = decl
+            .get("param")
+            .and_then(|p| p.as_str())
+            .ok_or_else(|| format!("{VARIANT_KEYWORD}.param must be a string"))?;
+        let property = self
+            .params_schema
+            .get("properties")
+            .and_then(|p| p.get(param))
+            .ok_or_else(|| format!("{VARIANT_KEYWORD}.param \"{param}\" is not a property"))?;
+        let values = property
+            .get("enum")
+            .and_then(|e| e.as_array())
+            .filter(|e| !e.is_empty())
+            .ok_or_else(|| format!("property \"{param}\" needs a non-empty enum"))?;
+        let mut names: Vec<&str> = Vec::new();
+        for v in values {
+            let name = v.as_str().ok_or_else(|| format!("property \"{param}\" enum has a non-string value"))?;
+            if names.contains(&name) {
+                return Err(format!("property \"{param}\" enum lists \"{name}\" twice"));
+            }
+            names.push(name);
+        }
+        let default = self
+            .default_params
+            .get(param)
+            .and_then(|d| d.as_str())
+            .ok_or_else(|| format!("default_params.{param} must be a string"))?;
+        if !names.contains(&default) {
+            return Err(format!("default_params.{param} \"{default}\" is not in the enum"));
+        }
+        let units = match decl.get("units") {
+            None => None,
+            Some(u) => Some(u.as_object().ok_or_else(|| format!("{VARIANT_KEYWORD}.units must be an object"))?),
+        };
+        if let Some(units) = units {
+            for (key, unit) in units {
+                if !names.contains(&key.as_str()) {
+                    return Err(format!("{VARIANT_KEYWORD}.units key \"{key}\" is not in the enum"));
+                }
+                if !unit.as_str().is_some_and(|u| !u.is_empty()) {
+                    return Err(format!("{VARIANT_KEYWORD}.units \"{key}\" must be a non-empty string"));
+                }
+            }
+        }
+        let variants = names
+            .iter()
+            .map(|n| {
+                let unit = units.and_then(|u| u.get(*n)).and_then(|u| u.as_str()).unwrap_or(&self.ops_unit);
+                (n.to_string(), unit.to_string())
+            })
+            .collect();
+        Ok(Some(VariantSelector { param: param.to_string(), default: default.to_string(), variants }))
+    }
+
+    /// The variant of a run with these resolved params: the selector param's string value, or the default when the
+    /// param is absent. None without a (well-formed) selector, or when the value is not a string.
+    pub fn variant_of(&self, params: &serde_json::Value) -> Option<String> {
+        let sel = self.variant_selector().ok().flatten()?;
+        sel.variant_in(params)
+    }
+
+    /// The ops unit of a run with these resolved params: the variant's unit, else `self.ops_unit` (no selector,
+    /// malformed declaration, or a value that is not a declared variant).
+    pub fn ops_unit_for(&self, params: &serde_json::Value) -> String {
+        let unit = self.variant_selector().ok().flatten().and_then(|sel| {
+            let variant = sel.variant_in(params)?;
+            sel.unit(&variant).map(str::to_string)
+        });
+        unit.unwrap_or_else(|| self.ops_unit.clone())
+    }
+}
+
+impl VariantSelector {
+    /// The selector param's string value in `params`, the default when absent, None for any other JSON type.
+    fn variant_in(&self, params: &serde_json::Value) -> Option<String> {
+        match params.get(&self.param) {
+            None => Some(self.default.clone()),
+            Some(serde_json::Value::String(s)) => Some(s.clone()),
+            Some(_) => None,
+        }
+    }
+}
+
 /// Shared cooperative cancellation flag, optionally linked to a parent.
 #[derive(Debug, Clone, Default)]
 pub struct CancelToken(Arc<CancelInner>);
@@ -264,5 +374,142 @@ mod tests {
     #[test]
     fn default_is_uncancelled() {
         assert!(!CancelToken::default().is_cancelled());
+    }
+
+    /// A test-only descriptor: params_schema = `schema`, default params = `defaults`, ops_unit "FLOP".
+    fn descriptor(schema: serde_json::Value, defaults: serde_json::Value) -> Descriptor {
+        Descriptor {
+            id: "x.variant".into(),
+            version: "1.0.0".into(),
+            class: WorkloadClass::Gpu,
+            name: "n".into(),
+            description: "d".into(),
+            stresses: Vec::new(),
+            params_schema: schema,
+            default_params: defaults,
+            ops_unit: "FLOP".into(),
+            requirements: Requirements::default(),
+            contract_version: CONTRACT_VERSION,
+        }
+    }
+
+    fn schema(decl: serde_json::Value, math_enum: serde_json::Value) -> serde_json::Value {
+        let mut s = serde_json::json!({
+            "type": "object",
+            "properties": {"math": {"type": "string", "enum": math_enum}, "n": {"type": "integer"}},
+        });
+        if !decl.is_null() {
+            s[VARIANT_KEYWORD] = decl;
+        }
+        s
+    }
+
+    fn selector_descriptor() -> Descriptor {
+        descriptor(
+            schema(
+                serde_json::json!({"param": "math", "units": {"int32": "IOP"}}),
+                serde_json::json!(["fp32", "fp16", "int32"]),
+            ),
+            serde_json::json!({"math": "fp32", "n": 1}),
+        )
+    }
+
+    #[test]
+    fn variant_selector_parses_declaration() {
+        let sel = selector_descriptor().variant_selector().unwrap().unwrap();
+        assert_eq!(sel.param, "math");
+        assert_eq!(sel.default, "fp32");
+        let want = [("fp32", "FLOP"), ("fp16", "FLOP"), ("int32", "IOP")];
+        let want: Vec<(String, String)> = want.iter().map(|(a, b)| (a.to_string(), b.to_string())).collect();
+        assert_eq!(sel.variants, want);
+        assert_eq!(sel.unit("int32"), Some("IOP"));
+        assert_eq!(sel.unit("fp16"), Some("FLOP"));
+        assert_eq!(sel.unit("fp64"), None);
+        // `units` is optional.
+        let d = descriptor(
+            schema(serde_json::json!({"param": "math"}), serde_json::json!(["fp32"])),
+            serde_json::json!({"math": "fp32"}),
+        );
+        assert_eq!(d.variant_selector().unwrap().unwrap().variants, vec![("fp32".to_string(), "FLOP".to_string())]);
+    }
+
+    #[test]
+    fn variant_selector_absent_is_none() {
+        let d = descriptor(schema(serde_json::Value::Null, serde_json::json!(["fp32"])), serde_json::json!({}));
+        assert_eq!(d.variant_selector(), Ok(None));
+        let d = descriptor(serde_json::json!({"type": "object"}), serde_json::json!({}));
+        assert_eq!(d.variant_selector(), Ok(None));
+    }
+
+    #[test]
+    fn variant_selector_rejects_malformed() {
+        use serde_json::json;
+        let fp = || json!(["fp32", "int32"]);
+        let ok_default = || json!({"math": "fp32"});
+        let bad = |decl: serde_json::Value, math_enum: serde_json::Value, defaults: serde_json::Value| {
+            descriptor(schema(decl, math_enum), defaults).variant_selector().unwrap_err()
+        };
+        // keyword not an object
+        assert!(bad(json!("math"), fp(), ok_default()).contains("must be an object"));
+        // param missing / not a string
+        assert!(bad(json!({}), fp(), ok_default()).contains("param must be a string"));
+        assert!(bad(json!({"param": 3}), fp(), ok_default()).contains("param must be a string"));
+        // property missing
+        assert!(bad(json!({"param": "nope"}), fp(), ok_default()).contains("not a property"));
+        // enum missing, empty, non-string, duplicate
+        let mut no_enum = descriptor(schema(json!({"param": "math"}), fp()), ok_default());
+        no_enum.params_schema["properties"]["math"].as_object_mut().unwrap().remove("enum");
+        assert!(no_enum.variant_selector().unwrap_err().contains("non-empty enum"));
+        assert!(bad(json!({"param": "math"}), json!([]), ok_default()).contains("non-empty enum"));
+        assert!(bad(json!({"param": "math"}), json!(["fp32", 3]), ok_default()).contains("non-string"));
+        assert!(bad(json!({"param": "math"}), json!(["fp32", "fp32"]), ok_default()).contains("twice"));
+        // default missing, not a string, not in the enum
+        assert!(bad(json!({"param": "math"}), fp(), json!({})).contains("default_params.math must be a string"));
+        assert!(bad(json!({"param": "math"}), fp(), json!({"math": 1})).contains("must be a string"));
+        assert!(bad(json!({"param": "math"}), fp(), json!({"math": "fp64"})).contains("not in the enum"));
+        // units not an object, key outside the enum, value not a non-empty string
+        let units_list = bad(json!({"param": "math", "units": ["IOP"]}), fp(), ok_default());
+        assert!(units_list.contains("units must be an object"));
+        assert!(bad(json!({"param": "math", "units": {"fp64": "X"}}), fp(), ok_default()).contains("not in the enum"));
+        assert!(bad(json!({"param": "math", "units": {"int32": ""}}), fp(), ok_default()).contains("non-empty string"));
+        assert!(bad(json!({"param": "math", "units": {"int32": 4}}), fp(), ok_default()).contains("non-empty string"));
+        // A malformed declaration resolves like no selector.
+        let d = descriptor(schema(json!({"param": "nope"}), fp()), ok_default());
+        assert_eq!(d.variant_of(&json!({"math": "int32"})), None);
+        assert_eq!(d.ops_unit_for(&json!({"math": "int32"})), "FLOP");
+    }
+
+    #[test]
+    fn ops_unit_for_resolves_per_variant() {
+        use serde_json::json;
+        let d = selector_descriptor();
+        assert_eq!(d.ops_unit_for(&json!({"math": "int32"})), "IOP");
+        // A variant without a units entry uses ops_unit.
+        assert_eq!(d.ops_unit_for(&json!({"math": "fp16"})), "FLOP");
+        // The param is absent: the default variant's unit.
+        assert_eq!(d.ops_unit_for(&json!({"n": 2})), "FLOP");
+        let mut int_default = selector_descriptor();
+        int_default.default_params = json!({"math": "int32"});
+        assert_eq!(int_default.ops_unit_for(&json!({})), "IOP");
+        // Not a declared variant, or not a string: ops_unit.
+        assert_eq!(d.ops_unit_for(&json!({"math": "fp64"})), "FLOP");
+        assert_eq!(d.ops_unit_for(&json!({"math": 7})), "FLOP");
+        // No selector: ops_unit.
+        let plain = descriptor(json!({"type": "object"}), json!({}));
+        assert_eq!(plain.ops_unit_for(&json!({"math": "int32"})), "FLOP");
+    }
+
+    #[test]
+    fn variant_of_cases() {
+        use serde_json::json;
+        let d = selector_descriptor();
+        assert_eq!(d.variant_of(&json!({"math": "int32"})), Some("int32".to_string()));
+        // Any string is returned as is, declared or not.
+        assert_eq!(d.variant_of(&json!({"math": "fp64"})), Some("fp64".to_string()));
+        assert_eq!(d.variant_of(&json!({"n": 1})), Some("fp32".to_string()));
+        assert_eq!(d.variant_of(&json!({"math": 7})), None);
+        assert_eq!(d.variant_of(&json!({"math": null})), None);
+        let plain = descriptor(json!({"type": "object"}), json!({}));
+        assert_eq!(plain.variant_of(&json!({"math": "int32"})), None);
     }
 }

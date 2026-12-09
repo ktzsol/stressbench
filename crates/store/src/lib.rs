@@ -666,7 +666,8 @@ pub struct RunRow {
     pub errors: Option<i64>,
     /// Score against the reference system, computed on read (see [`score`]).
     pub score: score::RunScore,
-    /// `Descriptor.ops_unit`; None for runs recorded before schema v10.
+    /// `Descriptor.ops_unit`, resolved per variant at insert (`Descriptor::ops_unit_for`); None for runs recorded
+    /// before schema v10.
     pub ops_unit: Option<String>,
 }
 
@@ -866,6 +867,7 @@ impl Recorder<'_> {
             if self.run_id.is_some() {
                 return Err(StoreError::Protocol("duplicate Started event".into()));
             }
+            let ops_unit = descriptor.ops_unit_for(resolved_params);
             self.store.conn.execute(
                 "INSERT INTO runs(uuid, workload_id, workload_version, contract_version, mode, label, threads, spec_json, resolved_params_json, channels_json, started_at, system_json, affinity_json, owner_pid, owner_created, heartbeat_at, suite_id, suite_step, ops_unit)
                  VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?11, ?16, ?17, ?18)",
@@ -887,7 +889,7 @@ impl Recorder<'_> {
                     self.owner.map(|o| o.created as i64),
                     self.suite.map(|s| s.0),
                     self.suite.map(|s| i64::from(s.1)),
-                    descriptor.ops_unit,
+                    ops_unit,
                 ],
             )?;
             let id = self.store.conn.last_insert_rowid();

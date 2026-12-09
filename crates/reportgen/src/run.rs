@@ -351,6 +351,7 @@ pub(crate) fn run_body(r: &RunReport, system: bool) -> Vec<Block> {
             }
             let mut rows = Vec::new();
             let mut bars = Vec::new();
+            let resolved = serde_json::from_str::<serde_json::Value>(&r.detail.resolved_params_json).ok();
             for rep in &s.repeats {
                 let point = r.points.as_ref().and_then(|p| p.repeats.iter().find(|p| p.repeat == rep.repeat));
                 let (clock, per_mhz) = match point {
@@ -364,9 +365,12 @@ pub(crate) fn run_body(r: &RunReport, system: bool) -> Vec<Block> {
                     ),
                 };
                 let rep_score = match &row.score {
-                    RunScore::Scored { .. } => {
-                        store::score::repeat_score(&row.workload_id, &row.workload_version, rep.ops_per_sec)
-                    }
+                    RunScore::Scored { .. } => store::score::repeat_score_for(
+                        &row.workload_id,
+                        &row.workload_version,
+                        resolved.as_ref(),
+                        rep.ops_per_sec,
+                    ),
                     RunScore::NotScored(_) => None,
                 };
                 let mut cells = vec![

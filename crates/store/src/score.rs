@@ -2,7 +2,7 @@
 //! The arithmetic and the reference table live in `analysis::score`; this module decides which runs are scorable.
 //! A run is scored at any settings: errors, an unfinished status and settings that differ from the reference run are
 //! caveats shown next to the score, never a reason to hide it.
-use analysis::score::{NOT_BENCHMARKS, Reference, reference};
+use analysis::score::{NOT_BENCHMARKS, REFERENCES, RefLookup, Reference, VARIANT_SELECTORS, VariantSelector};
 use analysis::units::fmt_score;
 use engine::{Pinning, RunSpec, RunStatus, RunSummary};
 use serde_json::Value;
@@ -31,12 +31,15 @@ pub enum RunScore {
 pub enum NotScored {
     /// The workload id is in `NOT_BENCHMARKS`.
     NotABenchmark,
-    /// Plugin or unknown id, or a version without a reference.
+    /// Plugin or unknown id, or a version or variant without a reference.
     NoReference {
         /// Workload id.
         workload_id: String,
         /// Workload version.
         version: String,
+        /// The run's variant as "param value" (e.g. "math int32"); None for a workload without a selector or an
+        /// unknown variant.
+        variant: Option<String>,
     },
     /// No summary at all.
     Incomplete,
@@ -151,7 +154,8 @@ impl NotScored {
     pub fn short(&self) -> String {
         match self {
             Self::NotABenchmark => "test workload".to_string(),
-            Self::NoReference { version, .. } => format!("no reference (v{version})"),
+            Self::NoReference { version, variant: None, .. } => format!("no reference (v{version})"),
+            Self::NoReference { version, variant: Some(v), .. } => format!("no reference (v{version}, {v})"),
             Self::Incomplete => "incomplete".to_string(),
             Self::NoData => "no data".to_string(),
         }
@@ -161,8 +165,11 @@ impl NotScored {
     pub fn detail(&self) -> String {
         match self {
             Self::NotABenchmark => "Not scored: this workload is a test or stressor, not a benchmark".to_string(),
-            Self::NoReference { workload_id, version } => {
+            Self::NoReference { workload_id, version, variant: None } => {
                 format!("Not scored: no reference value for {workload_id} v{version} yet")
+            }
+            Self::NoReference { workload_id, version, variant: Some(v) } => {
+                format!("Not scored: no reference value for {workload_id} v{version} ({v}) yet")
             }
             Self::Incomplete => "Not scored: the run did not complete".to_string(),
             Self::NoData => "Not scored: the run has no usable result data".to_string(),
@@ -221,9 +228,38 @@ pub fn pooled_score<'a>(scores: impl IntoIterator<Item = &'a RunScore>) -> Optio
 }
 
 /// Score of one repeat against the run's reference (`analysis::score::score`); None for test workloads and for
-/// workloads without a reference. Callers show it only when the run's RunScore is Scored.
+/// workloads without a reference. Callers show it only when the run's RunScore is Scored. None for a workload that
+/// declares a variant selector (its variant is unknown here): callers that know the run's params use
+/// `repeat_score_for`.
 pub fn repeat_score(workload_id: &str, workload_version: &str, ops_per_sec: f64) -> Option<f64> {
-    lookup(workload_id, workload_version).ok().map(|r| analysis::score::score(ops_per_sec, r))
+    if analysis::score::selector(workload_id).is_some() {
+        return None;
+    }
+    repeat_score_for(workload_id, workload_version, None, ops_per_sec)
+}
+
+/// Score of one repeat against the reference `evaluate` uses for a run with these resolved params (None when they
+/// are unknown); None for test workloads and for runs without a reference.
+pub fn repeat_score_for(
+    workload_id: &str,
+    workload_version: &str,
+    resolved_params: Option<&Value>,
+    ops_per_sec: f64,
+) -> Option<f64> {
+    repeat_score_for_in(REFERENCES, VARIANT_SELECTORS, workload_id, workload_version, resolved_params, ops_per_sec)
+}
+
+fn repeat_score_for_in(
+    refs: &'static [Reference],
+    selectors: &'static [VariantSelector],
+    workload_id: &str,
+    workload_version: &str,
+    resolved_params: Option<&Value>,
+    ops_per_sec: f64,
+) -> Option<f64> {
+    lookup_run(refs, selectors, workload_id, workload_version, resolved_params)
+        .ok()
+        .map(|r| analysis::score::score(ops_per_sec, r))
 }
 
 /// One suite step for the composite.
@@ -288,15 +324,33 @@ pub fn suite_composite(steps: &[SuiteStep<'_>]) -> SuiteScore {
     }
 }
 
-/// The checks that need only the workload id and version: not a benchmark, then no reference.
-fn lookup(workload_id: &str, workload_version: &str) -> Result<&'static Reference, NotScored> {
+/// The checks that need only the workload id, version and resolved params: not a benchmark, then no reference. For a
+/// workload with a variant selector the reference is the run's variant row (see `analysis::score::lookup_in`); the
+/// variant is unknown when `resolved` is not a JSON object or the selector param is not a string.
+fn lookup_run(
+    refs: &'static [Reference],
+    selectors: &'static [VariantSelector],
+    workload_id: &str,
+    workload_version: &str,
+    resolved: Option<&Value>,
+) -> Result<&'static Reference, NotScored> {
     if NOT_BENCHMARKS.contains(&workload_id) {
         return Err(NotScored::NotABenchmark);
     }
-    reference(workload_id, workload_version).ok_or_else(|| NotScored::NoReference {
-        workload_id: workload_id.to_string(),
-        version: workload_version.to_string(),
-    })
+    let sel = selectors.iter().find(|s| s.workload_id == workload_id);
+    let variant: Option<String> = sel.and_then(|sel| match resolved?.as_object()?.get(sel.param) {
+        None => Some(sel.default.to_string()),
+        Some(Value::String(v)) => Some(v.clone()),
+        Some(_) => None,
+    });
+    match analysis::score::lookup_in(refs, selectors, workload_id, workload_version, variant.as_deref()) {
+        RefLookup::Exact(r) | RefLookup::DefaultVariant(r) => Ok(r),
+        RefLookup::Missing => Err(NotScored::NoReference {
+            workload_id: workload_id.to_string(),
+            version: workload_version.to_string(),
+            variant: sel.zip(variant).map(|(sel, v)| format!("{} {v}", sel.param)),
+        }),
+    }
 }
 
 /// Score of a run at any settings. The first matching rule wins: test workload, no reference, no summary, no usable
@@ -309,7 +363,19 @@ pub fn evaluate(
     resolved_params: Option<&Value>,
     summary: Option<&RunSummary>,
 ) -> RunScore {
-    match lookup(workload_id, workload_version) {
+    evaluate_in(REFERENCES, VARIANT_SELECTORS, workload_id, workload_version, spec, resolved_params, summary)
+}
+
+fn evaluate_in(
+    refs: &'static [Reference],
+    selectors: &'static [VariantSelector],
+    workload_id: &str,
+    workload_version: &str,
+    spec: Option<&RunSpec>,
+    resolved_params: Option<&Value>,
+    summary: Option<&RunSummary>,
+) -> RunScore {
+    match lookup_run(refs, selectors, workload_id, workload_version, resolved_params) {
         Ok(r) => evaluate_with(r, spec, resolved_params, summary),
         Err(n) => RunScore::NotScored(n),
     }
@@ -363,7 +429,28 @@ pub fn evaluate_json(
     resolved_params_json: Option<&str>,
     summary_json: Option<&str>,
 ) -> RunScore {
-    let r = match lookup(workload_id, workload_version) {
+    evaluate_json_in(
+        REFERENCES,
+        VARIANT_SELECTORS,
+        workload_id,
+        workload_version,
+        spec_json,
+        resolved_params_json,
+        summary_json,
+    )
+}
+
+fn evaluate_json_in(
+    refs: &'static [Reference],
+    selectors: &'static [VariantSelector],
+    workload_id: &str,
+    workload_version: &str,
+    spec_json: Option<&str>,
+    resolved_params_json: Option<&str>,
+    summary_json: Option<&str>,
+) -> RunScore {
+    let resolved = resolved_params_json.and_then(|s| serde_json::from_str::<Value>(s).ok());
+    let r = match lookup_run(refs, selectors, workload_id, workload_version, resolved.as_ref()) {
         Ok(r) => r,
         Err(n) => return RunScore::NotScored(n),
     };
@@ -375,7 +462,6 @@ pub fn evaluate_json(
         },
     };
     let spec = spec_json.and_then(|s| serde_json::from_str::<RunSpec>(s).ok());
-    let resolved = resolved_params_json.and_then(|s| serde_json::from_str::<Value>(s).ok());
     evaluate_with(r, spec.as_ref(), resolved.as_ref(), summary.as_ref())
 }
 
@@ -451,7 +537,7 @@ fn show(v: Option<&Value>) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use analysis::score::{REFERENCES, SCORE_SCALE};
+    use analysis::score::SCORE_SCALE;
     use engine::{RepeatSummary, RunEvent};
     use serde_json::json;
     use workload_api::{CONTRACT_VERSION, Descriptor, Mode, Requirements, WorkloadClass};
@@ -510,6 +596,11 @@ mod tests {
             assert!(v.is_object(), "{}", r.workload_id);
             for k in r.ignore_params {
                 assert!(v.get(k).is_some(), "{} ignores {k}, which is not a param", r.workload_id);
+            }
+            // A row of a workload with a variant selector records the variant it was measured at.
+            if let Some(sel) = analysis::score::selector(r.workload_id) {
+                let at = v.get(sel.param).and_then(Value::as_str);
+                assert_eq!(at, Some(r.variant), "{} {}", r.workload_id, sel.param);
             }
         }
     }
@@ -743,7 +834,8 @@ mod tests {
     fn unknown_versions_and_ids_have_no_reference() {
         let s = evaluate("cpu.fft", "9.9.9", None, None, None);
         let RunScore::NotScored(n) = &s else { panic!("{s:?}") };
-        assert_eq!(*n, NotScored::NoReference { workload_id: "cpu.fft".into(), version: "9.9.9".into() });
+        let want = NotScored::NoReference { workload_id: "cpu.fft".into(), version: "9.9.9".into(), variant: None };
+        assert_eq!(*n, want);
         assert_eq!(n.short(), "no reference (v9.9.9)");
         let plugin = evaluate("cpu.sample.xorshift", "1.2.3", None, None, None);
         assert!(matches!(plugin, RunScore::NotScored(NotScored::NoReference { .. })));
@@ -845,7 +937,8 @@ mod tests {
             NotScored::NotABenchmark,
             NotScored::Incomplete,
             NotScored::NoData,
-            NotScored::NoReference { workload_id: "a".into(), version: "1".into() },
+            NotScored::NoReference { workload_id: "a".into(), version: "1".into(), variant: None },
+            NotScored::NoReference { workload_id: "a".into(), version: "1".into(), variant: Some("math x".into()) },
         ] {
             assert!(n.detail().starts_with("Not scored: "), "{n:?}");
         }
@@ -1015,6 +1108,160 @@ mod tests {
         assert!((repeat_score("cpu.fft", "1.0.0", o * 2.0).unwrap() - 20_000.0).abs() < 1e-6);
         assert_eq!(repeat_score("mem.pattern", "1.0.0", 1.0), None);
         assert_eq!(repeat_score("cpu.fft", "9.9.9", 1.0), None);
+    }
+
+    static T_SELECTORS: &[VariantSelector] = &[
+        VariantSelector {
+            workload_id: "x.variant",
+            param: "math",
+            default: "fp32",
+            variants: &[("fp32", "FLOP"), ("fp16", "FLOP"), ("bf16", "FLOP"), ("int32", "IOP")],
+        },
+        VariantSelector {
+            workload_id: "x.same",
+            param: "api",
+            default: "d3d12",
+            variants: &[("d3d12", "frames"), ("vulkan", "frames")],
+        },
+    ];
+
+    static T_REFS: &[Reference] = &[
+        Reference {
+            workload_id: "x.variant",
+            version: "1.0.0",
+            variant: "fp32",
+            ops_per_sec: 1.0e12,
+            params_json: r#"{"math":"fp32","n":1}"#,
+            ignore_params: &[],
+        },
+        Reference {
+            workload_id: "x.variant",
+            version: "1.0.0",
+            variant: "fp16",
+            ops_per_sec: 2.0e12,
+            params_json: r#"{"math":"fp16","n":1}"#,
+            ignore_params: &[],
+        },
+        Reference {
+            workload_id: "x.same",
+            version: "1.0.0",
+            variant: "d3d12",
+            ops_per_sec: 1.0e3,
+            params_json: r#"{"api":"d3d12","n":1}"#,
+            ignore_params: &[],
+        },
+    ];
+
+    fn t_eval(id: &str, params: Option<&Value>, ops: f64) -> RunScore {
+        let sum = summary(RunStatus::Completed, 0, &[ops]);
+        evaluate_in(T_REFS, T_SELECTORS, id, "1.0.0", Some(&spec(id)), params, Some(&sum))
+    }
+
+    #[test]
+    fn test_tables_rows_record_their_variant() {
+        for r in T_REFS {
+            let sel = T_SELECTORS.iter().find(|s| s.workload_id == r.workload_id).unwrap();
+            let v: Value = serde_json::from_str(r.params_json).unwrap();
+            assert_eq!(v[sel.param], json!(r.variant));
+        }
+    }
+
+    #[test]
+    fn variant_run_scores_against_its_own_reference() {
+        let s = t_eval("x.variant", Some(&json!({"math": "fp16", "n": 1})), 2.0e12);
+        assert!((scored(&s).0 - 10_000.0).abs() < 1e-6, "{s:?}");
+        assert!(s.caveats().is_empty(), "{s:?}");
+        let s = t_eval("x.variant", Some(&json!({"math": "fp32", "n": 1})), 1.0e12);
+        assert!((scored(&s).0 - 10_000.0).abs() < 1e-6, "{s:?}");
+        assert!(s.caveats().is_empty(), "{s:?}");
+        // The param absent resolves to the default variant.
+        let s = t_eval("x.variant", Some(&json!({"n": 1})), 1.0e12);
+        assert!((scored(&s).0 - 10_000.0).abs() < 1e-6, "{s:?}");
+        // The JSON path reads the variant from the stored params too.
+        let spec_json = serde_json::to_string(&spec("x.variant")).unwrap();
+        let sum = serde_json::to_string(&summary(RunStatus::Completed, 0, &[2.0e12])).unwrap();
+        let params = r#"{"math":"fp16","n":1}"#;
+        let s = evaluate_json_in(T_REFS, T_SELECTORS, "x.variant", "1.0.0", Some(&spec_json), Some(params), Some(&sum));
+        assert!((scored(&s).0 - 10_000.0).abs() < 1e-6, "{s:?}");
+        assert!(s.caveats().is_empty(), "{s:?}");
+    }
+
+    #[test]
+    fn same_unit_variant_falls_back_with_custom_settings_caveat() {
+        let s = t_eval("x.variant", Some(&json!({"math": "bf16", "n": 1})), 1.0e12);
+        assert!((scored(&s).0 - 10_000.0).abs() < 1e-6, "{s:?}");
+        assert_eq!(s.caveats(), [Caveat::CustomSettings(vec!["math bf16 (reference fp32)".to_string()])]);
+        assert_eq!(s.cell(), "10,000 *");
+    }
+
+    #[test]
+    fn different_unit_variant_is_not_scored() {
+        let s = t_eval("x.variant", Some(&json!({"math": "int32", "n": 1})), 1.0e12);
+        let RunScore::NotScored(n) = &s else { panic!("{s:?}") };
+        let want = NotScored::NoReference {
+            workload_id: "x.variant".into(),
+            version: "1.0.0".into(),
+            variant: Some("math int32".into()),
+        };
+        assert_eq!(*n, want);
+        assert_eq!(n.short(), "no reference (v1.0.0, math int32)");
+        assert_eq!(n.detail(), "Not scored: no reference value for x.variant v1.0.0 (math int32) yet");
+        // A variant the workload does not declare has no unit, so no reference either.
+        let s = t_eval("x.variant", Some(&json!({"math": "fp64", "n": 1})), 1.0e12);
+        assert!(matches!(s, RunScore::NotScored(NotScored::NoReference { variant: Some(_), .. })), "{s:?}");
+        // The no-reference check still comes before the summary is read.
+        let bad = evaluate_json_in(
+            T_REFS,
+            T_SELECTORS,
+            "x.variant",
+            "1.0.0",
+            None,
+            Some(r#"{"math":"int32"}"#),
+            Some("{}"),
+        );
+        assert!(matches!(bad, RunScore::NotScored(NotScored::NoReference { .. })), "{bad:?}");
+    }
+
+    #[test]
+    fn variant_unknown_params() {
+        let unavailable = [Caveat::CustomSettings(vec!["settings unavailable".to_string()])];
+        for params in [None, Some(&json!([1])), Some(&json!({"math": 3}))] {
+            let s = t_eval("x.variant", params, 1.0e12);
+            let RunScore::NotScored(n) = &s else { panic!("{s:?}") };
+            assert!(matches!(n, NotScored::NoReference { variant: None, .. }), "{n:?}");
+            assert_eq!(n.short(), "no reference (v1.0.0)");
+        }
+        // Every variant of x.same is in one unit: the default variant's row applies.
+        let s = t_eval("x.same", None, 1.0e3);
+        assert!((scored(&s).0 - 10_000.0).abs() < 1e-6, "{s:?}");
+        assert_eq!(s.caveats(), unavailable);
+        // Unparsable stored params are the same as missing ones.
+        let sum = serde_json::to_string(&summary(RunStatus::Completed, 0, &[1.0e12])).unwrap();
+        let none = evaluate_json_in(T_REFS, T_SELECTORS, "x.variant", "1.0.0", None, Some("nope"), Some(&sum));
+        assert!(matches!(none, RunScore::NotScored(NotScored::NoReference { variant: None, .. })), "{none:?}");
+        let same = evaluate_json_in(T_REFS, T_SELECTORS, "x.same", "1.0.0", None, Some("nope"), Some(&sum));
+        assert_eq!(same.caveats(), unavailable);
+    }
+
+    #[test]
+    fn repeat_score_for_uses_the_run_variant() {
+        let rs = |params: Option<&Value>, ops: f64| {
+            repeat_score_for_in(T_REFS, T_SELECTORS, "x.variant", "1.0.0", params, ops)
+        };
+        let fp16 = rs(Some(&json!({"math": "fp16"})), 2.0e12).unwrap();
+        assert!((fp16 - 10_000.0).abs() < 1e-6);
+        let bf16 = rs(Some(&json!({"math": "bf16"})), 1.0e12).unwrap();
+        assert!((bf16 - 10_000.0).abs() < 1e-6);
+        assert_eq!(rs(Some(&json!({"math": "int32"})), 1.0e12), None);
+        assert_eq!(rs(None, 1.0e12), None);
+        // Without a selector the params do not matter, and the statics agree with repeat_score.
+        let o = refr("cpu.fft").ops_per_sec;
+        let want = repeat_score("cpu.fft", "1.0.0", o).unwrap();
+        assert!((want - 10_000.0).abs() < 1e-6);
+        assert_eq!(repeat_score_for("cpu.fft", "1.0.0", Some(&json!({"anything": 1})), o), Some(want));
+        assert_eq!(repeat_score_for("cpu.fft", "1.0.0", None, o), Some(want));
+        assert_eq!(repeat_score_for("mem.pattern", "1.0.0", None, 1.0), None);
+        assert_eq!(repeat_score_for("cpu.fft", "9.9.9", None, 1.0), None);
     }
 
     #[test]

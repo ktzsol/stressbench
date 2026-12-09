@@ -1701,7 +1701,8 @@ impl Live {
                 }
                 self.units = channels.iter().map(|c| (c.id.clone(), c.unit.clone())).collect();
                 // Mixed units (a composite run) are summed, so show plain ops.
-                self.unit = if descriptor.ops_unit == "mixed" { "ops".to_string() } else { descriptor.ops_unit.clone() };
+                let unit = descriptor.ops_unit_for(resolved_params);
+                self.unit = if unit == "mixed" { "ops".to_string() } else { unit };
                 self.repeats_total = spec.repeats;
                 self.score_ctx =
                     Some((descriptor.id.clone(), descriptor.version.clone(), spec.clone(), resolved_params.clone()));
@@ -1966,8 +1967,10 @@ impl Live {
         let scored = matches!(score, Some(store::score::RunScore::Scored { .. }));
         for r in &s.repeats {
             let part = match (&self.score_ctx, scored) {
-                (Some((id, version, ..)), true) => store::score::repeat_score(id, version, r.ops_per_sec)
-                    .map_or_else(String::new, |v| format!("  score {}", analysis::units::fmt_score(v))),
+                (Some((id, version, _, resolved)), true) => {
+                    store::score::repeat_score_for(id, version, Some(resolved), r.ops_per_sec)
+                        .map_or_else(String::new, |v| format!("  score {}", analysis::units::fmt_score(v)))
+                }
                 _ => String::new(),
             };
             println!(
@@ -2122,8 +2125,13 @@ mod tests {
         }
     }
 
+    /// Built-in (workload id, variant) pairs that wait for a reference the user measures on the reference system;
+    /// "" = a workload without a variant selector. Remove an entry when its row lands in analysis::score::REFERENCES.
+    const AWAITING_REFERENCE: &[(&str, &str)] = &[("gpu.rt", "")];
+
     /// Scores are only comparable while the reference matches the workload: a version bump or a changed default
-    /// parameter must come with a new measurement.
+    /// parameter must come with a new measurement. A workload that declares a variant selector needs one reference
+    /// row per declared variant, and `analysis::score::VARIANT_SELECTORS` must mirror its declaration.
     #[test]
     fn every_builtin_benchmark_has_a_current_reference() {
         let all = workloads_cpu::factories()
@@ -2133,34 +2141,92 @@ mod tests {
             .chain(workloads_storage::factories())
             .chain(workloads_sys::factories());
         let mut ids = Vec::new();
+        // (id, variant) of every built-in variant, the pairs checked or exempted.
+        let mut variants: Vec<(String, String)> = Vec::new();
+        let mut seen_awaiting: Vec<(&str, &str)> = Vec::new();
         for f in all {
             let d = f.descriptor();
             ids.push(d.id.clone());
-            if analysis::score::NOT_BENCHMARKS.contains(&d.id.as_str()) || d.id == "gpu.rt" {
+            let sel = d.variant_selector().unwrap_or_else(|e| panic!("`{}`: malformed x-variant: {e}", d.id));
+            let mirror = analysis::score::selector(&d.id);
+            match (&sel, mirror) {
+                (None, None) => {}
+                (Some(s), Some(m)) => {
+                    let want: Vec<(String, String)> =
+                        m.variants.iter().map(|(v, u)| (v.to_string(), u.to_string())).collect();
+                    assert!(
+                        s.param == m.param && s.default == m.default && s.variants == want,
+                        "`{}`: analysis::score::VARIANT_SELECTORS differs from the descriptor's x-variant ({s:?}); \
+                         update analysis::score::VARIANT_SELECTORS",
+                        d.id
+                    );
+                }
+                _ => panic!(
+                    "`{}`: analysis::score::VARIANT_SELECTORS and the descriptor's x-variant disagree on whether a \
+                     selector exists; update analysis::score::VARIANT_SELECTORS",
+                    d.id
+                ),
+            }
+            if analysis::score::NOT_BENCHMARKS.contains(&d.id.as_str()) {
                 continue;
             }
-            let Some(r) = analysis::score::reference(&d.id, &d.version) else {
-                panic!(
-                    "{} v{} has no reference: re-measure the reference and update analysis::score::REFERENCES",
-                    d.id, d.version
-                );
+            let runs: Vec<(String, serde_json::Value)> = match &sel {
+                Some(s) => s
+                    .variants
+                    .iter()
+                    .map(|(v, _)| {
+                        let mut params = d.default_params.clone();
+                        params[s.param.as_str()] = serde_json::json!(v);
+                        (v.clone(), params)
+                    })
+                    .collect(),
+                None => vec![(String::new(), d.default_params.clone())],
             };
-            let diff = store::score::params_diff(r, &d.default_params);
-            assert!(
-                diff.is_empty(),
-                "default params of {} v{} differ from its reference: {diff:?}; re-measure the reference and update \
-                 analysis::score::REFERENCES",
-                d.id,
-                d.version
-            );
+            for (v, params) in runs {
+                variants.push((d.id.clone(), v.clone()));
+                if let Some(a) = AWAITING_REFERENCE.iter().find(|(id, av)| *id == d.id && *av == v) {
+                    seen_awaiting.push(*a);
+                    continue;
+                }
+                let Some(r) = analysis::score::reference_variant(&d.id, &d.version, &v) else {
+                    panic!(
+                        "{} v{} variant {v:?} has no reference: re-measure the reference and update \
+                         analysis::score::REFERENCES",
+                        d.id, d.version
+                    );
+                };
+                let diff = store::score::params_diff(r, &params);
+                assert!(
+                    diff.is_empty(),
+                    "default params of {} v{} variant {v:?} differ from its reference: {diff:?}; re-measure the \
+                     reference and update analysis::score::REFERENCES",
+                    d.id,
+                    d.version
+                );
+            }
         }
         // The storage and D3D12 factories exist on Windows only.
         #[cfg(windows)]
-        for r in analysis::score::REFERENCES {
-            assert!(ids.iter().any(|i| i == r.workload_id), "reference for unknown built-in {}", r.workload_id);
+        {
+            for r in analysis::score::REFERENCES {
+                assert!(ids.iter().any(|i| i == r.workload_id), "reference for unknown built-in {}", r.workload_id);
+                if !r.variant.is_empty() {
+                    assert!(
+                        variants.iter().any(|(i, v)| i == r.workload_id && v == r.variant),
+                        "reference for {} names variant {:?}, which the built-in does not declare",
+                        r.workload_id,
+                        r.variant
+                    );
+                }
+            }
+            for (id, v) in AWAITING_REFERENCE {
+                assert!(seen_awaiting.contains(&(*id, *v)), "AWAITING_REFERENCE lists unknown built-in ({id}, {v:?})");
+                let has_row = analysis::score::REFERENCES.iter().any(|r| r.workload_id == *id && r.variant == *v);
+                assert!(!has_row, "AWAITING_REFERENCE entry ({id}, {v:?}) has a reference row now: remove the entry");
+            }
         }
         #[cfg(not(windows))]
-        let _ = ids;
+        let _ = (ids, variants, seen_awaiting);
     }
 
     fn desc() -> workload_api::Descriptor {

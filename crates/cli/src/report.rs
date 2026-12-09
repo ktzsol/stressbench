@@ -910,6 +910,13 @@ fn export_to(store: &Store, rows: &[RunRow], format: ExportFormat, what: ExportW
                 let Some(s) = store.summary(r.id)? else { continue };
                 // A clock-derivation failure on one run must not fail the whole export.
                 let points = store.repeat_points(r.id).ok();
+                // The repeat scores need the run's variant, which is in its resolved params.
+                let resolved = match &r.score {
+                    RunScore::Scored { .. } => {
+                        serde_json::from_str::<Value>(&store.get_run(r.id)?.resolved_params_json).ok()
+                    }
+                    RunScore::NotScored(_) => None,
+                };
                 for p in &s.repeats {
                     let pt = points.as_ref().and_then(|ps| ps.repeats.iter().find(|x| x.repeat == p.repeat));
                     let mut cells: Vec<Cow<'_, str>> = vec![
@@ -926,9 +933,12 @@ fn export_to(store: &Store, rows: &[RunRow], format: ExportFormat, what: ExportW
                     ];
                     cells.extend(repeat_clock_cells(pt));
                     let rs = match &r.score {
-                        RunScore::Scored { .. } => {
-                            store::score::repeat_score(&r.workload_id, &r.workload_version, p.ops_per_sec)
-                        }
+                        RunScore::Scored { .. } => store::score::repeat_score_for(
+                            &r.workload_id,
+                            &r.workload_version,
+                            resolved.as_ref(),
+                            p.ops_per_sec,
+                        ),
                         RunScore::NotScored(_) => None,
                     };
                     cells.push(opt_num(rs));
