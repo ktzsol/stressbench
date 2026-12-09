@@ -7,7 +7,7 @@
 //! stressed GPU's NVML clock chosen by [`gpu_clock_suffix`] (`mem_clock` for gpu.vram, `graphics_clock` otherwise),
 //! found via the run's `devices_json` ([`reference_clock_gpu`]).
 
-use crate::compare::{CompareError, CompareNote, CompareRequest, Loaded};
+use crate::compare::{CompareError, CompareNote, CompareRequest, Loaded, MIXED_UNITS, common_ops_unit, one_unit};
 use crate::core_map::{CoreMap, CoreMapScan};
 use crate::{
     RepeatClock, RoleClocks, RunDetail, RunId, ScanIter, Store, StoreError, TelemetryRow, is_gpu_workload, roles_of_json,
@@ -92,8 +92,11 @@ pub struct RegressionInput {
     pub notes: Vec<CompareNote>,
     /// Some(description) only when `allow_mixed` was set and the configurations differ.
     pub mixed: Option<String>,
-    /// First non-None `RunRow.ops_unit` of the runs, else "ops".
+    /// Common stored ops unit of the runs (`compare::common_ops_unit`): their one unit, "ops" when none stores one,
+    /// [`MIXED_UNITS`] when they disagree.
     pub ops_unit: String,
+    /// Stored `RunRow.ops_unit` of every run in `runs` (same run ids).
+    pub run_units: Vec<(RunId, Option<String>)>,
     /// Score of every run in `runs` (same run ids), for the per-config pooled score.
     pub run_scores: Vec<(RunId, RunScore)>,
 }
@@ -113,8 +116,11 @@ pub struct RegressionReport {
     pub notes: Vec<CompareNote>,
     /// Some(description) only when `allow_mixed` was set and the configurations differ.
     pub mixed: Option<String>,
-    /// First non-None `RunRow.ops_unit` of the runs, else "ops".
+    /// Same rule as `RegressionInput::ops_unit`.
     pub ops_unit: String,
+    /// Unit of each progression config, same order and length as `progression.configs`: the config's one stored unit,
+    /// [`MIXED_UNITS`] when its own runs disagree, else the report unit ("ops" when that is mixed).
+    pub config_units: Vec<String>,
     /// `pooled_score` per progression config, same order and length as `progression.configs`.
     pub config_scores: Vec<Option<f64>>,
     /// `pooled_caveats` per progression config, same order and length as `config_scores`; empty where the score is
@@ -161,7 +167,29 @@ impl RegressionInput {
                 s.label.as_ref().and_then(|l| self.labels.iter().position(|x| x == l)).unwrap_or(usize::MAX)
             });
         }
-        let progression = analyze_progression(&series, params);
+        let mut progression = analyze_progression(&series, params);
+        let fallback = if self.ops_unit == MIXED_UNITS { "ops" } else { self.ops_unit.as_str() };
+        let config_units: Vec<String> = progression
+            .configs
+            .iter()
+            .map(|c| {
+                let units = c.run_ids.iter().filter_map(|id| {
+                    self.run_units.iter().find(|(rid, _)| rid == id).and_then(|(_, u)| u.as_deref())
+                });
+                one_unit(units).unwrap_or_else(|| fallback.to_string())
+            })
+            .collect();
+        if self.ops_unit == MIXED_UNITS {
+            // Throughput of configs in different units is not comparable: no peak, no regression, no Δ vs peak.
+            progression.overall_peak = None;
+            progression.first_regression = None;
+            progression.peak_before_regression = None;
+            for c in &mut progression.configs {
+                c.peak_index = None;
+                c.vs_peak = None;
+                c.ops_per_mhz_vs_peak = None;
+            }
+        }
         let (config_scores, config_score_caveats): (Vec<_>, Vec<_>) = progression
             .configs
             .iter()
@@ -188,6 +216,7 @@ impl RegressionInput {
             notes,
             mixed: self.mixed.clone(),
             ops_unit: self.ops_unit.clone(),
+            config_units,
             config_scores,
             config_score_caveats,
         }
@@ -538,6 +567,23 @@ pub fn missing_clock_line(run: &RunPoints) -> Option<String> {
     ))
 }
 
+/// Text used in place of a cross-config comparison when the configs' throughput units differ.
+pub const UNITS_DIFFER: &str = "units differ";
+
+impl RegressionReport {
+    /// The configs' units disagree: no throughput comparison across configs (Δ vs peak, verdicts, peaks).
+    pub fn units_differ(&self) -> bool {
+        self.ops_unit == MIXED_UNITS
+    }
+}
+
+/// Verdict text of config `i`: [`UNITS_DIFFER`] when `r.units_differ()` and the config is not the baseline, else
+/// [`verdict_text`].
+pub fn config_verdict_text(r: &RegressionReport, i: usize) -> String {
+    let c = &r.progression.configs[i];
+    if r.units_differ() && c.verdict != Verdict::Baseline { UNITS_DIFFER.into() } else { verdict_text(c) }
+}
+
 /// Verdict text shared by the CLI and the GUI.
 pub fn verdict_text(c: &ConfigVerdict) -> String {
     match c.verdict {
@@ -582,6 +628,15 @@ pub fn label_text(l: &Option<String>) -> &str {
     l.as_deref().unwrap_or("(unlabelled)")
 }
 
+/// Unit of config `i`: its `config_units` entry, else the report unit ("ops" when that is mixed).
+fn config_unit(r: &RegressionReport, i: usize) -> &str {
+    match r.config_units.get(i) {
+        Some(u) => u,
+        None if r.ops_unit == MIXED_UNITS => "ops",
+        None => &r.ops_unit,
+    }
+}
+
 fn opt_fmt(v: Option<f64>, f: impl Fn(f64) -> String) -> String {
     v.filter(|x| x.is_finite()).map_or_else(|| "—".into(), f)
 }
@@ -589,11 +644,13 @@ fn opt_fmt(v: Option<f64>, f: impl Fn(f64) -> String) -> String {
 /// The cells of the table row of config `i` after the label, in [`COLUMNS`] order (8 cells).
 pub fn row_cells(r: &RegressionReport, i: usize) -> Vec<String> {
     let c = &r.progression.configs[i];
-    let unit = r.ops_unit.as_str();
+    let unit = config_unit(r, i);
+    let mixed = unit == MIXED_UNITS;
     let n = c.ops.map_or(0, |o| o.n).to_string();
     let caveats = r.config_score_caveats.get(i).map_or(&[][..], Vec::as_slice);
     let score = r.config_scores.get(i).copied().flatten().map_or_else(|| "—".to_string(), |v| score_cell(v, caveats));
     let ops = match c.ops {
+        Some(_) if mixed => MIXED_UNITS.into(),
         Some(o) if o.n >= 2 && o.mean != 0.0 => {
             format!("{} ±{:.1}%", fmt_rate(o.mean, unit), o.ci95_half / o.mean.abs() * 100.0)
         }
@@ -610,20 +667,29 @@ pub fn row_cells(r: &RegressionReport, i: usize) -> Vec<String> {
         score,
         ops,
         clock,
-        opt_fmt(c.ops_per_mhz.map(|s| s.mean), |v| format!("{}/MHz", fmt_rate(v, unit))),
-        opt_fmt(c.vs_peak.map(|w| w.diff_pct), |v| format!("{v:+.2}")),
+        opt_fmt(c.ops_per_mhz.map(|s| s.mean), |v| {
+            if mixed { MIXED_UNITS.into() } else { format!("{}/MHz", fmt_rate(v, unit)) }
+        }),
+        if r.units_differ() && c.verdict != Verdict::Baseline {
+            UNITS_DIFFER.into()
+        } else {
+            opt_fmt(c.vs_peak.map(|w| w.diff_pct), |v| format!("{v:+.2}"))
+        },
         opt_fmt(c.clock_delta_pct, |v| format!("{v:+.2}")),
-        verdict_text(c),
+        config_verdict_text(r, i),
     ]
 }
 
 /// The one-line summary under the table.
 pub fn summary_line(r: &RegressionReport) -> String {
+    if r.units_differ() {
+        return "Units differ between configs: no peak or regression verdict".into();
+    }
     let p = &r.progression;
     match (p.first_regression, p.peak_before_regression) {
         (Some(f), Some(pk)) => {
             let (peak, first) = (&p.configs[pk], &p.configs[f]);
-            let ops = peak.ops.map_or_else(|| "—".to_string(), |o| fmt_rate(o.mean, &r.ops_unit));
+            let ops = peak.ops.map_or_else(|| "—".to_string(), |o| fmt_rate(o.mean, config_unit(r, pk)));
             let mhz = opt_fmt(peak.clock.map(|c| c.mean), |v| format!("{v:.0}"));
             format!(
                 "Peak before regression: {} ({ops} @ {mhz} MHz); first regression: {} — {}",
@@ -823,7 +889,8 @@ impl Store {
     /// Selects runs like [`Store::compare`] (`req.baseline` is ignored) and loads their per-repeat points.
     pub fn regression_input(&self, req: &CompareRequest) -> Result<RegressionInput, CompareError> {
         let Loaded { rows, mut notes, workload_id, mixed } = self.load_rows(req)?;
-        let ops_unit = crate::compare::first_ops_unit(&rows);
+        let ops_unit = common_ops_unit(&rows);
+        let run_units: Vec<(RunId, Option<String>)> = rows.iter().map(|r| (r.id, r.ops_unit.clone())).collect();
         let run_scores: Vec<(RunId, RunScore)> = rows.iter().map(|r| (r.id, r.score.clone())).collect();
         let mut runs = Vec::with_capacity(rows.len());
         for r in &rows {
@@ -833,7 +900,7 @@ impl Store {
         if let Ok(Some(c)) = self.link_change(&ids) {
             notes.push(CompareNote::LinkChanged(c));
         }
-        Ok(RegressionInput { workload_id, labels: req.labels.clone(), runs, notes, mixed, ops_unit, run_scores })
+        Ok(RegressionInput { workload_id, labels: req.labels.clone(), runs, notes, mixed, ops_unit, run_units, run_scores })
     }
 
     /// `regression_input(req)?.report(params)`. Config order is `req.labels` if non-empty, else ascending by each
@@ -1128,6 +1195,7 @@ mod tests {
             notes: Vec::new(),
             mixed: None,
             ops_unit: "FLOP".into(),
+            run_units: vec![(1, Some("FLOP".into())), (2, Some("FLOP".into()))],
             run_scores: vec![(1, scored_at(10_000.0)), (2, RunScore::NotScored(crate::score::NotScored::NoData))],
         };
         let r = input.report(&RegressionParams::default());
@@ -1160,6 +1228,7 @@ mod tests {
             notes: Vec::new(),
             mixed: None,
             ops_unit: "FLOP".into(),
+            run_units: vec![(1, Some("FLOP".into())), (2, Some("FLOP".into()))],
             run_scores: vec![(1, scored_at(10_000.0)), (2, marked)],
         };
         let r = input.report(&RegressionParams::default());
@@ -1167,5 +1236,82 @@ mod tests {
         assert_eq!(r.config_score_caveats, vec![Vec::<String>::new(), vec!["errors".to_string()]]);
         assert_eq!(row_cells(&r, 0)[1], "10,000");
         assert_eq!(row_cells(&r, 1)[1], "9,000 *");
+    }
+
+    /// One run per `(label, stored unit)`, ids from 1; the first label is fast, every later one 40 % slower.
+    fn unit_input(runs: &[(&str, Option<&str>)]) -> RegressionInput {
+        RegressionInput {
+            workload_id: "w".into(),
+            labels: Vec::new(),
+            runs: runs
+                .iter()
+                .enumerate()
+                .map(|(i, (l, _))| {
+                    let k = if i == 0 { 1.0e9 } else { 0.6e9 };
+                    points_run(i as RunId + 1, l, [k, k * 1.01, k * 0.99])
+                })
+                .collect(),
+            notes: Vec::new(),
+            mixed: None,
+            ops_unit: one_unit(runs.iter().filter_map(|(_, u)| *u)).unwrap_or_else(|| "ops".to_string()),
+            run_units: runs.iter().enumerate().map(|(i, (_, u))| (i as RunId + 1, u.map(str::to_string))).collect(),
+            run_scores: Vec::new(),
+        }
+    }
+
+    #[test]
+    fn units_differing_between_configs_replace_the_cross_config_comparison() {
+        let r = unit_input(&[("a", Some("FLOP")), ("b", Some("IOP"))]).report(&RegressionParams::default());
+        assert_eq!(r.ops_unit, MIXED_UNITS);
+        assert!(r.units_differ());
+        assert_eq!(r.config_units, vec!["FLOP".to_string(), "IOP".to_string()]);
+        let p = &r.progression;
+        assert_eq!((p.first_regression, p.peak_before_regression, p.overall_peak), (None, None, None));
+        assert!(p.configs.iter().all(|c| c.vs_peak.is_none() && c.ops_per_mhz_vs_peak.is_none()));
+        for (i, unit) in ["FLOP", "IOP"].into_iter().enumerate() {
+            let mean = p.configs[i].ops.map(|o| o.mean).unwrap_or(f64::NAN);
+            assert!(row_cells(&r, i)[2].starts_with(&fmt_rate(mean, unit)), "{:?}", row_cells(&r, i));
+        }
+        assert_eq!(row_cells(&r, 0)[7], "baseline");
+        assert_eq!(row_cells(&r, 0)[5], "—");
+        assert_eq!(row_cells(&r, 1)[5], UNITS_DIFFER);
+        assert_eq!(row_cells(&r, 1)[7], UNITS_DIFFER);
+        assert_eq!(config_verdict_text(&r, 1), UNITS_DIFFER);
+        assert_eq!(summary_line(&r), "Units differ between configs: no peak or regression verdict");
+    }
+
+    #[test]
+    fn a_config_whose_own_runs_disagree_shows_mixed_units() {
+        let r = unit_input(&[("a", Some("FLOP")), ("a", Some("IOP"))]).report(&RegressionParams::default());
+        assert_eq!(r.progression.configs.len(), 1);
+        assert_eq!(r.config_units, vec![MIXED_UNITS.to_string()]);
+        let cells = row_cells(&r, 0);
+        assert_eq!(cells[2], MIXED_UNITS);
+        assert_eq!(cells[0], "6");
+    }
+
+    #[test]
+    fn a_config_without_a_stored_unit_adopts_the_other_configs_unit() {
+        let plain = unit_input(&[("a", Some("FLOP")), ("b", Some("FLOP"))]).report(&RegressionParams::default());
+        let r = unit_input(&[("a", Some("FLOP")), ("b", None)]).report(&RegressionParams::default());
+        assert_eq!(r.ops_unit, "FLOP");
+        assert!(!r.units_differ());
+        assert_eq!(r.config_units, vec!["FLOP".to_string(), "FLOP".to_string()]);
+        let verdicts = |r: &RegressionReport| r.progression.configs.iter().map(|c| c.verdict).collect::<Vec<_>>();
+        assert_eq!(verdicts(&r), verdicts(&plain));
+        assert_eq!(r.progression.first_regression, Some(1));
+        assert_eq!(row_cells(&r, 1)[7], row_cells(&plain, 1)[7]);
+        assert_ne!(row_cells(&r, 1)[7], UNITS_DIFFER);
+    }
+
+    #[test]
+    fn units_differ_is_report_level_for_every_non_baseline_config() {
+        let r = unit_input(&[("a", Some("FLOP")), ("b", Some("FLOP")), ("c", Some("IOP"))])
+            .report(&RegressionParams::default());
+        assert!(r.units_differ());
+        assert_eq!(r.config_units, vec!["FLOP".to_string(), "FLOP".to_string(), "IOP".to_string()]);
+        assert_eq!(row_cells(&r, 0)[7], "baseline");
+        assert_eq!(row_cells(&r, 1)[7], UNITS_DIFFER);
+        assert_eq!(row_cells(&r, 2)[7], UNITS_DIFFER);
     }
 }

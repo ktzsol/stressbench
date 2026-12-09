@@ -1,7 +1,7 @@
 //! `compare` and `export` commands, plus the JSON shapes shared with `show` and `history`.
 
 use crate::ModeArg;
-use analysis::{RegressionParams, SampleStats, sample_stats};
+use analysis::{RegressionParams, SampleStats, Verdict, sample_stats};
 use clap::{Args, ValueEnum};
 use serde_json::{Value, json};
 use std::borrow::Cow;
@@ -448,8 +448,10 @@ fn regress_json(r: &RegressionReport) -> Value {
             if let Some(o) = v.as_object_mut() {
                 o.insert("score".into(), json!(r.config_scores.get(i).copied().flatten()));
                 o.insert("score_caveats".into(), json!(r.config_score_caveats.get(i).cloned().unwrap_or_default()));
-                o.insert("verdict".into(), json!(c.verdict.key()));
-                o.insert("verdict_text".into(), json!(regression::verdict_text(c)));
+                o.insert("ops_unit".into(), json!(r.config_units.get(i)));
+                let differ = r.units_differ() && c.verdict != Verdict::Baseline;
+                o.insert("verdict".into(), json!(if differ { "units_differ" } else { c.verdict.key() }));
+                o.insert("verdict_text".into(), json!(regression::config_verdict_text(r, i)));
                 o.insert("clock_coverage".into(), json!({"with_clock": c.clock_coverage.0, "total": c.clock_coverage.1}));
             }
             v
@@ -1553,9 +1555,48 @@ mod tests {
             notes: Vec::new(),
             mixed: None,
             ops_unit: "FLOP".into(),
+            run_units: (1..=3).map(|id| (id, Some("FLOP".to_string()))).collect(),
             run_scores: vec![(1, scored_at(10_000.0)), (2, scored_at(9_000.0)), (3, scored_at(8_000.0))],
         };
         input.report(&RegressionParams::default())
+    }
+
+    /// Like `regress_report` but config "b" was stored in IOP: the report's unit is mixed.
+    fn mixed_regress_report() -> RegressionReport {
+        let run = |id: i64, label: &str, ops: [f64; 3], unit: &str| {
+            let repeats = ops.iter().enumerate().map(|(i, o)| point(i as u32, *o, Some(4000.0))).collect();
+            (store::RunPoints { run_id: id, label: Some(label.into()), repeats }, (id, Some(unit.to_string())))
+        };
+        let ((a, ua), (b, ub)) = (run(1, "a", [100.0, 101.0, 99.0], "FLOP"), run(2, "b", [90.0, 91.0, 89.0], "IOP"));
+        let input = store::RegressionInput {
+            workload_id: "w".into(),
+            labels: Vec::new(),
+            runs: vec![a, b],
+            notes: Vec::new(),
+            mixed: None,
+            ops_unit: store::compare::MIXED_UNITS.into(),
+            run_units: vec![ua, ub],
+            run_scores: Vec::new(),
+        };
+        input.report(&RegressionParams::default())
+    }
+
+    #[test]
+    fn regress_json_of_a_mixed_unit_report_has_per_config_units_and_no_verdict() {
+        let r = mixed_regress_report();
+        let v: Value = serde_json::from_str(&serde_json::to_string(&regress_json(&r)).unwrap()).unwrap();
+        assert_eq!(v["ops_unit"], store::compare::MIXED_UNITS);
+        assert_eq!(v["configs"][0]["ops_unit"], "FLOP");
+        assert_eq!(v["configs"][1]["ops_unit"], "IOP");
+        assert_eq!(v["configs"][0]["verdict"], "baseline");
+        assert_eq!(v["configs"][1]["verdict"], "units_differ");
+        assert_eq!(v["configs"][1]["verdict_text"], "units differ");
+        assert_eq!(v["configs"][1]["vs_peak"], Value::Null);
+        for key in ["first_regression", "peak_before_regression", "overall_peak"] {
+            assert_eq!(v[key], Value::Null, "{key}");
+        }
+        let text = regress_text(&r);
+        assert!(text.contains("units differ") && !text.contains(" *"), "{text}");
     }
 
     #[derive(clap::Parser)]

@@ -557,10 +557,10 @@ impl GuiApp {
     /// Selects workload `i`; a change of selection may preselect a pinning mode (see `pinning_for_selection`).
     /// Re-selecting the current workload leaves the user's pinning alone.
     fn select_workload(&mut self, i: usize) {
-        if i != self.selected {
-            if let Some(d) = self.descriptors.get(i) {
-                self.pinning = pinning_for_selection(&d.id, self.pinning, !self.core_ids.is_empty());
-            }
+        if i != self.selected
+            && let Some(d) = self.descriptors.get(i)
+        {
+            self.pinning = pinning_for_selection(&d.id, self.pinning, !self.core_ids.is_empty());
         }
         self.selected = i;
         self.picker_category = None;

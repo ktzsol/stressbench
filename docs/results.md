@@ -155,10 +155,12 @@ The verdicts are:
 | regression (clock unknown) | Throughput dropped, but there is no reference clock to compare. |
 | efficiency drop | Throughput did not regress, but throughput per MHz is significantly lower than the peak's by at least `--drop-pct`. |
 | insufficient data | Fewer than two repeats, or no earlier peak to compare with. |
+| units differ | The configurations store different throughput units (only with `--allow-mixed`, e.g. different `gpu.compute` math), so throughput is not compared across them; the summary line names no peak or regression. |
 
-The line under the table names the peak and the first regression, or says that none was detected. Notes list runs
-without a reference clock and the reason (for example "unpinned or recorded before LP tracking"). Flags and defaults
-are in [cli.md](cli.md). The GUI Compare view uses the same analysis.
+Each row's throughput is shown in its own unit ("mixed units" when that configuration's own runs differ). The line
+under the table names the peak and the first regression, or says that none was detected. Notes list runs without a
+reference clock and the reason (for example "unpinned or recorded before LP tracking"). Flags and defaults are in
+[cli.md](cli.md). The GUI Compare view uses the same analysis.
 
 ## Load transitions
 

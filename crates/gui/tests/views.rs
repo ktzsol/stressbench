@@ -225,6 +225,7 @@ fn regression_view_renders_clock_columns() {
         notes: Vec::new(),
         mixed: None,
         ops_unit: "ops".into(),
+        run_units: (1..=3).map(|id| (id, None)).collect(),
         run_scores: Vec::new(),
     };
     let report = input.report(&RegressionParams::default());

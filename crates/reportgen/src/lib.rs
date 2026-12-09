@@ -390,6 +390,7 @@ mod tests {
             notes: Vec::new(),
             mixed: None,
             ops_unit: "FLOP".into(),
+            run_units: (1..=3).map(|id| (id, Some("FLOP".to_string()))).collect(),
             run_scores: vec![(1, scored_at(10_000.0)), (2, scored_at(9_000.0)), (3, scored_at(8_000.0))],
         };
         input.report(&analysis::RegressionParams::default())

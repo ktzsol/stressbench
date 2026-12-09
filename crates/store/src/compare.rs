@@ -226,15 +226,10 @@ pub struct CompareReport {
     pub ops_unit: String,
 }
 
-/// First stored ops unit of `rows`, else "ops". Only for regression input, where one configuration is one unit.
-pub(crate) fn first_ops_unit(rows: &[RunRow]) -> String {
-    rows.iter().find_map(|r| r.ops_unit.clone()).unwrap_or_else(|| "ops".to_string())
-}
-
-/// The one stored ops unit of `rows`: None when no row has one, [`MIXED_UNITS`] when known units differ.
-fn known_ops_unit<'a>(rows: impl IntoIterator<Item = &'a RunRow>) -> Option<String> {
+/// The one unit of `units`: None when empty, [`MIXED_UNITS`] when they differ.
+pub(crate) fn one_unit<'a>(units: impl IntoIterator<Item = &'a str>) -> Option<String> {
     let mut unit: Option<&str> = None;
-    for u in rows.into_iter().filter_map(|r| r.ops_unit.as_deref()) {
+    for u in units {
         match unit {
             None => unit = Some(u),
             Some(prev) if prev != u => return Some(MIXED_UNITS.to_string()),
@@ -242,6 +237,11 @@ fn known_ops_unit<'a>(rows: impl IntoIterator<Item = &'a RunRow>) -> Option<Stri
         }
     }
     unit.map(str::to_string)
+}
+
+/// The one stored ops unit of `rows`: None when no row has one, [`MIXED_UNITS`] when known units differ.
+fn known_ops_unit<'a>(rows: impl IntoIterator<Item = &'a RunRow>) -> Option<String> {
+    one_unit(rows.into_iter().filter_map(|r| r.ops_unit.as_deref()))
 }
 
 /// Common ops unit of `rows`: their one stored unit, "ops" when none has one, [`MIXED_UNITS`] when they disagree.

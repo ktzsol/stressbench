@@ -46,6 +46,7 @@ pub fn ui(ui: &mut egui::Ui, r: &RegressionReport, repeats_hint_shown: bool) {
             for (j, cell) in cells.into_iter().enumerate() {
                 if j == last {
                     let color = match c.verdict {
+                        _ if r.units_differ() => None,
                         Verdict::Regression(_) => Some(ui.visuals().error_fg_color),
                         Verdict::EfficiencyDrop => Some(ui.visuals().warn_fg_color),
                         _ => None,
@@ -105,6 +106,7 @@ mod tests {
             notes: Vec::new(),
             mixed: None,
             ops_unit: "ops".into(),
+            run_units: (1..=labels.len() as i64).map(|id| (id, None)).collect(),
             run_scores: Vec::new(),
         }
         .report(&RegressionParams::default())
