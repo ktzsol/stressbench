@@ -36,7 +36,10 @@ impl WorkloadFactory for PcieFactory {
             version: "0.1.0".into(),
             class: WorkloadClass::Gpu,
             name: "GPU PCIe Link".into(),
-            description: "Use it to check that the PCIe link runs at full speed and moves data intact. A low rate                           points to a card that is not fully seated, the wrong slot, a riser or the BIOS link setting                           (see `stressbench pcie`). Errors point to a link or riser fault. Copies host to device,                           device to host and both at once through system memory and checks every copy."
+            description: "Use it to check that the PCIe link runs at full speed and moves data intact. A low rate \
+                          points to a card that is not fully seated, the wrong slot, a riser or the BIOS link setting \
+                          (see `stressbench pcie`). Errors point to a link or riser fault. Copies host to device, \
+                          device to host and both at once through system memory and checks every copy."
                 .into(),
             stresses: vec!["PCIe link".to_string(), "RAM to VRAM copies".to_string(), "light heat".to_string()],
             params_schema: json!({

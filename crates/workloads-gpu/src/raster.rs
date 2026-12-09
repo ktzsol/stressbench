@@ -58,8 +58,8 @@ const DEFAULT_OBJECTS: u64 = 1024;
 const MIN_DETAIL: u64 = 3;
 const MAX_DETAIL: u64 = 256;
 const DEFAULT_DETAIL: u64 = 48;
-const MAX_SHADE: u64 = 256;
-const DEFAULT_SHADE: u64 = 16;
+const MAX_SHADE: u64 = 1024;
+const DEFAULT_SHADE: u64 = 640;
 const MAX_FRAMES: f64 = 4096.0;
 
 pub(crate) struct RasterFactory;
@@ -479,7 +479,7 @@ mod tests {
         let p = parse(&json!({})).unwrap();
         assert_eq!(
             p,
-            Params { width: 2560, height: 1440, objects: 1024, detail: 48, shade: 16, target_ms: 100, device: -1 }
+            Params { width: 2560, height: 1440, objects: 1024, detail: 48, shade: 640, target_ms: 100, device: -1 }
         );
         let d = RasterFactory.descriptor();
         assert_eq!(parse(&d.default_params).unwrap(), p);
@@ -496,7 +496,7 @@ mod tests {
             json!({ "objects": 65_537 }),
             json!({ "detail": 2 }),
             json!({ "detail": 257 }),
-            json!({ "shade_iters": 257 }),
+            json!({ "shade_iters": 1025 }),
             json!({ "target_ms": 5 }),
             json!({ "device": 16 }),
         ] {
@@ -552,8 +552,11 @@ mod tests {
         let c = ctx();
         let mut w = Raster::<vk::Gpu> { state: None };
         w.prepare(&c, &RasterFactory.descriptor().default_params).expect("prepare");
-        let pct = prepared(&mut w).coverage_pct;
-        println!("coverage {pct:.1}%");
+        let (pct, frames) = {
+            let p = prepared(&mut w);
+            (p.coverage_pct, p.frames)
+        };
+        println!("coverage {pct:.1}%, frames/submit {frames}");
         assert!(pct >= 5.0, "coverage {pct}%");
         w.teardown();
     }

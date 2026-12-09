@@ -44,7 +44,7 @@ const MIN_DETAIL: u64 = 3;
 const MAX_DETAIL: u64 = 512;
 const DEFAULT_DETAIL: u64 = 64;
 const MAX_RAYS: u64 = 64;
-const DEFAULT_RAYS: u64 = 4;
+const DEFAULT_RAYS: u64 = 32;
 const MAX_TARGET_MS: u64 = 2000;
 const MAX_FRAMES: f64 = 4096.0;
 /// Pixel strides of the calibration ramp, coarsest first.
@@ -647,7 +647,7 @@ mod tests {
         let p = parse(&json!({})).unwrap();
         assert_eq!(
             p,
-            Params { width: 2560, height: 1440, objects: 4096, detail: 64, rays: 4, target_ms: 100, device: -1 }
+            Params { width: 2560, height: 1440, objects: 4096, detail: 64, rays: 32, target_ms: 100, device: -1 }
         );
         let d = RtFactory.descriptor();
         assert_eq!(parse(&d.default_params).unwrap(), p);

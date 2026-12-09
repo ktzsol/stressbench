@@ -197,9 +197,9 @@ on the machine, `prepare` fails with an Unsupported error that names the other A
 dynamic rendering is needed for `gpu.raster`, and the ray query extensions (`VK_KHR_ray_query`) or DXR 1.1 inline ray
 queries for `gpu.ray`.
 
-The default raster and ray scenes render at 2560x1440 and are tuned to a game-like frame rate on a fast GPU (the
-reference RTX 5080 runs them at about 120 FPS). On a slower GPU lower `width` and `height` or the scene knobs; when a
-frame is too slow, the `prepare` error says which knobs to lower.
+The default raster and ray scenes render at 2560x1440 and are aimed at a game-like frame rate on a fast GPU (about
+120 FPS on the reference RTX 5080, calculated, not yet measured). On a slower GPU lower `width` and `height` or the
+scene knobs; when a frame is too slow, the `prepare` error says which knobs to lower.
 
 ### `gpu.compute` — GPU Compute
 
@@ -268,8 +268,8 @@ extra procedural ALU work, rendered frame after frame without a window. The colo
 render target in Direct3D 12), so the final image accumulates every fragment of every frame; it is compared with a
 golden held in GPU memory by a check pass after every iteration and only a small error report is read back.
 
-The default scene is 2560x1440, tuned to about 120 FPS on the reference RTX 5080. It has no reference yet: the score
-shows "no reference" until it is measured.
+The default scene is 2560x1440, aimed at about 120 FPS on the reference RTX 5080 (calculated, not yet measured). It
+has no reference yet: the score shows "no reference" until it is measured.
 
 Each iteration also records the GPU time of every frame as a frame-time histogram (metrics `ft_min_ms`,
 `ft_max_ms`, `ft_first_ms`, `ft_hist_<i>`; log buckets, 8 per octave from 1 µs) when the GPU supports
@@ -287,7 +287,7 @@ Throughput unit: `pixel`.
 | `height` | integer | `1440` | 64 to 4320 | Render height in pixels |
 | `objects` | integer | `1024` | 1 to 65536 | Objects in the scene |
 | `detail` | integer | `48` | 3 to 256 | Mesh detail (2 × detail² triangles per object) |
-| `shade_iters` | integer | `16` | 0 to 256 | Shading work per pixel |
+| `shade_iters` | integer | `640` | 0 to 1024 | Shading work per pixel |
 | `device` | integer | `-1` | -1 to 15 | GPU to use, in Windows high-performance order (-1 = the first GPU this workload can use) |
 | `target_ms` | integer | `100` | 10 to 250 | Target GPU time per batch, in ms |
 
@@ -309,8 +309,8 @@ a compute shader on Vulkan, DXR 1.1 inline ray queries on Direct3D 12); every hi
 result of each iteration is compared with a golden held in GPU memory by a check pass and only a small error report is
 read back. Throughput is reported in rays.
 
-The default scene is 2560x1440, tuned to about 120 FPS on the reference RTX 5080. It has no reference yet: the score
-shows "no reference" until it is measured.
+The default scene is 2560x1440, aimed at about 120 FPS on the reference RTX 5080 (calculated, not yet measured). It
+has no reference yet: the score shows "no reference" until it is measured.
 
 Each iteration also records the GPU time of every frame as a frame-time histogram (metrics `ft_min_ms`,
 `ft_max_ms`, `ft_first_ms`, `ft_hist_<i>`; log buckets, 8 per octave from 1 µs) when the GPU supports
@@ -326,7 +326,7 @@ Throughput unit: `ray`.
 | `api` | string | `d3d12` | `d3d12`, `vulkan` | Graphics API |
 | `width` | integer | `2560` | 64 to 7680 | Image width in pixels |
 | `height` | integer | `1440` | 64 to 4320 | Image height in pixels |
-| `rays` | integer | `4` | 1 to 64 | Rays per pixel per frame |
+| `rays` | integer | `32` | 1 to 64 | Rays per pixel per frame |
 | `objects` | integer | `4096` | 1 to 262144 | Objects in the scene |
 | `detail` | integer | `64` | 3 to 512 | Mesh detail (2 × detail² triangles per object) |
 | `device` | integer | `-1` | -1 to 15 | GPU to use, in Windows high-performance order (-1 = the first GPU this workload can use) |
