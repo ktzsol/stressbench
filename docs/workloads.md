@@ -198,8 +198,8 @@ dynamic rendering is needed for `gpu.raster`, and the ray query extensions (`VK_
 queries for `gpu.ray`.
 
 The default raster and ray scenes render at 2560x1440 and run at a game-like frame rate on a fast GPU (about 100
-to 135 FPS on the reference RTX 5080). On a slower GPU lower `width` and `height` or the
-scene knobs; when a frame is too slow, the `prepare` error says which knobs to lower.
+to 135 FPS on the reference RTX 5080). On a slower GPU lower `width` and `height` or the scene knobs; when a frame is
+too slow, the `prepare` error says which knobs to lower.
 
 ### `gpu.compute` — GPU Compute
 
@@ -309,9 +309,8 @@ a compute shader on Vulkan, DXR 1.1 inline ray queries on Direct3D 12); every hi
 result of each iteration is compared with a golden held in GPU memory by a check pass and only a small error report is
 read back. Throughput is reported in rays.
 
-The default scene is 2560x1440 with 26 rays per pixel and runs at about 100 to 135 FPS on the
-reference RTX 5080, depending on the API. It has no reference yet:
-the score shows "no reference" until it is measured.
+The default scene is 2560x1440 with 26 rays per pixel and runs at about 100 to 135 FPS on the reference RTX 5080,
+depending on the API. It has no reference yet: the score shows "no reference" until it is measured.
 
 Each iteration also records the GPU time of every frame as a frame-time histogram (metrics `ft_min_ms`,
 `ft_max_ms`, `ft_first_ms`, `ft_hist_<i>`; log buckets, 8 per octave from 1 µs) when the GPU supports
