@@ -24,8 +24,9 @@
  *      a successful prepare; create returning NULL is a Resource error.
  *  (m) The describe JSON object is stored with the run. For class gpu it SHOULD contain "kind":"gpu", a non-empty
  *      "name", and either "pci_bus_id" ("DDDD:BB:DD.F" hex) or "api" ("vulkan"|"d3d12") with
- *      "vulkan_index"/"d3d12_index"; otherwise runs compare as "unresolved" GPU identity. The key "plugin" is
- *      reserved (the host overwrites it).
+ *      "vulkan_index"/"d3d12_index" (the GPU's position in the device order: DXGI high-performance order on
+ *      Windows, software adapters skipped, for either API); otherwise runs compare as "unresolved" GPU identity.
+ *      The key "plugin" is reserved (the host overwrites it).
  */
 #ifndef STRESSBENCH_PLUGIN_H
 #define STRESSBENCH_PLUGIN_H

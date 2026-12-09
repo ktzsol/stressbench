@@ -68,7 +68,7 @@ const INSTANCE_SEED: u64 = 0x5EED_7007;
 /// created run at Vulkan speed (and stay fast to their end), later PSOs in the same process are slow immediately, and
 /// rebuilding the AS does not restore it. Cause unconfirmed (consistent with the driver swapping shader variants);
 /// the D3D12 background-processing switch is untested (SetBackgroundProcessingMode -> 0x887A002D, Developer Mode
-/// off).
+/// off). At the 2560x1440, 26-ray defaults (2026-12-08, same GPU) D3D12 measured faster instead: 133 vs 98 FPS.
 pub(crate) struct RtFactory;
 
 impl WorkloadFactory for RtFactory {

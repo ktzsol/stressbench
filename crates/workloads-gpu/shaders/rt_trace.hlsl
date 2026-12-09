@@ -1,4 +1,4 @@
-// gpu.rt ray-query kernel: grid-stride over pixels: thread t processes pixels t*stride + k*threads*stride (stride 1 for
+// gpu.ray ray-query kernel: grid-stride over pixels: thread t processes pixels t*stride + k*threads*stride (stride 1 for
 // full frames; calibration samples every `stride`-th pixel). The host passes threads = groups_x*64 (groups are capped by
 // the device's per-dimension limit, e.g. 65,535 on D3D12), so each pixel is processed by exactly one thread per dispatch.
 // The step uses max(threads, 1) so a zero word can never hang the GPU. An orthographic

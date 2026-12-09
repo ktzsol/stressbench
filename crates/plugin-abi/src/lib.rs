@@ -31,8 +31,9 @@
 //!   `create` returning null is reported as a Resource error.
 //! - (m) Describe output (JSON object) is stored with the run. For class gpu it SHOULD contain "kind":"gpu", a
 //!   non-empty "name", and either "pci_bus_id" ("DDDD:BB:DD.F" hex) or "api" ("vulkan"|"d3d12") with
-//!   "vulkan_index"/"d3d12_index"; without them runs compare as "unresolved" GPU identity. The key "plugin" is
-//!   reserved (the host overwrites it).
+//!   "vulkan_index"/"d3d12_index" (the GPU's position in the `device` order: DXGI high-performance order on
+//!   Windows, software adapters skipped, for either API); without them runs compare as "unresolved" GPU identity.
+//!   The key "plugin" is reserved (the host overwrites it).
 #![forbid(unsafe_code)]
 
 use core::ffi::c_void;

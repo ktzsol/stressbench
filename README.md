@@ -20,8 +20,7 @@ It has a graphical interface (`stressbench-gui`) and a command-line tool (`stres
 - NVIDIA GPU telemetry uses NVML, which comes with the NVIDIA driver.
 - GPU workloads use Vulkan; `gpu.raster` and `gpu.ray` run on Direct3D 12 (the default) or Vulkan (`api`). The
   ray-tracing workload needs a GPU and driver with ray query support, and `gpu.compute` with `math=fp16` needs the
-  Vulkan `shaderFloat16` feature. See
-  [docs/workloads.md](docs/workloads.md).
+  Vulkan `shaderFloat16` feature. See [docs/workloads.md](docs/workloads.md).
 
 ## Install
 

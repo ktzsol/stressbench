@@ -9,7 +9,8 @@ pub struct StressedGpu {
     pub name: String,
     /// Graphics API the workload used: "vulkan", "d3d12", ... (None in old rows: treat as Vulkan).
     pub api: Option<String>,
-    /// Vulkan enumeration index.
+    /// GPU index as the `device` param counts it: DXGI high-performance order on Windows (software adapters
+    /// skipped; the same GPU in both APIs), Vulkan enumeration order elsewhere.
     pub vulkan_index: Option<u32>,
     /// D3D12 adapter index (DXGI high-performance order, software adapters skipped).
     pub d3d12_index: Option<u32>,
