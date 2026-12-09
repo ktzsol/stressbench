@@ -19,8 +19,8 @@ use serde_json::{Value, json};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 use workload_api::{
-    CONTRACT_VERSION, Descriptor, ErrorKind, IterationResult, Metric, Requirements, VerifyLevel, VerifyOutcome,
-    WlError, WorkerCtx, Workload, WorkloadClass, WorkloadFactory,
+    CONTRACT_VERSION, CancelToken, Descriptor, ErrorKind, IterationResult, Metric, Requirements, VerifyLevel,
+    VerifyOutcome, WlError, WorkerCtx, Workload, WorkloadClass, WorkloadFactory,
 };
 
 pub(crate) const SPIRV: &[u8] = include_bytes!("../shaders/rt_trace.spv");
@@ -66,6 +66,14 @@ const RAMP_STRIDES: [u32; 5] = [4096, 512, 64, 8, 1];
 const SETTLE_MAX: usize = 5;
 const SETTLE_TOL: f64 = 0.03;
 const SETTLE_SUBMIT_MS: u64 = 100;
+/// Warm-up of devices that start slow (`GpuBackend::rt_needs_warmup`): the measured job itself runs until the
+/// per-frame cost drops. Baseline = median of the first WARMUP_BASE_N samples; switched when each of the last
+/// WARMUP_RECENT_N samples is below WARMUP_DROP x baseline; cap = WARMUP_CAP_FIXED + WARMUP_CAP_SUBMITS x target_ms.
+const WARMUP_BASE_N: usize = 3;
+const WARMUP_RECENT_N: usize = 4;
+const WARMUP_DROP: f64 = 0.85;
+const WARMUP_CAP_FIXED: Duration = Duration::from_secs(12);
+const WARMUP_CAP_SUBMITS: u32 = 50;
 /// Torus radii and grid spacing (world units).
 const MAJOR_R: f64 = 1.0;
 const MINOR_R: f64 = 0.35;
@@ -81,6 +89,12 @@ const INSTANCE_SEED: u64 = 0x5EED_7007;
 /// rebuilding the AS does not restore it. Cause unconfirmed (consistent with the driver swapping shader variants);
 /// the D3D12 background-processing switch is untested (SetBackgroundProcessingMode -> 0x887A002D, Developer Mode
 /// off). At the then-default 2560x1440, 26-ray scene (2026-12-08, same GPU) D3D12 measured faster instead: 133 vs 98 FPS.
+///
+/// NVIDIA Vulkan device traces ~1.5x slower until several seconds of ray-query work have run (needs GPU work, not
+/// time; per device). A speed-up reached with trace-only submits did not carry over to the checked job (it fell back
+/// and stayed slow), while one reached with the checked job held through later trace-only, copy-out and calibration
+/// submits; so prepare ends with the measured job itself until the per-frame cost drops (cap 12 s + 50 submits).
+/// Measured 2026-12-09, RTX 5080.
 pub(crate) struct RtFactory;
 
 impl WorkloadFactory for RtFactory {
@@ -270,6 +284,29 @@ fn frames_for(target_ms: u64, per_frame_ms: f64) -> u32 {
     (target_ms as f64 / per_frame_ms.max(1e-6)).round().clamp(1.0, MAX_FRAMES) as u32
 }
 
+/// Median of `v` (mean of the two middle values for an even count); `v` is not empty.
+fn median(mut v: Vec<f64>) -> f64 {
+    v.sort_by(f64::total_cmp);
+    let n = v.len();
+    if n % 2 == 1 { v[n / 2] } else { (v[n / 2 - 1] + v[n / 2]) / 2.0 }
+}
+
+/// Whether the device has switched to its fast state. `samples` are per-frame ms in order. False until there are
+/// WARMUP_BASE_N + WARMUP_RECENT_N of them; then true iff each of the last WARMUP_RECENT_N is below WARMUP_DROP x the
+/// median of the first WARMUP_BASE_N.
+fn warmup_switched(samples: &[f64]) -> bool {
+    if samples.len() < WARMUP_BASE_N + WARMUP_RECENT_N {
+        return false;
+    }
+    let base = median(samples[..WARMUP_BASE_N].to_vec());
+    samples[samples.len() - WARMUP_RECENT_N..].iter().all(|&s| s < WARMUP_DROP * base)
+}
+
+/// Longest warm-up for a `target_ms`-sized submit.
+fn warmup_cap(target_ms: u64) -> Duration {
+    WARMUP_CAP_FIXED + Duration::from_millis(target_ms.saturating_mul(u64::from(WARMUP_CAP_SUBMITS)))
+}
+
 /// Number of differing words.
 fn count_diff(a: &[u32], b: &[u32]) -> usize {
     a.iter().zip(b).filter(|(x, y)| x != y).count()
@@ -329,6 +366,9 @@ struct Prepared<B: GpuBackend> {
     first: Option<String>,
     /// Percentage of primary rays that hit the scene (prepare's empty-scene guard).
     hit_pct: f64,
+    /// (switched, seconds spent) of prepare's warm-up; None when no warm-up ran (the device does not need one).
+    #[cfg_attr(not(test), allow(dead_code))]
+    warmup: Option<(bool, f64)>,
 }
 
 impl<B: GpuBackend> Prepared<B> {
@@ -443,6 +483,41 @@ impl<B: GpuBackend> Prepared<B> {
         Ok(frames_for(target_ms, per_est))
     }
 
+    /// run_iteration's job: one Check submit at `self.frames`, then the EqCheck read. Mismatches go to `pending_errors`
+    /// / `first`. Returns the submit's GPU ns (None without timestamps).
+    fn check_submit(&mut self) -> Result<Option<f64>, WlError> {
+        let ns = self.submit(self.frames, Mode::Check, 0, 1)?;
+        let report = self.eq.read(&self.gpu)?;
+        if report.count > 0 {
+            self.pending_errors = self.pending_errors.saturating_add(u64::from(report.count));
+            if self.first.is_none() {
+                self.first = Some(describe_report(&report));
+            }
+        }
+        Ok(ns)
+    }
+
+    /// Warm-up (see `GpuBackend::rt_needs_warmup`): runs `check_submit` (the measured job itself, unmeasured) until the
+    /// per-frame cost drops (`warmup_switched`) or `warmup_cap(target_ms)` passes. Returns (switched, seconds spent);
+    /// stops early with switched = false when `cancel` is cancelled. Mismatches stay in `pending_errors` for the first
+    /// verify; a device error or timeout propagates.
+    fn warm_up(&mut self, target_ms: u64, cancel: &CancelToken) -> Result<(bool, f64), WlError> {
+        let start = Instant::now();
+        let cap = warmup_cap(target_ms);
+        let mut samples: Vec<f64> = Vec::with_capacity(1024);
+        loop {
+            if start.elapsed() >= cap || cancel.is_cancelled() {
+                return Ok((false, start.elapsed().as_secs_f64()));
+            }
+            let t0 = Instant::now();
+            let ns = self.check_submit()?;
+            samples.push(ns.map_or(t0.elapsed().as_secs_f64() * 1e3, |n| n / 1e6) / f64::from(self.frames));
+            if warmup_switched(&samples) {
+                return Ok((true, start.elapsed().as_secs_f64()));
+            }
+        }
+    }
+
     /// Visible mode: builds the display kernel, the pixel buffer and the window, and presents one frame (a smoke test:
     /// any error fails prepare). `accel` is the scene's TLAS.
     fn open_visible(&mut self, accel: Arc<B::Accel>) -> Result<Visible<B>, WlError> {
@@ -517,7 +592,7 @@ struct Rt<B: GpuBackend> {
 }
 
 impl<B: GpuBackend> Workload for Rt<B> {
-    fn prepare(&mut self, _ctx: &WorkerCtx, params: &Value) -> Result<(), WlError> {
+    fn prepare(&mut self, ctx: &WorkerCtx, params: &Value) -> Result<(), WlError> {
         let pr = parse(params)?;
         let timeout = Duration::from_millis((20 * pr.target_ms).max(2000));
         let dev = u32::try_from(pr.device).ok();
@@ -583,6 +658,7 @@ impl<B: GpuBackend> Workload for Rt<B> {
             pending_errors: 0,
             first: None,
             hit_pct: 0.0,
+            warmup: None,
         };
         p.frames = p.calibrate_frames(target_ms)?;
 
@@ -631,6 +707,14 @@ impl<B: GpuBackend> Workload for Rt<B> {
             let v = p.open_visible(accel)?;
             p.visible = Some(v);
         }
+        // Devices that start slow (NVIDIA Vulkan): the last GPU work is the measured job itself (see RtFactory). The
+        // visible window has its own message-pump thread, so it stays responsive meanwhile. frame_ns is cleared by
+        // every submit, so the first iteration's frame times carry no warm-up frames.
+        if p.gpu.rt_needs_warmup() {
+            p.warmup = Some(p.warm_up(target_ms, &ctx.cancel)?);
+            #[cfg(test)]
+            eprintln!("gpu.ray prepare: F {} (warm-up {:?})", p.frames, p.warmup);
+        }
         self.state = Some(p);
         Ok(())
     }
@@ -638,14 +722,7 @@ impl<B: GpuBackend> Workload for Rt<B> {
     fn run_iteration(&mut self, _ctx: &WorkerCtx) -> Result<IterationResult, WlError> {
         let start = Instant::now();
         let p = self.state.as_mut().ok_or_else(|| WlError::new(ErrorKind::Internal, "run_iteration before prepare"))?;
-        let ns = p.submit(p.frames, Mode::Check, 0, 1)?;
-        let report = p.eq.read(&p.gpu)?;
-        if report.count > 0 {
-            p.pending_errors = p.pending_errors.saturating_add(u64::from(report.count));
-            if p.first.is_none() {
-                p.first = Some(describe_report(&report));
-            }
-        }
+        let ns = p.check_submit()?;
         let ops = p.pixels.saturating_mul(p.params.rays).saturating_mul(u64::from(p.frames));
         let mut extra = Vec::new();
         if let Some(ns) = ns {
@@ -693,7 +770,6 @@ impl<B: GpuBackend> Workload for Rt<B> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use workload_api::CancelToken;
 
     const T: Duration = Duration::from_secs(10);
 
@@ -721,6 +797,53 @@ mod tests {
         assert_eq!(frames_for(2000, 0.0001), 4096);
         assert_eq!(frames_for(100, 0.0), 4096);
         assert_eq!(frames_for(100, -1.0), 4096);
+    }
+
+    /// `slow` samples of 2.85 ms, then `fast` samples of 1.90 ms.
+    fn step(slow: usize, fast: usize) -> Vec<f64> {
+        let mut v = vec![2.85; slow];
+        v.extend(std::iter::repeat_n(1.90, fast));
+        v
+    }
+
+    #[test]
+    fn warmup_switched_false_on_flat_series() {
+        assert!(!warmup_switched(&vec![2.85; 500]));
+    }
+
+    #[test]
+    fn warmup_switched_true_only_once_the_recent_window_is_fast() {
+        assert!(!warmup_switched(&step(50, WARMUP_RECENT_N - 1)));
+        assert!(warmup_switched(&step(50, WARMUP_RECENT_N)));
+        assert!(warmup_switched(&step(50, 60)));
+    }
+
+    #[test]
+    fn warmup_switched_false_with_fewer_than_base_plus_recent_samples() {
+        assert!(!warmup_switched(&[]));
+        assert!(!warmup_switched(&step(WARMUP_BASE_N, WARMUP_RECENT_N - 1)));
+        assert!(warmup_switched(&step(WARMUP_BASE_N, WARMUP_RECENT_N)));
+    }
+
+    #[test]
+    fn warmup_switched_false_on_a_ten_percent_dip() {
+        let mut v = vec![2.85; 50];
+        v.extend(vec![2.6; 50]);
+        assert!(!warmup_switched(&v));
+    }
+
+    #[test]
+    fn warmup_switched_false_on_one_fast_outlier() {
+        let mut v = vec![2.85; 50];
+        v[40] = 1.0;
+        v.push(1.0);
+        assert!(!warmup_switched(&v));
+    }
+
+    #[test]
+    fn warmup_cap_scales_with_target_ms() {
+        assert_eq!(warmup_cap(100), Duration::from_secs(17));
+        assert_eq!(warmup_cap(400), Duration::from_secs(32));
     }
 
     fn ctx() -> WorkerCtx {
@@ -1041,6 +1164,51 @@ mod tests {
             .expect("prepare");
         assert!(prepared(&mut w).hit_pct > 0.0);
         w.teardown();
+    }
+
+    /// After the warm-up in prepare the per-iteration time is steady: for each target_ms, every 1 s bucket of a 20 s
+    /// run has a median within 5% of the median over all full buckets (only asserted when the device needs a warm-up
+    /// and it switched). Run with --nocapture to see F, the warm-up result and the buckets.
+    #[test]
+    #[ignore = "needs a Vulkan GPU"]
+    fn vk_ray_warmup_steady() {
+        for target_ms in [25u64, 100, 400] {
+            let c = ctx();
+            let mut w = Rt::<vk::Gpu> { state: None };
+            w.prepare(&c, &json!({ "target_ms": target_ms })).expect("prepare");
+            let (frames, warmup) = {
+                let p = prepared(&mut w);
+                (p.frames, p.warmup)
+            };
+            println!("target_ms {target_ms}: F {frames}, warmup (switched, secs) {warmup:?}");
+            let run = Instant::now();
+            let mut times: Vec<(f64, f64)> = Vec::new();
+            while run.elapsed() < Duration::from_secs(20) {
+                let t0 = Instant::now();
+                w.run_iteration(&c).expect("iteration");
+                times.push((run.elapsed().as_secs_f64(), t0.elapsed().as_secs_f64() * 1e3));
+            }
+            // One median per 1 s bucket; empty buckets are skipped and the partial last bucket is dropped.
+            let mut buckets: Vec<(usize, f64)> = Vec::new();
+            for b in 0..19 {
+                let v: Vec<f64> = times.iter().filter(|s| s.0 as usize == b).map(|s| s.1).collect();
+                if !v.is_empty() {
+                    let m = median(v);
+                    println!("  s {b:2}: median {m:.2} ms/iteration");
+                    buckets.push((b, m));
+                }
+            }
+            let all = median(buckets.iter().map(|b| b.1).collect());
+            assert_eq!(prepared(&mut w).pending_errors, 0, "verify errors during target_ms {target_ms}");
+            assert_eq!(w.verify(&c, VerifyLevel::Full), VerifyOutcome::Pass);
+            if let Some((true, _)) = warmup {
+                for (b, m) in &buckets {
+                    let drift = ((m - all) / all).abs();
+                    assert!(drift <= 0.05, "target_ms {target_ms}: second {b} median {m:.2} ms vs overall {all:.2} ms");
+                }
+            }
+            w.teardown();
+        }
     }
 
     #[test]

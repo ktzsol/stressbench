@@ -116,9 +116,9 @@ and a new logon after it is granted.
 Use it to measure how fast data moves between the CPU and RAM, to compare EXPO/XMP profiles, FCLK and channel setups. A
 low result: check that the memory profile is enabled and the DIMMs sit in the recommended slots. A checksum error means
 unstable memory: run `mem.stability`. Each kernel is scored against its own reference. The references for the
-`cpu.clock` `cycle` method, the `mem.bandwidth` `write`, `copy`, `write_nt` and `copy_nt` kernels, `gpu.raster` and
-`gpu.ray` were measured on the reference system with the owner's tuning (GPU tune, PBO Curve Optimizer -25/-20 per CCD,
-manual memory tune), not at stock.
+`cpu.clock` `cycle` and `chase` methods, the `mem.bandwidth` `write`, `copy`, `write_nt` and `copy_nt` kernels,
+`gpu.raster` and `gpu.ray` were measured on the reference system with the owner's tuning (GPU tune, PBO Curve Optimizer
+-25/-20 per CCD, manual memory tune), not at stock.
 
 Streaming memory bandwidth over a per-worker buffer. read: 64-bit loads summed and checked against a golden checksum.
 write: slice fill with regular stores (write-allocate, so DRAM traffic can exceed the reported bytes). copy: the
@@ -212,8 +212,8 @@ queries for `gpu.ray`.
 
 The default raster and ray scenes render at 1920x1080 and are sized for about 60 FPS on a budget GPU (RTX 4060
 class; estimated by scaling from the reference RTX 5080, where they run at about 215 FPS (raster) and about 320
-(D3D12) to 450 (Vulkan) FPS (ray)). Faster GPUs are not capped and run at a higher frame rate. On a slower GPU lower `width` and `height`
-or the scene knobs; when a frame is too slow, the `prepare` error says which knobs to lower.
+(D3D12) to 520 (Vulkan) FPS (ray)). Faster GPUs are not capped and run at a higher frame rate. On a slower GPU
+lower `width` and `height` or the scene knobs; when a frame is too slow, the `prepare` error says which knobs to lower.
 
 ### `gpu.compute` — GPU Compute
 
@@ -334,9 +334,15 @@ a compute shader on Vulkan, DXR 1.1 inline ray queries on Direct3D 12); every hi
 result of each iteration is compared with a golden held in GPU memory by a check pass and only a small error report is
 read back. Throughput is reported in rays.
 
-The default scene is 1920x1080 with 15 rays per pixel and runs at about 320 FPS (D3D12) and 450 FPS (Vulkan) on the
+The default scene is 1920x1080 with 15 rays per pixel and runs at about 320 FPS (D3D12) and 520 FPS (Vulkan) on the
 reference RTX 5080 (estimated about 60 FPS on an RTX 4060 and about 45 FPS on an RX 7600, whose ray tracing is
 slower). Each `api` is scored against its own reference.
+
+On NVIDIA GPUs the Vulkan path starts about 1.5x slower on every new device and speeds up after several seconds of
+tracing (a driver effect seen on the reference RTX 5080; Direct3D 12 does not do this). So each repeat's preparation
+ends by running the measured frames until the speed-up has happened (about 5-8 s at the default `target_ms`, longer
+with larger `target_ms`; at most 12 s plus 50 submits; not measured, but checked like every iteration); the reported
+rate is the steady one and does not depend on the repeat length.
 
 Each iteration also records the GPU time of every frame as a frame-time histogram (metrics `ft_min_ms`,
 `ft_max_ms`, `ft_first_ms`, `ft_hist_<i>`; log buckets, 8 per octave from 1 µs) when the GPU supports

@@ -37,6 +37,8 @@ All notable changes to Stressbench are documented here. The format follows Keep 
   Vulkan).
 - `gpu.raster` and `gpu.ray` take an `api` parameter: `d3d12` (the default) or `vulkan`. When the chosen API cannot
   run, the workload fails with an Unsupported error that names the other API; it does not fall back.
+- On NVIDIA GPUs, `gpu.ray` on Vulkan ends each preparation by running the measured frames until the device's tracing
+  speed has settled (not measured), so its rate does not depend on the repeat length.
 - One `device` order for every GPU workload and both APIs: Windows high-performance order, so the same index is the
   same GPU in Direct3D 12 and Vulkan. The default (`-1`) is the first GPU the workload can use.
 - The default raster and ray scenes render at 1920x1080 and are sized for about 60 FPS on an RTX 4060 class GPU;

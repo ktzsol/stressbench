@@ -3189,6 +3189,10 @@ impl GpuBackend for Gpu {
         }
     }
 
+    fn rt_needs_warmup(&self) -> bool {
+        self.info().vendor_id == 0x10DE
+    }
+
     fn describe(&self) -> serde_json::Value {
         crate::chain::describe_gpu(self.info())
     }

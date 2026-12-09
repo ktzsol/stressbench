@@ -49,7 +49,8 @@ const CLOCK_IGNORE_CHASE: &[&str] = &["hash_buffer_kib", "hash_rounds", "mix_ste
 /// 2026-12-09 on the reference system as the user runs it (GPU tune, PBO Curve Optimizer -25/-20 per CCD, manual
 /// memory tune), not at stock; values as measured. The cpu.clock cycle row was re-measured the same day after cycle
 /// mode switched to lockstep (every worker on the same method, one method per second). The cpu.clock chase row
-/// replaced an older one (7.656e8) that ran ~18% below the reference system.
+/// replaced an older one (7.656e8) that ran ~18% below the reference system. The gpu.ray vulkan row was re-measured
+/// the same day after prepare began warming NVIDIA Vulkan devices up (1.409e10 before: a blend of slow and fast phases).
 pub static REFERENCES: &[Reference] = &[
     Reference {
         workload_id: "cpu.heat",
@@ -199,7 +200,7 @@ pub static REFERENCES: &[Reference] = &[
         workload_id: "gpu.ray",
         version: "0.2.0",
         variant: "vulkan",
-        ops_per_sec: 1.409e10,
+        ops_per_sec: 1.628e10,
         params_json: r#"{"api":"vulkan","detail":64,"device":-1,"height":1080,"objects":4096,"rays":15,"target_ms":100,"visible":false,"width":1920}"#,
         ignore_params: GPU_IGNORE,
     },

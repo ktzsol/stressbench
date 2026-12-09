@@ -235,6 +235,11 @@ pub(crate) trait GpuBackend: Sized + Send + 'static {
     /// Errors: ErrorKind::Unsupported, message starting "visible mode: ".
     fn open_present(device: Option<u32>, need: QueueNeed) -> Result<Self, WlError>;
     fn caps(&self) -> Caps;
+    /// True when ray-query tracing on this device starts slow and speeds up after a few seconds of GPU work
+    /// (seen on NVIDIA Vulkan), so `gpu.ray` warms the device up in prepare.
+    fn rt_needs_warmup(&self) -> bool {
+        false
+    }
     /// Device identity for `Workload::describe`.
     fn describe(&self) -> serde_json::Value;
     fn buffer(&self, bytes: u64, kind: BufKind) -> Result<Self::Buffer, WlError>;
