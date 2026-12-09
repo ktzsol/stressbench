@@ -7,6 +7,7 @@
 //! rounds of H2D, D2H and bidirectional copies, then an untimed content check of one rotating sixteenth of the final
 //! contents of each copy path. Verification is amortized because the engine headline is total ops over total
 //! iteration wall time. The two copies of the bidirectional phase share one queue, so a driver may serialize them.
+use crate::DEVICE_TEXT;
 use crate::chain::{self, param_i64, param_u64};
 use crate::vk::{BufCopy, BufKind, Buffer, Gpu};
 use serde_json::{Value, json};
@@ -34,8 +35,9 @@ impl WorkloadFactory for PcieFactory {
             id: "gpu.pcie".into(),
             version: "0.1.0".into(),
             class: WorkloadClass::Gpu,
-            name: "PCIe copy bandwidth".into(),
-            description: "Measures copy speed between RAM and the graphics card. Use it to check the PCIe link.".into(),
+            name: "GPU PCIe Link".into(),
+            description: "Use it to check that the PCIe link runs at full speed and moves data intact. A low rate                           points to a card that is not fully seated, the wrong slot, a riser or the BIOS link setting                           (see `stressbench pcie`). Errors point to a link or riser fault. Copies host to device,                           device to host and both at once through system memory and checks every copy."
+                .into(),
             stresses: vec!["PCIe link".to_string(), "RAM to VRAM copies".to_string(), "light heat".to_string()],
             params_schema: json!({
                 "$schema": "https://json-schema.org/draft/2020-12/schema",
@@ -53,7 +55,7 @@ impl WorkloadFactory for PcieFactory {
                     },
                     "device": {
                         "type": "integer", "minimum": -1, "maximum": 15, "default": -1,
-                        "description": "GPU to use, in Vulkan order (-1 = first discrete GPU, else first usable)"
+                        "description": DEVICE_TEXT
                     }
                 }
             }),

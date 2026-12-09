@@ -1,5 +1,5 @@
 //! Backend-neutral GPU interface: the job/value types and the `GpuBackend` trait the generic workloads (gpu.raster,
-//! gpu.rt, `EqCheck`) are written against. Safe code only; `vk::Gpu` is the Vulkan implementation.
+//! gpu.ray, `EqCheck`) are written against. Safe code only; `vk::Gpu` is the Vulkan implementation.
 use std::sync::Arc;
 use std::time::Duration;
 use workload_api::{ErrorKind, WlError};

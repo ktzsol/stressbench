@@ -1,5 +1,5 @@
 //! GPU-side check pass: a generic "got == expected" u32 compare kernel with an error-report buffer. Safe code only;
-//! the Vulkan plumbing lives in `vk`. First production user: `gpu.power`.
+//! the Vulkan plumbing lives in `vk`. First production user: `gpu.heat`.
 use crate::backend::{Bind, BufCopy, BufKind, GpuBackend, GpuBuffer, Pass, Shader};
 use crate::vk;
 use workload_api::{ErrorKind, WlError};

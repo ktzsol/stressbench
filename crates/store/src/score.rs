@@ -735,9 +735,9 @@ mod tests {
         p["dir"] = json!("D:\\sbtest");
         let s = eval("storage.seq", "0.1.0", &spec("storage.seq"), &p, &ok_summary("storage.seq", 2));
         assert!((scored(&s).0 - 10_000.0).abs() < 1e-6);
-        let mut g = ref_params("gpu.fp32");
+        let mut g = ref_params("gpu.compute");
         g["device"] = json!(1);
-        let s = eval("gpu.fp32", "0.2.0", &spec("gpu.fp32"), &g, &ok_summary("gpu.fp32", 1));
+        let s = eval("gpu.compute", "0.3.0", &spec("gpu.compute"), &g, &ok_summary("gpu.compute", 1));
         assert!((scored(&s).0 - 10_000.0).abs() < 1e-6);
         // The ignore list is per reference: "dir" is a real param for a workload that does not ignore it.
         let mut m = ref_params("cpu.fft");
@@ -839,10 +839,10 @@ mod tests {
         assert_eq!(n.short(), "no reference (v9.9.9)");
         let plugin = evaluate("cpu.sample.xorshift", "1.2.3", None, None, None);
         assert!(matches!(plugin, RunScore::NotScored(NotScored::NoReference { .. })));
-        // The Vulkan ray tracer deliberately has no reference (it is not a test workload).
-        let rt = evaluate_json("gpu.rt", "0.1.0", None, None, None);
+        // The ray tracer deliberately has no reference (it is not a test workload).
+        let rt = evaluate_json("gpu.ray", "0.2.0", None, None, None);
         let RunScore::NotScored(n) = &rt else { panic!("{rt:?}") };
-        assert_eq!(n.detail(), "Not scored: no reference value for gpu.rt v0.1.0 yet");
+        assert_eq!(n.detail(), "Not scored: no reference value for gpu.ray v0.2.0 yet");
     }
 
     #[test]
@@ -1039,8 +1039,8 @@ mod tests {
         let custom = RunScore::NotScored(NotScored::NoData);
         let steps = [
             step("a", "cpu.fft", false, Some(&a)),
-            step("skipped", "gpu.fp32", true, None),
-            step("skipped2", "gpu.fp32", true, Some(&custom)),
+            step("skipped", "gpu.compute", true, None),
+            step("skipped2", "gpu.compute", true, Some(&custom)),
             step("pattern", "mem.pattern", false, None),
             step("pattern2", "mem.pattern", false, Some(&custom)),
             step("nb", "cpu.other", false, Some(&nb)),

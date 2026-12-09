@@ -18,8 +18,9 @@ It has a graphical interface (`stressbench-gui`) and a command-line tool (`stres
 - PawnIO 2.2.0 or newer for AMD or Intel CPU sensors, DIMM SPD reads and machine-check (MCA) banks. It is optional.
   Without it Stressbench still runs, and prints a hint where a feature needs it.
 - NVIDIA GPU telemetry uses NVML, which comes with the NVIDIA driver.
-- GPU workloads use Vulkan. The workloads with the `.d3d12` suffix use Direct3D 12. The ray-tracing workloads need a
-  GPU and driver with ray query support, and `gpu.fp16` needs the Vulkan `shaderFloat16` feature. See
+- GPU workloads use Vulkan; `gpu.raster` and `gpu.ray` run on Direct3D 12 (the default) or Vulkan (`api`). The
+  ray-tracing workload needs a GPU and driver with ray query support, and `gpu.compute` with `math=fp16` needs the
+  Vulkan `shaderFloat16` feature. See
   [docs/workloads.md](docs/workloads.md).
 
 ## Install
@@ -72,13 +73,11 @@ The built-in workloads are listed below. Details, parameters and defaults are in
 | Memory | `mem.bandwidth` | Streaming read, write and copy bandwidth. |
 | Memory | `mem.latency` | Dependent pointer chase through a large buffer. |
 | Memory | `mem.pattern` | Pattern tester with inline checking of every word. |
-| GPU | `gpu.fp16` | FP16 multiply and FMA chains (Vulkan). |
-| GPU | `gpu.fp32` | FP32 multiply and FMA chains (Vulkan). |
-| GPU | `gpu.int` | 32-bit integer hash chains (Vulkan). |
-| GPU | `gpu.power` | Sustained maximum-power load: FMA, integer hash and VRAM reads. |
-| GPU | `gpu.raster`, `gpu.raster.d3d12` | Offscreen rasterization of animated tori (Vulkan, D3D12). |
-| GPU | `gpu.rt`, `gpu.rt.d3d12` | Ray-tracing load with inline ray queries (Vulkan, D3D12). |
-| GPU | `gpu.vram` | VRAM pattern test. |
+| GPU | `gpu.compute` | Shader-core math chains, bit-checked: FP32, FP16 or INT32 (`math`, Vulkan). |
+| GPU | `gpu.heat` | Sustained maximum-power load: FMA, integer hash and VRAM reads (Vulkan). |
+| GPU | `gpu.raster` | Game-like 3D scene rendered off-screen, with frame times (DirectX 12 or Vulkan, `api`). |
+| GPU | `gpu.ray` | Ray-tracing load with inline ray queries (DirectX 12 or Vulkan, `api`). |
+| GPU | `gpu.vram` | VRAM pattern test (Vulkan). |
 | GPU | `gpu.pcie` | Host↔GPU copy bandwidth over PCIe (Vulkan). |
 | Storage | `storage.random` | Unbuffered random file I/O with verification. |
 | Storage | `storage.seq` | Unbuffered sequential file I/O with verification. |

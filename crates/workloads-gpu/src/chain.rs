@@ -1,5 +1,7 @@
-//! Generic chain-kernel harness shared by `gpu.fp32`, `gpu.fp16` and `gpu.int`: one storage buffer of state words, a
-//! timed stress pass, and a bit-for-bit comparison of every iteration's result against a golden captured in prepare.
+//! `gpu.compute`: the generic chain-kernel harness behind its three `math` variants (fp32, fp16, int32): one storage
+//! buffer of state words, a timed stress pass, and a bit-for-bit comparison of every iteration's result against a golden
+//! captured in prepare.
+use crate::DEVICE_TEXT;
 use crate::vk::{BufCopy, BufKind, Buffer, Gpu, GpuInfo, Job, Kernel, Pass};
 use serde_json::{Value, json};
 use std::time::{Duration, Instant};
@@ -11,29 +13,27 @@ use workload_api::{
 const MAX_ITERS: u64 = 65_536;
 const DEFAULT_ITERS: u64 = 1024;
 const DEFAULT_TARGET_MS: u64 = 50;
+/// `elements` is a count of 32-bit words for every math (fp16 packs two halves into each).
+const MIN_WORDS: u64 = 4096;
+const MAX_WORDS: u64 = 33_554_432;
+const DEFAULT_WORDS: u64 = 4_194_304;
+/// Words must be a multiple of this (one workgroup of 256 threads x 4 words).
+const WORDS_MULTIPLE: u64 = 1024;
 /// No calibration submit may be estimated to run longer than this.
 pub(crate) const MAX_SUBMIT_MS: f64 = 250.0;
 pub(crate) const PUSH_BYTES: u32 = 16;
 
-/// Static description of one chain-kernel workload. Every kernel: numthreads(256,1,1), one storage binding
-/// (RWStructuredBuffer<uint|float> at set 0 binding 0), 16-byte push constant, each thread owns 4 state words.
+/// Static description of one chain kernel (one `math` of `gpu.compute`). Every kernel: numthreads(256,1,1), one
+/// storage binding (RWStructuredBuffer<uint|float> at set 0 binding 0), 16-byte push constant, each thread owns 4
+/// state words.
 pub(crate) struct ChainKind {
-    pub id: &'static str,
-    pub version: &'static str,
-    pub name: &'static str,
-    pub description: &'static str,
-    pub(crate) stresses: &'static [&'static str],
-    pub ops_unit: &'static str,
+    /// The `math` param value; also names the kind in messages.
+    pub math: &'static str,
     pub spirv: &'static [u8],
-    pub min_elements: u64,
-    pub max_elements: u64,
-    pub default_elements: u64,
-    /// elements must be a multiple of this; also elements per workgroup (groups_x = elements / elements_per_group).
+    /// Kind elements must be a multiple of this; also elements per workgroup (groups_x = elements / elements_per_group).
     pub elements_per_group: u32,
-    /// JSON-schema "description" of the elements param.
-    pub elements_doc: &'static str,
-    /// JSON-schema "description" of the inner_iters param.
-    pub iters_doc: &'static str,
+    /// Kind elements held by one 32-bit word of the work buffer (fp32/int32 1, fp16 2).
+    pub elements_per_word: u32,
     /// Size of the work buffer in u32 words for `elements` (fp32/int: elements; fp16: elements / 2).
     pub words: fn(elements: u32) -> u32,
     /// Ops credited per element per inner iteration (fp32 3, fp16 5, int 8).
@@ -45,31 +45,79 @@ pub(crate) struct ChainKind {
     pub needs_float16: bool,
 }
 
-pub(crate) struct ChainFactory(pub &'static ChainKind);
+/// The `math` parameter of `gpu.compute`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum Math {
+    Fp32,
+    Fp16,
+    Int32,
+}
 
-impl WorkloadFactory for ChainFactory {
+impl Math {
+    fn kind(self) -> &'static ChainKind {
+        match self {
+            Math::Fp32 => &crate::fp32::FP32,
+            Math::Fp16 => &crate::fp16::FP16,
+            Math::Int32 => &crate::int::INT,
+        }
+    }
+}
+
+/// The `math` param: absent = fp32 (the default); an unknown or non-string value is a Config error.
+fn parse_math(params: &Value) -> Result<Math, WlError> {
+    match params.get("math") {
+        None => Ok(Math::Fp32),
+        Some(Value::String(s)) if s == "fp32" => Ok(Math::Fp32),
+        Some(Value::String(s)) if s == "fp16" => Ok(Math::Fp16),
+        Some(Value::String(s)) if s == "int32" => Ok(Math::Int32),
+        Some(v) => {
+            Err(WlError::new(ErrorKind::Config, format!("math must be \"fp32\", \"fp16\" or \"int32\", got {v}")))
+        }
+    }
+}
+
+pub(crate) struct ComputeFactory;
+
+impl WorkloadFactory for ComputeFactory {
     fn descriptor(&self) -> Descriptor {
-        let k = self.0;
         Descriptor {
-            id: k.id.into(),
-            version: k.version.into(),
+            id: "gpu.compute".into(),
+            version: "0.3.0".into(),
             class: WorkloadClass::Gpu,
-            name: k.name.into(),
-            description: k.description.into(),
-            stresses: k.stresses.iter().map(|s| s.to_string()).collect(),
+            name: "GPU Compute".into(),
+            description: "Use it to check that the shader cores are stable and fast at raw math. Any error means the \
+                          core overclock or undervolt is unstable: lower the core offset or undo the undervolt. A low \
+                          score next to the reference or your history: check clocks, power limit and temperatures. \
+                          Runs long math chains on every shader core (fp32 or fp16 multiply-add, or int32 hashes) \
+                          and compares every result bit for bit with a stored golden."
+                .into(),
+            stresses: ["GPU shader cores", "FP32, FP16 or INT32 math", "moderate GPU heat"]
+                .iter()
+                .map(|s| s.to_string())
+                .collect(),
             params_schema: json!({
                 "$schema": "https://json-schema.org/draft/2020-12/schema",
                 "type": "object",
                 "additionalProperties": false,
-                "x-order": ["elements", "inner_iters", "device", "target_ms"],
+                "x-order": ["math", "elements", "inner_iters", "device", "target_ms"],
+                "x-variant": { "param": "math", "units": { "fp32": "FLOP", "fp16": "FLOP", "int32": "IOP" } },
                 "properties": {
+                    "math": {
+                        "type": "string", "enum": ["fp32", "fp16", "int32"], "default": "fp32",
+                        "description": "Math type",
+                        "enumDescriptions": [
+                            "32-bit float multiply-add",
+                            "Packed half-precision multiply-add (needs shaderFloat16)",
+                            "32-bit integer hash"
+                        ]
+                    },
                     "elements": {
-                        "type": "integer", "minimum": k.min_elements, "maximum": k.max_elements,
-                        "default": k.default_elements, "description": k.elements_doc
+                        "type": "integer", "minimum": MIN_WORDS, "maximum": MAX_WORDS, "default": DEFAULT_WORDS,
+                        "description": "Work size in 32-bit values (fp16 packs two halves in each), a multiple of 1024"
                     },
                     "inner_iters": {
                         "type": "integer", "minimum": 1, "maximum": MAX_ITERS, "default": DEFAULT_ITERS,
-                        "description": k.iters_doc
+                        "description": "Math steps per dispatch"
                     },
                     "target_ms": {
                         "type": "integer", "minimum": 10, "maximum": 250, "default": DEFAULT_TARGET_MS,
@@ -77,22 +125,22 @@ impl WorkloadFactory for ChainFactory {
                     },
                     "device": {
                         "type": "integer", "minimum": -1, "maximum": 15, "default": -1,
-                        "description": "GPU to use, in Vulkan order (-1 = first discrete GPU, else first usable)"
+                        "description": DEVICE_TEXT
                     }
                 }
             }),
             default_params: json!({
-                "elements": k.default_elements, "inner_iters": DEFAULT_ITERS, "target_ms": DEFAULT_TARGET_MS,
-                "device": -1
+                "math": "fp32", "elements": DEFAULT_WORDS, "inner_iters": DEFAULT_ITERS,
+                "target_ms": DEFAULT_TARGET_MS, "device": -1
             }),
-            ops_unit: k.ops_unit.into(),
+            ops_unit: "FLOP".into(),
             requirements: Requirements::default(),
             contract_version: CONTRACT_VERSION,
         }
     }
 
     fn create(&self) -> Box<dyn Workload> {
-        Box::new(ChainWorkload { kind: self.0, state: None })
+        Box::new(ChainWorkload { state: None })
     }
 }
 
@@ -136,25 +184,32 @@ pub(crate) fn xorshift64star(state: &mut u64) -> u64 {
 /// Validated workload parameters.
 #[derive(Debug, PartialEq, Eq)]
 struct Params {
-    elements: u32,
+    math: Math,
+    /// Work size in 32-bit words (the `elements` param).
+    words: u32,
     inner: u32,
     target_ms: u64,
     device: i64,
 }
 
-fn parse_params(kind: &ChainKind, params: &Value) -> Result<Params, WlError> {
-    let elements = param_u64(params, "elements", kind.default_elements, kind.min_elements, kind.max_elements)?;
-    if !elements.is_multiple_of(u64::from(kind.elements_per_group)) {
-        return Err(WlError::new(
-            ErrorKind::Config,
-            format!("elements must be a multiple of {}", kind.elements_per_group),
-        ));
+impl Params {
+    /// The kind's own element count (fp16: two halves per word).
+    fn elements(&self) -> u32 {
+        self.words * self.math.kind().elements_per_word
+    }
+}
+
+fn parse_params(params: &Value) -> Result<Params, WlError> {
+    let math = parse_math(params)?;
+    let words = param_u64(params, "elements", DEFAULT_WORDS, MIN_WORDS, MAX_WORDS)?;
+    if !words.is_multiple_of(WORDS_MULTIPLE) {
+        return Err(WlError::new(ErrorKind::Config, format!("elements must be a multiple of {WORDS_MULTIPLE}")));
     }
     let inner = param_u64(params, "inner_iters", DEFAULT_ITERS, 1, MAX_ITERS)?;
     let target_ms = param_u64(params, "target_ms", DEFAULT_TARGET_MS, 10, 250)?;
     let device = param_i64(params, "device", -1, -1, 15)?;
-    // Bounded by the schema limits above.
-    Ok(Params { elements: elements as u32, inner: inner as u32, target_ms, device })
+    // Bounded by the schema limits above (words <= 33,554,432, so two halves per word still fit u32).
+    Ok(Params { math, words: words as u32, inner: inner as u32, target_ms, device })
 }
 
 /// Counts differing words; also returns the first mismatch as (index, expected, actual).
@@ -197,7 +252,6 @@ struct Prepared {
 }
 
 struct ChainWorkload {
-    kind: &'static ChainKind,
     state: Option<Prepared>,
 }
 
@@ -248,7 +302,7 @@ fn setup(
     if kind.needs_float16 && !info.shader_float16 {
         return Err(WlError::new(
             ErrorKind::Unsupported,
-            format!("device {} does not support shaderFloat16 (required by {})", info.name, kind.id),
+            format!("device {} does not support shaderFloat16 (required by math={})", info.name, kind.math),
         ));
     }
     let words = (kind.words)(elements);
@@ -284,7 +338,7 @@ fn setup(
     if data.len() != words as usize {
         return Err(WlError::new(
             ErrorKind::Internal,
-            format!("{}: input has {} words, expected {words}", kind.id, data.len()),
+            format!("math={}: input has {} words, expected {words}", kind.math, data.len()),
         ));
     }
     gpu.write(&init, data)?;
@@ -313,7 +367,7 @@ pub(crate) fn run_words(
     if input.len() != words {
         return Err(WlError::new(
             ErrorKind::Internal,
-            format!("{}: input has {} words, expected {words}", kind.id, input.len()),
+            format!("math={}: input has {} words, expected {words}", kind.math, input.len()),
         ));
     }
     let gpu = Gpu::open(None)?;
@@ -405,8 +459,9 @@ pub(crate) fn describe_gpu(i: &GpuInfo) -> Value {
 
 impl Workload for ChainWorkload {
     fn prepare(&mut self, ctx: &WorkerCtx, params: &Value) -> Result<(), WlError> {
-        let kind = self.kind;
-        let Params { elements, inner, target_ms, device } = parse_params(kind, params)?;
+        let pr = parse_params(params)?;
+        let kind = pr.math.kind();
+        let (elements, inner, target_ms, device) = (pr.elements(), pr.inner, pr.target_ms, pr.device);
         let timeout = Duration::from_millis((20 * target_ms).max(2000));
 
         let gpu = Gpu::open(u32::try_from(device).ok())?;
@@ -516,26 +571,68 @@ mod tests {
         }
     }
 
+    const MATHS: [Math; 3] = [Math::Fp32, Math::Fp16, Math::Int32];
+
     #[test]
     fn seed_lengths_match_words() {
-        for k in [&crate::fp32::FP32, &crate::fp16::FP16, &crate::int::INT] {
+        for m in MATHS {
+            let k = m.kind();
             let n = k.elements_per_group * 2;
-            assert_eq!((k.seed)(1, n).len(), (k.words)(n) as usize, "{}", k.id);
-            assert_eq!((k.seed)(0, n).len(), (k.words)(n) as usize, "{}", k.id);
+            assert_eq!((k.seed)(1, n).len(), (k.words)(n) as usize, "{}", k.math);
+            assert_eq!((k.seed)(0, n).len(), (k.words)(n) as usize, "{}", k.math);
+        }
+    }
+
+    #[test]
+    fn words_map_to_the_kinds_own_elements() {
+        for m in MATHS {
+            let k = m.kind();
+            for words in [MIN_WORDS, DEFAULT_WORDS, MAX_WORDS] {
+                let p = parse_params(&json!({ "math": k.math, "elements": words })).unwrap();
+                assert_eq!(u64::from(p.elements()), words * u64::from(k.elements_per_word), "{}", k.math);
+                assert_eq!(u64::from((k.words)(p.elements())), words, "{}: buffer words", k.math);
+                assert_eq!(p.elements() % k.elements_per_group, 0, "{}: whole workgroups", k.math);
+            }
+        }
+        // fp16 at the default is the old fp16 default workload: 8,388,608 halves.
+        let d = parse_params(&json!({ "math": "fp16" })).unwrap();
+        assert_eq!(d.elements(), 8_388_608);
+        assert_eq!(parse_params(&json!({})).unwrap().elements(), 4_194_304);
+    }
+
+    #[test]
+    fn math_parses_and_rejects() {
+        assert_eq!(parse_math(&json!({})).unwrap(), Math::Fp32);
+        assert_eq!(parse_math(&json!({ "math": "fp32" })).unwrap(), Math::Fp32);
+        assert_eq!(parse_math(&json!({ "math": "fp16" })).unwrap(), Math::Fp16);
+        assert_eq!(parse_math(&json!({ "math": "int32" })).unwrap(), Math::Int32);
+        for bad in [json!({ "math": "fp64" }), json!({ "math": "int" }), json!({ "math": 32 }), json!({ "math": null })] {
+            assert_eq!(parse_params(&bad).expect_err(&bad.to_string()).kind, ErrorKind::Config, "{bad}");
         }
     }
 
     #[test]
     fn params_reject_unaligned_elements() {
-        for k in [&crate::fp32::FP32, &crate::fp16::FP16, &crate::int::INT] {
-            let bad = json!({ "elements": k.min_elements + 1 });
-            let e = parse_params(k, &bad).expect_err("unaligned");
-            assert_eq!(e.kind, ErrorKind::Config, "{}", k.id);
-            let good = json!({ "elements": k.min_elements + u64::from(k.elements_per_group) });
-            assert!(parse_params(k, &good).is_ok(), "{}", k.id);
-            let d = parse_params(k, &json!({})).expect("defaults");
-            assert_eq!((u64::from(d.elements), d.inner, d.target_ms, d.device), (k.default_elements, 1024, 50, -1));
+        for m in MATHS {
+            let math = m.kind().math;
+            let bad = json!({ "math": math, "elements": MIN_WORDS + 1 });
+            let e = parse_params(&bad).expect_err("unaligned");
+            assert_eq!(e.kind, ErrorKind::Config, "{math}");
+            let good = json!({ "math": math, "elements": MIN_WORDS + WORDS_MULTIPLE });
+            assert!(parse_params(&good).is_ok(), "{math}");
+            let d = parse_params(&json!({ "math": math })).expect("defaults");
+            assert_eq!((u64::from(d.words), d.inner, d.target_ms, d.device), (DEFAULT_WORDS, 1024, 50, -1), "{math}");
         }
+        for bad in [json!({ "elements": MIN_WORDS - 1024 }), json!({ "elements": MAX_WORDS + 1024 })] {
+            assert_eq!(parse_params(&bad).expect_err(&bad.to_string()).kind, ErrorKind::Config, "{bad}");
+        }
+    }
+
+    #[test]
+    fn default_params_parse_to_the_defaults() {
+        let d = ComputeFactory.descriptor();
+        let p = parse_params(&d.default_params).unwrap();
+        assert_eq!(p, Params { math: Math::Fp32, words: 4_194_304, inner: 1024, target_ms: 50, device: -1 });
     }
 
     #[test]

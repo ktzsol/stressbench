@@ -2126,8 +2126,11 @@ mod tests {
     }
 
     /// Built-in (workload id, variant) pairs that wait for a reference the user measures on the reference system;
-    /// "" = a workload without a variant selector. Remove an entry when its row lands in analysis::score::REFERENCES.
-    const AWAITING_REFERENCE: &[(&str, &str)] = &[("gpu.rt", "")];
+    /// "" = a workload without a variant selector. gpu.raster and gpu.ray: the default scenes were retuned to
+    /// 2560x1440 at about 120 FPS and wait for the user's reference runs. Remove an entry when its row lands in
+    /// analysis::score::REFERENCES.
+    const AWAITING_REFERENCE: &[(&str, &str)] =
+        &[("gpu.raster", "d3d12"), ("gpu.raster", "vulkan"), ("gpu.ray", "d3d12"), ("gpu.ray", "vulkan")];
 
     /// Scores are only comparable while the reference matches the workload: a version bump or a changed default
     /// parameter must come with a new measurement. A workload that declares a variant selector needs one reference
@@ -2205,7 +2208,8 @@ mod tests {
                 );
             }
         }
-        // The storage and D3D12 factories exist on Windows only.
+        // The storage factories exist on Windows only (D3D12 is the `api` param of gpu.raster / gpu.ray, so those
+        // exist everywhere).
         #[cfg(windows)]
         {
             for r in analysis::score::REFERENCES {

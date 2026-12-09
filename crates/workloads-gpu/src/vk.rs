@@ -27,7 +27,8 @@ pub(crate) fn vk_err(what: &str, r: vk::Result) -> WlError {
 /// Static facts about the chosen device.
 #[derive(Debug, Clone)]
 pub(crate) struct GpuInfo {
-    /// Position in vkEnumeratePhysicalDevices order (= the `device` param).
+    /// Position in DXGI high-performance order, software adapters skipped (= the `device` param). Off Windows (no
+    /// DXGI): position in vkEnumeratePhysicalDevices order.
     pub index: u32,
     /// VK_EXT_pci_bus_info (domain, bus, device, function); None if the extension is unsupported.
     pub pci: Option<(u32, u32, u32, u32)>,
@@ -423,6 +424,64 @@ fn load_entry() -> Result<Entry, WlError> {
         .map_err(|e| WlError::new(ErrorKind::Unsupported, format!("Vulkan loader (vulkan-1.dll) not found: {e}")))
 }
 
+/// `pd`'s deviceLUID when Vulkan reports it as valid; None for a device without one (never matched to a DXGI adapter).
+#[cfg(windows)]
+fn physical_device_luid(instance: &Instance, pd: vk::PhysicalDevice, device_api: u32) -> Option<[u8; 8]> {
+    // The instance is created with API >= 1.2, so the 1.1 entry point exists; a device below 1.1 has no LUID query.
+    if device_api < vk::make_api_version(0, 1, 1, 0) {
+        return None;
+    }
+    let mut id_props = vk::PhysicalDeviceIDProperties::default();
+    let mut p2 = vk::PhysicalDeviceProperties2::default().push_next(&mut id_props);
+    // SAFETY: `pd` came from enumerate_physical_devices on `instance`, which was created with API >= 1.2, and `pd`
+    // reports API >= 1.1 (checked above), so vkGetPhysicalDeviceProperties2 is valid; the chained
+    // VkPhysicalDeviceIDProperties has the right sType and outlives the call.
+    unsafe { instance.get_physical_device_properties2(pd, &mut p2) };
+    (id_props.device_luid_valid != 0).then_some(id_props.device_luid)
+}
+
+/// Why `pick_by_luid` found no device.
+#[cfg(any(windows, test))]
+#[derive(Debug, PartialEq, Eq)]
+enum PickErr {
+    /// The `device` index is not below the number of DXGI adapters.
+    OutOfRange { n: usize },
+    /// No Vulkan device matches the adapter(s) (an invalid Vulkan LUID never matches).
+    NoVulkan,
+    /// The explicitly chosen GPU has Vulkan devices, but none is usable; carries the first matching candidate.
+    Unusable(usize),
+}
+
+/// Maps the `device` param (an index in DXGI high-performance order; None = the first GPU that works) to a Vulkan
+/// candidate. `dxgi` holds the adapter LUIDs in DXGI order; `cands` holds, per Vulkan physical device, its LUID (None
+/// when invalid) and whether it is usable for the workload. Several Vulkan devices may share one LUID (a layered ICD):
+/// the first usable one wins. Returns (candidate index, unified index = the DXGI index).
+#[cfg(any(windows, test))]
+fn pick_by_luid(
+    dxgi: &[[u8; 8]],
+    cands: &[(Option<[u8; 8]>, bool)],
+    device: Option<u32>,
+) -> Result<(usize, u32), PickErr> {
+    // (candidate index, usable) of every Vulkan device with this LUID, in Vulkan order.
+    let matching = |luid: &[u8; 8]| -> Vec<(usize, bool)> {
+        cands.iter().enumerate().filter(|(_, c)| c.0.as_ref() == Some(luid)).map(|(ci, c)| (ci, c.1)).collect()
+    };
+    let first_usable = |m: &[(usize, bool)]| m.iter().find(|(_, usable)| *usable).map(|&(ci, _)| ci);
+    match device {
+        Some(i) => {
+            let luid = dxgi.get(i as usize).ok_or(PickErr::OutOfRange { n: dxgi.len() })?;
+            let m = matching(luid);
+            let first = m.first().ok_or(PickErr::NoVulkan)?.0;
+            first_usable(&m).map(|ci| (ci, i)).ok_or(PickErr::Unusable(first))
+        }
+        None => dxgi
+            .iter()
+            .enumerate()
+            .find_map(|(i, luid)| first_usable(&matching(luid)).map(|ci| (ci, u32::try_from(i).unwrap_or(u32::MAX))))
+            .ok_or(PickErr::NoVulkan),
+    }
+}
+
 fn compute_family(props: &[vk::QueueFamilyProperties]) -> Option<u32> {
     let find = |only_compute: bool| {
         props.iter().position(|p| {
@@ -459,7 +518,8 @@ fn pick_type(
 }
 
 impl Gpu {
-    /// `None` picks the first discrete GPU with a compute queue, else the first device with one.
+    /// `None` picks the first GPU that can run a compute workload: in Windows high-performance (DXGI) order on
+    /// Windows, else the first discrete GPU with a compute queue, else the first device with one.
     pub(crate) fn open(device: Option<u32>) -> Result<Gpu, WlError> {
         Self::open_with(device, QueueNeed::Compute)
     }
@@ -531,7 +591,7 @@ impl Gpu {
             vk::Result::ERROR_INCOMPATIBLE_DRIVER => {
                 WlError::new(ErrorKind::Unsupported, "no Vulkan 1.2 driver available (VK_ERROR_INCOMPATIBLE_DRIVER)")
             }
-            other => vk_err("vkCreateInstance", other),
+            other => WlError::new(ErrorKind::Unsupported, format!("vkCreateInstance: {other:?}")),
         })?;
         let validation = if validate {
             let loader = ash::ext::debug_utils::Instance::new(&entry, &instance);
@@ -569,7 +629,8 @@ impl Gpu {
             guard.0.as_ref().map(|(_, i, _)| i.clone()).ok_or_else(|| WlError::new(ErrorKind::Internal, "instance"))?;
 
         // SAFETY: valid instance handle.
-        let devices = unsafe { instance.enumerate_physical_devices() }.map_err(|e| vk_err("vkEnumeratePhysicalDevices", e))?;
+        let devices = unsafe { instance.enumerate_physical_devices() }
+            .map_err(|e| WlError::new(ErrorKind::Unsupported, format!("vkEnumeratePhysicalDevices: {e:?}")))?;
         if devices.is_empty() {
             return Err(WlError::new(ErrorKind::Unsupported, "no Vulkan physical device found"));
         }
@@ -604,27 +665,64 @@ impl Gpu {
             QueueNeed::Graphics => c.2 != u32::MAX && c.1.api_version >= v13 && inst_version >= v13,
             QueueNeed::RayQuery => c.2 != u32::MAX && c.1.api_version >= v12 && c.3,
         };
+        // Why candidate `c` cannot run `need` (an explicitly chosen device that is unusable).
+        let unusable_reason = |i: usize, c: &Candidate| {
+            if need == QueueNeed::RayQuery && c.2 != u32::MAX && c.1.api_version >= v12 && !c.3 {
+                return WlError::new(
+                    ErrorKind::Unsupported,
+                    format!("device {i} lacks VK_KHR_ray_query/acceleration_structure"),
+                );
+            }
+            let msg = match need {
+                QueueNeed::Compute | QueueNeed::RayQuery => {
+                    format!("device {i} has no compute queue or does not support Vulkan 1.2")
+                }
+                QueueNeed::Graphics => format!("device {i} has no graphics queue or does not support Vulkan 1.3"),
+            };
+            WlError::new(ErrorKind::Unsupported, msg)
+        };
+        let none_usable = || {
+            WlError::new(
+                ErrorKind::Unsupported,
+                match need {
+                    QueueNeed::Compute => "no Vulkan 1.2 device with a compute queue found",
+                    QueueNeed::Graphics => "no Vulkan 1.3 device with a graphics queue found",
+                    QueueNeed::RayQuery => "no Vulkan 1.2 device with a compute queue and VK_KHR_ray_query found",
+                },
+            )
+        };
+        // The `device` index is the position in Windows high-performance (DXGI) order, the same in both APIs: each
+        // DXGI adapter is matched to its Vulkan physical device by LUID.
+        #[cfg(windows)]
+        let (index, chosen) = {
+            let dxgi = crate::d3d12::hw_adapter_luids()?;
+            let cands: Vec<(Option<[u8; 8]>, bool)> =
+                candidates.iter().map(|c| (physical_device_luid(&instance, c.0, c.1.api_version), usable(c))).collect();
+            match pick_by_luid(&dxgi, &cands, device) {
+                Ok((ci, unified)) => (unified as usize, candidates[ci]),
+                Err(PickErr::OutOfRange { n }) => {
+                    let i = device.unwrap_or(0);
+                    return Err(WlError::new(ErrorKind::Config, format!("no GPU at index {i} ({n} found)")));
+                }
+                Err(PickErr::NoVulkan) => {
+                    return Err(match device {
+                        Some(i) => WlError::new(ErrorKind::Unsupported, format!("GPU {i} has no Vulkan device")),
+                        None => none_usable(),
+                    });
+                }
+                Err(PickErr::Unusable(ci)) => {
+                    return Err(unusable_reason(device.unwrap_or(0) as usize, &candidates[ci]));
+                }
+            }
+        };
+        #[cfg(not(windows))]
         let (index, chosen) = match device {
             Some(i) => {
                 let c = candidates.get(i as usize).ok_or_else(|| {
                     WlError::new(ErrorKind::Config, format!("device {i} out of range ({} Vulkan devices)", devices.len()))
                 })?;
                 if !usable(c) {
-                    if need == QueueNeed::RayQuery && c.2 != u32::MAX && c.1.api_version >= v12 && !c.3 {
-                        return Err(WlError::new(
-                            ErrorKind::Unsupported,
-                            format!("device {i} lacks VK_KHR_ray_query/acceleration_structure"),
-                        ));
-                    }
-                    let msg = match need {
-                        QueueNeed::Compute | QueueNeed::RayQuery => {
-                            format!("device {i} has no compute queue or does not support Vulkan 1.2")
-                        }
-                        QueueNeed::Graphics => {
-                            format!("device {i} has no graphics queue or does not support Vulkan 1.3")
-                        }
-                    };
-                    return Err(WlError::new(ErrorKind::Config, msg));
+                    return Err(unusable_reason(i as usize, c));
                 }
                 (i as usize, *c)
             }
@@ -633,18 +731,7 @@ impl Gpu {
                     .iter()
                     .position(|c| usable(c) && c.1.device_type == vk::PhysicalDeviceType::DISCRETE_GPU)
                     .or_else(|| candidates.iter().position(usable))
-                    .ok_or_else(|| {
-                        WlError::new(
-                            ErrorKind::Unsupported,
-                            match need {
-                                QueueNeed::Compute => "no Vulkan 1.2 device with a compute queue found",
-                                QueueNeed::Graphics => "no Vulkan 1.3 device with a graphics queue found",
-                                QueueNeed::RayQuery => {
-                                    "no Vulkan 1.2 device with a compute queue and VK_KHR_ray_query found"
-                                }
-                            },
-                        )
-                    })?;
+                    .ok_or_else(none_usable)?;
                 (i, candidates[i])
             }
         };
@@ -791,7 +878,8 @@ impl Gpu {
         // only) Vulkan13Features (dynamicRendering) and logicOp, or (RayQuery only) bufferDeviceAddress,
         // accelerationStructure, rayQuery and the three extension names (all supported, as queried above) and the
         // arrays they point to outlive the call.
-        let device_h = unsafe { instance.create_device(pd, &dinfo, None) }.map_err(|e| vk_err("vkCreateDevice", e))?;
+        let device_h = unsafe { instance.create_device(pd, &dinfo, None) }
+            .map_err(|e| WlError::new(ErrorKind::Unsupported, format!("vkCreateDevice: {e:?}")))?;
         let (entry, instance, validation) =
             guard.0.take().ok_or_else(|| WlError::new(ErrorKind::Internal, "instance guard"))?;
         let ctx =
@@ -2373,6 +2461,76 @@ mod tests {
 
     const T: Duration = Duration::from_secs(10);
     const WORDS: usize = 1024;
+
+    const A: [u8; 8] = [1, 0, 0, 0, 0, 0, 0, 0];
+    const B: [u8; 8] = [2, 0, 0, 0, 0, 0, 0, 0];
+    const C: [u8; 8] = [3, 0, 0, 0, 0, 0, 0, 0];
+
+    #[test]
+    fn pick_follows_dxgi_order_not_vulkan_order() {
+        // DXGI order A, B, C; Vulkan enumerates C, A, B.
+        let dxgi = [A, B, C];
+        let cands = [(Some(C), true), (Some(A), true), (Some(B), true)];
+        assert_eq!(pick_by_luid(&dxgi, &cands, Some(0)), Ok((1, 0)));
+        assert_eq!(pick_by_luid(&dxgi, &cands, Some(1)), Ok((2, 1)));
+        assert_eq!(pick_by_luid(&dxgi, &cands, Some(2)), Ok((0, 2)));
+        // Auto: the first DXGI adapter, whatever its Vulkan position.
+        assert_eq!(pick_by_luid(&dxgi, &cands, None), Ok((1, 0)));
+    }
+
+    #[test]
+    fn pick_dxgi_luid_without_a_vulkan_match() {
+        let dxgi = [A, B];
+        let cands = [(Some(B), true)];
+        assert_eq!(pick_by_luid(&dxgi, &cands, Some(0)), Err(PickErr::NoVulkan));
+        assert_eq!(pick_by_luid(&dxgi, &cands, Some(1)), Ok((0, 1)));
+        // Auto skips the adapter with no Vulkan device and reports the unified (DXGI) index.
+        assert_eq!(pick_by_luid(&dxgi, &cands, None), Ok((0, 1)));
+        assert_eq!(pick_by_luid(&dxgi, &[], None), Err(PickErr::NoVulkan));
+    }
+
+    #[test]
+    fn pick_duplicate_luid_takes_the_first_usable() {
+        let dxgi = [A];
+        // A layered ICD exposes the same GPU twice; the first copy is not usable.
+        let cands = [(Some(A), false), (Some(A), true), (Some(A), true)];
+        assert_eq!(pick_by_luid(&dxgi, &cands, Some(0)), Ok((1, 0)));
+        assert_eq!(pick_by_luid(&dxgi, &cands, None), Ok((1, 0)));
+        let all_usable = [(Some(A), true), (Some(A), true)];
+        assert_eq!(pick_by_luid(&dxgi, &all_usable, Some(0)), Ok((0, 0)));
+    }
+
+    #[test]
+    fn pick_out_of_range() {
+        let dxgi = [A, B];
+        let cands = [(Some(A), true), (Some(B), true)];
+        assert_eq!(pick_by_luid(&dxgi, &cands, Some(2)), Err(PickErr::OutOfRange { n: 2 }));
+        assert_eq!(pick_by_luid(&dxgi, &cands, Some(15)), Err(PickErr::OutOfRange { n: 2 }));
+        assert_eq!(pick_by_luid(&[], &cands, Some(0)), Err(PickErr::OutOfRange { n: 0 }));
+    }
+
+    #[test]
+    fn pick_auto_falls_through_an_unusable_first_gpu() {
+        let dxgi = [A, B];
+        let cands = [(Some(A), false), (Some(B), true)];
+        assert_eq!(pick_by_luid(&dxgi, &cands, None), Ok((1, 1)));
+        // An explicit choice does not fall through.
+        assert_eq!(pick_by_luid(&dxgi, &cands, Some(0)), Err(PickErr::Unusable(0)));
+        assert_eq!(pick_by_luid(&dxgi, &cands, Some(1)), Ok((1, 1)));
+        let none_usable = [(Some(A), false), (Some(B), false)];
+        assert_eq!(pick_by_luid(&dxgi, &none_usable, None), Err(PickErr::NoVulkan));
+    }
+
+    #[test]
+    fn pick_never_chooses_a_device_without_a_valid_luid() {
+        let dxgi = [A];
+        let cands = [(None, true), (Some(A), true)];
+        assert_eq!(pick_by_luid(&dxgi, &cands, Some(0)), Ok((1, 0)));
+        assert_eq!(pick_by_luid(&dxgi, &cands, None), Ok((1, 0)));
+        let only_invalid = [(None, true)];
+        assert_eq!(pick_by_luid(&dxgi, &only_invalid, Some(0)), Err(PickErr::NoVulkan));
+        assert_eq!(pick_by_luid(&dxgi, &only_invalid, None), Err(PickErr::NoVulkan));
+    }
 
     fn pattern() -> Vec<u32> {
         (0..WORDS as u32).map(|i| i.wrapping_mul(2_654_435_761) | 1).collect()

@@ -1,10 +1,12 @@
-//! `gpu.rt` / `gpu.rt.d3d12`: an offscreen compute-shader ray-query benchmark (VK_KHR_ray_query on Vulkan, DXR 1.1
-//! inline ray queries on D3D12; the same generic `Rt<B>`). A device-built TLAS of instanced procedural tori is traced
+//! `gpu.ray`: an offscreen compute-shader ray-query benchmark (VK_KHR_ray_query on Vulkan, DXR 1.1 inline ray queries
+//! on D3D12, chosen by the `api` param; the same generic `Rt<B>`). A device-built TLAS of instanced procedural tori is traced
 //! by a grid-stride loop over the pixels (one thread per pixel unless the device caps the workgroup count) with an
 //! orthographic camera and a chain of secondary rays; every hit is folded into a per-pixel hash word. The GPU time of
 //! the dispatches is measured with timestamps. Each frame chains from the previous one inside a submit, and after each
 //! iteration a GPU check pass (`check::EqCheck`) compares the final words with a golden that lives in GPU memory; only
 //! the small error report is read back.
+use crate::DEVICE_TEXT;
+use crate::api::ApiSwitch;
 use crate::chain::{MAX_SUBMIT_MS, param_i64, param_u64, xorshift64star};
 use crate::check::{EqCheck, describe_report};
 use crate::backend::{
@@ -27,15 +29,15 @@ pub(crate) const TRACE: Shader = Shader { spirv: SPIRV, dxil: DXIL, bindings: &[
 pub(crate) const PUSH_BYTES: u32 = 32;
 /// Threads per group (numthreads in rt_trace.hlsl).
 const GROUP: u64 = 64;
-/// Slots in the GPU check report (same as gpu.power / gpu.raster).
+/// Slots in the GPU check report (same as gpu.heat / gpu.raster).
 const MAX_RECORDS: u32 = 64;
 const DEFAULT_TARGET_MS: u64 = 100;
 const MIN_WIDTH: u64 = 64;
 const MAX_WIDTH: u64 = 7680;
-const DEFAULT_WIDTH: u64 = 1920;
+const DEFAULT_WIDTH: u64 = 2560;
 const MIN_HEIGHT: u64 = 64;
 const MAX_HEIGHT: u64 = 4320;
-const DEFAULT_HEIGHT: u64 = 1080;
+const DEFAULT_HEIGHT: u64 = 1440;
 const MAX_OBJECTS: u64 = 262_144;
 const DEFAULT_OBJECTS: u64 = 4096;
 const MIN_DETAIL: u64 = 3;
@@ -58,100 +60,89 @@ const MINOR_R: f64 = 0.35;
 const SPACING: f64 = 3.0;
 const INSTANCE_SEED: u64 = 0x5EED_7007;
 
-const VK_DEVICE_TEXT: &str =
-    "GPU to use, in Vulkan order (-1 = first discrete GPU, else first usable)";
-const RT_DESCRIPTION: &str = "Renders a ray-traced scene off-screen with Vulkan. Tests the ray-tracing hardware.";
-#[cfg(windows)]
-const RT_D3D12_DESCRIPTION: &str = "Renders a ray-traced scene off-screen with DirectX 12. Tests the ray-tracing hardware.";
-
-/// The shared descriptor body; only id, name, description and the `device` parameter text differ per backend.
-fn rt_descriptor(id: &str, name: &str, description: &str, device_text: &str) -> Descriptor {
-    Descriptor {
-        id: id.into(),
-        version: "0.1.0".into(),
-        class: WorkloadClass::Gpu,
-        name: name.into(),
-        description: description.into(),
-        stresses: vec!["GPU ray-tracing units".to_string(), "VRAM access".to_string(), "high GPU heat".to_string()],
-        params_schema: json!({
-            "$schema": "https://json-schema.org/draft/2020-12/schema",
-            "type": "object",
-            "additionalProperties": false,
-            "x-order": ["width", "height", "rays", "objects", "detail", "device", "target_ms"],
-            "properties": {
-                "width": {
-                    "type": "integer", "minimum": MIN_WIDTH, "maximum": MAX_WIDTH, "default": DEFAULT_WIDTH,
-                    "description": "Image width in pixels"
-                },
-                "height": {
-                    "type": "integer", "minimum": MIN_HEIGHT, "maximum": MAX_HEIGHT, "default": DEFAULT_HEIGHT,
-                    "description": "Image height in pixels"
-                },
-                "objects": {
-                    "type": "integer", "minimum": 1, "maximum": MAX_OBJECTS, "default": DEFAULT_OBJECTS,
-                    "description": "Objects in the scene"
-                },
-                "detail": {
-                    "type": "integer", "minimum": MIN_DETAIL, "maximum": MAX_DETAIL, "default": DEFAULT_DETAIL,
-                    "description": "Mesh detail (2 × detail² triangles per object)"
-                },
-                "rays": {
-                    "type": "integer", "minimum": 1, "maximum": MAX_RAYS, "default": DEFAULT_RAYS,
-                    "description": "Rays per pixel per frame"
-                },
-                "target_ms": {
-                    "type": "integer", "minimum": 10, "maximum": MAX_TARGET_MS, "default": DEFAULT_TARGET_MS,
-                    "description": "Target GPU time per batch, in ms"
-                },
-                "device": {
-                    "type": "integer", "minimum": -1, "maximum": 15, "default": -1,
-                    "description": device_text
-                }
-            }
-        }),
-        default_params: json!({
-            "width": DEFAULT_WIDTH, "height": DEFAULT_HEIGHT, "objects": DEFAULT_OBJECTS,
-            "detail": DEFAULT_DETAIL, "rays": DEFAULT_RAYS, "target_ms": DEFAULT_TARGET_MS,
-            "device": -1
-        }),
-        ops_unit: "ray".into(),
-        requirements: Requirements::default(),
-        contract_version: CONTRACT_VERSION,
-    }
-}
-
+/// `gpu.ray`: one descriptor over both APIs (see `api`).
+///
+/// On RTX 5080 / NVIDIA 32.0.16.2140 the D3D12 inline ray-query path sustains ~1.25x the Vulkan per-ray cost
+/// (0.742 vs 0.592 ms/frame at the old 1080p defaults) with identical flags, shader and scene; not clocks (P0, same
+/// SM/mem clocks). Measured facts only: submits started within ~12 ms after the first trace PSO in the process is
+/// created run at Vulkan speed (and stay fast to their end), later PSOs in the same process are slow immediately, and
+/// rebuilding the AS does not restore it. Cause unconfirmed (consistent with the driver swapping shader variants);
+/// the D3D12 background-processing switch is untested (SetBackgroundProcessingMode -> 0x887A002D, Developer Mode
+/// off).
 pub(crate) struct RtFactory;
 
 impl WorkloadFactory for RtFactory {
     fn descriptor(&self) -> Descriptor {
-        rt_descriptor("gpu.rt", "GPU ray query", RT_DESCRIPTION, VK_DEVICE_TEXT)
+        Descriptor {
+            id: "gpu.ray".into(),
+            version: "0.2.0".into(),
+            class: WorkloadClass::Gpu,
+            name: "GPU Ray".into(),
+            description: "Use it to check that the ray-tracing units are stable and fast. They can fail before the \
+                          shader cores on an overclock or undervolt, so errors here mean back off even when other GPU \
+                          tests pass. A low score points to throttling or the power limit. Traces several rays per \
+                          pixel through a scene of objects with inline ray queries and checks the image on the GPU \
+                          against a golden. Runs on DirectX 12 or Vulkan (api)."
+                .into(),
+            stresses: vec!["GPU ray-tracing units".to_string(), "VRAM access".to_string(), "high GPU heat".to_string()],
+            params_schema: json!({
+                "$schema": "https://json-schema.org/draft/2020-12/schema",
+                "type": "object",
+                "additionalProperties": false,
+                "x-order": ["api", "width", "height", "rays", "objects", "detail", "device", "target_ms"],
+                "x-variant": { "param": "api", "units": { "d3d12": "ray", "vulkan": "ray" } },
+                "properties": {
+                    "api": {
+                        "type": "string", "enum": ["d3d12", "vulkan"], "default": "d3d12",
+                        "description": "Graphics API",
+                        "enumDescriptions": ["DirectX 12", "Vulkan"]
+                    },
+                    "width": {
+                        "type": "integer", "minimum": MIN_WIDTH, "maximum": MAX_WIDTH, "default": DEFAULT_WIDTH,
+                        "description": "Image width in pixels"
+                    },
+                    "height": {
+                        "type": "integer", "minimum": MIN_HEIGHT, "maximum": MAX_HEIGHT, "default": DEFAULT_HEIGHT,
+                        "description": "Image height in pixels"
+                    },
+                    "objects": {
+                        "type": "integer", "minimum": 1, "maximum": MAX_OBJECTS, "default": DEFAULT_OBJECTS,
+                        "description": "Objects in the scene"
+                    },
+                    "detail": {
+                        "type": "integer", "minimum": MIN_DETAIL, "maximum": MAX_DETAIL, "default": DEFAULT_DETAIL,
+                        "description": "Mesh detail (2 × detail² triangles per object)"
+                    },
+                    "rays": {
+                        "type": "integer", "minimum": 1, "maximum": MAX_RAYS, "default": DEFAULT_RAYS,
+                        "description": "Rays per pixel per frame"
+                    },
+                    "target_ms": {
+                        "type": "integer", "minimum": 10, "maximum": MAX_TARGET_MS, "default": DEFAULT_TARGET_MS,
+                        "description": "Target GPU time per batch, in ms"
+                    },
+                    "device": {
+                        "type": "integer", "minimum": -1, "maximum": 15, "default": -1,
+                        "description": DEVICE_TEXT
+                    }
+                }
+            }),
+            default_params: json!({
+                "api": "d3d12", "width": DEFAULT_WIDTH, "height": DEFAULT_HEIGHT, "objects": DEFAULT_OBJECTS,
+                "detail": DEFAULT_DETAIL, "rays": DEFAULT_RAYS, "target_ms": DEFAULT_TARGET_MS, "device": -1
+            }),
+            ops_unit: "ray".into(),
+            requirements: Requirements::default(),
+            contract_version: CONTRACT_VERSION,
+        }
     }
 
     fn create(&self) -> Box<dyn Workload> {
-        Box::new(Rt::<vk::Gpu> { state: None })
-    }
-}
-
-/// `gpu.rt.d3d12` (Windows only): the same generic workload over the D3D12 backend (DXR 1.1 inline ray queries).
-///
-/// On RTX 5080 / NVIDIA 32.0.16.2140 the D3D12 inline ray-query path sustains ~1.25x the Vulkan per-ray cost
-/// (0.742 vs 0.592 ms/frame at defaults) with identical flags, shader and scene; not clocks (P0, same SM/mem
-/// clocks). Measured facts only: submits started within ~12 ms after the first trace PSO in the process is created
-/// run at Vulkan speed (and stay fast to their end), later PSOs in the same process are slow immediately, and
-/// rebuilding the AS does not restore it. Cause unconfirmed (consistent with the driver swapping shader variants);
-/// the D3D12 background-processing switch is untested (SetBackgroundProcessingMode -> 0x887A002D, Developer Mode
-/// off).
-#[cfg(windows)]
-pub(crate) struct RtD3d12Factory;
-
-#[cfg(windows)]
-impl WorkloadFactory for RtD3d12Factory {
-    fn descriptor(&self) -> Descriptor {
-        rt_descriptor("gpu.rt.d3d12", "GPU ray query (D3D12)", RT_D3D12_DESCRIPTION, crate::d3d12::D3D12_DEVICE_TEXT)
-    }
-
-    fn create(&self) -> Box<dyn Workload> {
-        Box::new(Rt::<crate::d3d12::Dx> { state: None })
+        #[cfg(windows)]
+        let dx: Option<fn() -> Box<dyn Workload>> = Some(|| Box::new(Rt::<crate::d3d12::Dx> { state: None }));
+        #[cfg(not(windows))]
+        let dx: Option<fn() -> Box<dyn Workload>> = None;
+        Box::new(ApiSwitch::new(|| Box::new(Rt::<vk::Gpu> { state: None }), dx))
     }
 }
 
@@ -370,7 +361,9 @@ impl<B: GpuBackend> Prepared<B> {
         let too_slow = |est: f64| {
             WlError::new(
                 ErrorKind::Config,
-                format!("estimated {est:.0} ms per frame at {w}x{h} x {rays} rays; lower width/height/rays/objects"),
+                format!(
+                "estimated {est:.0} ms per frame at {w}x{h} x {rays} rays; lower width/height, objects, detail or rays"
+            ),
             )
         };
         // Cold first submits are slow on some drivers: a discarded warm-up.
@@ -654,7 +647,7 @@ mod tests {
         let p = parse(&json!({})).unwrap();
         assert_eq!(
             p,
-            Params { width: 1920, height: 1080, objects: 4096, detail: 64, rays: 4, target_ms: 100, device: -1 }
+            Params { width: 2560, height: 1440, objects: 4096, detail: 64, rays: 4, target_ms: 100, device: -1 }
         );
         let d = RtFactory.descriptor();
         assert_eq!(parse(&d.default_params).unwrap(), p);
@@ -799,7 +792,7 @@ mod tests {
         w.prepare(&c, &json!({ "width": 1280, "height": 720, "objects": 16, "detail": 16, "target_ms": 20 }))
             .expect("prepare");
         let r = w.run_iteration(&c).expect("iteration");
-        crate::backend::assert_frame_hist("vulkan", "gpu.rt", &r.extra);
+        crate::backend::assert_frame_hist("vulkan", "gpu.ray", &r.extra);
         w.teardown();
     }
 
@@ -951,7 +944,7 @@ mod tests {
             let c = ctx();
             let mut w = Rt::<Dx> { state: None };
             let t0 = Instant::now();
-            w.prepare(&c, &RtD3d12Factory.descriptor().default_params).expect("prepare");
+            w.prepare(&c, &RtFactory.descriptor().default_params).expect("prepare");
             let prep = t0.elapsed();
             let (pct, frames, tris, groups) = {
                 let p = prepared(&mut w);
@@ -971,7 +964,7 @@ mod tests {
             w.prepare(&c, &json!({ "width": 1280, "height": 720, "objects": 16, "detail": 16, "target_ms": 20 }))
                 .expect("prepare");
             let r = w.run_iteration(&c).expect("iteration");
-            crate::backend::assert_frame_hist("d3d12", "gpu.rt.d3d12", &r.extra);
+            crate::backend::assert_frame_hist("d3d12", "gpu.ray", &r.extra);
             w.teardown();
         }
 

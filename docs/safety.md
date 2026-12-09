@@ -33,7 +33,7 @@ Examples (the numbers are placeholders, not recommendations):
 
 ```
 stressbench run cpu.fft --abort-temp <C>
-stressbench run gpu.fp32 --abort-power <W> --abort-sustain 3
+stressbench run gpu.compute --abort-power <W> --abort-sustain 3
 stressbench run cpu.fft --abort-channel <ID>=<MAX>
 ```
 

@@ -92,8 +92,6 @@ impl Drop for Event {
     }
 }
 
-/// The `device` parameter text shared by the D3D12 workload factories.
-pub(crate) const D3D12_DEVICE_TEXT: &str = "GPU to use, in Windows high-performance order (-1 = the first)";
 /// D3D12_RAYTRACING_MAX_INSTANCES_PER_TOP_LEVEL_ACCELERATION_STRUCTURE.
 const MAX_TLAS_INSTANCES: u64 = 1 << 24;
 /// D3D12_RAYTRACING_MAX_PRIMITIVES_PER_BOTTOM_LEVEL_ACCELERATION_STRUCTURE.
@@ -272,6 +270,48 @@ fn adapter_name(d: &DXGI_ADAPTER_DESC1) -> String {
     String::from_utf16_lossy(&d.Description[..n])
 }
 
+/// The hardware adapters in Windows high-performance order (IDXGIFactory6::EnumAdapterByGpuPreference), software
+/// adapters skipped. This order defines the `device` index of every GPU workload, on both APIs. The factory is created
+/// without the debug flag, so the order does not depend on STRESSBENCH_D3D12_DEBUG. Any failure here means "no usable
+/// DXGI on this machine" and is Unsupported.
+pub(crate) fn hw_adapters() -> Result<Vec<(IDXGIAdapter1, DXGI_ADAPTER_DESC1)>, WlError> {
+    let unsupported = |what: &str, e: &windows::core::Error| WlError::new(ErrorKind::Unsupported, format!("{what}: {e}"));
+    // SAFETY: plain factory creation.
+    let factory: IDXGIFactory6 =
+        unsafe { CreateDXGIFactory2(windows::Win32::Graphics::Dxgi::DXGI_CREATE_FACTORY_FLAGS(0)) }
+            .map_err(|e| unsupported("CreateDXGIFactory2", &e))?;
+    let mut adapters: Vec<(IDXGIAdapter1, DXGI_ADAPTER_DESC1)> = Vec::new();
+    for i in 0.. {
+        // SAFETY: valid factory; the index is probed until DXGI_ERROR_NOT_FOUND.
+        let a = match unsafe {
+            factory.EnumAdapterByGpuPreference::<IDXGIAdapter1>(i, DXGI_GPU_PREFERENCE_HIGH_PERFORMANCE)
+        } {
+            Ok(a) => a,
+            Err(e) if e.code() == DXGI_ERROR_NOT_FOUND => break,
+            Err(e) => return Err(unsupported("EnumAdapterByGpuPreference", &e)),
+        };
+        // SAFETY: valid adapter.
+        let d = unsafe { a.GetDesc1() }.map_err(|e| unsupported("IDXGIAdapter1::GetDesc1", &e))?;
+        if d.Flags & (DXGI_ADAPTER_FLAG_SOFTWARE.0 as u32) == 0 {
+            adapters.push((a, d));
+        }
+    }
+    Ok(adapters)
+}
+
+/// An adapter LUID as 8 bytes: LowPart little-endian, then HighPart little-endian (the form `describe` prints).
+fn luid_bytes(l: windows::Win32::Foundation::LUID) -> [u8; 8] {
+    let mut b = [0u8; 8];
+    b[0..4].copy_from_slice(&l.LowPart.to_le_bytes());
+    b[4..8].copy_from_slice(&l.HighPart.to_le_bytes());
+    b
+}
+
+/// LUIDs of `hw_adapters()`, in the same order (index = the `device` param). Vulkan matches its devices against them.
+pub(crate) fn hw_adapter_luids() -> Result<Vec<[u8; 8]>, WlError> {
+    Ok(hw_adapters()?.iter().map(|(_, d)| luid_bytes(d.AdapterLuid)).collect())
+}
+
 /// PCI (domain, bus, device, function) of the adapter with this LUID via the kernel-mode thunk; None on any failure.
 fn pci_address(luid: windows::Win32::Foundation::LUID) -> Option<(u32, u32, u32, u32)> {
     let mut open = D3DKMT_OPENADAPTERFROMLUID { AdapterLuid: luid, hAdapter: 0 };
@@ -297,6 +337,41 @@ fn pci_address(luid: windows::Win32::Foundation::LUID) -> Option<(u32, u32, u32,
         return None;
     }
     Some((0, addr.BusNumber, addr.DeviceNumber, addr.FunctionNumber))
+}
+
+/// Creates the D3D12 device on `adapter` (feature level 12_0) and checks the features `need` requires. Every failure
+/// is Unsupported: this adapter cannot run the workload (the caller falls through to the next one for `device` = -1).
+fn create_checked(adapter: &IDXGIAdapter1, index: u32, need: QueueNeed) -> Result<ID3D12Device5, WlError> {
+    let unsupported = |m: String| WlError::new(ErrorKind::Unsupported, m);
+    let missing = |what: &str| unsupported(format!("D3D12 adapter {index} lacks {what}"));
+    let mut dev: Option<ID3D12Device> = None;
+    // SAFETY: valid adapter and out pointer.
+    unsafe { D3D12CreateDevice(adapter, D3D_FEATURE_LEVEL_12_0, &mut dev) }
+        .map_err(|e| unsupported(format!("D3D12CreateDevice (feature level 12_0): {e}")))?;
+    let device5: ID3D12Device5 = dev
+        .ok_or_else(|| unsupported("D3D12CreateDevice returned no device".into()))?
+        .cast()
+        .map_err(|e| unsupported(format!("ID3D12Device5 unavailable: {e}")))?;
+
+    let mut sm = D3D12_FEATURE_DATA_SHADER_MODEL { HighestShaderModel: D3D_SHADER_MODEL_6_6 };
+    if check_feature(&device5, D3D12_FEATURE_SHADER_MODEL, &mut sm).is_err() || sm.HighestShaderModel.0 < D3D_SHADER_MODEL_6_6.0 {
+        return Err(missing("shader model 6.6"));
+    }
+    if need == QueueNeed::RayQuery {
+        let mut o5 = D3D12_FEATURE_DATA_D3D12_OPTIONS5::default();
+        if check_feature(&device5, D3D12_FEATURE_D3D12_OPTIONS5, &mut o5).is_err()
+            || o5.RaytracingTier.0 < D3D12_RAYTRACING_TIER_1_1.0
+        {
+            return Err(missing("DXR tier 1.1 (inline ray queries)"));
+        }
+    }
+    if need == QueueNeed::Graphics {
+        let mut o = D3D12_FEATURE_DATA_D3D12_OPTIONS::default();
+        if check_feature(&device5, D3D12_FEATURE_D3D12_OPTIONS, &mut o).is_err() || !o.OutputMergerLogicOp.as_bool() {
+            return Err(missing("output-merger logic ops"));
+        }
+    }
+    Ok(device5)
 }
 
 fn check_feature<T>(device: &ID3D12Device5, feature: D3D12_FEATURE, data: &mut T) -> windows::core::Result<()> {
@@ -908,68 +983,46 @@ impl GpuBackend for Dx {
                 debug = true;
             }
         }
-        // SAFETY: plain factory creation.
-        let factory: IDXGIFactory6 =
-            unsafe { CreateDXGIFactory2(windows::Win32::Graphics::Dxgi::DXGI_CREATE_FACTORY_FLAGS(0)) }
-                .map_err(|e| hr_err("CreateDXGIFactory2", &e))?;
-        let mut adapters: Vec<(IDXGIAdapter1, DXGI_ADAPTER_DESC1)> = Vec::new();
-        for i in 0.. {
-            // SAFETY: valid factory; the index is probed until DXGI_ERROR_NOT_FOUND.
-            let a = match unsafe {
-                factory.EnumAdapterByGpuPreference::<IDXGIAdapter1>(i, DXGI_GPU_PREFERENCE_HIGH_PERFORMANCE)
-            } {
-                Ok(a) => a,
-                Err(e) if e.code() == DXGI_ERROR_NOT_FOUND => break,
-                Err(e) => return Err(hr_err("EnumAdapterByGpuPreference", &e)),
-            };
-            // SAFETY: valid adapter.
-            let d = unsafe { a.GetDesc1() }.map_err(|e| hr_err("IDXGIAdapter1::GetDesc1", &e))?;
-            if d.Flags & (DXGI_ADAPTER_FLAG_SOFTWARE.0 as u32) == 0 {
-                adapters.push((a, d));
-            }
-        }
+        let adapters = hw_adapters()?;
         if adapters.is_empty() {
             return Err(WlError::new(ErrorKind::Unsupported, "no hardware D3D12 adapter found"));
         }
-        let index = device.unwrap_or(0);
-        let Some((adapter, desc)) = adapters.get(index as usize) else {
-            return Err(WlError::new(
-                ErrorKind::Config,
-                format!("device {index} out of range ({} D3D12 adapters)", adapters.len()),
-            ));
-        };
-        let missing = |what: &str| {
-            let kind = if device.is_some() { ErrorKind::Config } else { ErrorKind::Unsupported };
-            WlError::new(kind, format!("D3D12 adapter {index} lacks {what}"))
-        };
-
-        let mut dev: Option<ID3D12Device> = None;
-        // SAFETY: valid adapter and out pointer.
-        unsafe { D3D12CreateDevice(adapter, D3D_FEATURE_LEVEL_12_0, &mut dev) }
-            .map_err(|e| WlError::new(ErrorKind::Unsupported, format!("D3D12CreateDevice (feature level 12_0): {e}")))?;
-        let device5: ID3D12Device5 = dev
-            .ok_or_else(|| internal("D3D12CreateDevice returned no device"))?
-            .cast()
-            .map_err(|e| WlError::new(ErrorKind::Unsupported, format!("ID3D12Device5 unavailable: {e}")))?;
-
-        let mut sm = D3D12_FEATURE_DATA_SHADER_MODEL { HighestShaderModel: D3D_SHADER_MODEL_6_6 };
-        if check_feature(&device5, D3D12_FEATURE_SHADER_MODEL, &mut sm).is_err() || sm.HighestShaderModel.0 < D3D_SHADER_MODEL_6_6.0 {
-            return Err(missing("shader model 6.6"));
-        }
-        if need == QueueNeed::RayQuery {
-            let mut o5 = D3D12_FEATURE_DATA_D3D12_OPTIONS5::default();
-            if check_feature(&device5, D3D12_FEATURE_D3D12_OPTIONS5, &mut o5).is_err()
-                || o5.RaytracingTier.0 < D3D12_RAYTRACING_TIER_1_1.0
-            {
-                return Err(missing("DXR tier 1.1 (inline ray queries)"));
+        let (index, device5) = match device {
+            Some(i) => {
+                let Some((adapter, _)) = adapters.get(i as usize) else {
+                    return Err(WlError::new(
+                        ErrorKind::Config,
+                        format!("no GPU at index {i} ({} found)", adapters.len()),
+                    ));
+                };
+                (i, create_checked(adapter, i, need)?)
             }
-        }
-        if need == QueueNeed::Graphics {
-            let mut o = D3D12_FEATURE_DATA_D3D12_OPTIONS::default();
-            if check_feature(&device5, D3D12_FEATURE_D3D12_OPTIONS, &mut o).is_err() || !o.OutputMergerLogicOp.as_bool() {
-                return Err(missing("output-merger logic ops"));
+            // The first adapter that creates a device and has the features this workload needs.
+            None => {
+                let mut first_reason: Option<WlError> = None;
+                let mut found = None;
+                for (i, (adapter, _)) in adapters.iter().enumerate() {
+                    let i = u32::try_from(i).unwrap_or(u32::MAX);
+                    match create_checked(adapter, i, need) {
+                        Ok(d) => {
+                            found = Some((i, d));
+                            break;
+                        }
+                        Err(e) => {
+                            first_reason.get_or_insert(e);
+                        }
+                    }
+                }
+                match found {
+                    Some(f) => f,
+                    None => {
+                        return Err(first_reason
+                            .unwrap_or_else(|| WlError::new(ErrorKind::Unsupported, "no usable D3D12 adapter found")));
+                    }
+                }
             }
-        }
+        };
+        let (adapter, desc) = &adapters[index as usize];
 
         let qd = D3D12_COMMAND_QUEUE_DESC {
             Type: D3D12_COMMAND_LIST_TYPE_DIRECT,
@@ -1031,12 +1084,7 @@ impl GpuBackend for Dx {
         }
         let info_queue = if debug { device5.cast::<ID3D12InfoQueue>().ok() } else { None };
 
-        let luid_b = {
-            let mut b = [0u8; 8];
-            b[0..4].copy_from_slice(&desc.AdapterLuid.LowPart.to_le_bytes());
-            b[4..8].copy_from_slice(&desc.AdapterLuid.HighPart.to_le_bytes());
-            b
-        };
+        let luid_b = luid_bytes(desc.AdapterLuid);
         // SAFETY: valid adapter; the GUID pointer lives across the call.
         let umd_version = unsafe { adapter.CheckInterfaceSupport(&IDXGIDevice::IID) }.ok().map(|v| {
             let v = v as u64;

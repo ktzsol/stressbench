@@ -11,15 +11,13 @@ use workload_api::frametime::{FrameHist, HIST_PREFIX, bucket_bounds_ns, decode};
 /// Caveat shown under the report section.
 pub const FRAME_TIMES_NOTE: &str = "GPU render time per frame, off-screen (not display pacing). Percentiles are \
     approximate (±4.5%); each batch's first frame is analysed separately.";
-/// Line shown for a gpu.raster*/gpu.rt* run that has no histogram.
+/// Line shown for a gpu.raster/gpu.ray run that has no histogram.
 pub const FRAME_TIMES_UNAVAILABLE: &str = "Frame times: not available (batch over 4096 frames, no GPU timestamps, \
     or an older run).";
 
-/// True for the M6 scenes: id is "gpu.raster", "gpu.rt" or starts with "gpu.raster." / "gpu.rt.".
+/// True for the M6 scenes: the id is exactly "gpu.raster" or "gpu.ray" (either `api`).
 pub fn is_scene_workload(workload_id: &str) -> bool {
-    ["gpu.raster", "gpu.rt"]
-        .iter()
-        .any(|s| workload_id == *s || workload_id.strip_prefix(s).is_some_and(|r| r.starts_with('.')))
+    matches!(workload_id, "gpu.raster" | "gpu.ray")
 }
 
 /// is_scene_workload(workload_id), or a sys.* run whose roles (crate::roles_of_json(devices_json)) include a role

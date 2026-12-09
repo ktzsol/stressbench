@@ -175,7 +175,8 @@ fn builtin_descriptor_is_sane() {
     assert!(validator.is_valid(&d.default_params), "defaults must validate");
     assert_eq!(d.default_params["cpu_workload"], "cpu.fft");
     assert_eq!(d.default_params["mem_workload"], "mem.pattern");
-    assert_eq!(d.default_params["gpu_workload"], "gpu.power");
+    assert_eq!(d.default_params["gpu_workload"], GPU_DEFAULT);
+    assert_eq!(d.default_params["gpu_workload"], "gpu.heat");
 
     let enum_of = |k: &str| -> Vec<String> {
         d.params_schema["properties"][k]["enum"]
@@ -225,6 +226,26 @@ fn schema_conditionals_validate_sub_params() {
     assert!(!valid(json!({ "mem_params": { "pages": "sometimes" } })));
     // The `required` guard: without cpu_workload in the instance the cpu_params branch does not apply.
     assert!(validator.is_valid(&json!({ "cpu_params": { "rounds": 0 } })));
+}
+
+#[test]
+fn gpu_default_is_a_builtin_gpu_workload() {
+    assert!(workloads_gpu::factories().iter().any(|f| f.descriptor().id == GPU_DEFAULT), "{GPU_DEFAULT}");
+}
+
+/// A gpu.compute role reports the unit of its `math` variant (int32 counts IOP, the others FLOP).
+#[test]
+fn gpu_role_ops_unit_follows_the_variant() {
+    let gpu = workloads_gpu::factories();
+    let unit = |user: Value| resolve(Role::Gpu, "gpu.compute", &gpu, &user, -1).expect("resolve").ops_unit;
+    assert_eq!(unit(json!({ "math": "int32" })), "IOP");
+    assert_eq!(unit(json!({ "math": "fp16" })), "FLOP");
+    assert_eq!(unit(json!({ "math": "fp32" })), "FLOP");
+    assert_eq!(unit(json!({})), "FLOP");
+    let heat = resolve(Role::Gpu, "gpu.heat", &gpu, &json!({}), -1).expect("resolve");
+    assert_eq!(heat.ops_unit, "FLOP");
+    // The device index is injected for every built-in GPU workload.
+    assert_eq!(heat.params["device"], -1);
 }
 
 #[test]

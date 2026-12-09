@@ -185,69 +185,63 @@ Throughput unit: `MiB`.
 
 ## GPU
 
-GPU workloads use Vulkan compute or graphics. The workloads with the `.d3d12` suffix use Direct3D 12 instead. All
-GPU workloads run one worker. The `device` parameter picks the GPU. With the default of `-1` the Vulkan workloads use
-the first discrete GPU, or the first usable device if there is none. The D3D12 workloads use the first
-(highest-performance) adapter. `gpu.fp16` needs the Vulkan `shaderFloat16` feature. `gpu.rt` uses
-`VK_KHR_ray_query` and `gpu.rt.d3d12` uses DXR 1.1 inline ray queries, so they need a GPU and driver that support
-them. `gpu.raster` uses Vulkan 1.3 dynamic rendering. GPU load is not a substitute for the vendor's own diagnostics.
+Six GPU workloads cover the shader cores, heat and power, 3D rendering, ray tracing, VRAM and the PCIe link. All of
+them run one worker. The `device` parameter picks the GPU by its position in the Windows high-performance order
+(Direct3D's adapter order: the fastest GPU first, software adapters skipped), the same GPU in both graphics APIs. With
+the default of `-1` the workload uses the first GPU it can run on. GPU load is not a substitute for the vendor's own
+diagnostics.
 
-### `gpu.fp16` — GPU FP16 FMA
+`gpu.compute`, `gpu.heat`, `gpu.vram` and `gpu.pcie` use Vulkan compute only. `gpu.raster` and `gpu.ray` take an
+`api` parameter: `d3d12` (DirectX 12, the default) or `vulkan`. There is no fallback: if the API you chose cannot run
+on the machine, `prepare` fails with an Unsupported error that names the other API to try (`api=vulkan`). Vulkan 1.3
+dynamic rendering is needed for `gpu.raster`, and the ray query extensions (`VK_KHR_ray_query`) or DXR 1.1 inline ray
+queries for `gpu.ray`.
 
-Coupled logistic-map FP16 (packed half2) multiply/FMA chains on the GPU (Vulkan compute, needs shaderFloat16). Every
-iteration's result is read back and compared bit-for-bit with a golden captured at prepare, which also checks that two
-identical runs agree. GPU workloads always run one worker.
+The default raster and ray scenes render at 2560x1440 and are tuned to a game-like frame rate on a fast GPU (the
+reference RTX 5080 runs them at about 120 FPS). On a slower GPU lower `width` and `height` or the scene knobs; when a
+frame is too slow, the `prepare` error says which knobs to lower.
 
-Stresses: GPU shader cores · FP16 math · moderate GPU heat.
+### `gpu.compute` — GPU Compute
 
-Throughput unit: `FLOP`.
+Use it to check that the shader cores are stable and fast at raw math. Any error means the core overclock or undervolt
+is unstable: lower the core offset or undo the undervolt. A low score next to the reference or your history: check
+clocks, power limit and temperatures. Runs long math chains on every shader core and compares every result bit for bit
+with a stored golden.
 
-| Parameter | Type | Default | Allowed values | Description |
-|---|---|---|---|---|
-| `elements` | integer | `8388608` | 8192 to 67108864 | Total half-precision values (a multiple of 2048) |
-| `inner_iters` | integer | `1024` | 1 to 65536 | Math steps per dispatch |
-| `device` | integer | `-1` | -1 to 15 | GPU to use, in Vulkan order (-1 = first discrete GPU, else first usable) |
-| `target_ms` | integer | `50` | 10 to 250 | Target GPU time per batch, in ms |
+The `math` parameter picks the chain. `fp32` runs chaotic logistic-map multiply/FMA chains on 32-bit floats. `fp16`
+runs coupled logistic-map chains on packed half-precision pairs (needs the Vulkan `shaderFloat16` feature). `int32`
+runs bijective 32-bit integer hash chains (shift, xor, multiply). Every iteration's result is read back and compared
+bit for bit with a golden captured at prepare, which also checks that two identical runs agree. Each `math` has its own
+reference score and its own unit.
 
-### `gpu.fp32` — GPU FP32 FMA
+Stresses: GPU shader cores · FP32, FP16 or INT32 math · moderate GPU heat.
 
-Chaotic logistic-map FP32 multiply/FMA chains on the GPU (Vulkan compute). The result of every iteration is read back
-and compared bit-for-bit with a golden captured at prepare, which also checks that two identical runs agree. GPU
-workloads always run one worker.
-
-Stresses: GPU shader cores · FP32 math · moderate GPU heat.
-
-Throughput unit: `FLOP`.
-
-| Parameter | Type | Default | Allowed values | Description |
-|---|---|---|---|---|
-| `elements` | integer | `4194304` | 4096 to 33554432 | Total floats (a multiple of 1024) |
-| `inner_iters` | integer | `1024` | 1 to 65536 | Math steps per dispatch |
-| `device` | integer | `-1` | -1 to 15 | GPU to use, in Vulkan order (-1 = first discrete GPU, else first usable) |
-| `target_ms` | integer | `50` | 10 to 250 | Target GPU time per batch, in ms |
-
-### `gpu.int` — GPU INT32 hash
-
-Bijective 32-bit integer hash chains (shift/xor/multiply) on the GPU (Vulkan compute). Every iteration's result is
-read back and compared bit-for-bit with a golden captured at prepare, which also checks that two identical runs agree.
-GPU workloads always run one worker.
-
-Stresses: GPU shader cores · integer math · moderate GPU heat.
-
-Throughput unit: `IOP`.
+Throughput unit: `FLOP` (`IOP` for `math=int32`).
 
 | Parameter | Type | Default | Allowed values | Description |
 |---|---|---|---|---|
-| `elements` | integer | `4194304` | 4096 to 33554432 | Total 32-bit words (a multiple of 1024) |
+| `math` | string | `fp32` | `fp32`, `fp16`, `int32` | Math type |
+| `elements` | integer | `4194304` | 4096 to 33554432 | Work size in 32-bit values (fp16 packs two halves in each), a multiple of 1024 |
 | `inner_iters` | integer | `1024` | 1 to 65536 | Math steps per dispatch |
-| `device` | integer | `-1` | -1 to 15 | GPU to use, in Vulkan order (-1 = first discrete GPU, else first usable) |
+| `device` | integer | `-1` | -1 to 15 | GPU to use, in Windows high-performance order (-1 = the first GPU this workload can use) |
 | `target_ms` | integer | `50` | 10 to 250 | Target GPU time per batch, in ms |
 
-### `gpu.power` — GPU power virus
+`math` options:
 
-Sustained maximum-power GPU load (Vulkan compute): FP32 FMA chains, INT32 hash steps and random reads from a large
-VRAM buffer of random data, all in one kernel. The full state is compared with a golden held in GPU memory by a check
-pass after every iteration; only a small error report is read back. GPU workloads always run one worker.
+- `fp32`: Default. 32-bit float multiply-add.
+- `fp16`: Packed half-precision multiply-add (needs shaderFloat16).
+- `int32`: 32-bit integer hash.
+
+### `gpu.heat` — GPU Heat
+
+Use it to check that cooling and power delivery hold the GPU at maximum power. Errors mean the GPU is unstable at full
+power: back off the overclock or undervolt, or check the power supply. Clocks that fall as temperatures rise point to
+cooling or the power limit. Mixes FP32 multiply-add chains, INT32 hash chains and random VRAM reads in one kernel and
+checks the results on the GPU every pass.
+
+The load is a sustained maximum-power Vulkan compute kernel. The full state is compared with a golden held in GPU
+memory by a check pass after every iteration; only a small error report is read back. It is the GPU workload that
+`sys.combined` runs by default.
 
 Stresses: GPU power delivery · GPU cooling · GPU shader cores · maximum GPU heat.
 
@@ -259,16 +253,23 @@ Throughput unit: `FLOP`.
 | `lanes` | integer | `1048576` | 16384 to 16777216 | GPU threads (a multiple of 256) |
 | `alu_steps` | integer | `1536` | 1 to 4096 | Math steps per memory round |
 | `inner_iters` | integer | `8` | 1 to 65536 | Memory rounds per dispatch |
-| `device` | integer | `-1` | -1 to 15 | GPU to use, in Vulkan order (-1 = first discrete GPU, else first usable) |
+| `device` | integer | `-1` | -1 to 15 | GPU to use, in Windows high-performance order (-1 = the first GPU this workload can use) |
 | `target_ms` | integer | `100` | 10 to 250 | Target GPU time per batch, in ms |
 
-### `gpu.raster` — GPU raster scene
+### `gpu.raster` — GPU Raster
 
-Offscreen rasterization load (Vulkan 1.3 dynamic rendering): an animated grid of procedurally generated tori with
-depth testing and a Blinn-Phong pixel shader with extra procedural ALU work, rendered frame after frame without a
-window. The color logic op is XOR, so the final image accumulates every fragment of every frame; it is compared with a
-golden held in GPU memory by a check pass after every iteration and only a small error report is read back. GPU
-workloads always run one worker.
+Use it to check that the GPU is stable and fast under a game-like 3D load. Errors mean the core overclock or undervolt
+fails under 3D: back off. A low score points to throttling, the power limit or the driver. A wide frame-time spread
+shows stutter. Renders a scene of animated objects off-screen with depth test and lighting, and checks the image on the
+GPU against a golden. Runs on DirectX 12 or Vulkan (`api`).
+
+The scene is an animated grid of procedurally generated tori with depth testing and a Blinn-Phong pixel shader with
+extra procedural ALU work, rendered frame after frame without a window. The color logic op is XOR (on an R8G8B8A8_UINT
+render target in Direct3D 12), so the final image accumulates every fragment of every frame; it is compared with a
+golden held in GPU memory by a check pass after every iteration and only a small error report is read back.
+
+The default scene is 2560x1440, tuned to about 120 FPS on the reference RTX 5080. It has no reference yet: the score
+shows "no reference" until it is measured.
 
 Each iteration also records the GPU time of every frame as a frame-time histogram (metrics `ft_min_ms`,
 `ft_max_ms`, `ft_first_ms`, `ft_hist_<i>`; log buckets, 8 per octave from 1 µs) when the GPU supports
@@ -281,48 +282,35 @@ Throughput unit: `pixel`.
 
 | Parameter | Type | Default | Allowed values | Description |
 |---|---|---|---|---|
-| `width` | integer | `1920` | 64 to 7680 | Render width in pixels |
-| `height` | integer | `1080` | 64 to 4320 | Render height in pixels |
+| `api` | string | `d3d12` | `d3d12`, `vulkan` | Graphics API |
+| `width` | integer | `2560` | 64 to 7680 | Render width in pixels |
+| `height` | integer | `1440` | 64 to 4320 | Render height in pixels |
 | `objects` | integer | `1024` | 1 to 65536 | Objects in the scene |
 | `detail` | integer | `48` | 3 to 256 | Mesh detail (2 × detail² triangles per object) |
 | `shade_iters` | integer | `16` | 0 to 256 | Shading work per pixel |
-| `device` | integer | `-1` | -1 to 15 | GPU to use, in Vulkan order (-1 = first discrete GPU, else first usable) |
+| `device` | integer | `-1` | -1 to 15 | GPU to use, in Windows high-performance order (-1 = the first GPU this workload can use) |
 | `target_ms` | integer | `100` | 10 to 250 | Target GPU time per batch, in ms |
 
-### `gpu.raster.d3d12` — GPU raster scene (D3D12)
+`api` options:
 
-Offscreen rasterization load (Direct3D 12 graphics pipeline): an animated grid of procedurally generated tori with
-depth testing and a Blinn-Phong pixel shader with extra procedural ALU work, rendered frame after frame without a
-window. The XOR logic op runs on an R8G8B8A8_UINT render target. The color logic op is XOR, so the final image
-accumulates every fragment of every frame; it is compared with a golden held in GPU memory by a check pass after every
-iteration and only a small error report is read back. GPU workloads always run one worker.
+- `d3d12`: Default. DirectX 12 (Windows only).
+- `vulkan`: Vulkan 1.3 dynamic rendering.
 
-Each iteration also records the GPU time of every frame as a frame-time histogram (metrics `ft_min_ms`,
-`ft_max_ms`, `ft_first_ms`, `ft_hist_<i>`; log buckets, 8 per octave from 1 µs) when the GPU supports
-timestamps; frames are rendered offscreen back to back, so this is GPU render time per frame, not display frame
-pacing.
+### `gpu.ray` — GPU Ray
 
-Stresses: GPU 3D pipeline · GPU shader cores · game-like load · high GPU heat.
+Use it to check that the ray-tracing units are stable and fast. They can fail before the shader cores on an overclock or
+undervolt, so errors here mean back off even when other GPU tests pass. A low score points to throttling or the power
+limit. Traces several rays per pixel through a scene of objects with inline ray queries and checks the image on the GPU
+against a golden. Runs on DirectX 12 or Vulkan (`api`).
 
-Throughput unit: `pixel`.
+The scene is a device-built acceleration structure of instanced, procedurally generated tori, traced from an
+orthographic camera, one thread per pixel, with several data-dependent rays per pixel per frame (`VK_KHR_ray_query` in
+a compute shader on Vulkan, DXR 1.1 inline ray queries on Direct3D 12); every hit is folded into a per-pixel hash. The
+result of each iteration is compared with a golden held in GPU memory by a check pass and only a small error report is
+read back. Throughput is reported in rays.
 
-| Parameter | Type | Default | Allowed values | Description |
-|---|---|---|---|---|
-| `width` | integer | `1920` | 64 to 7680 | Render width in pixels |
-| `height` | integer | `1080` | 64 to 4320 | Render height in pixels |
-| `objects` | integer | `1024` | 1 to 65536 | Objects in the scene |
-| `detail` | integer | `48` | 3 to 256 | Mesh detail (2 × detail² triangles per object) |
-| `shade_iters` | integer | `16` | 0 to 256 | Shading work per pixel |
-| `device` | integer | `-1` | -1 to 15 | GPU to use, in Windows high-performance order (-1 = the first) |
-| `target_ms` | integer | `100` | 10 to 250 | Target GPU time per batch, in ms |
-
-### `gpu.rt` — GPU ray query
-
-Ray-tracing load (VK_KHR_ray_query in a compute shader, no window): a device-built acceleration structure of
-instanced, procedurally generated tori is traced with an orthographic camera, one thread per pixel, with several data-
-dependent rays per pixel per frame; every hit is folded into a per-pixel hash. The result of each iteration is
-compared with a golden held in GPU memory by a check pass and only a small error report is read back. Throughput is
-reported in rays. GPU workloads always run one worker.
+The default scene is 2560x1440, tuned to about 120 FPS on the reference RTX 5080. It has no reference yet: the score
+shows "no reference" until it is measured.
 
 Each iteration also records the GPU time of every frame as a frame-time histogram (metrics `ft_min_ms`,
 `ft_max_ms`, `ft_first_ms`, `ft_hist_<i>`; log buckets, 8 per octave from 1 µs) when the GPU supports
@@ -335,51 +323,33 @@ Throughput unit: `ray`.
 
 | Parameter | Type | Default | Allowed values | Description |
 |---|---|---|---|---|
-| `width` | integer | `1920` | 64 to 7680 | Image width in pixels |
-| `height` | integer | `1080` | 64 to 4320 | Image height in pixels |
+| `api` | string | `d3d12` | `d3d12`, `vulkan` | Graphics API |
+| `width` | integer | `2560` | 64 to 7680 | Image width in pixels |
+| `height` | integer | `1440` | 64 to 4320 | Image height in pixels |
 | `rays` | integer | `4` | 1 to 64 | Rays per pixel per frame |
 | `objects` | integer | `4096` | 1 to 262144 | Objects in the scene |
 | `detail` | integer | `64` | 3 to 512 | Mesh detail (2 × detail² triangles per object) |
-| `device` | integer | `-1` | -1 to 15 | GPU to use, in Vulkan order (-1 = first discrete GPU, else first usable) |
+| `device` | integer | `-1` | -1 to 15 | GPU to use, in Windows high-performance order (-1 = the first GPU this workload can use) |
 | `target_ms` | integer | `100` | 10 to 2000 | Target GPU time per batch, in ms |
 
-### `gpu.rt.d3d12` — GPU ray query (D3D12)
+`api` options:
 
-Ray-tracing load (DXR 1.1 inline ray queries in a compute shader, no window): a device-built acceleration structure of
-instanced, procedurally generated tori is traced with an orthographic camera, one thread per pixel, with several data-
-dependent rays per pixel per frame; every hit is folded into a per-pixel hash. The result of each iteration is
-compared with a golden held in GPU memory by a check pass and only a small error report is read back. Throughput is
-reported in rays. GPU workloads always run one worker.
+- `d3d12`: Default. DirectX 12 (Windows only).
+- `vulkan`: Vulkan.
 
-Each iteration also records the GPU time of every frame as a frame-time histogram (metrics `ft_min_ms`,
-`ft_max_ms`, `ft_first_ms`, `ft_hist_<i>`; log buckets, 8 per octave from 1 µs) when the GPU supports
-timestamps; frames are rendered offscreen back to back, so this is GPU render time per frame, not display frame
-pacing.
+### `gpu.vram` — GPU VRAM Stability
 
-Stresses: GPU ray-tracing units · VRAM access · high GPU heat.
+Use it to check that every VRAM bit is reliable. Any error means the memory clock or overclock is unstable: lower it.
+Errors at stock clocks mean a faulty card. Writes solid, checker, walking-one, random and own-address patterns and their
+inverses over most free VRAM and checks them on the GPU.
 
-Throughput unit: `ray`.
-
-| Parameter | Type | Default | Allowed values | Description |
-|---|---|---|---|---|
-| `width` | integer | `1920` | 64 to 7680 | Image width in pixels |
-| `height` | integer | `1080` | 64 to 4320 | Image height in pixels |
-| `rays` | integer | `4` | 1 to 64 | Rays per pixel per frame |
-| `objects` | integer | `4096` | 1 to 262144 | Objects in the scene |
-| `detail` | integer | `64` | 3 to 512 | Mesh detail (2 × detail² triangles per object) |
-| `device` | integer | `-1` | -1 to 15 | GPU to use, in Windows high-performance order (-1 = the first) |
-| `target_ms` | integer | `100` | 10 to 2000 | Target GPU time per batch, in ms |
-
-### `gpu.vram` — GPU VRAM pattern test
-
-Clean-room VRAM pattern test (Vulkan compute); no compatibility or score parity with other GPU memory testers is
-claimed. Fills most of the free VRAM budget with solid, checkerboard, walking-one, random and own-address patterns,
-each followed by its inversion. Every word is checked on the GPU against its computed expected value in the same pass
-that writes the next pattern, so each pass reads and writes all tested VRAM once; one iteration sweeps about 50 ms
-worth of VRAM chunks of the current pass. Errors report the offset in the tested VRAM (not a physical address),
-expected/got and the flipped bits. Only errors that escape the memory's own ECC/EDC and retry are visible. Close other
-GPU applications first: VRAM used by others shrinks the budget, and Windows can page an over-committed allocation to
-system memory. GPU workloads always run one worker.
+This is a clean-room VRAM pattern test (Vulkan compute); no compatibility or score parity with other GPU memory testers
+is claimed. It fills most of the free VRAM budget with the patterns, each followed by its inversion. Every word is
+checked on the GPU against its computed expected value in the same pass that writes the next pattern, so each pass
+reads and writes all tested VRAM once; one iteration sweeps about 50 ms worth of VRAM chunks of the current pass.
+Errors report the offset in the tested VRAM (not a physical address), expected/got and the flipped bits. Only errors
+that escape the memory's own ECC/EDC and retry are visible. Close other GPU applications first: VRAM used by others
+shrinks the budget, and Windows can page an over-committed allocation to system memory.
 
 Stresses: VRAM stability · GPU memory controller · moderate GPU heat.
 
@@ -390,7 +360,7 @@ Throughput unit: `MiB`.
 | `test` | string | `cycle` | `cycle`, `solid`, `checker`, `walking`, `random`, `address` | Test pattern |
 | `vram_pct` | integer | `80` | 1 to 95 | Share of free VRAM to test, in percent; ignored if size_mib > 0 |
 | `size_mib` | integer | `0` | 0 to 262144 | VRAM to test, in MiB; 0 = use vram_pct |
-| `device` | integer | `-1` | -1 to 15 | GPU to use, in Vulkan order (-1 = first discrete GPU, else first usable) |
+| `device` | integer | `-1` | -1 to 15 | GPU to use, in Windows high-performance order (-1 = the first GPU this workload can use) |
 
 `test` options:
 
@@ -401,9 +371,13 @@ Throughput unit: `MiB`.
 - `random`: Fresh random data each round. Best for rare overclock or undervolt errors.
 - `address`: Each word holds its own index. Finds data landing in the wrong place.
 
-### `gpu.pcie` — PCIe copy bandwidth
+### `gpu.pcie` — GPU PCIe Link
 
-Measures host to device, device to host and simultaneous both-direction copy bandwidth (Vulkan) between system-memory
+Use it to check that the PCIe link runs at full speed and moves data intact. A low rate points to a card that is not
+fully seated, the wrong slot, a riser or the BIOS link setting (see `stressbench pcie`). Errors point to a link or riser
+fault. Copies host to device, device to host and both at once through system memory and checks every copy.
+
+It measures host to device, device to host and simultaneous both-direction copy bandwidth (Vulkan) between system-memory
 staging buffers and VRAM, and verifies that the copied data arrives intact. The staging buffers are required to be
 system memory (not DEVICE_LOCAL), so every copy crosses the PCIe link; on an integrated/UMA GPU the workload fails
 with an Unsupported error because nothing would cross a bus. The bidirectional phase is one submission with both
@@ -411,8 +385,7 @@ copies; the driver or copy engine may serialize them on a single queue. A degrad
 shows up as a throughput drop. The headline MiB/s is the whole-iteration rate and includes the content check; the
 exact per-direction rates are in the iteration metrics `result.h2d_gbs`, `result.d2h_gbs` and `result.bidir_gbs`
 (GB/s). The check validates the final contents of each copy path, one sixteenth of the buffer per iteration
-(rotating slice), not every rep. To read the current link state use `stressbench pcie`. GPU workloads always run one
-worker.
+(rotating slice), not every rep. To read the current link state use `stressbench pcie`.
 
 Stresses: PCIe link · RAM to VRAM copies · light heat.
 
@@ -422,7 +395,7 @@ Throughput unit: `MiB`.
 |---|---|---|---|---|
 | `size_mib` | integer | `256` | 16 to 2048 | Copy size in MiB |
 | `reps` | integer | `16` | 1 to 64 | Timed rounds per iteration |
-| `device` | integer | `-1` | -1 to 15 | GPU to use, in Vulkan order (-1 = first discrete GPU, else first usable) |
+| `device` | integer | `-1` | -1 to 15 | GPU to use, in Windows high-performance order (-1 = the first GPU this workload can use) |
 
 ## System
 
@@ -492,9 +465,9 @@ stressbench run sys.combined -p gpu_workload=none --threads 8 --duration 60s
 |---|---|---|---|---|
 | `cpu_workload` | string | `cpu.fft` | any `cpu.*` workload | CPU workload |
 | `mem_workload` | string | `mem.pattern` | any `mem.*` workload | Memory workload |
-| `gpu_workload` | string | `gpu.power` | any `gpu.*` workload, `none` | GPU workload (none = no GPU load) |
+| `gpu_workload` | string | `gpu.heat` | any `gpu.*` workload, `none` | GPU workload (none = no GPU load) |
 | `mem_threads` | integer | `2` | 0 to 256 | Memory workload threads (0 = no memory load) |
-| `gpu_device` | integer | `-1` | -1 to 15 | GPU index for that workload's API (-1 = auto) |
+| `gpu_device` | integer | `-1` | -1 to 15 | GPU to use, in Windows high-performance order (-1 = auto) |
 | `cpu_params` | object | `{}` | the chosen CPU workload's parameters | CPU workload parameters; omitted keys use defaults |
 | `mem_params` | object | `{}` | the chosen memory workload's parameters | Memory workload parameters; omitted keys use defaults |
 | `gpu_params` | object | `{}` | the chosen GPU workload's parameters, without `device` | GPU workload parameters, without device |

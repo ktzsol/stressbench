@@ -96,51 +96,27 @@ pub static REFERENCES: &[Reference] = &[
         ignore_params: &[],
     },
     Reference {
-        workload_id: "gpu.fp32",
-        version: "0.2.0",
-        variant: "",
+        workload_id: "gpu.compute",
+        version: "0.3.0",
+        variant: "fp32",
         ops_per_sec: 4.013e13,
-        params_json: r#"{"device":-1,"elements":4194304,"inner_iters":1024,"target_ms":50}"#,
+        params_json: r#"{"device":-1,"elements":4194304,"inner_iters":1024,"math":"fp32","target_ms":50}"#,
         ignore_params: GPU_IGNORE,
     },
     Reference {
-        workload_id: "gpu.fp16",
-        version: "0.1.0",
-        variant: "",
+        workload_id: "gpu.compute",
+        version: "0.3.0",
+        variant: "fp16",
         ops_per_sec: 4.813e13,
-        params_json: r#"{"device":-1,"elements":8388608,"inner_iters":1024,"target_ms":50}"#,
+        params_json: r#"{"device":-1,"elements":4194304,"inner_iters":1024,"math":"fp16","target_ms":50}"#,
         ignore_params: GPU_IGNORE,
     },
     Reference {
-        workload_id: "gpu.int",
-        version: "0.1.0",
-        variant: "",
+        workload_id: "gpu.compute",
+        version: "0.3.0",
+        variant: "int32",
         ops_per_sec: 4.540e13,
-        params_json: r#"{"device":-1,"elements":4194304,"inner_iters":1024,"target_ms":50}"#,
-        ignore_params: GPU_IGNORE,
-    },
-    Reference {
-        workload_id: "gpu.raster",
-        version: "0.1.0",
-        variant: "",
-        ops_per_sec: 4.610e9,
-        params_json: r#"{"detail":48,"device":-1,"height":1080,"objects":1024,"shade_iters":16,"target_ms":100,"width":1920}"#,
-        ignore_params: GPU_IGNORE,
-    },
-    Reference {
-        workload_id: "gpu.raster.d3d12",
-        version: "0.1.0",
-        variant: "",
-        ops_per_sec: 4.673e9,
-        params_json: r#"{"detail":48,"device":-1,"height":1080,"objects":1024,"shade_iters":16,"target_ms":100,"width":1920}"#,
-        ignore_params: GPU_IGNORE,
-    },
-    Reference {
-        workload_id: "gpu.rt.d3d12",
-        version: "0.1.0",
-        variant: "",
-        ops_per_sec: 1.116e10,
-        params_json: r#"{"detail":64,"device":-1,"height":1080,"objects":4096,"rays":4,"target_ms":100,"width":1920}"#,
+        params_json: r#"{"device":-1,"elements":4194304,"inner_iters":1024,"math":"int32","target_ms":50}"#,
         ignore_params: GPU_IGNORE,
     },
     Reference {
@@ -162,7 +138,7 @@ pub static REFERENCES: &[Reference] = &[
 ];
 
 /// Workloads that are tests or stressors, never scored.
-pub const NOT_BENCHMARKS: &[&str] = &["mem.pattern", "gpu.vram", "gpu.power", "gpu.pcie", "storage.slc", "sys.combined"];
+pub const NOT_BENCHMARKS: &[&str] = &["mem.pattern", "gpu.vram", "gpu.heat", "gpu.pcie", "storage.slc", "sys.combined"];
 
 /// Mirror of a built-in descriptor's variant selector (params_schema "x-variant"); scoring runs at read time
 /// without descriptors. The cli test `every_builtin_benchmark_has_a_current_reference` checks it equals the
@@ -186,8 +162,27 @@ impl VariantSelector {
     }
 }
 
-/// Built-in workloads that declare a variant selector. Empty until a workload declares one.
-pub static VARIANT_SELECTORS: &[VariantSelector] = &[];
+/// Built-in workloads that declare a variant selector: gpu.compute (`math`), gpu.raster and gpu.ray (`api`).
+pub static VARIANT_SELECTORS: &[VariantSelector] = &[
+    VariantSelector {
+        workload_id: "gpu.compute",
+        param: "math",
+        default: "fp32",
+        variants: &[("fp32", "FLOP"), ("fp16", "FLOP"), ("int32", "IOP")],
+    },
+    VariantSelector {
+        workload_id: "gpu.raster",
+        param: "api",
+        default: "d3d12",
+        variants: &[("d3d12", "pixel"), ("vulkan", "pixel")],
+    },
+    VariantSelector {
+        workload_id: "gpu.ray",
+        param: "api",
+        default: "d3d12",
+        variants: &[("d3d12", "ray"), ("vulkan", "ray")],
+    },
+];
 
 /// The mirrored selector of a workload, if it declares one.
 pub fn selector(workload_id: &str) -> Option<&'static VariantSelector> {
@@ -303,9 +298,43 @@ mod tests {
         assert!(reference("cpu.nope", "1.0.0").is_none());
         assert!(has_any_reference("cpu.fft"));
         assert!(!has_any_reference("cpu.nope"));
-        // gpu.rt (Vulkan) deliberately has no reference; the D3D12 variant does.
-        assert!(!has_any_reference("gpu.rt"));
-        assert!(has_any_reference("gpu.rt.d3d12"));
+        // The raster and ray scenes were retuned and wait for a reference run; gpu.compute has its rows.
+        assert!(!has_any_reference("gpu.raster"));
+        assert!(!has_any_reference("gpu.ray"));
+        assert!(has_any_reference("gpu.compute"));
+    }
+
+    #[test]
+    fn gpu_lineup_references() {
+        // Raster and ray have no row, whatever the api: not scored, no fallback.
+        for (id, unit) in [("gpu.raster", "pixel"), ("gpu.ray", "ray")] {
+            for variant in [Some("d3d12"), Some("vulkan"), None] {
+                for version in ["0.1.0", "0.2.0"] {
+                    assert_eq!(lookup(id, version, variant), RefLookup::Missing, "{id} {version} {variant:?}");
+                }
+            }
+            let sel = selector(id).expect("selector");
+            assert_eq!((sel.param, sel.default), ("api", "d3d12"));
+            assert_eq!((sel.unit("d3d12"), sel.unit("vulkan")), (Some(unit), Some(unit)));
+        }
+        // gpu.compute: every math resolves to its own row, in its own unit.
+        let sel = selector("gpu.compute").expect("selector");
+        assert_eq!((sel.param, sel.default), ("math", "fp32"));
+        for (variant, unit, ops) in [("fp32", "FLOP", 4.013e13), ("fp16", "FLOP", 4.813e13), ("int32", "IOP", 4.540e13)] {
+            let want = reference_variant("gpu.compute", "0.3.0", variant).expect(variant);
+            assert_eq!(lookup("gpu.compute", "0.3.0", Some(variant)), RefLookup::Exact(want), "{variant}");
+            assert_eq!(sel.unit(variant), Some(unit), "{variant}");
+            assert_eq!(want.ops_per_sec, ops, "{variant}");
+        }
+        // An unknown math, or an unknown variant, has no row to borrow (units differ across the variants).
+        assert_eq!(lookup("gpu.compute", "0.3.0", None), RefLookup::Missing);
+        assert_eq!(lookup("gpu.compute", "0.3.0", Some("bf16")), RefLookup::Missing);
+        // A stale version never matches.
+        assert_eq!(lookup("gpu.compute", "0.2.0", Some("fp32")), RefLookup::Missing);
+        // The removed ids have no row.
+        for old in ["gpu.fp32", "gpu.fp16", "gpu.int", "gpu.raster.d3d12", "gpu.rt.d3d12"] {
+            assert!(!has_any_reference(old), "{old}");
+        }
     }
 
     #[test]

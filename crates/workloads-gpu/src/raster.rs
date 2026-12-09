@@ -1,9 +1,11 @@
-//! `gpu.raster` (Vulkan 1.3 dynamic rendering) and `gpu.raster.d3d12` (Direct3D 12, Windows only): an offscreen,
-//! procedurally generated, animated 3D scene drawn with a graphics pipeline (no window, no swapchain, no assets);
-//! one generic `Raster<B>` serves both backends. The GPU time of the rendered frames is measured with
+//! `gpu.raster` (Vulkan 1.3 dynamic rendering or Direct3D 12, chosen by the `api` param; D3D12 on Windows only): an
+//! offscreen, procedurally generated, animated 3D scene drawn with a graphics pipeline (no window, no swapchain, no
+//! assets); one generic `Raster<B>` serves both backends. The GPU time of the rendered frames is measured with
 //! timestamps. The color logic op is XOR, so the final image is the XOR accumulation of every fragment of every frame;
 //! after each iteration a GPU check pass (`check::EqCheck`) compares that image with a golden frame that lives in GPU
 //! memory, and only the small error report is read back.
+use crate::DEVICE_TEXT;
+use crate::api::ApiSwitch;
 use crate::chain::{MAX_SUBMIT_MS, param_i64, param_u64};
 use crate::check::{EqCheck, describe_report};
 use crate::backend::{BufCopy, BufKind, GfxJob, GfxPass, GpuBackend, ImageKind, MAX_TIMED_FRAMES, QueueNeed, Shader};
@@ -42,15 +44,15 @@ const PS: Shader = Shader {
 
 /// Push constants: 8 u32 words, the same layout as `Push` in raster_common.hlsli.
 const PUSH_BYTES: u32 = 32;
-/// Slots in the GPU check report (same as gpu.power).
+/// Slots in the GPU check report (same as gpu.heat).
 const MAX_RECORDS: u32 = 64;
 const DEFAULT_TARGET_MS: u64 = 100;
 const MIN_WIDTH: u64 = 64;
 const MAX_WIDTH: u64 = 7680;
-const DEFAULT_WIDTH: u64 = 1920;
+const DEFAULT_WIDTH: u64 = 2560;
 const MIN_HEIGHT: u64 = 64;
 const MAX_HEIGHT: u64 = 4320;
-const DEFAULT_HEIGHT: u64 = 1080;
+const DEFAULT_HEIGHT: u64 = 1440;
 const MAX_OBJECTS: u64 = 65_536;
 const DEFAULT_OBJECTS: u64 = 1024;
 const MIN_DETAIL: u64 = 3;
@@ -62,97 +64,79 @@ const MAX_FRAMES: f64 = 4096.0;
 
 pub(crate) struct RasterFactory;
 
-/// `gpu.raster.d3d12` (Windows only): the same generic workload over the D3D12 backend.
-#[cfg(windows)]
-pub(crate) struct RasterD3d12Factory;
-
-const VULKAN_DEVICE_TEXT: &str =
-    "GPU to use, in Vulkan order (-1 = first discrete GPU, else first usable)";
-
-/// The shared descriptor body; only id, name, description and the `device` parameter text differ per backend.
-fn raster_descriptor(id: &str, name: &str, description: &str, device_text: &str) -> Descriptor {
-    Descriptor {
-        id: id.into(),
-        version: "0.1.0".into(),
-        class: WorkloadClass::Gpu,
-        name: name.into(),
-        description: description.into(),
-        stresses: vec!["GPU 3D pipeline".to_string(), "GPU shader cores".to_string(), "game-like load".to_string(), "high GPU heat".to_string()],
-        params_schema: json!({
-            "$schema": "https://json-schema.org/draft/2020-12/schema",
-            "type": "object",
-            "additionalProperties": false,
-            "x-order": ["width", "height", "objects", "detail", "shade_iters", "device", "target_ms"],
-            "properties": {
-                "width": {
-                    "type": "integer", "minimum": MIN_WIDTH, "maximum": MAX_WIDTH, "default": DEFAULT_WIDTH,
-                    "description": "Render width in pixels"
-                },
-                "height": {
-                    "type": "integer", "minimum": MIN_HEIGHT, "maximum": MAX_HEIGHT, "default": DEFAULT_HEIGHT,
-                    "description": "Render height in pixels"
-                },
-                "objects": {
-                    "type": "integer", "minimum": 1, "maximum": MAX_OBJECTS, "default": DEFAULT_OBJECTS,
-                    "description": "Objects in the scene"
-                },
-                "detail": {
-                    "type": "integer", "minimum": MIN_DETAIL, "maximum": MAX_DETAIL, "default": DEFAULT_DETAIL,
-                    "description": "Mesh detail (2 × detail² triangles per object)"
-                },
-                "shade_iters": {
-                    "type": "integer", "minimum": 0, "maximum": MAX_SHADE, "default": DEFAULT_SHADE,
-                    "description": "Shading work per pixel"
-                },
-                "target_ms": {
-                    "type": "integer", "minimum": 10, "maximum": 250, "default": DEFAULT_TARGET_MS,
-                    "description": "Target GPU time per batch, in ms"
-                },
-                "device": {
-                    "type": "integer", "minimum": -1, "maximum": 15, "default": -1,
-                    "description": device_text
-                }
-            }
-        }),
-        default_params: json!({
-            "width": DEFAULT_WIDTH, "height": DEFAULT_HEIGHT, "objects": DEFAULT_OBJECTS,
-            "detail": DEFAULT_DETAIL, "shade_iters": DEFAULT_SHADE, "target_ms": DEFAULT_TARGET_MS,
-            "device": -1
-        }),
-        ops_unit: "pixel".into(),
-        requirements: Requirements::default(),
-        contract_version: CONTRACT_VERSION,
-    }
-}
-
 impl WorkloadFactory for RasterFactory {
     fn descriptor(&self) -> Descriptor {
-        raster_descriptor(
-            "gpu.raster",
-            "GPU raster scene",
-            "Renders a game-like 3D scene off-screen with Vulkan. A stability test close to gaming.",
-            VULKAN_DEVICE_TEXT,
-        )
+        Descriptor {
+            id: "gpu.raster".into(),
+            version: "0.2.0".into(),
+            class: WorkloadClass::Gpu,
+            name: "GPU Raster".into(),
+            description: "Use it to check that the GPU is stable and fast under a game-like 3D load. Errors mean the \
+                          core overclock or undervolt fails under 3D: back off. A low score points to throttling, the \
+                          power limit or the driver. A wide frame-time spread shows stutter. Renders a scene of \
+                          animated objects off-screen with depth test and lighting, and checks the image on the GPU \
+                          against a golden. Runs on DirectX 12 or Vulkan (api)."
+                .into(),
+            stresses: vec!["GPU 3D pipeline".to_string(), "GPU shader cores".to_string(), "game-like load".to_string(), "high GPU heat".to_string()],
+            params_schema: json!({
+                "$schema": "https://json-schema.org/draft/2020-12/schema",
+                "type": "object",
+                "additionalProperties": false,
+                "x-order": ["api", "width", "height", "objects", "detail", "shade_iters", "device", "target_ms"],
+                "x-variant": { "param": "api", "units": { "d3d12": "pixel", "vulkan": "pixel" } },
+                "properties": {
+                    "api": {
+                        "type": "string", "enum": ["d3d12", "vulkan"], "default": "d3d12",
+                        "description": "Graphics API",
+                        "enumDescriptions": ["DirectX 12", "Vulkan"]
+                    },
+                    "width": {
+                        "type": "integer", "minimum": MIN_WIDTH, "maximum": MAX_WIDTH, "default": DEFAULT_WIDTH,
+                        "description": "Render width in pixels"
+                    },
+                    "height": {
+                        "type": "integer", "minimum": MIN_HEIGHT, "maximum": MAX_HEIGHT, "default": DEFAULT_HEIGHT,
+                        "description": "Render height in pixels"
+                    },
+                    "objects": {
+                        "type": "integer", "minimum": 1, "maximum": MAX_OBJECTS, "default": DEFAULT_OBJECTS,
+                        "description": "Objects in the scene"
+                    },
+                    "detail": {
+                        "type": "integer", "minimum": MIN_DETAIL, "maximum": MAX_DETAIL, "default": DEFAULT_DETAIL,
+                        "description": "Mesh detail (2 × detail² triangles per object)"
+                    },
+                    "shade_iters": {
+                        "type": "integer", "minimum": 0, "maximum": MAX_SHADE, "default": DEFAULT_SHADE,
+                        "description": "Shading work per pixel"
+                    },
+                    "target_ms": {
+                        "type": "integer", "minimum": 10, "maximum": 250, "default": DEFAULT_TARGET_MS,
+                        "description": "Target GPU time per batch, in ms"
+                    },
+                    "device": {
+                        "type": "integer", "minimum": -1, "maximum": 15, "default": -1,
+                        "description": DEVICE_TEXT
+                    }
+                }
+            }),
+            default_params: json!({
+                "api": "d3d12", "width": DEFAULT_WIDTH, "height": DEFAULT_HEIGHT, "objects": DEFAULT_OBJECTS,
+                "detail": DEFAULT_DETAIL, "shade_iters": DEFAULT_SHADE, "target_ms": DEFAULT_TARGET_MS,
+                "device": -1
+            }),
+            ops_unit: "pixel".into(),
+            requirements: Requirements::default(),
+            contract_version: CONTRACT_VERSION,
+        }
     }
 
     fn create(&self) -> Box<dyn Workload> {
-        Box::new(Raster::<vk::Gpu> { state: None })
-    }
-}
-
-#[cfg(windows)]
-impl WorkloadFactory for RasterD3d12Factory {
-    fn descriptor(&self) -> Descriptor {
-        raster_descriptor(
-            "gpu.raster.d3d12",
-            "GPU raster scene (D3D12)",
-            "Renders a game-like 3D scene off-screen with DirectX 12. A stability test close to gaming.",
-            crate::d3d12::D3D12_DEVICE_TEXT,
-        )
-    }
-
-    fn create(&self) -> Box<dyn Workload> {
-        Box::new(Raster::<crate::d3d12::Dx> { state: None })
+        #[cfg(windows)]
+        let dx: Option<fn() -> Box<dyn Workload>> = Some(|| Box::new(Raster::<crate::d3d12::Dx> { state: None }));
+        #[cfg(not(windows))]
+        let dx: Option<fn() -> Box<dyn Workload>> = None;
+        Box::new(ApiSwitch::new(|| Box::new(Raster::<vk::Gpu> { state: None }), dx))
     }
 }
 
@@ -293,7 +277,7 @@ impl<B: GpuBackend> Prepared<B> {
                 ErrorKind::Config,
                 format!(
                     "estimated {est:.0} ms per frame at {objects} objects; \
-                     lower width/height/objects/detail/shade_iters"
+                     lower width/height, objects, detail or shade_iters"
                 ),
             )
         };
@@ -495,7 +479,7 @@ mod tests {
         let p = parse(&json!({})).unwrap();
         assert_eq!(
             p,
-            Params { width: 1920, height: 1080, objects: 1024, detail: 48, shade: 16, target_ms: 100, device: -1 }
+            Params { width: 2560, height: 1440, objects: 1024, detail: 48, shade: 16, target_ms: 100, device: -1 }
         );
         let d = RasterFactory.descriptor();
         assert_eq!(parse(&d.default_params).unwrap(), p);
@@ -701,9 +685,9 @@ mod tests {
         #[test]
         #[ignore = "needs a D3D12 GPU"]
         fn live_default_params() {
-            let (frames, ops, ms) = run_size(RasterD3d12Factory.descriptor().default_params);
+            let (frames, ops, ms) = run_size(RasterFactory.descriptor().default_params);
             let ms = ms.expect("timestamps");
-            println!("gpu.raster.d3d12 defaults: {frames} frames/submit, {:.3} Gpix/s ({ms:.1} ms)", ops as f64 / (ms * 1e6));
+            println!("gpu.raster (d3d12) defaults: {frames} frames/submit, {:.3} Gpix/s ({ms:.1} ms)", ops as f64 / (ms * 1e6));
         }
 
         #[test]
@@ -713,7 +697,7 @@ mod tests {
             let mut w = Raster::<Dx> { state: None };
             w.prepare(&c, &json!({ "width": 640, "height": 360, "target_ms": 20 })).expect("prepare");
             let r = w.run_iteration(&c).expect("iteration");
-            crate::backend::assert_frame_hist("d3d12", "gpu.raster.d3d12", &r.extra);
+            crate::backend::assert_frame_hist("d3d12", "gpu.raster", &r.extra);
             w.teardown();
         }
 

@@ -1,4 +1,4 @@
-//! `gpu.fp16`: coupled packed-half logistic chains (see shaders/fp16_logistic.hlsl for why they are coupled).
+//! `gpu.compute` math=fp16: coupled packed-half logistic chains (see shaders/fp16_logistic.hlsl for why they are coupled).
 use crate::chain::{ChainKind, xorshift64star};
 
 pub(crate) const SPIRV: &[u8] = include_bytes!("../shaders/fp16_logistic.spv");
@@ -8,19 +8,11 @@ const R: f32 = 3.99;
 const K: f32 = 0.25;
 
 pub(crate) static FP16: ChainKind = ChainKind {
-    id: "gpu.fp16",
-    version: "0.1.0",
-    name: "GPU FP16 FMA",
-    description: "Half-precision math on the GPU, as used in AI. Checks stability for that kind of work.",
-    stresses: &["GPU shader cores", "FP16 math", "moderate GPU heat"],
-    ops_unit: "FLOP",
+    math: "fp16",
     spirv: SPIRV,
-    min_elements: 8192,
-    max_elements: 67_108_864,
-    default_elements: 8_388_608,
+    // Halves: two per 32-bit word, so a workgroup of 256 threads x 4 words covers 2048 of them.
     elements_per_group: 2048,
-    elements_doc: "Total half-precision values (a multiple of 2048)",
-    iters_doc: "Math steps per dispatch",
+    elements_per_word: 2,
     words: |elements| elements / 2,
     ops_per_element_iter: 5,
     seed: seed_words,

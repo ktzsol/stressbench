@@ -1,4 +1,4 @@
-//! Live D3D12 tests, run through the public factories. All are ignored; run with
+//! Live D3D12 and cross-API tests, run through the public factories. All are ignored; run with
 //! `-- --ignored --nocapture --test-threads=1` (parallel live tests share one GPU).
 #![cfg(windows)]
 use std::time::Instant;
@@ -8,11 +8,7 @@ fn ctx() -> WorkerCtx {
     WorkerCtx { worker_index: 0, worker_count: 1, seed: 0x5EED_1234_ABCD_0001, cancel: CancelToken::new() }
 }
 
-fn run_five(id: &str) -> u64 {
-    run_five_with(id, &serde_json::json!({}))
-}
-
-/// Like run_five, with `overrides` (a JSON object) merged over the default params.
+/// Runs `id` five iterations with `overrides` (a JSON object) merged over the default params.
 fn run_five_with(id: &str, overrides: &serde_json::Value) -> u64 {
     let f = workloads_gpu::factories().into_iter().find(|f| f.descriptor().id == id).expect(id);
     let d = f.descriptor();
@@ -44,11 +40,82 @@ fn run_five_with(id: &str, overrides: &serde_json::Value) -> u64 {
 #[test]
 #[ignore = "needs a D3D12 GPU"]
 fn raster_d3d12_runs_and_verifies() {
-    assert!(run_five("gpu.raster.d3d12") > 0);
+    assert!(run_five_with("gpu.raster", &serde_json::json!({ "api": "d3d12" })) > 0);
 }
 
 #[test]
 #[ignore = "needs a D3D12 GPU"]
-fn rt_d3d12_runs_and_verifies() {
-    assert!(run_five("gpu.rt.d3d12") > 0);
+fn ray_d3d12_runs_and_verifies() {
+    assert!(run_five_with("gpu.ray", &serde_json::json!({ "api": "d3d12" })) > 0);
+}
+
+#[test]
+#[ignore = "needs a Vulkan GPU"]
+fn raster_vulkan_runs_and_verifies() {
+    assert!(run_five_with("gpu.raster", &serde_json::json!({ "api": "vulkan" })) > 0);
+}
+
+#[test]
+#[ignore = "needs a Vulkan GPU"]
+fn ray_vulkan_runs_and_verifies() {
+    assert!(run_five_with("gpu.ray", &serde_json::json!({ "api": "vulkan" })) > 0);
+}
+
+/// Prepares `id` with `overrides` merged over its defaults and returns (describe JSON, the params used).
+fn describe_of(id: &str, overrides: serde_json::Value) -> serde_json::Value {
+    let f = workloads_gpu::factories().into_iter().find(|f| f.descriptor().id == id).expect(id);
+    let mut params = f.descriptor().default_params;
+    for (k, v) in overrides.as_object().expect("object") {
+        params[k] = v.clone();
+    }
+    let mut w = f.create();
+    w.prepare(&ctx(), &params).unwrap_or_else(|e| panic!("{id} {overrides}: prepare: {e}"));
+    let info = w.describe().expect("describe");
+    w.teardown();
+    info
+}
+
+/// One `device` index names the same physical GPU in both APIs and in the Vulkan-only workloads.
+#[test]
+#[ignore = "needs a D3D12 GPU and a Vulkan GPU"]
+fn device_index_names_the_same_gpu_in_both_apis() {
+    for device in [-1i64, 0] {
+        let small = |api: &str| serde_json::json!({ "api": api, "device": device, "width": 640, "height": 360, "target_ms": 20 });
+        let dx = describe_of("gpu.raster", small("d3d12"));
+        let vk = describe_of("gpu.raster", small("vulkan"));
+        let compute = describe_of("gpu.compute", serde_json::json!({ "device": device, "elements": 4096 }));
+        println!("device {device}: d3d12 {dx}
+  vulkan {vk}
+  compute {compute}");
+        assert_eq!(dx["api"], "d3d12");
+        assert_eq!(vk["api"], "vulkan");
+        assert_eq!(compute["api"], "vulkan");
+        let luid = dx["luid"].as_str().expect("d3d12 luid");
+        assert_eq!(vk["luid"].as_str(), Some(luid), "device {device}: raster vulkan LUID");
+        assert_eq!(compute["luid"].as_str(), Some(luid), "device {device}: compute LUID");
+        let pci = dx["pci_bus_id"].as_str().expect("d3d12 pci_bus_id");
+        assert_eq!(vk["pci_bus_id"].as_str(), Some(pci), "device {device}: raster vulkan PCI");
+        assert_eq!(compute["pci_bus_id"].as_str(), Some(pci), "device {device}: compute PCI");
+        // The unified index is the DXGI index; -1 is the first usable GPU, which is index 0 on a one-GPU machine.
+        assert_eq!(vk["vulkan_index"], dx["d3d12_index"], "device {device}");
+        assert_eq!(compute["vulkan_index"], dx["d3d12_index"], "device {device}");
+        if device == 0 {
+            assert_eq!(dx["d3d12_index"], 0);
+        }
+    }
+}
+
+/// An index past the last GPU is a Config error in both APIs.
+#[test]
+#[ignore = "needs a D3D12 GPU and a Vulkan GPU"]
+fn device_out_of_range_is_config_in_both_apis() {
+    for api in ["d3d12", "vulkan"] {
+        let f = workloads_gpu::factories().into_iter().find(|f| f.descriptor().id == "gpu.raster").expect("gpu.raster");
+        let mut params = f.descriptor().default_params;
+        params["api"] = serde_json::json!(api);
+        params["device"] = serde_json::json!(15);
+        let e = f.create().prepare(&ctx(), &params).expect_err("device 15 must fail");
+        assert_eq!(e.kind, workload_api::ErrorKind::Config, "{api}: {e}");
+        assert!(e.message.contains("no GPU at index 15"), "{api}: {e}");
+    }
 }

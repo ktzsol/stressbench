@@ -62,6 +62,9 @@ impl WorkloadFactory for CombinedFactory {
     }
 }
 
+/// The built-in GPU workload `sys.combined` runs unless `gpu_workload` says otherwise.
+const GPU_DEFAULT: &str = "gpu.heat";
+
 /// The preferred id when the list has it, else the first id of the list, else `fallback`.
 fn default_id(descs: &[Descriptor], preferred: &str, fallback: &str) -> String {
     if descs.iter().any(|d| d.id == preferred) {
@@ -90,7 +93,7 @@ fn build_descriptor(cpu: &Candidates, mem: &Candidates, gpu: &Candidates) -> Des
     let gd: Vec<Descriptor> = gpu.iter().map(|f| f.descriptor()).collect();
     let cpu_default = default_id(&cd, "cpu.fft", "");
     let mem_default = default_id(&md, "mem.pattern", "");
-    let gpu_default = default_id(&gd, "gpu.power", "none");
+    let gpu_default = default_id(&gd, GPU_DEFAULT, "none");
 
     let mut gpu_ids: Vec<String> = gd.iter().map(|d| d.id.clone()).collect();
     gpu_ids.push("none".to_string());
@@ -144,7 +147,7 @@ fn build_descriptor(cpu: &Candidates, mem: &Candidates, gpu: &Candidates) -> Des
             },
             "gpu_device": {
                 "type": "integer", "minimum": -1, "maximum": 15, "default": -1,
-                "description": "GPU index for that workload's API (-1 = auto)"
+                "description": "GPU to use, in Windows high-performance order (-1 = auto)"
             },
             "gpu_params": {
                 "type": "object", "default": {},
@@ -356,7 +359,9 @@ fn resolve(
             return Err(config_err(format!("{id} has no device parameter")));
         }
     }
-    Ok(Resolved { role, id: d.id, version: d.version, ops_unit: d.ops_unit, params, factory: Arc::clone(factory) })
+    // Resolved per variant: a gpu.compute role with math=int32 counts IOP, not FLOP.
+    let ops_unit = d.ops_unit_for(&params);
+    Ok(Resolved { role, id: d.id, version: d.version, ops_unit, params, factory: Arc::clone(factory) })
 }
 
 /// `[<role> <id>] ` prefix of messages coming from a sub-workload.

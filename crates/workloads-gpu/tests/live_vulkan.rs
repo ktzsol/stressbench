@@ -9,9 +9,9 @@ fn ctx() -> WorkerCtx {
 
 #[test]
 #[ignore = "needs a Vulkan GPU"]
-fn fp32_runs_and_verifies() {
+fn compute_fp32_runs_and_verifies() {
     println!("device: {}", workloads_gpu::spike_device_info().expect("device info"));
-    let f = workloads_gpu::factories().into_iter().find(|f| f.descriptor().id == "gpu.fp32").expect("gpu.fp32");
+    let f = workloads_gpu::factories().into_iter().find(|f| f.descriptor().id == "gpu.compute").expect("gpu.compute");
     let d = f.descriptor();
     let mut w = f.create();
     let c = ctx();
@@ -64,8 +64,8 @@ fn fp32_cpu_model_comparison() {
 
 #[test]
 #[ignore = "needs a Vulkan GPU"]
-fn fp32_describe_and_device_param() {
-    let f = workloads_gpu::factories().into_iter().find(|f| f.descriptor().id == "gpu.fp32").expect("gpu.fp32");
+fn compute_describe_and_device_param() {
+    let f = workloads_gpu::factories().into_iter().find(|f| f.descriptor().id == "gpu.compute").expect("gpu.compute");
     let d = f.descriptor();
     let mut w = f.create();
     assert!(w.describe().is_none(), "describe before prepare");
@@ -90,11 +90,7 @@ fn fp32_describe_and_device_param() {
     assert_eq!(e.kind, workload_api::ErrorKind::Config, "{e}");
 }
 
-fn run_five(id: &str) -> u64 {
-    run_five_with(id, &serde_json::json!({}))
-}
-
-/// Like run_five, with `overrides` (a JSON object) merged over the default params.
+/// Runs `id` five iterations with `overrides` (a JSON object) merged over the default params.
 fn run_five_with(id: &str, overrides: &serde_json::Value) -> u64 {
     println!("device: {}", workloads_gpu::spike_device_info().expect("device info"));
     let f = workloads_gpu::factories().into_iter().find(|f| f.descriptor().id == id).expect(id);
@@ -123,14 +119,14 @@ fn run_five_with(id: &str, overrides: &serde_json::Value) -> u64 {
 
 #[test]
 #[ignore = "needs a Vulkan GPU"]
-fn fp16_runs_and_verifies() {
-    assert!(run_five("gpu.fp16") > 0);
+fn compute_fp16_runs_and_verifies() {
+    assert!(run_five_with("gpu.compute", &serde_json::json!({ "math": "fp16" })) > 0);
 }
 
 #[test]
 #[ignore = "needs a Vulkan GPU"]
-fn int_runs_and_verifies() {
-    assert!(run_five("gpu.int") > 0);
+fn compute_int32_runs_and_verifies() {
+    assert!(run_five_with("gpu.compute", &serde_json::json!({ "math": "int32" })) > 0);
 }
 
 #[test]
@@ -180,21 +176,21 @@ fn fp16_coupling_spreads_errors() {
 
 #[test]
 #[ignore = "needs a Vulkan GPU"]
-fn power_runs_and_verifies() {
+fn heat_runs_and_verifies() {
     let params = serde_json::json!({ "lanes": 262_144, "vram_mib": 64, "target_ms": 50 });
-    assert!(run_five_with("gpu.power", &params) > 0);
+    assert!(run_five_with("gpu.heat", &params) > 0);
 }
 
 #[test]
 #[ignore = "needs a Vulkan GPU"]
 fn raster_runs_and_verifies() {
-    assert!(run_five("gpu.raster") > 0);
+    assert!(run_five_with("gpu.raster", &serde_json::json!({ "api": "vulkan" })) > 0);
 }
 
 #[test]
 #[ignore = "needs a Vulkan GPU"]
-fn rt_runs_and_verifies() {
-    assert!(run_five("gpu.rt") > 0);
+fn ray_runs_and_verifies() {
+    assert!(run_five_with("gpu.ray", &serde_json::json!({ "api": "vulkan" })) > 0);
 }
 
 #[test]
@@ -290,13 +286,13 @@ fn sweep_point(label: &str, id: &str, overrides: &serde_json::Value, secs: f64) 
 /// Informational sweep for choosing the default alu_steps; log GPU power externally while it runs.
 #[test]
 #[ignore = "needs a Vulkan GPU"]
-fn power_sweep() {
+fn heat_sweep() {
     println!("device: {}", workloads_gpu::spike_device_info().expect("device info"));
     for alu in [256u64, 512, 768, 1024, 1536, 2048, 4096] {
         let inner = (16_384 / alu).max(1);
         sweep_point(
             &format!("alu {alu} inner {inner}"),
-            "gpu.power",
+            "gpu.heat",
             &serde_json::json!({ "alu_steps": alu, "inner_iters": inner }),
             8.0,
         );
@@ -304,9 +300,9 @@ fn power_sweep() {
     // Control: rev1's exact configuration (alu 256, inner 256), to show the effect of hoisting the loads.
     sweep_point(
         "control alu 256 inner 256",
-        "gpu.power",
+        "gpu.heat",
         &serde_json::json!({ "alu_steps": 256, "inner_iters": 256 }),
         8.0,
     );
-    sweep_point("fp32 baseline", "gpu.fp32", &serde_json::json!({}), 8.0);
+    sweep_point("fp32 baseline", "gpu.compute", &serde_json::json!({ "math": "fp32" }), 8.0);
 }

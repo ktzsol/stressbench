@@ -1,22 +1,13 @@
-//! `gpu.int`: bijective u32 hash chains (lowbias32), so no error can ever be masked.
+//! `gpu.compute` math=int32: bijective u32 hash chains (lowbias32), so no error can ever be masked.
 use crate::chain::{ChainKind, xorshift64star};
 
 pub(crate) const SPIRV: &[u8] = include_bytes!("../shaders/int_hash.spv");
 
 pub(crate) static INT: ChainKind = ChainKind {
-    id: "gpu.int",
-    version: "0.1.0",
-    name: "GPU INT32 hash",
-    description: "Integer math on the GPU. Checks stability beyond floating point.",
-    stresses: &["GPU shader cores", "integer math", "moderate GPU heat"],
-    ops_unit: "IOP",
+    math: "int32",
     spirv: SPIRV,
-    min_elements: 4096,
-    max_elements: 33_554_432,
-    default_elements: 4_194_304,
     elements_per_group: 1024,
-    elements_doc: "Total 32-bit words (a multiple of 1024)",
-    iters_doc: "Math steps per dispatch",
+    elements_per_word: 1,
     words: |elements| elements,
     ops_per_element_iter: 8,
     seed: seed_words,

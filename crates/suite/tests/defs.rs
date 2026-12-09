@@ -388,7 +388,7 @@ fn outcome_and_summary_serde() {
         status: RunStatus::Failed,
         steps: vec![
             StepRecord { step: 1, workload: "cpu.fft".into(), run_id: Some(7), outcome: StepOutcome::Completed },
-            StepRecord { step: 2, workload: "gpu.fp32".into(), run_id: None, outcome: StepOutcome::StartFailed("e".into()) },
+            StepRecord { step: 2, workload: "gpu.compute".into(), run_id: None, outcome: StepOutcome::StartFailed("e".into()) },
         ],
         wall_s: 12.5,
     };

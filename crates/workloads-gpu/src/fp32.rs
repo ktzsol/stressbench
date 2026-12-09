@@ -1,4 +1,4 @@
-//! `gpu.fp32`: logistic-map FMA chains on the GPU, verified against a golden captured in prepare.
+//! `gpu.compute` math=fp32: logistic-map FMA chains on the GPU, verified against a golden captured in prepare.
 use crate::chain::{self, ChainKind, xorshift64star};
 use workload_api::WlError;
 
@@ -10,19 +10,10 @@ pub(crate) const PUSH_BYTES: u32 = chain::PUSH_BYTES;
 const R: f32 = 3.99;
 
 pub(crate) static FP32: ChainKind = ChainKind {
-    id: "gpu.fp32",
-    version: "0.2.0",
-    name: "GPU FP32 FMA",
-    description: "Floating-point math on the GPU. A basic GPU stability test.",
-    stresses: &["GPU shader cores", "FP32 math", "moderate GPU heat"],
-    ops_unit: "FLOP",
+    math: "fp32",
     spirv: SPIRV,
-    min_elements: 4096,
-    max_elements: 33_554_432,
-    default_elements: 4_194_304,
     elements_per_group: 1024,
-    elements_doc: "Total floats (a multiple of 1024)",
-    iters_doc: "Math steps per dispatch",
+    elements_per_word: 1,
     words: |elements| elements,
     ops_per_element_iter: 3,
     seed: seed_words,

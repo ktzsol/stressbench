@@ -7,7 +7,7 @@ use store::{FrameTimes, Store, is_scene_workload};
 use workload_api::frametime::encode;
 use workload_api::{CONTRACT_VERSION, Descriptor, Metric, Mode, Requirements, WorkloadClass};
 
-/// gpu.rt on Vulkan (ray query) at 256x256, 3 iterations: the per-frame timestamps are skewed (fast outliers).
+/// gpu.ray with api=vulkan (ray query) at 256x256, 3 iterations: the per-frame timestamps are skewed (fast outliers).
 const VK: [&[(&str, f64)]; 3] = [
     &[
         ("ft_min_ms", 0.000704),
@@ -68,7 +68,7 @@ const VK: [&[(&str, f64)]; 3] = [
     ],
 ];
 
-/// gpu.rt.d3d12 at 256x256, 3 iterations: a tight distribution.
+/// gpu.ray with api=d3d12 at 256x256, 3 iterations: a tight distribution.
 const DX: [&[(&str, f64)]; 3] = [
     &[
         ("ft_min_ms", 0.01232),
@@ -310,10 +310,10 @@ fn check_fixtures(workload: &str, fixtures: &[&[(&str, f64)]; 3], resolvable: bo
 
 #[test]
 fn vulkan_ray_query_timestamp_skew_is_not_resolvable() {
-    check_fixtures("gpu.rt", &VK, false);
+    check_fixtures("gpu.ray", &VK, false);
     // The not-resolvable report rows are Frames, Status and Min / max only.
     let mut db = Db::new();
-    let id = db.record(started("gpu.rt"), vec![], VK.iter().map(|fx| metrics(fx)).collect());
+    let id = db.record(started("gpu.ray"), vec![], VK.iter().map(|fx| metrics(fx)).collect());
     let kv = db.store.frame_times(id).unwrap().expect("frame times").key_values();
     let names: Vec<&str> = kv.iter().map(|(k, _)| k.as_str()).collect();
     assert_eq!(names, ["Frames", "Status", "Min / max"]);
@@ -322,7 +322,7 @@ fn vulkan_ray_query_timestamp_skew_is_not_resolvable() {
 
 #[test]
 fn d3d12_ray_tracing_frame_times_are_resolvable() {
-    check_fixtures("gpu.rt.d3d12", &DX, true);
+    check_fixtures("gpu.ray", &DX, true);
 }
 
 #[test]
@@ -330,7 +330,7 @@ fn non_scene_workloads_are_never_analysed() {
     let mut db = Db::new();
     let cpu = db.record(started("cpu.mock"), vec![], vec![steady_batch()]);
     assert_eq!(db.store.frame_times(cpu).unwrap(), None);
-    let fp32 = db.record(started("gpu.fp32"), vec![], vec![steady_batch()]);
+    let fp32 = db.record(started("gpu.compute"), vec![], vec![steady_batch()]);
     assert_eq!(db.store.frame_times(fp32).unwrap(), None);
     db.set_derived(fp32, None);
     assert_eq!(db.store.frame_times(fp32).unwrap(), None);
@@ -348,7 +348,7 @@ fn composite_run_is_analysed_iff_its_gpu_role_is_a_scene() {
     assert_eq!(f.iterations, 2);
     let power = db.record(
         started("sys.mixed"),
-        vec![roles_info(&[("cpu", "cpu.fp64"), ("gpu", "gpu.power")])],
+        vec![roles_info(&[("cpu", "cpu.fp64"), ("gpu", "gpu.heat")])],
         vec![steady_batch(), steady_batch()],
     );
     assert_eq!(db.store.frame_times(power).unwrap(), None);
@@ -358,10 +358,13 @@ fn composite_run_is_analysed_iff_its_gpu_role_is_a_scene() {
 
 #[test]
 fn scene_workload_ids() {
-    for yes in ["gpu.raster", "gpu.raster.d3d12", "gpu.rt", "gpu.rt.d3d12"] {
+    for yes in ["gpu.raster", "gpu.ray"] {
         assert!(is_scene_workload(yes), "{yes}");
     }
-    for no in ["gpu.fp32", "gpu.rtx", "cpu.rt", "gpu.rasterx", "gpu.", "sys.mixed", ""] {
+    for no in [
+        "gpu.compute", "gpu.fp32", "gpu.rtx", "cpu.rt", "gpu.rasterx", "gpu.", "sys.mixed", "", "gpu.rt",
+        "gpu.raster.d3d12", "gpu.rt.d3d12", "gpu.rays",
+    ] {
         assert!(!is_scene_workload(no), "{no}");
     }
 }

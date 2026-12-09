@@ -284,7 +284,7 @@ In the GUI set the suite Label in the Run setup, then compare those labels in th
 
 ## Frame-time analysis
 
-Runs of `gpu.raster`, `gpu.rt` and their `.d3d12` variants, and `sys.*` runs whose GPU role is one of them, record the GPU
+Runs of `gpu.raster` and `gpu.ray` (either `api`), and `sys.*` runs whose GPU role is one of them, record the GPU
 time of every frame inside each batch (per-frame GPU timestamps). The analysis is the offscreen GPU render time of those
 frames: it is not display pacing or presentation, so it says nothing about vsync, swap chain or compositor behaviour.
 
@@ -444,7 +444,7 @@ stressbench report suite 3 --format md --out suite-3.md
 ```
 
 `report run <id>` writes a report of one stored run: the run, the system, the configuration and parameters, and the
-throughput; for `gpu.raster` / `gpu.rt` scene runs it also has a Frame times section. `report compare` writes the
+throughput; for `gpu.raster` / `gpu.ray` scene runs it also has a Frame times section. `report compare` writes the
 comparison table and a clock-normalised regression section (leave that out with `--no-regress`); it takes the same
 selection flags as `compare` and the regression thresholds of `regress`. When a compared run
 has thermal results, the comparison report also contains a Thermal table.

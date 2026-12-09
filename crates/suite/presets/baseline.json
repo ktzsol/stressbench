@@ -9,7 +9,8 @@
     { "workload": "cpu.integer-hash", "mode": "bench", "repeats": 3, "duration": "20s" },
     { "workload": "mem.bandwidth", "mode": "bench", "repeats": 3, "duration": "20s" },
     { "workload": "mem.latency", "mode": "bench", "repeats": 3, "duration": "20s" },
-    { "workload": "gpu.fp32", "mode": "bench", "repeats": 3, "duration": "20s", "optional": true },
+    { "workload": "gpu.compute", "params": { "math": "fp32" }, "mode": "bench", "repeats": 3, "duration": "20s",
+      "optional": true },
     { "workload": "gpu.vram", "mode": "bench", "repeats": 3, "duration": "20s", "optional": true }
   ]
 }

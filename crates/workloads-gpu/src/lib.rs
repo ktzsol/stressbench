@@ -1,8 +1,9 @@
-//! GPU compute workloads (Vulkan via ash).
+//! GPU workloads: compute, heat, raster, ray, VRAM and PCIe tests over Vulkan (ash) and, for raster and ray, Direct3D 12.
 #![deny(unsafe_code)]
 #![deny(unsafe_op_in_unsafe_fn)]
 #![warn(clippy::undocumented_unsafe_blocks)]
 
+mod api;
 mod backend;
 mod chain;
 mod check;
@@ -20,7 +21,7 @@ mod rt;
 mod vk;
 mod vram;
 
-use chain::ChainFactory;
+use chain::ComputeFactory;
 use pcie::PcieFactory;
 use power::PowerFactory;
 use raster::RasterFactory;
@@ -29,25 +30,21 @@ use std::sync::Arc;
 use vram::VramFactory;
 use workload_api::{WlError, WorkloadFactory};
 
-/// All GPU workload factories. They register without a GPU; only `prepare` touches the GPU.
+/// The `device` parameter text of every GPU workload: one order, the same GPU in both APIs.
+pub(crate) const DEVICE_TEXT: &str =
+    "GPU to use, in Windows high-performance order (-1 = the first GPU this workload can use)";
+
+/// All GPU workload factories, in the same order on every platform. They register without a GPU; only `prepare`
+/// touches the GPU.
 pub fn factories() -> Vec<Arc<dyn WorkloadFactory>> {
-    #[allow(unused_mut)] // pushed to on Windows only
-    let mut v: Vec<Arc<dyn WorkloadFactory>> = vec![
-        Arc::new(ChainFactory(&fp32::FP32)),
-        Arc::new(ChainFactory(&fp16::FP16)),
-        Arc::new(ChainFactory(&int::INT)),
+    vec![
+        Arc::new(ComputeFactory),
         Arc::new(PowerFactory),
-        Arc::new(VramFactory),
-        Arc::new(PcieFactory),
         Arc::new(RasterFactory),
         Arc::new(RtFactory),
-    ];
-    #[cfg(windows)]
-    {
-        v.push(Arc::new(raster::RasterD3d12Factory));
-        v.push(Arc::new(rt::RtD3d12Factory));
-    }
-    v
+        Arc::new(VramFactory),
+        Arc::new(PcieFactory),
+    ]
 }
 
 /// The embedded FP32 kernel (SPIR-V), for sanity tests.

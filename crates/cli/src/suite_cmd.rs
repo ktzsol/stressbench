@@ -662,7 +662,7 @@ mod tests {
         let e = engine();
         let mut spec = engine::RunSpec::new("sys.combined", workload_api::Mode::Stress);
         spec.params = serde_json::json!({
-            "gpu_workload": "gpu.power",
+            "gpu_workload": "gpu.heat",
             "mem_threads": 1,
             "mem_params": {"size_mib": 16, "pages": "normal"},
             "cpu_params": {"size_log2": 8, "rounds": 1}
@@ -694,7 +694,7 @@ mod tests {
                 (Some(role), Some(first), Some(n))
             );
         }
-        assert_eq!(roles[0]["workload"].as_str(), Some("gpu.power"));
+        assert_eq!(roles[0]["workload"].as_str(), Some("gpu.heat"));
     }
 
     #[test]
@@ -855,7 +855,7 @@ mod tests {
     #[test]
     fn summary_text_is_exact() {
         let def = SuiteDef::from_json(
-            r#"{"name": "demo", "steps": [{"name": "CPU FFT", "workload": "cpu.fft"}, {"workload": "gpu.fp32"},
+            r#"{"name": "demo", "steps": [{"name": "CPU FFT", "workload": "cpu.fft"}, {"workload": "gpu.compute"},
                 {"workload": "mem.pattern"}]}"#,
             "t",
         )
@@ -867,7 +867,7 @@ mod tests {
                 StepRecord { step: 1, workload: "cpu.fft".into(), run_id: Some(12), outcome: StepOutcome::Completed },
                 StepRecord {
                     step: 2,
-                    workload: "gpu.fp32".into(),
+                    workload: "gpu.compute".into(),
                     run_id: None,
                     outcome: StepOutcome::Skipped("no gpu".into()),
                 },
@@ -879,7 +879,7 @@ mod tests {
         let expected = format!(
             "suite demo: failed in 2m 5s (suite id 4)\n\
              \x20   1  CPU FFT                  completed  run 12  score 12,346\n\
-             \x20   2  gpu.fp32                 skipped: no gpu\n\
+             \x20   2  gpu.compute              skipped: no gpu\n\
              \x20   3  mem.pattern              not_run\n\
              suite score: 12,346 (geomean of 1 step; {})",
             reference_note()

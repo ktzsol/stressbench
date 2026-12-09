@@ -3,6 +3,23 @@
 All notable changes to Stressbench are documented here. The format follows Keep a Changelog
 (https://keepachangelog.com/en/1.1.0/) and the project uses Semantic Versioning.
 
+## [Unreleased]
+
+### Changed
+
+- **Six GPU workloads.** The ten GPU workloads are now `gpu.compute`, `gpu.heat`, `gpu.raster`, `gpu.ray`, `gpu.vram`
+  and `gpu.pcie`, each with a description that says what it checks and what to do when it fails. `gpu.compute`
+  replaces `gpu.fp32`, `gpu.fp16` and `gpu.int` (pick one with `math`: `fp32`, `fp16` or `int32`; `elements` is now a
+  count of 32-bit values for every `math`). `gpu.heat` replaces `gpu.power`. `gpu.raster` and `gpu.ray` replace
+  `gpu.raster`, `gpu.raster.d3d12`, `gpu.rt` and `gpu.rt.d3d12`. The old ids are removed, with no aliases: update
+  saved suites, scripts and `sys.combined` settings (its GPU default is now `gpu.heat`).
+- `gpu.raster` and `gpu.ray` take an `api` parameter: `d3d12` (the default) or `vulkan`. When the chosen API cannot
+  run, the workload fails with an Unsupported error that names the other API; it does not fall back.
+- One `device` order for every GPU workload and both APIs: Windows high-performance order, so the same index is the
+  same GPU in Direct3D 12 and Vulkan. The default (`-1`) is the first GPU the workload can use.
+- The default raster and ray scenes render at 2560x1440 (about 120 FPS on the reference RTX 5080). Their scores show
+  "no reference" until a new reference is measured. `gpu.compute` keeps its scores, one reference per `math`.
+
 ## [0.1.1] - 2026-12-08
 
 ### Added

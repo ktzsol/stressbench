@@ -329,7 +329,11 @@ impl LiveRun {
                 self.spec = Some(spec.clone());
                 self.resolved_params = resolved_params.clone();
                 // Mixed units (a composite run) are summed, so show plain ops.
-                self.ops_unit = if descriptor.ops_unit == "mixed" { "ops".to_string() } else { descriptor.ops_unit.clone() };
+                self.ops_unit = if descriptor.ops_unit == "mixed" {
+                    "ops".to_string()
+                } else {
+                    descriptor.ops_unit_for(resolved_params)
+                };
                 let secs = spec.telemetry_interval.as_secs_f64().max(1e-3);
                 let cap = ((RETENTION_SECS / secs).ceil() as usize).clamp(1_000, 36_000);
                 for (i, c) in channels.iter().enumerate() {

@@ -11,6 +11,7 @@
 //! again. One iteration sweeps chunks of the current pass until about `ITER_BUDGET` of wall time has passed, then
 //! resumes at the next chunk on the following iteration; the pass (and the pattern state machine) advances only after
 //! its last chunk. No parity with OCCT, MemTestG80 or memtest_vulkan is claimed.
+use crate::DEVICE_TEXT;
 use crate::chain::{self, param_i64, param_u64, xorshift64star};
 use crate::check::{Report, parse_report, report_words};
 use crate::vk::{BufCopy, BufKind, Buffer, Gpu, GpuInfo, Job, Kernel, Pass};
@@ -45,8 +46,9 @@ impl WorkloadFactory for VramFactory {
             id: "gpu.vram".into(),
             version: "0.1.0".into(),
             class: WorkloadClass::Gpu,
-            name: "GPU VRAM pattern test".into(),
-            description: "Writes patterns to video memory and reads them back to find errors. Use it after tuning VRAM.".into(),
+            name: "GPU VRAM Stability".into(),
+            description: "Use it to check that every VRAM bit is reliable. Any error means the memory clock or                           overclock is unstable: lower it. Errors at stock clocks mean a faulty card. Writes solid,                           checker, walking-one, random and own-address patterns and their inverses over most free                           VRAM and checks them on the GPU."
+                .into(),
             stresses: vec!["VRAM stability".to_string(), "GPU memory controller".to_string(), "moderate GPU heat".to_string()],
             params_schema: json!({
                 "$schema": "https://json-schema.org/draft/2020-12/schema",
@@ -77,7 +79,7 @@ impl WorkloadFactory for VramFactory {
                     },
                     "device": {
                         "type": "integer", "minimum": -1, "maximum": 15, "default": -1,
-                        "description": "GPU to use, in Vulkan order (-1 = first discrete GPU, else first usable)"
+                        "description": DEVICE_TEXT
                     }
                 }
             }),

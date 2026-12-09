@@ -1,6 +1,7 @@
-//! `gpu.power`: a sustained max-power GPU load. One kernel mixes FP32 FMA chains, INT32 hash chains and random reads
+//! `gpu.heat`: a sustained max-power GPU load. One kernel mixes FP32 FMA chains, INT32 hash chains and random reads
 //! from a large VRAM buffer of random data. After every iteration the full state is compared on the GPU against a
 //! golden that lives in GPU memory (`check::EqCheck`); only the small error report is read back.
+use crate::DEVICE_TEXT;
 use crate::chain::{self, param_i64, param_u64, xorshift64star};
 use crate::check::{EqCheck, describe_report};
 use crate::vk::{BufCopy, BufKind, Buffer, Gpu, Job, Kernel, Pass};
@@ -15,7 +16,7 @@ pub(crate) const SPIRV: &[u8] = include_bytes!("../shaders/power_mix.spv");
 pub(crate) const FILL_SPIRV: &[u8] = include_bytes!("../shaders/fill_hash.spv");
 
 const PUSH_BYTES: u32 = 16;
-/// Logistic map parameter (chaotic regime), same as gpu.fp32.
+/// Logistic map parameter (chaotic regime), same as gpu.compute math=fp32.
 const R: f32 = 3.99;
 /// State words owned by one lane (invocation): 4 FP32 chains, then 4 u32 chains.
 const LANE_WORDS: u32 = 8;
@@ -47,11 +48,12 @@ pub(crate) struct PowerFactory;
 impl WorkloadFactory for PowerFactory {
     fn descriptor(&self) -> Descriptor {
         Descriptor {
-            id: "gpu.power".into(),
-            version: "0.1.0".into(),
+            id: "gpu.heat".into(),
+            version: "0.2.0".into(),
             class: WorkloadClass::Gpu,
-            name: "GPU power virus".into(),
-            description: "Pushes the GPU to maximum power draw. Use it to test cooling and power delivery.".into(),
+            name: "GPU Heat".into(),
+            description: "Use it to check that cooling and power delivery hold the GPU at maximum power. Errors mean                           the GPU is unstable at full power: back off the overclock or undervolt, or check the power                           supply. Clocks that fall as temperatures rise point to cooling or the power limit. Mixes                           FP32 multiply-add chains, INT32 hash chains and random VRAM reads in one kernel and checks                           the results on the GPU every pass."
+                .into(),
             stresses: vec!["GPU power delivery".to_string(), "GPU cooling".to_string(), "GPU shader cores".to_string(), "maximum GPU heat".to_string()],
             params_schema: json!({
                 "$schema": "https://json-schema.org/draft/2020-12/schema",
@@ -82,7 +84,7 @@ impl WorkloadFactory for PowerFactory {
                     },
                     "device": {
                         "type": "integer", "minimum": -1, "maximum": 15, "default": -1,
-                        "description": "GPU to use, in Vulkan order (-1 = first discrete GPU, else first usable)"
+                        "description": DEVICE_TEXT
                     }
                 }
             }),
@@ -146,7 +148,7 @@ fn shift_for(vram_mib: u32) -> u32 {
     32 - big_words(vram_mib).trailing_zeros()
 }
 
-/// Initial state: per lane 4 floats uniform in [0.05, 0.95] (same rule as gpu.fp32) then 4 random u32.
+/// Initial state: per lane 4 floats uniform in [0.05, 0.95] (same rule as gpu.compute math=fp32) then 4 random u32.
 fn seed_state(seed: u64, lanes: u32) -> Vec<u32> {
     let mut st = if seed == 0 { 0xD1B5_4A32_D192_ED03 } else { seed };
     let mut v = Vec::with_capacity(lanes as usize * LANE_WORDS as usize);
