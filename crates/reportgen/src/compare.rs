@@ -24,9 +24,11 @@ fn regression_blocks(reg: Result<&RegressionReport, &str>) -> Vec<Block> {
         heading,
         Block::Para(format!("drop ≥ {} %, clock tolerance {} %", r.params.drop_pct, r.params.clock_tol_pct)),
         Block::Table { head: store::COLUMNS.iter().map(|c| (*c).to_string()).collect(), rows, numeric_from: 1 },
-        Block::Para("(peak) = peak before the first regression".into()),
-        Block::Para(store::summary_line(r)),
     ];
+    if p.peak_before_regression.is_some() {
+        b.push(Block::Para("(peak) = peak before the first regression".into()));
+    }
+    b.push(Block::Para(store::summary_line(r)));
     let missing: Vec<String> = r.runs.iter().filter_map(store::missing_clock_line).collect();
     if !missing.is_empty() {
         b.push(Block::List(missing));
