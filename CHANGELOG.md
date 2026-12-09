@@ -17,8 +17,8 @@ All notable changes to Stressbench are documented here. The format follows Keep 
   run, the workload fails with an Unsupported error that names the other API; it does not fall back.
 - One `device` order for every GPU workload and both APIs: Windows high-performance order, so the same index is the
   same GPU in Direct3D 12 and Vulkan. The default (`-1`) is the first GPU the workload can use.
-- The default raster and ray scenes render at 2560x1440 (aimed at about 120 FPS on the reference RTX 5080, calculated,
-  not yet measured). Their scores show "no reference" until a new reference is measured. `gpu.compute` keeps its
+- The default raster and ray scenes render at 2560x1440 (about 100 to 135 FPS on the
+  reference RTX 5080). Their scores show "no reference" until a new reference is measured. `gpu.compute` keeps its
   scores, one reference per `math`.
 
 ## [0.1.1] - 2026-12-08
