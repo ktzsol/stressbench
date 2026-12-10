@@ -342,9 +342,9 @@ On NVIDIA GPUs the Vulkan path starts about 1.5x slower on every new device and 
 tracing (a driver effect seen on the reference RTX 5080; Direct3D 12 does not do this). So each repeat's preparation
 ends by running the measured frames until the speed-up has happened (about 5-8 s at the default `target_ms`, longer
 with larger `target_ms`; at most 12 s plus 50 submits; not measured, but checked like every iteration). After the
-speed-up the frames per submit are re-sized to the fast speed so each submit again fills `target_ms`, except in
-visible mode and when less of the warm-up budget is left than the speed-up took (at large `target_ms`, such as 400).
-The reported rate is the steady one and does not depend on the repeat length.
+speed-up the frames per submit are re-sized to the fast speed so each submit again fills `target_ms`, except when
+less of the warm-up budget is left than the speed-up took (at large `target_ms`, such as 400). The reported rate is
+the steady one and does not depend on the repeat length.
 
 Each iteration also records the GPU time of every frame as a frame-time histogram (metrics `ft_min_ms`,
 `ft_max_ms`, `ft_first_ms`, `ft_hist_<i>`; log buckets, 8 per octave from 1 µs) when the GPU supports
@@ -354,10 +354,11 @@ pacing.
 Visible mode (`visible`, off by default): a window shows the scene once per batch (about 1000/`target_ms` updates per
 second) with the FPS (full frames per second at the current resolution and rays) in its title. The shown frame is an
 extra untimed pass outside the checked stress pass: primary-hit shading with one shadow ray per pixel, so the
-verification and the frame-time histogram are unchanged. Presenting adds wall time, so the score is lower and carries
-the custom-settings caveat. There is no vsync cap (tearing on Direct3D 12, an IMMEDIATE or MAILBOX present mode on
-Vulkan). Closing the window hides it and the run continues. Windows only; if the GPU or driver cannot present, the run
-fails at prepare.
+verification and the frame-time histogram are unchanged. On Vulkan the window is drawn by a second device on the same
+GPU with its own copy of the scene, so the checked device never presents (presenting from it made NVIDIA drivers
+return slightly different ray hits). Presenting adds wall time, so the score is lower and carries the custom-settings
+caveat. There is no vsync cap (tearing on Direct3D 12, an IMMEDIATE or MAILBOX present mode on Vulkan). Closing the
+window hides it and the run continues. Windows only; if the GPU or driver cannot present, the run fails at prepare.
 
 Stresses: GPU ray-tracing units · VRAM access · high GPU heat.
 

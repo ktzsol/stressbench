@@ -228,6 +228,11 @@ pub(crate) trait GpuBackend: Sized + Send + 'static {
     /// Display name of the API for window titles: "Direct3D 12" / "Vulkan".
     const API_NAME: &'static str;
 
+    /// Visible mode for the ray workload: the window, swapchain, display kernel and presents live on a second instance
+    /// of the backend, so the traced (checked) device never does swapchain work. (Vulkan on NVIDIA: swapchain work on
+    /// the tracing device drops it into a slow ray-query state that returns different low bits.)
+    const DISPLAY_OWN_DEVICE: bool = false;
+
     /// `device` = backend-specific enumeration index, None = auto.
     fn open_with(device: Option<u32>, need: QueueNeed) -> Result<Self, WlError>;
     /// Like `open_with`, but the device can present to a Win32 window (Vulkan: surface + swapchain extensions and a
@@ -235,6 +240,11 @@ pub(crate) trait GpuBackend: Sized + Send + 'static {
     /// Errors: ErrorKind::Unsupported, message starting "visible mode: ".
     fn open_present(device: Option<u32>, need: QueueNeed) -> Result<Self, WlError>;
     fn caps(&self) -> Caps;
+    /// The adapter index this instance runs on, in the numbering `open_with`/`open_present` accept, when the backend can
+    /// report it. Used to open the display instance on the same adapter.
+    fn adapter_index(&self) -> Option<u32> {
+        None
+    }
     /// True when ray-query tracing on this device starts slow and speeds up after a few seconds of GPU work
     /// (seen on NVIDIA Vulkan), so `gpu.ray` warms the device up in prepare.
     fn rt_needs_warmup(&self) -> bool {

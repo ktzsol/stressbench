@@ -9,7 +9,6 @@ use crate::DEVICE_TEXT;
 use crate::api::ApiSwitch;
 use crate::chain::{MAX_SUBMIT_MS, param_bool, param_i64, param_u64, xorshift64star};
 use crate::check::{EqCheck, describe_report};
-use crate::diag;
 use crate::backend::{
     AccelInstance, Bind, BufCopy, BufKind, DisplayFrame, GpuAccel, GpuBackend, Job, MAX_TIMED_FRAMES, Mesh, Pass,
     QueueNeed, Shader,
@@ -99,8 +98,9 @@ const INSTANCE_SEED: u64 = 0x5EED_7007;
 /// and stayed slow), while one reached with the checked job held through later trace-only, copy-out and calibration
 /// submits; so prepare ends with the measured job itself until the per-frame cost drops (cap 12 s + 50 submits).
 /// F was sized on the slow cost, so after the switch it is re-sized on the fast cost (the golden is rebuilt for the new
-/// F, and one more warm-up runs if the device falls back to slow); only without a window, and only when at least as
-/// much of the warm-up budget is left as the speed-up took. Measured 2026-12-09, RTX 5080.
+/// F, and one more warm-up runs if the device falls back to slow); only when at least as much of the warm-up budget is
+/// left as the speed-up took (visible mode included: its window is drawn on a device of its own, see Visible).
+/// Measured 2026-12-09, RTX 5080.
 pub(crate) struct RtFactory;
 
 impl WorkloadFactory for RtFactory {
@@ -247,6 +247,11 @@ fn torus(detail: u32) -> (Vec<f32>, Vec<u32>) {
     (verts, idx)
 }
 
+/// Side of the square instance grid that holds `objects` instances.
+fn scene_grid(objects: u32) -> u32 {
+    (f64::from(objects).sqrt().ceil() as u32).max(1)
+}
+
 /// `objects` instances on a `grid` x `grid` square grid (row-major, spacing 3), each with a pseudo-random rotation
 /// Rx(a) * Ry(b); `custom_index` = instance number.
 fn instances(objects: u32, grid: u32) -> Vec<AccelInstance> {
@@ -364,9 +369,14 @@ enum Mode {
     Check,
 }
 
-/// The window and the resources of the untimed display frame (visible mode): its own kernel over the same TLAS and its
-/// own pixel buffer, so the checked stress pass is never touched.
+/// The window and the resources of the untimed display frame (visible mode): its own kernel and its own pixel buffer,
+/// so the checked stress pass is never touched. The kernel traces the stress scene's TLAS when the display shares the
+/// tracing device, or a TLAS of its own (same scene) on the display device when `B::DISPLAY_OWN_DEVICE`.
 struct Visible<B: GpuBackend> {
+    /// Display-only device (Some when B::DISPLAY_OWN_DEVICE): every resource below was created on it and is used only
+    /// with it. Declared first so it idles before the display resources drop; the window (last field of the backend
+    /// Display) still goes down last.
+    gpu: Option<B>,
     display: B::Display,
     kernel: B::Kernel,
     /// RGBA8 pixels, `pitch` words per row (device-local).
@@ -382,10 +392,12 @@ struct Visible<B: GpuBackend> {
 }
 
 /// Everything prepare creates. `gpu` is declared first so it drops (and idles the device) before the rest; the
-/// acceleration structure is owned by `kernel` (and, in visible mode, also by `visible.kernel`).
+/// acceleration structure is owned by `kernel` (and, in visible mode on a shared device, also by `visible.kernel`; a
+/// display device of its own has its own, owned by `visible.kernel`).
 struct Prepared<B: GpuBackend> {
     gpu: B,
-    /// Declared right after `gpu`, so the window goes down after the device is idle.
+    /// Declared right after `gpu`, so the window goes down after the tracing device is idle (the display device, if
+    /// any, idles first inside it).
     visible: Option<Visible<B>>,
     kernel: B::Kernel,
     eq: EqCheck<B>,
@@ -411,18 +423,6 @@ struct Prepared<B: GpuBackend> {
     /// What prepare's warm-up did; None when no warm-up ran (the device does not need one).
     #[cfg_attr(not(test), allow(dead_code))]
     warmup: Option<WarmUpLog>,
-    /// Check submits so far (STRESSBENCH_RAY_DIAG log/dump numbering).
-    diag_seq: u64,
-    /// Failure dumps written so far (STRESSBENCH_RAY_DIAG=dump, capped).
-    diag_dumps: u32,
-}
-
-/// STRESSBENCH_RAY_DIAG=dump: write `words` as raw little-endian u32; a failure is logged, never propagated.
-fn diag_write(path: &std::path::Path, words: &[u32]) {
-    let bytes: Vec<u8> = words.iter().flat_map(|w| w.to_le_bytes()).collect();
-    if let Err(e) = std::fs::write(path, bytes) {
-        eprintln!("RAYDIAG dump failed: {e}");
-    }
 }
 
 impl<B: GpuBackend> Prepared<B> {
@@ -542,54 +542,13 @@ impl<B: GpuBackend> Prepared<B> {
     fn check_submit(&mut self) -> Result<Option<f64>, WlError> {
         let ns = self.submit(self.frames, Mode::Check, 0, 1)?;
         let report = self.eq.read(&self.gpu)?;
-        self.diag_seq += 1;
-        if diag::on("log") {
-            let ms = ns.map_or_else(|| "na".to_string(), |n| format!("{:.4}", n / 1e6 / f64::from(self.frames)));
-            eprintln!("RAYDIAG seq={} F={} ms_per_frame={} count={}", self.diag_seq, self.frames, ms, report.count);
-        }
         if report.count > 0 {
             self.pending_errors = self.pending_errors.saturating_add(u64::from(report.count));
             if self.first.is_none() {
                 self.first = Some(describe_report(&report));
             }
-            if diag::on("dump") && self.diag_dumps < 3 {
-                self.diag_dump(report.count)?;
-            }
         }
         Ok(ns)
-    }
-
-    /// STRESSBENCH_RAY_DIAG=dump: write the failing frame (`out`, still intact: the check pass only reads it) and, for
-    /// the first dump, the golden frame as raw little-endian u32 files. File errors are logged, GPU errors propagate.
-    fn diag_dump(&mut self, count: u32) -> Result<(), WlError> {
-        let dir = diag::dir();
-        let mut words = vec![0u32; self.pixels as usize];
-        self.gpu.transfer(&[], &[BufCopy { src: &self.out, dst: &self.readback }], self.timeout)?;
-        self.gpu.read(&self.readback, &mut words)?;
-        let path = dir.join(format!("ray_got_{}.bin", self.diag_seq));
-        diag_write(&path, &words);
-        if self.diag_dumps == 0 {
-            self.gpu.transfer(&[], &[BufCopy { src: &self.golden, dst: &self.readback }], self.timeout)?;
-            self.gpu.read(&self.readback, &mut words)?;
-            diag_write(&dir.join("ray_golden.bin"), &words);
-        }
-        self.diag_dumps += 1;
-        eprintln!("RAYDIAG dump seq={} count={} file={}", self.diag_seq, count, path.display());
-        if diag::on("dump1") {
-            // Overwrites `out` (the got dump is already taken; the next check submit zero-fills it again).
-            self.diag_one_frame(&dir.join(format!("ray_b1_{}.bin", self.diag_seq)))?;
-            eprintln!("RAYDIAG dump1 seq={}", self.diag_seq);
-        }
-        Ok(())
-    }
-
-    /// STRESSBENCH_RAY_DIAG=dump1: a 1-frame CopyOut submit (no check pass), its pixels written to `path`.
-    fn diag_one_frame(&mut self, path: &std::path::Path) -> Result<(), WlError> {
-        self.submit(1, Mode::CopyOut, 0, 1)?;
-        let mut words = vec![0u32; self.pixels as usize];
-        self.gpu.read(&self.readback, &mut words)?;
-        diag_write(path, &words);
-        Ok(())
     }
 
     /// One `check_submit` and its per-frame ms: GPU time when available, else wall clock.
@@ -652,32 +611,66 @@ impl<B: GpuBackend> Prepared<B> {
     }
 
     /// Visible mode: builds the display kernel, the pixel buffer and the window, and presents one frame (a smoke test:
-    /// any error fails prepare). `accel` is the scene's TLAS.
-    fn open_visible(&mut self, accel: Arc<B::Accel>) -> Result<Visible<B>, WlError> {
+    /// any error fails prepare). With `B::DISPLAY_OWN_DEVICE` all of it, including a TLAS of the same scene, lives on a
+    /// second device on the same adapter and `accel` is None; otherwise `accel` is the scene's TLAS, traced by the
+    /// display kernel on the tracing device.
+    fn open_visible(&mut self, accel: Option<Arc<B::Accel>>) -> Result<Visible<B>, WlError> {
         let (w, h) = (self.params.width as u32, self.params.height as u32);
         // Rows are padded to 64 words so the row pitch in bytes is a multiple of 256 (D3D12 copy alignment).
         let pitch = w.div_ceil(64) * 64;
         let bytes = u64::from(pitch) * u64::from(h) * 4;
-        let limit = self.gpu.caps().max_storage_buffer_range;
+        // The display device (None: the tracing device shows). Declared before the resources created on it, so on an
+        // error while they are built it drops after them (each holds its own context; see Visible for the field order).
+        let mut own = if B::DISPLAY_OWN_DEVICE {
+            let dev = self.gpu.adapter_index().or_else(|| u32::try_from(self.params.device).ok());
+            Some(B::open_present(dev, QueueNeed::RayQuery)?)
+        } else {
+            None
+        };
+        let gpu: &mut B = match own.as_mut() {
+            Some(g) => g,
+            None => &mut self.gpu,
+        };
+        let limit = gpu.caps().max_storage_buffer_range;
         if bytes > u64::from(limit) {
             return Err(WlError::new(
                 ErrorKind::Config,
                 format!("visible mode: the {w}x{h} display buffer ({bytes} bytes) exceeds maxStorageBufferRange ({limit})"),
             ));
         }
-        let groups_x = u32::try_from(groups_for(self.pixels).min(u64::from(self.max_groups)))
+        let groups_x = u32::try_from(groups_for(self.pixels).min(u64::from(gpu.caps().max_group_count_x)))
             .map_err(|_| WlError::new(ErrorKind::Internal, "group count exceeds u32"))?;
-        let kernel = self.gpu.rt_kernel(&DISPLAY, DISPLAY_PUSH_BYTES, accel)?;
-        let pixels = self.gpu.buffer(bytes, BufKind::Device)?;
+        let accel = if B::DISPLAY_OWN_DEVICE {
+            // The same scene as the traced one (objects, detail and the grid layout come from the same code), built on
+            // the display device.
+            let objects = self.params.objects as u32;
+            let (verts, idx) = torus(self.params.detail as u32);
+            gpu.build_accel(
+                &Mesh { vertices: &verts, indices: &idx },
+                &instances(objects, scene_grid(objects)),
+                self.timeout,
+            )?
+        } else {
+            accel.ok_or_else(|| WlError::new(ErrorKind::Internal, "visible mode: no scene TLAS for the display"))?
+        };
+        let kernel = gpu.rt_kernel(&DISPLAY, DISPLAY_PUSH_BYTES, accel)?;
+        let pixels = gpu.buffer(bytes, BufKind::Device)?;
         let title = ray_title(B::API_NAME, w, h, self.params.rays as u32, None);
-        let display = self.gpu.display(&title, w, h)?;
-        let mut v = Visible { display, kernel, pixels, pitch, frame: 0, groups_x, meter: FpsMeter::new(), shown: 0 };
+        let display = gpu.display(&title, w, h)?;
+        // From here the display device is a field of `v`, so a failing smoke frame drops it first (Visible field order).
+        let mut v =
+            Visible { gpu: own, display, kernel, pixels, pitch, frame: 0, groups_x, meter: FpsMeter::new(), shown: 0 };
         self.show(&mut v)?;
         Ok(v)
     }
 
-    /// Presents one display frame of `v` (one dispatch of rt_display, then the pixels to the window).
+    /// Presents one display frame of `v` (one dispatch of rt_display, then the pixels to the window), on the display
+    /// device when `v` has one, else on the tracing device.
     fn show(&mut self, v: &mut Visible<B>) -> Result<(), WlError> {
+        let gpu: &mut B = match v.gpu.as_mut() {
+            Some(g) => g,
+            None => &mut self.gpu,
+        };
         let (w, h) = (self.params.width as u32, self.params.height as u32);
         let words = [
             w,
@@ -702,15 +695,8 @@ impl<B: GpuBackend> Prepared<B> {
             dispatches: 1,
             frame_times: false,
         };
-        if diag::on("dispjob") {
-            // STRESSBENCH_RAY_DIAG=dispjob: the display kernel as a plain job; no acquire, copy, blit or present.
-            let job = Job { zero: &[], copies_in: &[], stress: pass, check: None, copies_out: &[] };
-            self.gpu.run(&job, self.timeout)?;
-            v.frame = v.frame.wrapping_add(1);
-            return Ok(());
-        }
         let frame = DisplayFrame::Compute { pass, pixels: &v.pixels, pitch: v.pitch, width: w, height: h };
-        if self.gpu.present(&mut v.display, &frame, self.timeout)? {
+        if gpu.present(&mut v.display, &frame, self.timeout)? {
             v.shown += 1;
         }
         v.frame = v.frame.wrapping_add(1);
@@ -736,7 +722,8 @@ impl<B: GpuBackend> Workload for Rt<B> {
         let pr = parse(params)?;
         let timeout = Duration::from_millis((20 * pr.target_ms).max(2000));
         let dev = u32::try_from(pr.device).ok();
-        let mut gpu = if pr.visible {
+        // With a display device of its own (Vulkan) the tracer is opened exactly as headless.
+        let mut gpu = if pr.visible && !B::DISPLAY_OWN_DEVICE {
             B::open_present(dev, QueueNeed::RayQuery)?
         } else {
             B::open_with(dev, QueueNeed::RayQuery)?
@@ -754,7 +741,7 @@ impl<B: GpuBackend> Workload for Rt<B> {
 
         // Every value is bounded by the parameter limits.
         let (objects, detail) = (pr.objects as u32, pr.detail as u32);
-        let grid = (f64::from(objects).sqrt().ceil() as u32).max(1);
+        let grid = scene_grid(objects);
         let ext_x = grid as f32 * SPACING as f32;
         let ext_y = ext_x * pr.height as f32 / pr.width as f32;
         let (verts, idx) = torus(detail);
@@ -766,8 +753,9 @@ impl<B: GpuBackend> Workload for Rt<B> {
         let triangles = accel.triangles() * u64::from(objects);
         drop((verts, idx));
         let words = pixels as u32;
-        // Visible mode keeps a second reference for the display kernel; otherwise nothing is kept.
-        let display_accel = pr.visible.then(|| Arc::clone(&accel));
+        // Visible mode on a backend whose display shares the tracing device keeps a second reference for the display
+        // kernel; otherwise nothing is kept (a display device of its own builds its own TLAS).
+        let display_accel = (pr.visible && !B::DISPLAY_OWN_DEVICE).then(|| Arc::clone(&accel));
         let kernel = gpu.rt_kernel(&TRACE, PUSH_BYTES, accel)?;
         let out = gpu.buffer(bytes, BufKind::Device)?;
         let golden = gpu.buffer(bytes, BufKind::Device)?;
@@ -799,8 +787,6 @@ impl<B: GpuBackend> Workload for Rt<B> {
             first: None,
             hit_pct: 0.0,
             warmup: None,
-            diag_seq: 0,
-            diag_dumps: 0,
         };
         p.frames = p.calibrate_frames(target_ms)?;
 
@@ -818,36 +804,22 @@ impl<B: GpuBackend> Workload for Rt<B> {
         p.hit_pct = f64::from(st[0]) * 100.0 / pixels as f64;
 
         p.build_golden()?;
-        if diag::on("dump1") {
-            p.diag_one_frame(&diag::dir().join("ray_a1.bin"))?;
-        }
-        if let Some(accel) = display_accel {
-            let v = p.open_visible(accel)?;
+        if p.params.visible {
+            let v = p.open_visible(display_accel)?;
             p.visible = Some(v);
-        }
-        if diag::on("log") {
-            eprintln!(
-                "RAYDIAG phase=golden-built F={} hit_pct={:.3} visible={}",
-                p.frames,
-                p.hit_pct,
-                p.visible.is_some()
-            );
         }
         // Devices that start slow (NVIDIA Vulkan): the last GPU work is the measured job itself (see RtFactory). The
         // visible window has its own message-pump thread, so it stays responsive meanwhile. frame_ns is cleared by
         // every submit, so the first iteration's frame times carry no warm-up frames. F was sized on the slow cost, so
         // once the device is fast it is re-sized on the fast cost (golden rebuilt, RESIZE_CONFIRM_N check submits to
-        // confirm the device stayed fast; if it fell back, one more warm-up). One deadline covers all of it. Not in
-        // visible mode: there the larger F made a pre-existing visible-mode verify failure far more frequent.
-        if p.gpu.rt_needs_warmup() && !diag::on("nowarm") {
+        // confirm the device stayed fast; if it fell back, one more warm-up). One deadline covers all of it.
+        if p.gpu.rt_needs_warmup() {
             let deadline = Instant::now() + warmup_cap(target_ms);
             let first = p.warm_up(deadline, None, &ctx.cancel)?;
             let mut log = WarmUpLog { first, resize: None, confirm_ms: None, second: None };
             let time_left = deadline.saturating_duration_since(Instant::now()).as_secs_f64();
             if let Some(fast_ms) = first.fast_ms
                 && first.switched
-                && p.visible.is_none()
-                && !diag::on("noresize")
                 && !ctx.cancel.is_cancelled()
                 && time_left >= first.secs
                 && let Some(f) = resized_frames(p.frames, target_ms, fast_ms)
@@ -868,15 +840,9 @@ impl<B: GpuBackend> Workload for Rt<B> {
                     }
                 }
             }
-            if diag::on("regolden") && p.visible.is_some() {
-                p.build_golden()?;
-            }
             p.warmup = Some(log);
             #[cfg(test)]
             eprintln!("gpu.ray prepare: F {} (warm-up log {:?})", p.frames, log);
-        }
-        if diag::on("log") {
-            eprintln!("RAYDIAG phase=prepare-done F={} seq={}", p.frames, p.diag_seq);
         }
         self.state = Some(p);
         Ok(())
@@ -897,16 +863,13 @@ impl<B: GpuBackend> Workload for Rt<B> {
         extra.extend(workload_api::frametime::encode(p.gpu.frame_ns()));
         // Visible mode: one untimed display frame after the measured and checked pass (frame_ns was read above).
         if let Some(mut v) = p.visible.take() {
-            let shown = if diag::on("noshow") { Ok(()) } else { p.show(&mut v) };
-            // STRESSBENCH_RAY_DIAG=prime: one unchecked single-frame trace submit after the display frame.
-            let primed = if diag::on("prime") { p.submit(1, Mode::Calibrate, 0, 1).map(|_| ()) } else { Ok(()) };
+            let shown = p.show(&mut v);
             let fps = v.meter.tick(start, p.frames);
             let (w, h, rays) = (p.params.width as u32, p.params.height as u32, p.params.rays as u32);
             let title = ray_title(B::API_NAME, w, h, rays, Some(fps));
             B::set_display_title(&v.display, &title);
             p.visible = Some(v);
             shown?;
-            primed?;
         }
         Ok(IterationResult { ops, bytes: 0, extra })
     }
@@ -1278,12 +1241,17 @@ mod tests {
         assert_eq!(w.verify(&c, VerifyLevel::Full), VerifyOutcome::Pass, "{api}");
         // Read the last displayed frame back.
         let p = prepared(&mut w);
-        let v = p.visible.as_ref().expect("visible state");
+        let v = p.visible.as_mut().expect("visible state");
         let (pitch, w_px, h_px) = (v.pitch as usize, 640usize, 360usize);
-        let rb = p.gpu.buffer(u64::from(v.pitch) * 360 * 4, BufKind::Readback).expect("readback buffer");
-        p.gpu.transfer(&[], &[BufCopy { src: &v.pixels, dst: &rb }], p.timeout).expect("copy pixels");
+        // The pixels live on the display device when there is one, so they are read back through it.
+        let gpu: &mut B = match v.gpu.as_mut() {
+            Some(g) => g,
+            None => &mut p.gpu,
+        };
+        let rb = gpu.buffer(u64::from(v.pitch) * 360 * 4, BufKind::Readback).expect("readback buffer");
+        gpu.transfer(&[], &[BufCopy { src: &v.pixels, dst: &rb }], p.timeout).expect("copy pixels");
         let mut words = vec![0u32; pitch * h_px];
-        p.gpu.read(&rb, &mut words).expect("read pixels");
+        gpu.read(&rb, &mut words).expect("read pixels");
         let mut hits = 0usize;
         for row in 0..h_px {
             let expect_b = ((0.09 + 0.06 * row as f64 / h_px as f64) * 255.0).round() as i32;

@@ -34,7 +34,10 @@ All notable changes to Stressbench are documented here. The format follows Keep 
   `gpu.raster`, `gpu.raster.d3d12`, `gpu.rt` and `gpu.rt.d3d12`. The old ids are removed, with no aliases: update
   saved suites, scripts and `sys.combined` settings (its GPU default is now `gpu.heat`).
 - `gpu.raster` and `gpu.ray`: optional `visible` window showing the scene with live FPS in its title (D3D12 and
-  Vulkan).
+  Vulkan). On Vulkan, `gpu.ray` draws the window with a second device on the same GPU that has its own copy of the
+  scene, so the checked device never presents: presenting from it made NVIDIA drivers keep dropping that device to a
+  slower ray-tracing state that returned slightly different hits, and some visible iterations failed their check. The
+  frames per submit are re-sized after the warm-up in visible mode too, so its rate is close to the headless one.
 - `gpu.raster` and `gpu.ray` take an `api` parameter: `d3d12` (the default) or `vulkan`. When the chosen API cannot
   run, the workload fails with an Unsupported error that names the other API; it does not fall back.
 - On NVIDIA GPUs, `gpu.ray` on Vulkan ends each preparation by running the measured frames until the device's tracing

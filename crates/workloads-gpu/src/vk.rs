@@ -706,8 +706,6 @@ impl Gpu {
                 win_family.or_else(|| graphics_family(&qprops))
             } else {
                 match need {
-                    // STRESSBENCH_RAY_DIAG=gfxq: ray-query work on the graphics family (diagnostic, see diag.rs).
-                    QueueNeed::RayQuery if crate::diag::on("gfxq") => graphics_family(&qprops),
                     QueueNeed::Compute | QueueNeed::RayQuery => compute_family(&qprops),
                     QueueNeed::Graphics => graphics_family(&qprops),
                 }
@@ -2797,11 +2795,8 @@ mod display {
                         );
                     }
                     DisplayFrame::Compute { pass, pixels, pitch, width, height } => {
-                        // STRESSBENCH_RAY_DIAG=nodispatch skips the display compute work (bind, push, dispatch) only.
-                        if !crate::diag::on("nodispatch") {
-                            record_bind(dev, cmd, pass);
-                            record_dispatches(dev, cmd, pass, None);
-                        }
+                        record_bind(dev, cmd, pass);
+                        record_dispatches(dev, cmd, pass, None);
                         cmd_barrier(dev, cmd, cs, tr, vk::AccessFlags::SHADER_WRITE, trd);
                         cmd_image_barrier(
                             dev,
@@ -3174,6 +3169,7 @@ impl GpuBackend for Gpu {
     type Display = Display;
 
     const API_NAME: &'static str = "Vulkan";
+    const DISPLAY_OWN_DEVICE: bool = true;
 
     fn open_with(device: Option<u32>, need: QueueNeed) -> Result<Gpu, WlError> {
         Gpu::open_with(device, need)
@@ -3192,6 +3188,10 @@ impl GpuBackend for Gpu {
             max_framebuffer_width: i.max_framebuffer_width,
             max_framebuffer_height: i.max_framebuffer_height,
         }
+    }
+
+    fn adapter_index(&self) -> Option<u32> {
+        Some(self.info().index)
     }
 
     fn rt_needs_warmup(&self) -> bool {
