@@ -68,12 +68,15 @@ const SETTLE_TOL: f64 = 0.03;
 const SETTLE_SUBMIT_MS: u64 = 100;
 /// Warm-up of devices that start slow (`GpuBackend::rt_needs_warmup`): the measured job itself runs until the
 /// per-frame cost drops. Baseline = median of the first WARMUP_BASE_N samples; switched when each of the last
-/// WARMUP_RECENT_N samples is below WARMUP_DROP x baseline; cap = WARMUP_CAP_FIXED + WARMUP_CAP_SUBMITS x target_ms.
+/// WARMUP_RECENT_N samples is below WARMUP_DROP x baseline; cap = WARMUP_CAP_FIXED + WARMUP_CAP_SUBMITS x target_ms
+/// (one deadline for the whole prepare warm-up: first warm-up, golden rebuild, confirm submits, second warm-up).
 const WARMUP_BASE_N: usize = 3;
 const WARMUP_RECENT_N: usize = 4;
 const WARMUP_DROP: f64 = 0.85;
 const WARMUP_CAP_FIXED: Duration = Duration::from_secs(12);
 const WARMUP_CAP_SUBMITS: u32 = 50;
+/// Check submits run after the frames per submit are re-sized on the fast cost, to confirm the device is still fast.
+const RESIZE_CONFIRM_N: usize = 3;
 /// Torus radii and grid spacing (world units).
 const MAJOR_R: f64 = 1.0;
 const MINOR_R: f64 = 0.35;
@@ -94,7 +97,9 @@ const INSTANCE_SEED: u64 = 0x5EED_7007;
 /// time; per device). A speed-up reached with trace-only submits did not carry over to the checked job (it fell back
 /// and stayed slow), while one reached with the checked job held through later trace-only, copy-out and calibration
 /// submits; so prepare ends with the measured job itself until the per-frame cost drops (cap 12 s + 50 submits).
-/// Measured 2026-12-09, RTX 5080.
+/// F was sized on the slow cost, so after the switch it is re-sized on the fast cost (the golden is rebuilt for the new
+/// F, and one more warm-up runs if the device falls back to slow); only without a window, and only when at least as
+/// much of the warm-up budget is left as the speed-up took. Measured 2026-12-09, RTX 5080.
 pub(crate) struct RtFactory;
 
 impl WorkloadFactory for RtFactory {
@@ -302,9 +307,45 @@ fn warmup_switched(samples: &[f64]) -> bool {
     samples[samples.len() - WARMUP_RECENT_N..].iter().all(|&s| s < WARMUP_DROP * base)
 }
 
+/// Whether a warm-up is done: `warmup_switched`, or (with a `fast_bound`) each of the last WARMUP_RECENT_N samples is
+/// below it, so a device that is already fast ends the second warm-up without a slow baseline to drop from.
+fn warmup_done(samples: &[f64], fast_bound: Option<f64>) -> bool {
+    warmup_switched(samples)
+        || fast_bound.is_some_and(|b| {
+            samples.len() >= WARMUP_RECENT_N && samples[samples.len() - WARMUP_RECENT_N..].iter().all(|&s| s < b)
+        })
+}
+
+/// The re-sized frames per submit after the speed-up: `frames_for(target_ms, fast_ms)` when that is above `current`
+/// (F never shrinks).
+fn resized_frames(current: u32, target_ms: u64, fast_ms: f64) -> Option<u32> {
+    let f = frames_for(target_ms, fast_ms);
+    (f > current).then_some(f)
+}
+
 /// Longest warm-up for a `target_ms`-sized submit.
 fn warmup_cap(target_ms: u64) -> Duration {
     WARMUP_CAP_FIXED + Duration::from_millis(target_ms.saturating_mul(u64::from(WARMUP_CAP_SUBMITS)))
+}
+
+/// Result of one `warm_up` call: whether the device switched, the seconds spent, and the median per-frame ms of the
+/// last WARMUP_RECENT_N samples (Some only when switched).
+#[derive(Debug, Clone, Copy)]
+struct WarmUp {
+    switched: bool,
+    secs: f64,
+    fast_ms: Option<f64>,
+}
+
+/// What prepare's warm-up did (tests and diagnostics): the first warm-up, the re-size (old F, new F) with the median
+/// per-frame ms of its confirm submits, and the second warm-up when the device fell back.
+#[derive(Debug, Clone, Copy)]
+#[cfg_attr(not(test), allow(dead_code))]
+struct WarmUpLog {
+    first: WarmUp,
+    resize: Option<(u32, u32)>,
+    confirm_ms: Option<f64>,
+    second: Option<WarmUp>,
 }
 
 /// Number of differing words.
@@ -366,9 +407,9 @@ struct Prepared<B: GpuBackend> {
     first: Option<String>,
     /// Percentage of primary rays that hit the scene (prepare's empty-scene guard).
     hit_pct: f64,
-    /// (switched, seconds spent) of prepare's warm-up; None when no warm-up ran (the device does not need one).
+    /// What prepare's warm-up did; None when no warm-up ran (the device does not need one).
     #[cfg_attr(not(test), allow(dead_code))]
-    warmup: Option<(bool, f64)>,
+    warmup: Option<WarmUpLog>,
 }
 
 impl<B: GpuBackend> Prepared<B> {
@@ -497,25 +538,63 @@ impl<B: GpuBackend> Prepared<B> {
         Ok(ns)
     }
 
+    /// One `check_submit` and its per-frame ms: GPU time when available, else wall clock.
+    fn timed_check_submit(&mut self) -> Result<f64, WlError> {
+        let t0 = Instant::now();
+        let ns = self.check_submit()?;
+        Ok(ns.map_or(t0.elapsed().as_secs_f64() * 1e3, |n| n / 1e6) / f64::from(self.frames))
+    }
+
     /// Warm-up (see `GpuBackend::rt_needs_warmup`): runs `check_submit` (the measured job itself, unmeasured) until the
-    /// per-frame cost drops (`warmup_switched`) or `warmup_cap(target_ms)` passes. Returns (switched, seconds spent);
-    /// stops early with switched = false when `cancel` is cancelled. Mismatches stay in `pending_errors` for the first
-    /// verify; a device error or timeout propagates.
-    fn warm_up(&mut self, target_ms: u64, cancel: &CancelToken) -> Result<(bool, f64), WlError> {
+    /// per-frame cost drops (`warmup_done`, with `fast_bound`) or `deadline` passes. Stops early with switched = false
+    /// when `cancel` is cancelled. Mismatches stay in `pending_errors` for the first verify; a device error or timeout
+    /// propagates.
+    fn warm_up(&mut self, deadline: Instant, fast_bound: Option<f64>, cancel: &CancelToken) -> Result<WarmUp, WlError> {
         let start = Instant::now();
-        let cap = warmup_cap(target_ms);
         let mut samples: Vec<f64> = Vec::with_capacity(1024);
         loop {
-            if start.elapsed() >= cap || cancel.is_cancelled() {
-                return Ok((false, start.elapsed().as_secs_f64()));
+            if Instant::now() >= deadline || cancel.is_cancelled() {
+                return Ok(WarmUp { switched: false, secs: start.elapsed().as_secs_f64(), fast_ms: None });
             }
-            let t0 = Instant::now();
-            let ns = self.check_submit()?;
-            samples.push(ns.map_or(t0.elapsed().as_secs_f64() * 1e3, |n| n / 1e6) / f64::from(self.frames));
-            if warmup_switched(&samples) {
-                return Ok((true, start.elapsed().as_secs_f64()));
+            samples.push(self.timed_check_submit()?);
+            if warmup_done(&samples, fast_bound) {
+                let fast_ms = median(samples[samples.len() - WARMUP_RECENT_N..].to_vec());
+                return Ok(WarmUp { switched: true, secs: start.elapsed().as_secs_f64(), fast_ms: Some(fast_ms) });
             }
         }
+    }
+
+    /// Golden: two identical full runs must agree bit-for-bit; it then lives only in GPU memory. Depends on
+    /// `self.frames` (the trace shader chains frames), so it is rebuilt whenever F changes.
+    fn build_golden(&mut self) -> Result<(), WlError> {
+        let n = self.pixels as u32 as usize;
+        let mut a = vec![0u32; n];
+        let mut b = vec![0u32; n];
+        self.submit(self.frames, Mode::CopyOut, 0, 1)?;
+        self.gpu.read(&self.readback, &mut a)?;
+        self.submit(self.frames, Mode::CopyOut, 0, 1)?;
+        self.gpu.read(&self.readback, &mut b)?;
+        let k = count_diff(&a, &b);
+        if k > 0 {
+            return Err(WlError::new(
+                ErrorKind::HardwareFault,
+                format!("GPU ray-query frame not deterministic in prepare: {k} of {n} pixels differ"),
+            ));
+        }
+        // Device->Device copy of the second run's frame (`out` still holds it): no CPU copy of the golden.
+        self.gpu.transfer(&[], &[BufCopy { src: &self.out, dst: &self.golden }], self.timeout)?;
+        drop((a, b));
+
+        // Self-test: the check pass must find no mismatch against the fresh golden.
+        self.submit(self.frames, Mode::Check, 0, 1)?;
+        let r = self.eq.read(&self.gpu)?;
+        if r.count != 0 {
+            return Err(WlError::new(
+                ErrorKind::HardwareFault,
+                format!("rt check self-test failed: {}", describe_report(&r)),
+            ));
+        }
+        Ok(())
     }
 
     /// Visible mode: builds the display kernel, the pixel buffer and the window, and presents one frame (a smoke test:
@@ -675,45 +754,48 @@ impl<B: GpuBackend> Workload for Rt<B> {
         }
         p.hit_pct = f64::from(st[0]) * 100.0 / pixels as f64;
 
-        // Golden: two identical full runs must agree bit-for-bit; it then lives only in GPU memory.
-        let n = words as usize;
-        let mut a = vec![0u32; n];
-        let mut b = vec![0u32; n];
-        p.submit(p.frames, Mode::CopyOut, 0, 1)?;
-        p.gpu.read(&p.readback, &mut a)?;
-        p.submit(p.frames, Mode::CopyOut, 0, 1)?;
-        p.gpu.read(&p.readback, &mut b)?;
-        let k = count_diff(&a, &b);
-        if k > 0 {
-            return Err(WlError::new(
-                ErrorKind::HardwareFault,
-                format!("GPU ray-query frame not deterministic in prepare: {k} of {n} pixels differ"),
-            ));
-        }
-        // Device->Device copy of the second run's frame (`out` still holds it): no CPU copy of the golden.
-        p.gpu.transfer(&[], &[BufCopy { src: &p.out, dst: &p.golden }], p.timeout)?;
-        drop((a, b));
-
-        // Self-test: the check pass must find no mismatch against the fresh golden.
-        p.submit(p.frames, Mode::Check, 0, 1)?;
-        let r = p.eq.read(&p.gpu)?;
-        if r.count != 0 {
-            return Err(WlError::new(
-                ErrorKind::HardwareFault,
-                format!("rt check self-test failed: {}", describe_report(&r)),
-            ));
-        }
+        p.build_golden()?;
         if let Some(accel) = display_accel {
             let v = p.open_visible(accel)?;
             p.visible = Some(v);
         }
         // Devices that start slow (NVIDIA Vulkan): the last GPU work is the measured job itself (see RtFactory). The
         // visible window has its own message-pump thread, so it stays responsive meanwhile. frame_ns is cleared by
-        // every submit, so the first iteration's frame times carry no warm-up frames.
+        // every submit, so the first iteration's frame times carry no warm-up frames. F was sized on the slow cost, so
+        // once the device is fast it is re-sized on the fast cost (golden rebuilt, RESIZE_CONFIRM_N check submits to
+        // confirm the device stayed fast; if it fell back, one more warm-up). One deadline covers all of it. Not in
+        // visible mode: there the larger F made a pre-existing visible-mode verify failure far more frequent.
         if p.gpu.rt_needs_warmup() {
-            p.warmup = Some(p.warm_up(target_ms, &ctx.cancel)?);
+            let deadline = Instant::now() + warmup_cap(target_ms);
+            let first = p.warm_up(deadline, None, &ctx.cancel)?;
+            let mut log = WarmUpLog { first, resize: None, confirm_ms: None, second: None };
+            let time_left = deadline.saturating_duration_since(Instant::now()).as_secs_f64();
+            if let Some(fast_ms) = first.fast_ms
+                && first.switched
+                && p.visible.is_none()
+                && !ctx.cancel.is_cancelled()
+                && time_left >= first.secs
+                && let Some(f) = resized_frames(p.frames, target_ms, fast_ms)
+            {
+                let old = p.frames;
+                p.frames = f;
+                p.build_golden()?;
+                let mut confirm = Vec::with_capacity(RESIZE_CONFIRM_N);
+                while confirm.len() < RESIZE_CONFIRM_N && !ctx.cancel.is_cancelled() {
+                    confirm.push(p.timed_check_submit()?);
+                }
+                log.resize = Some((old, f));
+                if !confirm.is_empty() {
+                    let m = median(confirm);
+                    log.confirm_ms = Some(m);
+                    if m >= fast_ms / WARMUP_DROP && !ctx.cancel.is_cancelled() {
+                        log.second = Some(p.warm_up(deadline, Some(fast_ms / WARMUP_DROP), &ctx.cancel)?);
+                    }
+                }
+            }
+            p.warmup = Some(log);
             #[cfg(test)]
-            eprintln!("gpu.ray prepare: F {} (warm-up {:?})", p.frames, p.warmup);
+            eprintln!("gpu.ray prepare: F {} (warm-up log {:?})", p.frames, log);
         }
         self.state = Some(p);
         Ok(())
@@ -844,6 +926,23 @@ mod tests {
     fn warmup_cap_scales_with_target_ms() {
         assert_eq!(warmup_cap(100), Duration::from_secs(17));
         assert_eq!(warmup_cap(400), Duration::from_secs(32));
+    }
+
+    #[test]
+    fn resized_frames_only_grows() {
+        assert_eq!(resized_frames(53, 100, 1.90), None);
+        assert_eq!(resized_frames(60, 100, 2.85), None);
+        assert_eq!(resized_frames(35, 100, 1.90), Some(53));
+    }
+
+    #[test]
+    fn warmup_done_with_fast_bound_accepts_an_already_fast_series() {
+        let fast = vec![1.90; WARMUP_RECENT_N];
+        assert!(warmup_done(&fast, Some(2.3)));
+        assert!(!warmup_done(&fast[..WARMUP_RECENT_N - 1], Some(2.3)));
+        assert!(!warmup_done(&vec![1.90; 50], None));
+        assert!(!warmup_done(&vec![2.85; 50], Some(2.3)));
+        assert!(warmup_done(&step(50, WARMUP_RECENT_N), None));
     }
 
     fn ctx() -> WorkerCtx {
@@ -1180,7 +1279,8 @@ mod tests {
                 let p = prepared(&mut w);
                 (p.frames, p.warmup)
             };
-            println!("target_ms {target_ms}: F {frames}, warmup (switched, secs) {warmup:?}");
+            let before = warmup.and_then(|l| l.resize).map_or(frames, |(old, _)| old);
+            println!("target_ms {target_ms}: F {before} -> {frames}, warm-up log {warmup:?}");
             let run = Instant::now();
             let mut times: Vec<(f64, f64)> = Vec::new();
             while run.elapsed() < Duration::from_secs(20) {
@@ -1201,11 +1301,18 @@ mod tests {
             let all = median(buckets.iter().map(|b| b.1).collect());
             assert_eq!(prepared(&mut w).pending_errors, 0, "verify errors during target_ms {target_ms}");
             assert_eq!(w.verify(&c, VerifyLevel::Full), VerifyOutcome::Pass);
-            if let Some((true, _)) = warmup {
+            if warmup.is_some_and(|l| l.first.switched) {
                 for (b, m) in &buckets {
                     let drift = ((m - all) / all).abs();
                     assert!(drift <= 0.05, "target_ms {target_ms}: second {b} median {m:.2} ms vs overall {all:.2} ms");
                 }
+            }
+            if warmup.is_some_and(|l| l.resize.is_some()) {
+                let target = target_ms as f64;
+                assert!(
+                    ((all - target) / target).abs() <= 0.20,
+                    "target_ms {target_ms}: overall median {all:.2} ms/iteration is not within 20% of the target"
+                );
             }
             w.teardown();
         }
