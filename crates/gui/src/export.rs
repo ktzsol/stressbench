@@ -19,6 +19,48 @@ pub fn buttons(ui: &mut egui::Ui, enabled: bool) -> Option<Format> {
     clicked
 }
 
+/// What an entry of the "Export" menu asks for.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ExportAction {
+    /// Write a report in this format.
+    Report(Format),
+    /// Save a redacted run bundle.
+    SaveBundle,
+}
+
+/// The entries of the "Export" menu in order: the two report formats, then "Save bundle" when `bundle` is set.
+pub fn export_items(bundle: bool) -> Vec<(&'static str, ExportAction)> {
+    let mut items =
+        vec![("HTML", ExportAction::Report(Format::Html)), ("Markdown", ExportAction::Report(Format::Markdown))];
+    if bundle {
+        items.push(("Save bundle", ExportAction::SaveBundle));
+    }
+    items
+}
+
+/// One "Export \u{25be}" menu button (greyed out unless `enabled`); returns the clicked entry.
+pub fn export_menu(ui: &mut egui::Ui, enabled: bool, bundle: bool) -> Option<ExportAction> {
+    ui.add_enabled_ui(enabled, |ui| {
+        ui.menu_button("Export \u{25be}", |ui| {
+            let mut picked = None;
+            for (label, action) in export_items(bundle) {
+                let mut resp = ui.button(label);
+                if action == ExportAction::SaveBundle {
+                    resp = resp.on_hover_text("User paths are removed");
+                }
+                if resp.clicked() {
+                    ui.close();
+                    picked = Some(action);
+                }
+            }
+            picked
+        })
+        .inner
+    })
+    .inner
+    .flatten()
+}
+
 /// Writes `content` as a new file in `dir`; the error is a display string.
 pub fn write_in(dir: &Path, stem: &str, fmt: Format, content: &str) -> Result<PathBuf, String> {
     reportgen::write_report(dir, stem, fmt, content).map_err(|e| format!("Couldn't write report to {}: {e}", dir.display()))
@@ -69,6 +111,17 @@ fn saved_ui(ui: &mut egui::Ui, last: &Option<Result<PathBuf, String>>, open_file
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn export_items_are_two_reports_plus_the_bundle_on_request() {
+        let labels = |bundle| export_items(bundle).into_iter().map(|(l, _)| l).collect::<Vec<_>>();
+        assert_eq!(labels(false), ["HTML", "Markdown"]);
+        assert_eq!(labels(true), ["HTML", "Markdown", "Save bundle"]);
+        let items = export_items(true);
+        assert_eq!(items[0].1, ExportAction::Report(Format::Html));
+        assert_eq!(items[1].1, ExportAction::Report(Format::Markdown));
+        assert_eq!(items[2].1, ExportAction::SaveBundle);
+    }
 
     #[test]
     fn write_in_creates_dir_and_never_overwrites() {

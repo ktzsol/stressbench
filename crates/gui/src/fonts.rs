@@ -91,12 +91,15 @@ mod tests {
         let prop = FontId::proportional(14.0);
         let mono = FontId::monospace(14.0);
         let mut missing = Vec::new();
-        for c in "\u{2026}\u{b0}\u{2265}\u{b1}\u{2013}\u{2014}\u{b7}\u{2192}\u{2605}\u{25cf}\u{2715}\u{2212}".chars() {
+        for c in "\u{2026}\u{b0}\u{2265}\u{b1}\u{2013}\u{2014}\u{b7}\u{2192}\u{2605}\u{25cf}\u{2715}\
+            \u{2212}\u{25be}"
+            .chars()
+        {
             if !fonts.has_glyph(&prop, c) {
                 missing.push(format!("proportional U+{:04X}", c as u32));
             }
         }
-        for c in std::iter::once('\u{2212}').chain(' '..='~') {
+        for c in ['\u{2212}', '\u{d7}'].into_iter().chain(' '..='~') {
             if !fonts.has_glyph(&mono, c) {
                 missing.push(format!("monospace U+{:04X}", c as u32));
             }

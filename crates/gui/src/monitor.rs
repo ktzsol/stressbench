@@ -3,7 +3,7 @@ use crate::app::abandoned_warning;
 use crate::live::{LiveRun, LiveStats, LiveStatus, StoreStatus, status_word};
 use crate::settings::WindowChoice;
 use crate::theme;
-use analysis::units::{fmt_rate, fmt_score, fmt_value, group_thousands};
+use analysis::units::{fmt_rate, fmt_score, fmt_value};
 use eframe::egui::{self, RichText};
 use egui_plot::{Corner, HoverPosition, Legend, Line, LineStyle, Plot, PlotBounds, PlotPoint, PlotPoints};
 use engine::RunStatus;
@@ -599,14 +599,17 @@ fn card_header(ui: &mut egui::Ui, title: &str, value: &str) {
 fn throughput_card(ui: &mut egui::Ui, v: &View<'_>) {
     let live = v.live;
     card(ui, |ui| {
-        let now = match live.current_ops_per_sec() {
-            Some(r) => live.rate_text(r),
-            None if matches!(live.status, LiveStatus::Running) && v.scratch[0].is_empty() => {
-                "Waiting for data\u{2026}".to_string()
+        let waiting = live.current_ops_per_sec().is_none()
+            && matches!(live.status, LiveStatus::Running)
+            && v.scratch[0].is_empty();
+        ui.horizontal(|ui| {
+            ui.strong("Throughput");
+            if waiting {
+                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                    ui.label(RichText::new("Waiting for data\u{2026}").size(16.0));
+                });
             }
-            None => "\u{2014}".to_string(),
-        };
-        card_header(ui, "Throughput", &now);
+        });
         let y = y_bounds(None, "", live.throughput_stats.max().unwrap_or(0.0));
         let lines = [PlotLine {
             name: Cow::Borrowed("throughput"),
@@ -755,14 +758,6 @@ fn hw_count(live: &LiveRun) -> u64 {
     }
 }
 
-/// Iterations to show: the summary's once the run is finished, else the live counter.
-fn iterations_count(live: &LiveRun) -> u64 {
-    match &live.status {
-        LiveStatus::Finished(s) => s.iterations,
-        LiveStatus::Running => live.iterations,
-    }
-}
-
 fn hw_tile(live: &LiveRun) -> HwTile {
     let checked = match &live.status {
         LiveStatus::Finished(s) => !s.hw_sources.is_empty(),
@@ -855,10 +850,28 @@ pub(crate) fn score_line(ui: &mut egui::Ui, score: &RunScore, size: f32) {
     });
 }
 
+/// The mean throughput of a finished run's repeats with its 95% interval (and the frame rate where there is one);
+/// None when no repeat has a usable rate.
+fn mean_throughput_text(live: &LiveRun, s: &engine::RunSummary) -> Option<String> {
+    let rates: Vec<f64> = s.repeats.iter().map(|r| r.ops_per_sec).collect();
+    let st = analysis::sample_stats(&rates)?;
+    let mut t = fmt_rate(st.mean, &live.ops_unit);
+    if st.n >= 2 && st.mean != 0.0 {
+        t.push_str(&format!(" \u{b1} {:.1}%", st.ci95_half / st.mean.abs() * 100.0));
+    }
+    Some(analysis::fps::with_fps(t, live.fps(st.mean)))
+}
+
 fn header(ui: &mut egui::Ui, live: &LiveRun, score: Option<&RunScore>) {
     let running = matches!(live.status, LiveStatus::Running);
     let progress = if running { progress_text(live) } else { None };
     let hw = hw_tile(live);
+    // A finished run that is not scored leads with its mean throughput instead of the score (and then has no
+    // secondary Throughput tile).
+    let hero_mean = match (&live.status, score) {
+        (LiveStatus::Finished(s), Some(RunScore::NotScored(_))) => mean_throughput_text(live, s),
+        _ => None,
+    };
     egui::Frame::group(ui.style()).show(ui, |ui| {
         ui.set_width(ui.available_width());
         let (error, warn) = (theme::error(ui), theme::warn(ui));
@@ -869,6 +882,11 @@ fn header(ui: &mut egui::Ui, live: &LiveRun, score: Option<&RunScore>) {
             let phase = if running { live.phase } else { None };
             tile(ui, "Status", status, color, phase, HERO_SIZE);
             match (&live.status, score) {
+                (LiveStatus::Finished(_), Some(sc @ RunScore::NotScored(_))) if hero_mean.is_some() => {
+                    let hover = score_parts(sc).2;
+                    tile(ui, "Throughput", hero_mean.as_deref().unwrap_or_default(), None, None, HERO_SIZE)
+                        .on_hover_text(hover);
+                }
                 (LiveStatus::Finished(_), Some(sc)) => {
                     let (mut text, reason, hover) = score_parts(sc);
                     let caveat = matches!(sc, RunScore::Scored { .. }) && reason.is_some();
@@ -909,7 +927,7 @@ fn header(ui: &mut egui::Ui, live: &LiveRun, score: Option<&RunScore>) {
         });
         if let LiveStatus::Finished(s) = &live.status {
             if let Some(f) = &s.failure {
-                ui.colored_label(error, format!("Failure: {f}"));
+                ui.colored_label(error, crate::live::failure_label(f));
             }
             if let Some(a) = &s.abort {
                 ui.colored_label(warn, format!("Aborted: {}", a.detail));
@@ -942,20 +960,10 @@ fn header(ui: &mut egui::Ui, live: &LiveRun, score: Option<&RunScore>) {
                     tile(ui, "Duration", &fmt_clock(s.wall_ns as f64 / 1e9), None, None, TILE_SIZE);
                 }
             }
-            let iterations = group_thousands(i64::try_from(iterations_count(live)).unwrap_or(i64::MAX));
-            tile(ui, "Iterations", &iterations, None, None, TILE_SIZE);
-            if let LiveStatus::Finished(s) = &live.status {
-                let rates: Vec<f64> = s.repeats.iter().map(|r| r.ops_per_sec).collect();
-                let text = match analysis::sample_stats(&rates) {
-                    Some(st) => {
-                        let mut t = fmt_rate(st.mean, &live.ops_unit);
-                        if st.n >= 2 && st.mean != 0.0 {
-                            t.push_str(&format!(" \u{b1} {:.1}%", st.ci95_half / st.mean.abs() * 100.0));
-                        }
-                        analysis::fps::with_fps(t, live.fps(st.mean))
-                    }
-                    None => "\u{2014}".to_string(),
-                };
+            if let LiveStatus::Finished(s) = &live.status
+                && hero_mean.is_none()
+            {
+                let text = mean_throughput_text(live, s).unwrap_or_else(|| "\u{2014}".to_string());
                 tile(ui, "Throughput", &text, None, None, TILE_SIZE);
             }
             let (saved, failed) = saved_value(&live.store, !running);
@@ -964,7 +972,7 @@ fn header(ui: &mut egui::Ui, live: &LiveRun, score: Option<&RunScore>) {
     });
 }
 
-/// The per-repeat table and the drift summary of a finished run with more than one repeat.
+/// The per-repeat table and the drift warning (when there is one) of a finished run with more than one repeat.
 fn repeats_card(ui: &mut egui::Ui, live: &LiveRun, s: &engine::RunSummary, score: Option<&RunScore>) {
     card(ui, |ui| {
         let scores: &[f64] = match score {
@@ -991,17 +999,26 @@ fn repeats_card(ui: &mut egui::Ui, live: &LiveRun, s: &engine::RunSummary, score
             }
         });
         let d = store::drift::run_drift(&live.workload_id, s, None, &analysis::drift::DriftParams::default());
-        if let Some(line) = store::drift::drift_summary(&d, s.repeats.len()) {
-            ui.label(line);
-        }
         if let Some(w) = store::drift::drift_warning(&d) {
             ui.colored_label(theme::warn(ui), w);
         }
     });
 }
 
+/// Whether the Overview sensor summary has a row for sensors of this kind: clock, temperature, power and usage.
+fn glance_kind(k: ChannelKind) -> bool {
+    matches!(
+        k,
+        ChannelKind::ClockMhz
+            | ChannelKind::EffectiveClockMhz
+            | ChannelKind::TemperatureC
+            | ChannelKind::PowerW
+            | ChannelKind::Percent
+    )
+}
+
 fn glance_section(ui: &mut egui::Ui, live: &LiveRun, groups: &[ChartGroup], notes: [Option<&Notice>; 2]) {
-    let graphs: Vec<&ChartGroup> = groups.iter().filter(|g| g.graph).collect();
+    let graphs: Vec<&ChartGroup> = groups.iter().filter(|g| g.graph && glance_kind(g.kind)).collect();
     if graphs.is_empty() && notes.iter().all(Option::is_none) {
         return;
     }
@@ -2412,16 +2429,18 @@ mod tests {
         let live = populated(true);
         let lines = page_lines(&live, MonitorPage::Overview, 1200.0);
         assert!(has(&lines, "Status\nCompleted"), "{lines:?}");
-        assert!(lines.iter().any(|l| l.starts_with("Score\n")), "{lines:?}");
-        assert!(tile_has(&lines, "Duration", "0:30"), "{lines:?}");
-        // The summary's iteration count (the fixture's 1234), not the live counter (0 here).
-        assert!(has(&lines, "Iterations\n1,234"), "{lines:?}");
+        // The fixture's workload is not scored, so the mean throughput is the hero tile and the only Throughput tile.
+        assert!(matches!(live.score(), Some(RunScore::NotScored(_))), "{:?}", live.score());
+        assert!(!lines.iter().any(|l| l.starts_with("Score\n")), "{lines:?}");
+        assert_eq!(lines.iter().filter(|l| l.starts_with("Throughput\n")).count(), 1, "{lines:?}");
         assert!(lines.iter().any(|l| l.starts_with("Throughput\n") && l.contains('\u{b1}')), "{lines:?}");
+        assert!(tile_has(&lines, "Duration", "0:30"), "{lines:?}");
+        assert!(!lines.iter().any(|l| l.starts_with("Iterations\n")), "{lines:?}");
         assert!(!lines.iter().any(|l| l.starts_with("Elapsed\n")), "{lines:?}");
         assert!(!lines.iter().any(|l| l == "Result"), "{lines:?}");
-        // Three repeats: the repeat table and the drift line are on the Overview page.
+        // Three repeats: the repeat table is on the Overview page; the neutral drift lines are gone.
         assert!(has(&lines, "Repeat"), "{lines:?}");
-        assert!(lines.iter().any(|l| l.starts_with("Drift")), "{lines:?}");
+        assert!(!lines.iter().any(|l| l.starts_with("Drift") || l.starts_with("No drift")), "{lines:?}");
         // Repeats are numbered from 1 here: the first cell of each data row is 1, 2, 3 (rows are 3 cells wide).
         let head = lines.iter().position(|l| l == "Repeat").expect("repeats grid");
         let cells: Vec<&str> = [4, 7, 10].iter().map(|k| lines[head + k - 1].as_str()).collect();
@@ -2440,11 +2459,12 @@ mod tests {
         let live = finished_run(RunStatus::Failed, |s| s.failure = Some(err.clone()));
         let lines = page_lines(&live, MonitorPage::Overview, 1200.0);
         assert!(has(&lines, "Status\nFailed"), "{lines:?}");
-        assert!(lines.iter().any(|l| l.starts_with("Failure: ") && l.contains("no memory")), "{lines:?}");
+        assert!(has(&lines, "no memory"), "{lines:?}");
+        assert!(!lines.iter().any(|l| l.contains("Failure:") || l.contains("Resource:")), "{lines:?}");
         let live = finished_run(RunStatus::Cancelled, |_| {});
         let lines = page_lines(&live, MonitorPage::Overview, 1200.0);
         assert!(has(&lines, "Status\nCancelled"), "{lines:?}");
-        assert!(!lines.iter().any(|l| l.starts_with("Failure: ")), "{lines:?}");
+        assert!(!has(&lines, "no memory"), "{lines:?}");
         // The summary's error count wins over the live counter (0 here).
         let mut live = finished_run(RunStatus::CompletedWithErrors, |s| s.errors = 2);
         live.store = StoreStatus::Failed { id: Some(7), error: "disk full".into() };
@@ -2494,5 +2514,150 @@ mod tests {
         let graphs = page_lines(&live, MonitorPage::Graphs, 1200.0);
         assert!(graphs.iter().any(|l| l.starts_with("CPU \u{b7}")), "{graphs:?}");
         assert!(!graphs.iter().any(|l| l.contains("Tctl") || l.contains("(thread 0)")), "{graphs:?}");
+    }
+
+    fn repeats_of(rates: &[f64]) -> Vec<engine::RepeatSummary> {
+        rates
+            .iter()
+            .enumerate()
+            .map(|(i, &ops_per_sec)| engine::RepeatSummary {
+                repeat: i as u32,
+                wall_ns: 10_000_000_000,
+                busy_ns: 10_000_000_000,
+                ops: 0,
+                bytes: 0,
+                ops_per_sec,
+                iterations: 400,
+                errors: 0,
+            })
+            .collect()
+    }
+
+    fn header_lines(live: &LiveRun, score: &RunScore) -> Vec<String> {
+        test_text::rendered_lines(1400.0, |u| header(u, live, Some(score)))
+    }
+
+    fn scored() -> RunScore {
+        RunScore::Scored {
+            score: 10_000.0,
+            repeat_scores: vec![9_900.0, 10_100.0],
+            ci95_half: Some(250.0),
+            caveats: vec![store::score::Caveat::Errors],
+        }
+    }
+
+    #[test]
+    fn mean_throughput_text_is_the_mean_with_its_interval() {
+        let live = finished_run(RunStatus::Completed, |s| s.repeats = repeats_of(&[1.0e9, 1.2e9]));
+        let LiveStatus::Finished(s) = &live.status else { unreachable!() };
+        let t = mean_throughput_text(&live, s).unwrap();
+        assert!(t.starts_with(&fmt_rate(1.1e9, &live.ops_unit)), "{t}");
+        assert!(t.contains(" \u{b1} ") && t.ends_with('%'), "{t}");
+        // One repeat: no interval. No repeat: nothing.
+        let live = finished_run(RunStatus::Completed, |s| s.repeats = repeats_of(&[1.0e9]));
+        let LiveStatus::Finished(s) = &live.status else { unreachable!() };
+        assert_eq!(mean_throughput_text(&live, s), Some(fmt_rate(1.0e9, &live.ops_unit)));
+        let live = finished_run(RunStatus::Completed, |s| s.repeats.clear());
+        let LiveStatus::Finished(s) = &live.status else { unreachable!() };
+        assert_eq!(mean_throughput_text(&live, s), None);
+    }
+
+    #[test]
+    fn scored_run_leads_with_the_score_and_keeps_a_separate_throughput_tile() {
+        let live = finished_run(RunStatus::Completed, |s| s.repeats = repeats_of(&[1.0e9, 1.2e9]));
+        let lines = header_lines(&live, &scored());
+        let hero = lines.iter().find(|l| l.starts_with("Score\n")).unwrap_or_else(|| panic!("{lines:?}"));
+        assert!(hero.contains(" \u{b1} ") && hero.contains(" *") && hero.contains("* errors"), "{hero:?}");
+        assert_eq!(lines.iter().filter(|l| l.starts_with("Throughput\n")).count(), 1, "{lines:?}");
+        assert!(lines.iter().any(|l| l.starts_with("Throughput\n") && l.contains('\u{b1}')), "{lines:?}");
+        assert!(!lines.iter().any(|l| l.starts_with("Iterations\n")), "{lines:?}");
+    }
+
+    #[test]
+    fn not_scored_run_with_repeats_leads_with_the_mean_throughput() {
+        use store::score::NotScored;
+        let live = finished_run(RunStatus::Completed, |s| s.repeats = repeats_of(&[1.0e9, 1.2e9]));
+        let LiveStatus::Finished(s) = &live.status else { unreachable!() };
+        let mean = mean_throughput_text(&live, s).unwrap();
+        let lines = header_lines(&live, &RunScore::NotScored(NotScored::NotABenchmark));
+        assert!(has(&lines, &format!("Throughput\n{mean}")), "{lines:?}");
+        assert_eq!(lines.iter().filter(|l| l.starts_with("Throughput\n")).count(), 1, "{lines:?}");
+        assert!(!lines.iter().any(|l| l.starts_with("Score\n")), "{lines:?}");
+    }
+
+    #[test]
+    fn not_scored_run_without_usable_repeats_keeps_the_score_tile_and_reason() {
+        use store::score::NotScored;
+        let live = finished_run(RunStatus::Failed, |s| s.repeats.clear());
+        let n = NotScored::NoData;
+        let lines = header_lines(&live, &RunScore::NotScored(n.clone()));
+        let hero = lines.iter().find(|l| l.starts_with("Score\n")).unwrap_or_else(|| panic!("{lines:?}"));
+        assert!(hero.starts_with("Score\n\u{2014}") && hero.contains(&n.short()), "{hero:?}");
+    }
+
+    #[test]
+    fn falling_repeats_show_the_drift_warning_and_nothing_neutral() {
+        let falling = [1.0e9, 0.9e9, 0.8e9, 0.7e9, 0.6e9];
+        let live = finished_run(RunStatus::Completed, |s| s.repeats = repeats_of(&falling));
+        let lines = page_lines(&live, MonitorPage::Overview, 1400.0);
+        let d = store::drift::run_drift(
+            &live.workload_id,
+            match &live.status {
+                LiveStatus::Finished(s) => s,
+                LiveStatus::Running => unreachable!(),
+            },
+            None,
+            &analysis::drift::DriftParams::default(),
+        );
+        let warning = store::drift::drift_warning(&d).expect("a clear fall is a warning");
+        assert!(has(&lines, &warning), "{lines:?}");
+        assert!(!lines.iter().any(|l| l.starts_with("Drift") || l.starts_with("No drift")), "{lines:?}");
+        // Steady repeats: no warning and no neutral line either.
+        let live = finished_run(RunStatus::Completed, |s| s.repeats = repeats_of(&[1.0e9; 5]));
+        let lines = page_lines(&live, MonitorPage::Overview, 1400.0);
+        assert!(!lines.iter().any(|l| l.contains("Throughput fell") || l.contains("drift")), "{lines:?}");
+    }
+
+    #[test]
+    fn glance_kinds_are_clock_temperature_power_and_usage() {
+        use ChannelKind::*;
+        for k in [ClockMhz, EffectiveClockMhz, TemperatureC, PowerW, Percent] {
+            assert!(glance_kind(k), "{k:?}");
+        }
+        for k in [VoltageV, Counter, Other] {
+            assert!(!glance_kind(k), "{k:?}");
+        }
+    }
+
+    #[test]
+    fn overview_summary_has_no_voltage_or_current_rows_but_the_table_has() {
+        let channels = vec![
+            ch("amd.core0_clock", "MHz", ChannelKind::ClockMhz),
+            ch("amd.tctl", "C", ChannelKind::TemperatureC),
+            ch("amd.package_power", "W", ChannelKind::PowerW),
+            ch("amd.core0_vid", "V", ChannelKind::VoltageV),
+            ch("nvml.gpu0_current", "A", ChannelKind::Other),
+        ];
+        let live = run_with(channels, false);
+        let overview = page_lines(&live, MonitorPage::Overview, 1400.0);
+        for t in ["CPU \u{b7} Clock", "CPU \u{b7} Temperature", "CPU \u{b7} Power"] {
+            assert!(has(&overview, t), "{t}: {overview:?}");
+        }
+        assert!(!overview.iter().any(|l| l.contains("Voltage") || l.contains("Current")), "{overview:?}");
+        for page in [MonitorPage::Table, MonitorPage::Graphs] {
+            let lines = page_lines(&live, page, 1400.0);
+            assert!(lines.iter().any(|l| l.contains("Voltage")), "{page:?}: {lines:?}");
+        }
+    }
+
+    #[test]
+    fn a_memory_budget_failure_reads_as_one_short_sentence() {
+        let msg = "Not enough memory: this run needs 8.0 GiB, 2.0 GiB more than the 6.0 GiB it may use (75% of RAM).";
+        let err = workload_api::WlError::new(workload_api::ErrorKind::Resource, msg);
+        let live = finished_run(RunStatus::Failed, |s| s.failure = Some(err.clone()));
+        let lines = page_lines(&live, MonitorPage::Overview, 1400.0);
+        assert!(has(&lines, "Not enough memory: needs 8.0 GiB, limit 6.0 GiB"), "{lines:?}");
+        let stale = |l: &String| l.contains("Failure:") || l.contains("Resource:") || l.contains("75%");
+        assert!(!lines.iter().any(stale), "{lines:?}");
     }
 }

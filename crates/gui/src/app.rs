@@ -353,9 +353,20 @@ fn step_outcome_colour(ui: &egui::Ui, o: &suite::StepOutcome) -> StepTone {
     }
 }
 
-/// The suite header of the Run tab: title line, per-step grid, notes. Returns the clicked export format (only offered
-/// once a stored suite has ended). Reads `p` only; the caller holds the lock for the duration of the call.
-fn suite_header(ui: &mut egui::Ui, p: &SuiteProgress, export_enabled: bool) -> Option<reportgen::Format> {
+/// Controller notes that only confirm a healthy setup (the store path, working telemetry, a working error source);
+/// the suite header hides them. A deny-list: every other note, including unknown ones, is shown. The strings are the
+/// ones `controller.rs` pushes.
+pub(crate) fn is_info_note(n: &str) -> bool {
+    n == "telemetry: off"
+        || n.starts_with("store: ")
+        || n.starts_with("telemetry: nvml (")
+        || (n.starts_with("telemetry: ") && n.contains(" via PawnIO ("))
+        || (n.starts_with("hw-errors: whea ") && n != "hw-errors: whea off, mca off" && !n.contains("likely blind"))
+}
+
+/// The suite header of the Run tab: title line, per-step grid, warning notes. Returns the clicked export action (only
+/// offered once a stored suite has ended). Reads `p` only; the caller holds the lock for the duration of the call.
+fn suite_header(ui: &mut egui::Ui, p: &SuiteProgress, export_enabled: bool) -> Option<export::ExportAction> {
     let finished = p.summary.is_some() || p.error.is_some();
     if let Some(s) = &p.summary {
         let wall = fmt_secs(s.wall_s.max(0.0).round() as u64);
@@ -426,10 +437,10 @@ fn suite_header(ui: &mut egui::Ui, p: &SuiteProgress, export_enabled: bool) -> O
     if p.step_scores.values().any(|s| !s.caveats().is_empty()) {
         ui.weak(store::score::CAVEAT_LEGEND);
     }
-    for n in &p.notes {
+    for n in p.notes.iter().filter(|n| !is_info_note(n)) {
         ui.add(egui::Label::new(egui::RichText::new(n).weak()).wrap());
     }
-    if finished && p.suite_id.is_some() { export::buttons(ui, export_enabled) } else { None }
+    if finished && p.suite_id.is_some() { export::export_menu(ui, export_enabled, false) } else { None }
 }
 
 impl GuiApp {
@@ -914,7 +925,7 @@ impl GuiApp {
                     .show(ui, |ui| {
                         let click = suite_header(ui, &lock_suite(p), self.suite_export.is_none());
                         let id = lock_suite(p).suite_id;
-                        if let (Some(fmt), Some(id)) = (click, id) {
+                        if let (Some(export::ExportAction::Report(fmt)), Some(id)) = (click, id) {
                             start = Some((id, fmt));
                         }
                         if self.suite_export.is_some() {
@@ -1850,7 +1861,8 @@ impl eframe::App for GuiApp {
 mod tests {
     use super::{
         ABOUT_WARNINGS, GuiApp, SETTINGS_ERROR_CHARS, abandoned_warning, cycle_shortfall, duration_is_custom, ellipsize,
-        first_sentence, selected_core_ids, step_outcome_text, workload_hover, workload_name, workload_names,
+        first_sentence, is_info_note, selected_core_ids, step_outcome_text, suite_header, workload_hover, workload_name,
+        workload_names,
     };
     use crate::controller::{HwErrorsChoice, RunController, RunOptions, TelemetryChoice, default_registry};
     use crate::form::FieldValue;
@@ -2978,5 +2990,79 @@ mod tests {
         assert_eq!(cycle_shortfall(10.0, 30.0, 0), None);
         assert_eq!(cycle_shortfall(60.0, 0.0, 4), None);
         assert_eq!(cycle_shortfall(60.0, 30.0, 4), Some(2));
+    }
+
+    #[test]
+    fn info_notes_are_the_healthy_setup_confirmations() {
+        // Hidden: producer strings of controller.rs / telemetry that only confirm a working setup.
+        for n in [
+            "telemetry: off",
+            "store: C:\\Users\\x\\stressbench.db",
+            "telemetry: nvml (RTX 4090, driver 555)",
+            "telemetry: amd via PawnIO (16 cores, P0 4300 MHz, tctl on)",
+            "telemetry: intel via PawnIO (24 cores, hybrid, base 3200 MHz, temp on, power pkg+pp0, vid 8/24 cores)",
+            "hw-errors: whea on, mca on (32 banks)",
+            "hw-errors: whea on, mca on (32 banks, 16 memory)",
+            "hw-errors: whea on, mca off",
+            "hw-errors: whea off, mca on (32 banks)",
+        ] {
+            assert!(is_info_note(n), "{n}");
+        }
+        // Shown: failures, skips, fakes, blind sources and anything unknown.
+        for n in [
+            "telemetry: PawnIO unavailable (driver missing) \u{2014} install PawnIO",
+            "telemetry: NVML unavailable (no dll)",
+            "telemetry: nvml skipped: 1 device",
+            "telemetry: synthetic (fake data)",
+            "telemetry: running without telemetry",
+            "hw-errors: whea off, mca off",
+            "hw-errors: whea on, mca on (32 banks; virtualized: hypervisor present, likely blind)",
+            "hw-errors: MCA polling unavailable (x)",
+            "hw-errors: WHEA subscription unavailable (x)",
+            "store disabled: cannot open",
+            "interrupted-run check failed: x",
+            "interrupted-suite check failed: x",
+            "previous run 3 (cpu.clock) was interrupted: x",
+            "Step 2: sensors differ from the pre-start check (x)",
+            "Step 1: some pre-flight warning",
+            "Suite 3 could not be saved as finished: already finished",
+            "note: large pages unavailable, memory workloads use 4 KiB pages: x",
+            "something nobody has seen",
+        ] {
+            assert!(!is_info_note(n), "{n}");
+        }
+    }
+
+    fn suite_header_lines(p: &crate::suite_run::SuiteProgress) -> Vec<String> {
+        crate::monitor::test_text::rendered_lines(900.0, |ui| {
+            suite_header(ui, p, true);
+        })
+    }
+
+    #[test]
+    fn suite_header_hides_info_notes_and_shows_warnings() {
+        let p = crate::suite_run::SuiteProgress {
+            name: "t".into(),
+            notes: vec!["store: C:\\x".into(), "store disabled: x".into(), "telemetry: off".into()],
+            ..Default::default()
+        };
+        let lines = suite_header_lines(&p);
+        assert!(lines.iter().any(|l| l.starts_with("Suite t")), "{lines:?}");
+        assert!(lines.iter().any(|l| l == "store disabled: x"), "{lines:?}");
+        assert!(!lines.iter().any(|l| l.contains("store: C:") || l == "telemetry: off"), "{lines:?}");
+        // The notes themselves are untouched.
+        assert_eq!(p.notes.len(), 3);
+    }
+
+    #[test]
+    fn suite_header_offers_one_export_menu_once_stored_and_ended() {
+        let mut p =
+            crate::suite_run::SuiteProgress { name: "t".into(), error: Some("boom".into()), ..Default::default() };
+        let lines = suite_header_lines(&p);
+        assert!(!lines.iter().any(|l| l.contains("Export")), "not stored: {lines:?}");
+        p.suite_id = Some(3);
+        let lines = suite_header_lines(&p);
+        assert!(lines.iter().any(|l| l == "Export \u{25be}"), "{lines:?}");
+        assert!(!lines.iter().any(|l| l == "Export HTML" || l == "Export Markdown"), "{lines:?}");
     }
 }

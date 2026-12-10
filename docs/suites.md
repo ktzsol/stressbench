@@ -149,8 +149,8 @@ run do not apply to suites; "Extra abort limits" in Suite mode are added to ever
 the other limits and the sustain count keep the suite's own or are CLI-only). Suites use the automatic sensor and
 hardware error sources, and "Save run to history" under Advanced is the one of the Run tab. While the suite runs, the
 header shows "step k/N" and the list shows every step's outcome and run id. Stop
-cancels the current step and ends the suite (the remaining steps are `not_run`). When the suite has ended, Export
-HTML / Export Markdown writes the suite report, the same as `report suite`.
+cancels the current step and ends the suite (the remaining steps are `not_run`). When the suite has ended, the
+Export menu (HTML or Markdown) writes the suite report, the same as `report suite`.
 
 ## Suite report
 

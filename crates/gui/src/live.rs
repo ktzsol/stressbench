@@ -194,7 +194,60 @@ pub struct LiveRun {
     max_iter_ns: u64,
     last_flushed: Option<u64>,
     late_dropped: u64,
+    /// Recent workload-error lines, to fold the same message from other workers into one line.
+    error_lines: Vec<ErrorLine>,
 }
+
+/// A workload failure as one short plain sentence, without the error kind ("Resource: ") a `WlError` prints. The
+/// memory-budget rejections become "Not enough memory: needs 8.0 GiB, limit 6.0 GiB": the one of cpu.memory
+/// ("Not enough memory: this run needs 8.0 GiB, 2.0 GiB more than the 6.0 GiB it may use (75% of RAM).") and the one of
+/// the mem.* workloads ("4 workers x 2048 MiB = 8192 MiB exceeds 75% of physical memory (8192 MiB); lower size_mib or
+/// threads"). A leading "[role id] " tag (sys.power marks the sub-workload that failed) is kept in front of the
+/// sentence. Any other message is shown as the workload wrote it. Display only: the error itself is stored and
+/// exported unchanged.
+pub fn failure_label(e: &workload_api::WlError) -> String {
+    let m = e.message.as_str();
+    let (tag, body) = match m.strip_prefix('[').and_then(|r| r.find("] ")) {
+        Some(i) => m.split_at(i + 3),
+        None => ("", m),
+    };
+    match memory_budget_short(body).or_else(|| mem_budget_short(body)) {
+        Some(short) => format!("{tag}{short}"),
+        None => m.to_string(),
+    }
+}
+
+fn memory_budget_short(m: &str) -> Option<String> {
+    let rest = m.strip_prefix("Not enough memory: this run needs ")?;
+    let (need, rest) = rest.split_once(", ")?;
+    let (_, rest) = rest.split_once(" more than the ")?;
+    let (limit, _) = rest.split_once(" it may use")?;
+    Some(format!("Not enough memory: needs {need}, limit {limit}"))
+}
+
+fn mem_budget_short(m: &str) -> Option<String> {
+    let (workers, rest) = m.split_once(" workers x ")?;
+    workers.parse::<u32>().ok()?;
+    let (_, rest) = rest.split_once(" MiB = ")?;
+    let (need, rest) = rest.split_once(" MiB exceeds 75% of physical memory (")?;
+    let (total, _) = rest.split_once(" MiB);")?;
+    let (need, total): (u64, u64) = (need.parse().ok()?, total.parse().ok()?);
+    let mib = |v: u64| if v >= 1024 { format!("{:.1} GiB", v as f64 / 1024.0) } else { format!("{v} MiB") };
+    Some(format!("Not enough memory: needs {}, limit {}", mib(need), mib(total / 4 * 3)))
+}
+
+/// A workload-error log line that several workers may have produced.
+struct ErrorLine {
+    /// The message without the worker.
+    message: String,
+    /// Workers counted in `line`.
+    workers: Vec<u32>,
+    /// The line as currently in the log.
+    line: String,
+}
+
+/// Most distinct error messages whose lines can still absorb a repeat from another worker.
+const ERROR_LINES: usize = 16;
 
 /// Milliseconds for the log: "250 ms", "2 s", "1.5 s".
 fn ms(v: u64) -> String {
@@ -248,7 +301,37 @@ impl LiveRun {
             max_iter_ns: 0,
             last_flushed: None,
             late_dropped: 0,
+            error_lines: Vec::new(),
         }
+    }
+
+    /// Logs a workload error. The same message from several workers (every thread of a run that fails in `prepare`
+    /// reports it) shares one line, "workload error: <message> (\u{d7}n)"; a worker's first report names the worker.
+    fn log_workload_error(&mut self, worker: u32, error: &workload_api::WlError) {
+        let message = failure_label(error);
+        if let Some(i) = self.error_lines.iter().position(|e| e.message == message) {
+            if self.error_lines[i].workers.contains(&worker) {
+                // The same worker again (a later repeat): a line of its own.
+                self.error_lines.remove(i);
+            } else {
+                let e = &mut self.error_lines[i];
+                e.workers.push(worker);
+                let line = format!("workload error: {message} (\u{d7}{})", e.workers.len());
+                let old = std::mem::replace(&mut e.line, line.clone());
+                // The old line may have scrolled out of the log; then the repeat starts a new line.
+                if let Some(slot) = self.log.iter_mut().rev().find(|l| **l == old) {
+                    *slot = line;
+                    return;
+                }
+                self.error_lines.remove(i);
+            }
+        }
+        let line = format!("workload error: worker {worker}: {message}");
+        if self.error_lines.len() >= ERROR_LINES {
+            self.error_lines.remove(0);
+        }
+        self.error_lines.push(ErrorLine { message, workers: vec![worker], line: line.clone() });
+        self.push_log(line);
     }
 
     fn push_log(&mut self, line: String) {
@@ -517,7 +600,7 @@ impl LiveRun {
             }
             RunEvent::WorkloadError { worker, error, .. } => {
                 self.errors += 1;
-                self.push_log(format!("workload error: worker {worker}: {error}"));
+                self.log_workload_error(*worker, error);
             }
             RunEvent::HardwareError { error, .. } => {
                 self.hw_detections += 1;
@@ -560,7 +643,7 @@ impl LiveRun {
                 }
                 let mut line = format!("finished: {}", status_word(summary.status).to_lowercase());
                 if let Some(f) = &summary.failure {
-                    line.push_str(&format!(" ({f})"));
+                    line.push_str(&format!(" ({})", failure_label(f)));
                 }
                 if let Some(a) = &summary.abort {
                     line.push_str(&format!(" ({})", a.detail));
@@ -1083,7 +1166,105 @@ mod tests {
         let mut l = LiveRun::new();
         l.apply(&started(&[]));
         l.apply(&RunEvent::Finished(s));
-        assert_eq!(l.log.back().map(String::as_str), Some("finished: failed (Resource: boom)"));
+        assert_eq!(l.log.back().map(String::as_str), Some("finished: failed (boom)"));
+    }
+
+    const BUDGET: &str =
+        "Not enough memory: this run needs 8.0 GiB, 2.0 GiB more than the 6.0 GiB it may use (75% of RAM).";
+
+    fn wl_error(worker: u32, kind: workload_api::ErrorKind, message: &str) -> RunEvent {
+        RunEvent::WorkloadError {
+            repeat: 0,
+            worker,
+            t_ns: 0,
+            error: workload_api::WlError::new(kind, message),
+            lp: None,
+        }
+    }
+
+    #[test]
+    fn failure_label_is_one_short_sentence() {
+        use workload_api::{ErrorKind, WlError};
+        let e = WlError::new(ErrorKind::Resource, BUDGET);
+        assert_eq!(failure_label(&e), "Not enough memory: needs 8.0 GiB, limit 6.0 GiB");
+        let e = WlError::new(
+            ErrorKind::Resource,
+            "Not enough memory: this run needs 768 MiB, 168 MiB more than the 600 MiB it may use (75% of RAM).",
+        );
+        assert_eq!(failure_label(&e), "Not enough memory: needs 768 MiB, limit 600 MiB");
+        // Any other message is the workload's own words, without the kind prefix.
+        let e = WlError::new(ErrorKind::Resource, "buffer allocation failed: out of memory");
+        assert_eq!(failure_label(&e), "buffer allocation failed: out of memory");
+        let e = WlError::new(ErrorKind::Internal, "coordinator panicked: x");
+        assert_eq!(failure_label(&e), "coordinator panicked: x");
+        let e = WlError::new(
+            ErrorKind::Resource,
+            "4 workers x 2048 MiB = 8192 MiB exceeds 75% of physical memory (8192 MiB); lower size_mib or threads",
+        );
+        assert_eq!(failure_label(&e), "Not enough memory: needs 8.0 GiB, limit 6.0 GiB");
+        let e = WlError::new(
+            ErrorKind::Resource,
+            "3 workers x 256 MiB = 768 MiB exceeds 75% of physical memory (1000 MiB); lower size_mib or threads",
+        );
+        assert_eq!(failure_label(&e), "Not enough memory: needs 768 MiB, limit 750 MiB");
+        // sys.power tags the failing role; the tag stays in front of the short sentence.
+        let tagged = |m: &str| failure_label(&WlError::new(ErrorKind::Resource, m));
+        assert_eq!(
+            tagged(
+                "[memory cpu.memory] Not enough memory: this run needs 8.0 GiB, 2.0 GiB more than the 6.0 GiB it may \
+                 use (75% of RAM)."
+            ),
+            "[memory cpu.memory] Not enough memory: needs 8.0 GiB, limit 6.0 GiB"
+        );
+        assert_eq!(
+            tagged(
+                "[memory mem.pattern] 4 workers x 2048 MiB = 8192 MiB exceeds 75% of physical memory (8192 MiB); lower \
+                 size_mib or threads"
+            ),
+            "[memory mem.pattern] Not enough memory: needs 8.0 GiB, limit 6.0 GiB"
+        );
+        assert_eq!(tagged("[cpu cpu.t] boom"), "[cpu cpu.t] boom");
+        let mid = "x 3 workers x 2 MiB = 6 MiB exceeds 75% of physical memory (4 MiB); y";
+        assert_eq!(tagged(mid), mid);
+        // A message that only starts like a budget one is left alone.
+        let e = WlError::new(ErrorKind::Resource, "3 workers x big");
+        assert_eq!(failure_label(&e), "3 workers x big");
+        let e = WlError::new(ErrorKind::Resource, "Not enough memory: this run needs lots");
+        assert_eq!(failure_label(&e), "Not enough memory: this run needs lots");
+    }
+
+    #[test]
+    fn one_message_from_several_workers_is_one_log_line() {
+        use workload_api::ErrorKind::{self, Resource};
+        let mut l = LiveRun::new();
+        l.apply(&started_n(&[], 4));
+        let lines =
+            |l: &LiveRun| l.log.iter().filter(|s| s.starts_with("workload error:")).cloned().collect::<Vec<_>>();
+        l.apply(&wl_error(0, Resource, BUDGET));
+        assert_eq!(lines(&l), ["workload error: worker 0: Not enough memory: needs 8.0 GiB, limit 6.0 GiB"]);
+        for w in 1..4 {
+            l.apply(&wl_error(w, Resource, BUDGET));
+        }
+        assert_eq!(lines(&l), ["workload error: Not enough memory: needs 8.0 GiB, limit 6.0 GiB (\u{d7}4)"]);
+        // Every report still counts as an error.
+        assert_eq!(l.errors, 4);
+        // A different message gets its own line, also between repeats of the first.
+        l.apply(&wl_error(0, ErrorKind::Internal, "other"));
+        l.apply(&wl_error(1, Resource, BUDGET));
+        assert_eq!(lines(&l).len(), 3, "{:?}", lines(&l));
+        assert_eq!(lines(&l)[1], "workload error: worker 0: other");
+    }
+
+    #[test]
+    fn one_worker_repeating_a_message_keeps_every_line() {
+        use workload_api::ErrorKind::Config;
+        let mut l = LiveRun::new();
+        l.apply(&started(&[]));
+        for _ in 0..3 {
+            l.apply(&wl_error(0, Config, "bad"));
+        }
+        let n = l.log.iter().filter(|s| s.as_str() == "workload error: worker 0: bad").count();
+        assert_eq!(n, 3);
     }
 
     #[test]

@@ -312,7 +312,7 @@ fn load_detail(db: &Path, id: i64) -> Result<Detail, store::StoreError> {
             if s.abandoned_workers > 0 {
                 warnings.push(crate::app::abandoned_warning(s.abandoned_workers));
             }
-            failure = s.failure.as_ref().map(ToString::to_string);
+            failure = s.failure.as_ref().map(crate::live::failure_label);
             let hw = if monitored {
                 format!("Hardware errors: {}{mem}", s.hw_errors)
             } else {
@@ -955,7 +955,7 @@ impl HistoryView {
             };
         }
         if let Some(f) = &d.failure {
-            ui.colored_label(theme::error(ui), format!("Failure: {f}"));
+            ui.colored_label(theme::error(ui), f);
         }
         for w in &d.warnings {
             ui.colored_label(theme::warn(ui), w);
