@@ -193,6 +193,27 @@ pub fn empty_text(report: &TrackReport) -> String {
     }
 }
 
+/// "off" for 0 (reminder disabled), else "N days".
+fn days_text(v: f64) -> String {
+    if v <= 0.0 {
+        "off".to_string()
+    } else if v.fract() == 0.0 {
+        format!("{v:.0} days")
+    } else {
+        format!("{v:.1} days")
+    }
+}
+
+/// Parses the "Remind after" text: "off" is 0, otherwise a number with or without a trailing "days".
+fn parse_days(s: &str) -> Option<f64> {
+    let t = s.trim();
+    if t.eq_ignore_ascii_case("off") {
+        return Some(0.0);
+    }
+    let n = t.strip_suffix("days").map_or(t, str::trim_end);
+    n.trim().parse().ok()
+}
+
 /// Local date (YYYY-MM-DD) of a stored start time, converted like History's Started column.
 fn local_date(started_at: &str) -> String {
     crate::history::started_text(started_at).chars().take(10).collect()
@@ -288,9 +309,13 @@ impl TrackView {
                     }
                 });
             ui.label("Remind after");
-            let resp = ui
-                .add(egui::DragValue::new(max_age_days).range(0.0..=365.0).speed(0.5).suffix(" days"))
-                .on_hover_text("0 = off");
+            let resp = ui.add(
+                egui::DragValue::new(max_age_days)
+                    .range(0.0..=365.0)
+                    .speed(0.5)
+                    .custom_formatter(|v, _| days_text(v))
+                    .custom_parser(parse_days),
+            );
             if resp.drag_stopped() || resp.lost_focus() {
                 self.stale = true;
                 action.reminder_days_committed = true;
@@ -549,6 +574,17 @@ mod tests {
     use analysis::drift::{DriftVerdict, Trend};
     use analysis::longitudinal::{Point, analyze};
     use store::{HardwareKey, SeriesRun};
+
+    #[test]
+    fn days_text_and_parse() {
+        assert_eq!(days_text(0.0), "off");
+        assert_eq!(days_text(7.0), "7 days");
+        assert_eq!(days_text(0.5), "0.5 days");
+        assert_eq!(parse_days("off"), Some(0.0));
+        assert_eq!(parse_days("14 days"), Some(14.0));
+        assert_eq!(parse_days("14"), Some(14.0));
+        assert_eq!(parse_days("x"), None);
+    }
 
     fn point(id: i64, days: f64, ops: f64, clock: Option<f64>) -> Point {
         Point {

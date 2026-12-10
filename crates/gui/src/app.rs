@@ -1362,10 +1362,6 @@ impl GuiApp {
     fn suite_form(&mut self, ui: &mut egui::Ui) {
         self.ensure_suite_checks();
         let names: Vec<String> = self.suites.iter().map(|l| l.def.name.clone()).collect();
-        let rescan = match suite::user_dir() {
-            Some(dir) => format!("Rescan {}", dir.display()),
-            None => "Rescan the suite folder".to_string(),
-        };
         ui.horizontal(|ui| {
             ui.label("Suite");
             let shown = names.get(self.selected_suite).map_or("(none)", String::as_str);
@@ -1374,7 +1370,7 @@ impl GuiApp {
                     ui.selectable_value(&mut self.selected_suite, i, n.as_str());
                 }
             });
-            if ui.button("Reload").on_hover_text(rescan).clicked() {
+            if ui.button("Reload").clicked() {
                 self.reload_suites();
             }
         });
@@ -1429,7 +1425,7 @@ impl GuiApp {
         ui.separator();
         ui.horizontal(|ui| {
             ui.label("Label");
-            ui.add(egui::TextEdit::singleline(&mut self.label).hint_text("e.g. PBO +200"))
+            ui.add(egui::TextEdit::singleline(&mut self.label))
                 .on_hover_text("Overrides the suite's labels");
         });
         let title = advanced_title(self.advanced_changed());
@@ -1615,7 +1611,7 @@ impl GuiApp {
         ui.separator();
         ui.horizontal(|ui| {
             ui.label("Label");
-            ui.add(egui::TextEdit::singleline(&mut self.label).hint_text("e.g. PBO +200"))
+            ui.add(egui::TextEdit::singleline(&mut self.label))
                 .on_hover_text("Compare and Track group runs by label");
         });
         let title = advanced_title(self.advanced_changed());
