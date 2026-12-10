@@ -141,7 +141,7 @@ failed pre-flight or bad arguments exit with 1.
 
 ### In the GUI
 
-The Run tab can run a suite too: switch "Run" to "Suite" and pick a built-in or user suite (Reload rescans the user
+The Run tab can run a suite too: choose "Suite" instead of "Workload" at the top of the form and pick a built-in or user suite (Reload rescans the user
 suite folder). The step list shows each step with its pre-check (an optional step whose workload is missing shows
 "skipped", an invalid step blocks Start). Start runs the same pre-flight as `suite run`. The abort settings of a single
 run do not apply to suites; "Extra abort limits" in Suite mode are added to every step like `suite run --abort-*`

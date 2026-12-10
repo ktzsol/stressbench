@@ -21,7 +21,7 @@ pub fn buttons(ui: &mut egui::Ui, enabled: bool) -> Option<Format> {
 
 /// Writes `content` as a new file in `dir`; the error is a display string.
 pub fn write_in(dir: &Path, stem: &str, fmt: Format, content: &str) -> Result<PathBuf, String> {
-    reportgen::write_report(dir, stem, fmt, content).map_err(|e| format!("cannot write report to {}: {e}", dir.display()))
+    reportgen::write_report(dir, stem, fmt, content).map_err(|e| format!("Couldn't write report to {}: {e}", dir.display()))
 }
 
 /// Writes `content` to the default reports folder; the error is a display string.
@@ -86,6 +86,6 @@ mod tests {
         std::fs::write(&file, "x").unwrap();
         let err = write_in(&file, "s", Format::Html, "x").unwrap_err();
         let _ = std::fs::remove_file(&file);
-        assert!(err.contains("cannot write report"), "{err}");
+        assert!(err.contains("Couldn't write report to"), "{err}");
     }
 }

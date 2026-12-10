@@ -232,7 +232,7 @@ fn regression_view_renders_clock_columns() {
     assert_eq!(report.progression.first_regression, Some(1));
     assert_eq!(report.progression.peak_before_regression, Some(0));
     assert_eq!(report.progression.configs[1].verdict, Verdict::Regression(RegressionKind::SameClock));
-    frame(&mut |ui| regression_view::ui(ui, &report, false));
+    frame(&mut |ui| regression_view::ui(ui, &report));
 }
 
 #[test]
@@ -245,12 +245,12 @@ fn history_empty_hints() {
     assert_eq!(h.empty_hint(), None);
     h.set_label_filter("no-such-label");
     h.refresh(&fx.path);
-    assert_eq!(h.empty_hint(), Some("No runs match these filters."));
+    assert_eq!(h.empty_hint(), Some("No matching runs."));
     frame(&mut |ui| {
         h.ui(ui, &fx.path, &workloads, &groups);
     });
     h.set_label_filter("");
-    assert_eq!(h.empty_hint(), Some("No runs match these filters."));
+    assert_eq!(h.empty_hint(), Some("No matching runs."));
     h.refresh(&fx.path);
     assert_eq!(h.empty_hint(), None);
     remove_db(&fx.path);
@@ -332,7 +332,7 @@ fn history_save_and_import_bundle() {
     h2.set_import_blocked(true);
     h2.import_paths(&fresh, std::slice::from_ref(&path));
     assert_eq!(h2.import_results().len(), 1);
-    assert!(h2.import_results()[0].as_ref().unwrap_err().contains("while a run is in progress"));
+    assert!(h2.import_results()[0].as_ref().unwrap_err().contains("during a run"));
     h2.set_import_blocked(false);
     h2.import_paths(&fresh, &[tmp.join("x.txt")]);
     assert!(h2.import_results()[0].as_ref().unwrap_err().contains("not a .sbrun bundle"));
@@ -354,7 +354,7 @@ fn history_save_bundle_single_and_errors() {
     let p2 = h.bundle_result().cloned().unwrap().unwrap();
     assert_eq!(p2.file_name().unwrap().to_string_lossy(), format!("stressbench-run-{}-2.sbrun", fx.a1));
     h.save_bundle(&fx.path, &[9999]);
-    assert!(h.bundle_result().unwrap().as_ref().unwrap_err().starts_with("cannot save bundle:"));
+    assert!(h.bundle_result().unwrap().as_ref().unwrap_err().starts_with("Couldn't save bundle:"));
     let _ = std::fs::remove_dir_all(&tmp);
 }
 
@@ -422,7 +422,7 @@ fn empty_views_render_one_line() {
     });
     let report = track.result().expect("recomputed").as_ref().expect("an empty database is not an error");
     assert!(report.series.is_empty());
-    assert!(gui::track_view::empty_text(report).starts_with("Tracks runs labelled"));
+    assert!(gui::track_view::empty_text(report).starts_with("No runs labelled"));
     remove_db(&db);
 }
 

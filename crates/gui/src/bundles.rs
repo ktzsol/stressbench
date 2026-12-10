@@ -70,7 +70,7 @@ pub fn save_bundle_in(db: &Path, dir: &Path, ids: &[i64]) -> Result<PathBuf, Str
         }
     }
     if deduped.is_empty() {
-        return Err("cannot save bundle: no runs selected".to_string());
+        return Err("Couldn't save bundle: no runs ticked".to_string());
     }
     let run = || -> Result<PathBuf, store::StoreError> {
         let store = Store::open(db)?;
@@ -78,7 +78,7 @@ pub fn save_bundle_in(db: &Path, dir: &Path, ids: &[i64]) -> Result<PathBuf, Str
         store.export_bundle(&deduped, &path, BundleOptions::default())?;
         Ok(path)
     };
-    run().map_err(|e| format!("cannot save bundle: {e}"))
+    run().map_err(|e| format!("Couldn't save bundle: {e}"))
 }
 
 fn file_text(path: &Path) -> String {

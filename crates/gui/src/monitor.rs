@@ -155,7 +155,7 @@ fn missing_notice(
     };
     Some(match notes.iter().find(|n| n.starts_with(marker)) {
         Some(n) => unavailable_notice(label, n),
-        None => Notice { text: format!("No {label} sensors in this run"), warn: false, hover: None },
+        None => Notice { text: format!("No {label} sensors"), warn: false, hover: None },
     })
 }
 
@@ -489,6 +489,8 @@ fn show_legend(lines: &[PlotLine<'_>]) -> bool {
 }
 
 fn draw_plot(ui: &mut egui::Ui, id: &str, x: (f64, f64), y: (f64, f64), vf: ValFmt<'_>, lines: &[PlotLine<'_>]) {
+    // A lone series is named by the card title, so its name is only repeated when several lines share the plot.
+    let single = lines.len() == 1;
     let mut plot = Plot::new(id)
         .height(PLOT_HEIGHT)
         .allow_drag(false)
@@ -502,7 +504,8 @@ fn draw_plot(ui: &mut egui::Ui, id: &str, x: (f64, f64), y: (f64, f64), vf: ValF
         })
         .label_formatter(move |hp| match hp {
             HoverPosition::NearDataPoint { plot_name, position, .. } => {
-                Some(format!("{plot_name}\n{} \u{b7} {}", fmt_clock(position.x), vf.fmt(position.y)))
+                let at = format!("{} \u{b7} {}", fmt_clock(position.x), vf.fmt(position.y));
+                Some(if single { at } else { format!("{plot_name}\n{at}") })
             }
             HoverPosition::Elsewhere { .. } => None,
         });
@@ -731,7 +734,7 @@ fn status_text(ui: &egui::Ui, live: &LiveRun) -> (&'static str, Option<egui::Col
 struct HwTile {
     value: String,
     note: Option<String>,
-    hover: String,
+    hover: Option<String>,
     /// No error source ran, so "0" would read as a pass.
     unchecked: bool,
 }
@@ -761,13 +764,13 @@ fn iterations_count(live: &LiveRun) -> u64 {
 }
 
 fn hw_tile(live: &LiveRun) -> HwTile {
-    let (sources, checked) = match &live.status {
-        LiveStatus::Finished(s) => (s.hw_sources.join(", "), !s.hw_sources.is_empty()),
-        LiveStatus::Running => {
-            let note = live.notes.iter().find(|n| n.starts_with("hw-errors: whea "));
-            let text = note.and_then(|n| n.strip_prefix("hw-errors: ")).unwrap_or_default();
-            (text.to_string(), note.is_some_and(|n| n != "hw-errors: whea off, mca off"))
-        }
+    let checked = match &live.status {
+        LiveStatus::Finished(s) => !s.hw_sources.is_empty(),
+        LiveStatus::Running => live
+            .notes
+            .iter()
+            .find(|n| n.starts_with("hw-errors: whea "))
+            .is_some_and(|n| n != "hw-errors: whea off, mca off"),
     };
     let hw_errors = hw_count(live);
     let uncounted = live.hw_detections.saturating_sub(hw_errors);
@@ -781,14 +784,7 @@ fn hw_tile(live: &LiveRun) -> HwTile {
     if uncounted > 0 {
         parts.push(format!("+{uncounted} not counted"));
     }
-    let mut hover = if unchecked {
-        "No hardware error source ran (WHEA/MCA)".to_string()
-    } else {
-        format!("Checked by: {}", if sources.is_empty() { "unknown" } else { sources.as_str() })
-    };
-    if uncounted > 0 {
-        hover.push_str(&format!("\n{uncounted} more were logged before the run or are not counted"));
-    }
+    let hover = (uncounted > 0).then(|| format!("{uncounted} logged before the run or not counted"));
     HwTile {
         value: if unchecked { "not checked".to_string() } else { hw_errors.to_string() },
         note: (!parts.is_empty()).then(|| parts.join(" \u{b7} ")),
@@ -833,8 +829,7 @@ pub(crate) fn score_parts(score: &RunScore) -> (String, Option<String>, String) 
             if let Some(ci) = ci95_half {
                 t.push_str(&format!(" \u{b1} {}", fmt_score(*ci)));
             }
-            let (help, reference) = (analysis::score::SCORE_HELP, analysis::score::REFERENCE_SYSTEM);
-            let explain = format!("{help}\nReference system: {reference}");
+            let explain = format!("Reference system: {}", analysis::score::REFERENCE_SYSTEM);
             match score.note_detail() {
                 Some(detail) => (t, score.note(), format!("{detail}\n\n{explain}")),
                 None => (t, None, explain),
@@ -881,7 +876,11 @@ fn header(ui: &mut egui::Ui, live: &LiveRun, score: Option<&RunScore>) {
                         text.push_str(" *");
                     }
                     let note = reason.map(|r| if caveat { format!("* {r}") } else { r });
-                    tile(ui, "Score", &text, None, note.as_deref(), HERO_SIZE).on_hover_text(hover);
+                    let resp = tile(ui, "Score", &text, None, note.as_deref(), HERO_SIZE);
+                    // A missing score is already explained by the tile's note.
+                    if matches!(sc, RunScore::Scored { .. }) {
+                        resp.on_hover_text(hover);
+                    }
                 }
                 (LiveStatus::Finished(_), None) => {
                     tile(ui, "Score", "\u{2014}", None, None, HERO_SIZE);
@@ -895,8 +894,7 @@ fn header(ui: &mut egui::Ui, live: &LiveRun, score: Option<&RunScore>) {
             }
             let errors = errors_count(live);
             let errors_color = if errors > 0 { Some(error) } else { pass };
-            tile(ui, "Errors", &errors.to_string(), errors_color, None, HERO_SIZE)
-                .on_hover_text("Failed self-checks and workload errors (see Log)");
+            tile(ui, "Errors", &errors.to_string(), errors_color, None, HERO_SIZE);
             let hw_color = if hw_count(live) > 0 {
                 Some(error)
             } else if hw.unchecked {
@@ -904,8 +902,10 @@ fn header(ui: &mut egui::Ui, live: &LiveRun, score: Option<&RunScore>) {
             } else {
                 pass
             };
-            tile(ui, "Hardware errors", &hw.value, hw_color, hw.note.as_deref(), HERO_SIZE)
-                .on_hover_text(hw.hover.as_str());
+            let resp = tile(ui, "Hardware errors", &hw.value, hw_color, hw.note.as_deref(), HERO_SIZE);
+            if let Some(h) = hw.hover {
+                resp.on_hover_text(h);
+            }
         });
         if let LiveStatus::Finished(s) = &live.status {
             if let Some(f) = &s.failure {
@@ -959,10 +959,7 @@ fn header(ui: &mut egui::Ui, live: &LiveRun, score: Option<&RunScore>) {
                 tile(ui, "Throughput", &text, None, None, TILE_SIZE);
             }
             let (saved, failed) = saved_value(&live.store, !running);
-            let resp = tile(ui, "Saved", &saved, failed.then_some(error), None, TILE_SIZE);
-            if let StoreStatus::Failed { error: e, .. } = &live.store {
-                resp.on_hover_text(e.as_str());
-            }
+            tile(ui, "Saved", &saved, failed.then_some(error), None, TILE_SIZE);
         });
     });
 }
@@ -970,7 +967,6 @@ fn header(ui: &mut egui::Ui, live: &LiveRun, score: Option<&RunScore>) {
 /// The per-repeat table and the drift summary of a finished run with more than one repeat.
 fn repeats_card(ui: &mut egui::Ui, live: &LiveRun, s: &engine::RunSummary, score: Option<&RunScore>) {
     card(ui, |ui| {
-        ui.strong("Repeats");
         let scores: &[f64] = match score {
             Some(RunScore::Scored { repeat_scores, .. }) => repeat_scores,
             _ => &[],
@@ -1010,7 +1006,6 @@ fn glance_section(ui: &mut egui::Ui, live: &LiveRun, groups: &[ChartGroup], note
         return;
     }
     card(ui, |ui| {
-        ui.strong("Sensors");
         for n in notes.into_iter().flatten() {
             notice(ui, n);
         }
@@ -1073,14 +1068,14 @@ fn graphs(ui: &mut egui::Ui, v: &View<'_>, n: usize) {
     if v.groups.is_empty() {
         // Nothing relevant: show what exists rather than a collapsed section under an empty page.
         if other.is_empty() {
-            ui.weak("Nothing to graph. See Table.");
+            ui.weak("Nothing to graph");
         } else {
             graph_columns(ui, v, n, &other);
         }
         return;
     }
     if graphs.is_empty() {
-        ui.weak("Nothing to graph. See Table.");
+        ui.weak("Nothing to graph");
     } else {
         graph_columns(ui, v, n, &graphs);
     }
@@ -1097,16 +1092,15 @@ fn sensor_count(groups: &[&ChartGroup]) -> usize {
     groups.iter().map(|g| g.series.len()).sum()
 }
 
-/// One table row; returns the response of the name cell.
-fn stat_row(ui: &mut egui::Ui, name: &str, st: &LiveStats, f: impl Fn(f64) -> String) -> egui::Response {
+/// One table row.
+fn stat_row(ui: &mut egui::Ui, name: &str, st: &LiveStats, f: impl Fn(f64) -> String) {
     let cell = |v: Option<f64>| v.map_or_else(|| "\u{2014}".to_string(), &f);
-    let resp = ui.label(name);
+    ui.label(name);
     ui.label(cell(st.last()));
     ui.label(cell(st.min()));
     ui.label(cell(st.avg()));
     ui.label(cell(st.max()));
     ui.end_row();
-    resp
 }
 
 fn stat_header(ui: &mut egui::Ui) {
@@ -1167,10 +1161,7 @@ fn table_buckets(ui: &mut egui::Ui, live: &LiveRun, groups: &[ChartGroup]) {
                 for &i in &rows {
                     let s = &live.series[i];
                     let plain = plain_name(&s.desc.name);
-                    let resp = stat_row(ui, &plain, &s.stats, |v| fmt_value(v, &s.desc.unit));
-                    if plain != s.desc.name {
-                        resp.on_hover_text(s.desc.name.as_str());
-                    }
+                    stat_row(ui, &plain, &s.stats, |v| fmt_value(v, &s.desc.unit));
                 }
             });
         });
@@ -1245,7 +1236,7 @@ pub(crate) fn ui(
         ui.selectable_value(page, MonitorPage::Overview, "Overview");
         ui.selectable_value(page, MonitorPage::Graphs, "Graphs");
         ui.selectable_value(page, MonitorPage::Table, "Table");
-        ui.selectable_value(page, MonitorPage::Log, format!("Log ({})", live.log.len()));
+        ui.selectable_value(page, MonitorPage::Log, "Log");
         if matches!(page, MonitorPage::Overview | MonitorPage::Graphs) {
             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                 ui.selectable_value(window, WindowChoice::All, "All");
@@ -1383,10 +1374,14 @@ mod tests {
         assert_eq!(text, "10,000");
         assert_eq!(reason.as_deref(), Some("errors"));
         assert!(hover.starts_with("Scored with caveats: the run had errors"), "{hover}");
-        assert!(hover.contains(analysis::score::SCORE_HELP), "{hover}");
-        let (text, reason, _) = score_parts(&scored(vec![]));
+        assert!(!hover.contains(analysis::score::SCORE_HELP), "{hover}");
+        let reference = format!("Reference system: {}", analysis::score::REFERENCE_SYSTEM);
+        let detail = scored(vec![Caveat::Errors]).note_detail().unwrap();
+        assert_eq!(hover, format!("{detail}\n\n{reference}"));
+        let (text, reason, hover) = score_parts(&scored(vec![]));
         assert_eq!(text, "10,000");
         assert_eq!(reason, None);
+        assert_eq!(hover, reference);
     }
 
     #[test]
@@ -1553,8 +1548,8 @@ mod tests {
         let n = missing_notice(gpu, false, true, &notes(&["telemetry: NVML unavailable (no dll)"])).unwrap();
         assert_eq!(n.text, "GPU sensors unavailable: no dll");
         let n = missing_notice(cpu, false, true, &notes(&["telemetry: nvml (RTX)"])).unwrap();
-        assert_eq!((n.text.as_str(), n.warn), ("No CPU sensors in this run", false));
-        assert_eq!(missing_notice(gpu, false, true, &[]).unwrap().text, "No GPU sensors in this run");
+        assert_eq!((n.text.as_str(), n.warn), ("No CPU sensors", false));
+        assert_eq!(missing_notice(gpu, false, true, &[]).unwrap().text, "No GPU sensors");
         // Nothing to say: all relevant, a relevant group exists, no channels, telemetry off.
         assert!(missing_notice(None, false, true, &[]).is_none());
         assert!(missing_notice(cpu, true, true, &[]).is_none());
@@ -2271,13 +2266,13 @@ mod tests {
         let mut live = run_with(Vec::new(), false);
         let t = hw_tile(&live);
         assert_eq!((t.value.as_str(), t.unchecked, t.note), ("not checked", true, None));
-        assert_eq!(t.hover, "No hardware error source ran (WHEA/MCA)");
+        assert_eq!(t.hover, None);
         live.notes = vec!["hw-errors: whea off, mca off".into()];
         assert!(hw_tile(&live).unchecked);
         live.notes = vec!["hw-errors: whea on, mca off".into()];
         let t = hw_tile(&live);
         assert_eq!((t.value.as_str(), t.unchecked), ("0", false));
-        assert_eq!(t.hover, "Checked by: whea on, mca off");
+        assert_eq!(t.hover, None);
         // A finished run with sources, a memory error and uncounted detections.
         let mut live = finished_run(RunStatus::Completed, |s| {
             s.hw_sources = vec!["whea".into(), "mca".into()];
@@ -2290,17 +2285,14 @@ mod tests {
         let t = hw_tile(&live);
         assert_eq!((t.value.as_str(), t.unchecked), ("1", false));
         assert_eq!(t.note.as_deref(), Some("1 memory \u{b7} +2 not counted"));
-        assert_eq!(
-            t.hover,
-            "Checked by: whea, mca\n2 more were logged before the run or are not counted"
-        );
+        assert_eq!(t.hover.as_deref(), Some("2 logged before the run or not counted"));
         // No sources recorded but an error counted: not "unchecked".
         let mut live = finished_run(RunStatus::Completed, |s| s.hw_errors = 1);
         live.hw_errors = 0;
         live.hw_detections = 1;
         let t = hw_tile(&live);
         assert_eq!((t.value.as_str(), t.unchecked, t.note), ("1", false, None));
-        assert_eq!(t.hover, "Checked by: unknown");
+        assert_eq!(t.hover, None);
         // A finished run whose sources are empty and nothing was detected.
         assert!(hw_tile(&finished_run(RunStatus::Completed, |_| {})).unchecked);
     }
@@ -2390,7 +2382,7 @@ mod tests {
         // The bar carries the elapsed time, so there is no Elapsed tile.
         assert!(lines.iter().any(|l| l.contains("of ~0:30")), "{lines:?}");
         assert!(!lines.iter().any(|l| l.starts_with("Elapsed\n")), "{lines:?}");
-        assert!(has(&lines, "Sensors") && has(&lines, "Sensor"), "{lines:?}");
+        assert!(has(&lines, "Sensor"), "{lines:?}");
         assert_old_words_gone(&lines);
         // The page selector reads "Time span".
         assert!(has(&lines, "Time span"), "{lines:?}");
@@ -2428,7 +2420,7 @@ mod tests {
         assert!(!lines.iter().any(|l| l.starts_with("Elapsed\n")), "{lines:?}");
         assert!(!lines.iter().any(|l| l == "Result"), "{lines:?}");
         // Three repeats: the repeat table and the drift line are on the Overview page.
-        assert!(has(&lines, "Repeats") && has(&lines, "Repeat"), "{lines:?}");
+        assert!(has(&lines, "Repeat"), "{lines:?}");
         assert!(lines.iter().any(|l| l.starts_with("Drift")), "{lines:?}");
         // Repeats are numbered from 1 here: the first cell of each data row is 1, 2, 3 (rows are 3 cells wide).
         let head = lines.iter().position(|l| l == "Repeat").expect("repeats grid");
@@ -2439,7 +2431,7 @@ mod tests {
         let live = finished_run(RunStatus::Completed, |_| {});
         let lines = page_lines(&live, MonitorPage::Overview, 1200.0);
         assert!(has(&lines, "Status\nCompleted"), "{lines:?}");
-        assert!(!has(&lines, "Repeats"), "{lines:?}");
+        assert!(!has(&lines, "Repeat"), "{lines:?}");
     }
 
     #[test]

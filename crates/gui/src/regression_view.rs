@@ -6,7 +6,7 @@ use store::RegressionReport;
 /// Shown when the selection forms a single config, where the summary line alone would read like a result.
 pub const ONE_CONFIG_HINT: &str = "Peak needs two or more labels.";
 
-/// Table headers (the store's originals are the hovers).
+/// Table headers (the store's originals are the hovers of the two columns that need one).
 pub const HEADERS: [&str; 9] =
     ["Label", "Repeats", "Score", "Throughput", "Clock (MHz)", "Ops/MHz", "Vs peak", "Clock change", "Verdict"];
 
@@ -15,27 +15,28 @@ pub fn one_config_hint(r: &store::RegressionReport) -> Option<&'static str> {
     (r.progression.configs.len() < 2).then_some(ONE_CONFIG_HINT)
 }
 
-/// The repeats advice, or `None` when the compare section already showed one (`repeats_hint_shown`) or the selection
-/// has fewer than two labels (the one-label hint covers that).
-pub fn repeats_hint(r: &RegressionReport, repeats_hint_shown: bool) -> Option<&'static str> {
-    (!repeats_hint_shown && one_config_hint(r).is_none() && store::needs_more_repeats(r))
-        .then_some("Each label needs 2+ repeats (Bench mode or more runs).")
+/// The repeats advice, or `None` when the selection has fewer than two labels (the one-label hint covers that).
+pub fn repeats_hint(r: &RegressionReport) -> Option<&'static str> {
+    (one_config_hint(r).is_none() && store::needs_more_repeats(r)).then_some("Each label needs 2+ repeats.")
 }
 
 /// Draws the summary line, the progression table and the per-run missing-clock lines of `r`.
-/// `repeats_hint_shown`: the compare section above already advised on repeats.
-pub fn ui(ui: &mut egui::Ui, r: &RegressionReport, repeats_hint_shown: bool) {
+pub fn ui(ui: &mut egui::Ui, r: &RegressionReport) {
     let p = &r.progression;
     ui.label(store::summary_line(r));
     if let Some(h) = one_config_hint(r) {
         ui.weak(h);
     }
-    if let Some(h) = repeats_hint(r, repeats_hint_shown) {
+    if let Some(h) = repeats_hint(r) {
         ui.weak(h);
     }
     egui::Grid::new("regression-table").striped(true).show(ui, |ui| {
-        for (h, full) in HEADERS.into_iter().zip(store::COLUMNS) {
-            ui.strong(h).on_hover_text(full);
+        for (j, (h, full)) in HEADERS.into_iter().zip(store::COLUMNS).enumerate() {
+            let resp = ui.strong(h);
+            // Only the ± and the clock bracket need reading; the other store names restate their header.
+            if matches!(j, 3 | 4) {
+                resp.on_hover_text(full);
+            }
         }
         ui.end_row();
         for (i, c) in p.configs.iter().enumerate() {
@@ -113,11 +114,10 @@ mod tests {
     }
 
     #[test]
-    fn repeats_hint_only_when_not_shown_and_two_labels_need_repeats() {
+    fn repeats_hint_only_when_two_labels_need_repeats() {
         let two = report(&["a", "b"], 1);
-        assert!(repeats_hint(&two, false).is_some());
-        assert_eq!(repeats_hint(&two, true), None, "the compare section already advised");
-        assert_eq!(repeats_hint(&report(&["a"], 1), false), None, "one label: the one-label hint covers it");
-        assert_eq!(repeats_hint(&report(&["a", "b"], 3), false), None, "enough repeats");
+        assert_eq!(repeats_hint(&two), Some("Each label needs 2+ repeats."));
+        assert_eq!(repeats_hint(&report(&["a"], 1)), None, "one label: the one-label hint covers it");
+        assert_eq!(repeats_hint(&report(&["a", "b"], 3)), None, "enough repeats");
     }
 }

@@ -49,6 +49,21 @@ pub fn change_text(m: &Metric, unit: &str, negate: bool) -> String {
     }
 }
 
+/// Trend cell text for a drift-verdict key (`DriftVerdict::key`, "n/a" without a verdict): "Down", "Down?", "Up",
+/// "Up?", "Stable" and "\u{2013}"; an unknown key passes through.
+pub fn trend_text(key: &str) -> String {
+    match key {
+        "down" => "Down",
+        "down_unconfirmed" => "Down?",
+        "up" => "Up",
+        "up_unconfirmed" => "Up?",
+        "stable" => "Stable",
+        "n/a" => "\u{2013}",
+        other => other,
+    }
+    .to_string()
+}
+
 /// Normalized chart lines of a series: each metric as percent of its first present value, x = days.
 pub struct NormLines {
     /// ops/s.
@@ -174,7 +189,7 @@ impl Default for TrackView {
 /// unusable (their reasons are listed below it).
 pub fn empty_text(report: &TrackReport) -> String {
     if report.skipped.is_empty() {
-        format!("Tracks runs labelled \"{l}\" over time. Run a workload with that label to start.", l = report.label)
+        format!("No runs labelled \"{}\" yet.", report.label)
     } else {
         format!("No usable runs labelled \"{}\".", report.label)
     }
@@ -285,7 +300,7 @@ impl TrackView {
             ui.label("Remind after");
             let resp = ui
                 .add(egui::DragValue::new(max_age_days).range(0.0..=365.0).speed(0.5).suffix(" days"))
-                .on_hover_text("Days until a re-run is due (0 = off)");
+                .on_hover_text("0 = off");
             if resp.drag_stopped() || resp.lost_focus() {
                 self.stale = true;
                 action.reminder_days_committed = true;
@@ -456,7 +471,7 @@ fn series_ui(
                 ui.label(name);
                 ui.label(m.n.to_string());
                 ui.label(change_text(m, unit, negate));
-                ui.label(m.verdict.map_or("n/a", |v| v.key()));
+                ui.label(trend_text(m.verdict.map_or("n/a", |v| v.key())));
                 ui.end_row();
             }
             for t in &se.thermal {
@@ -464,15 +479,14 @@ fn series_ui(
                 ui.label(format!("°C/W ({})", t.subject));
                 ui.label(m.n.to_string());
                 ui.label(change_text(m, "%", false));
-                ui.label(m.verdict.map_or("n/a", |v| v.key()));
+                ui.label(trend_text(m.verdict.map_or("n/a", |v| v.key())));
                 ui.end_row();
             }
         });
-        for v in &a.verdicts {
-            ui.colored_label(tone_colour(ui, v), long_verdict_text(v));
-        }
+        // The series verdicts and the flagged thermal ones are already in the header; only the unflagged thermal
+        // verdicts (stable / improved) are shown here.
         for t in &se.thermal {
-            for v in &t.analysis.verdicts {
+            for v in t.analysis.verdicts.iter().filter(|v| !matches!(verdict_tone(v), Tone::Bad | Tone::Warn)) {
                 ui.colored_label(tone_colour(ui, v), format!("{}: {}", t.subject, long_verdict_text(v)));
             }
             if t.excluded > 0 {
@@ -496,7 +510,7 @@ fn series_ui(
         if se.overdue {
             ui.colored_label(
                 theme::warn(ui),
-                format!("Re-run due: last run {:.1} days ago (every {} days)", se.last_run_age_days, interval_days),
+                format!("Re-run due (every {interval_days} days)"),
             );
         }
         if se.runs.len() >= 2 {
@@ -692,9 +706,24 @@ mod tests {
     }
 
     #[test]
+    fn trend_cells_use_words_and_pass_unknown_keys_through() {
+        for (key, text) in [
+            ("down", "Down"),
+            ("down_unconfirmed", "Down?"),
+            ("up", "Up"),
+            ("up_unconfirmed", "Up?"),
+            ("stable", "Stable"),
+            ("n/a", "\u{2013}"),
+            ("sideways", "sideways"),
+        ] {
+            assert_eq!(trend_text(key), text);
+        }
+    }
+
+    #[test]
     fn empty_text_cases() {
         let mut r = report(Vec::new());
-        assert!(empty_text(&r).starts_with("Tracks runs labelled \"baseline\""), "{}", empty_text(&r));
+        assert!(empty_text(&r).starts_with("No runs labelled \"baseline\""), "{}", empty_text(&r));
         r.skipped = vec!["run 3: no samples".into()];
         assert_eq!(empty_text(&r), "No usable runs labelled \"baseline\".");
     }

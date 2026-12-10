@@ -1,6 +1,5 @@
 //! Pure helpers behind the "Drive to test" picker of the storage workloads' parameter form.
 use platform::VolumeEntry;
-use platform::nvme::bus_label;
 
 /// Upper-case drive letter of a `X:` path; None for UNC, relative and empty paths.
 pub(crate) fn drive_letter(path: &str) -> Option<char> {
@@ -44,8 +43,8 @@ fn size_text(bytes: u64) -> String {
     }
 }
 
-/// One line describing the volume: letter, label, physical drive model(s), bus, free space and notes.
-pub(crate) fn volume_text(v: &VolumeEntry, windows_drive: Option<char>, temp_dir: &str) -> String {
+/// One line describing the volume: letter, label, physical drive model(s), free space and notes.
+pub(crate) fn volume_text(v: &VolumeEntry, windows_drive: Option<char>) -> String {
     let letter = drive_letter(&v.root);
     let mut s = match letter {
         Some(l) => format!("{l}:"),
@@ -58,17 +57,14 @@ pub(crate) fn volume_text(v: &VolumeEntry, windows_drive: Option<char>, temp_dir
         s.push_str("  unknown drive");
     } else {
         let models: Vec<&str> = v.disks.iter().map(|d| d.model.as_str()).collect();
-        s.push_str(&format!("  {}  ·  {}", models.join(" + "), bus_label(v.disks[0].bus_type)));
+        s.push_str(&format!("  {}", models.join(" + ")));
     }
-    s.push_str(&format!("  ·  {} free of {}", size_text(v.free_bytes), size_text(v.total_bytes)));
+    s.push_str(&format!(" · {} free", size_text(v.free_bytes)));
     if letter.is_some() && letter == windows_drive.map(|c| c.to_ascii_uppercase()) {
         s.push_str(" · Windows");
     }
     if v.removable {
         s.push_str(" · removable");
-    }
-    if holds_temp(v, temp_dir) {
-        s.push_str(" · uses the temp folder");
     }
     s
 }
@@ -133,27 +129,21 @@ mod tests {
     #[test]
     fn text_for_a_two_disk_volume() {
         let v = vol("D:\\", "", vec![disk(1, "Foo A", 17), disk(2, "Bar B", 17)]);
-        assert_eq!(volume_text(&v, Some('C'), TEMP), "D:  Foo A + Bar B  ·  NVMe  ·  812.4 GB free of 2.0 TB");
+        assert_eq!(volume_text(&v, Some('C')), "D:  Foo A + Bar B · 812.4 GB free");
     }
 
     #[test]
-    fn text_without_disks_omits_the_bus() {
+    fn text_without_disks_says_unknown_drive() {
         let v = vol("E:\\", "", vec![]);
-        assert_eq!(volume_text(&v, Some('C'), TEMP), "E:  unknown drive  ·  812.4 GB free of 2.0 TB");
+        assert_eq!(volume_text(&v, Some('C')), "E:  unknown drive · 812.4 GB free");
     }
 
     #[test]
     fn text_with_label_and_suffixes() {
         let mut v = vol("C:\\", "Games", vec![disk(0, "Foo A", 11)]);
-        assert_eq!(
-            volume_text(&v, Some('c'), TEMP),
-            "C: \"Games\"  Foo A  ·  SATA  ·  812.4 GB free of 2.0 TB · Windows · uses the temp folder"
-        );
+        assert_eq!(volume_text(&v, Some('c')), "C: \"Games\"  Foo A · 812.4 GB free · Windows");
         v.root = "F:\\".into();
         v.removable = true;
-        assert_eq!(
-            volume_text(&v, Some('C'), TEMP),
-            "F: \"Games\"  Foo A  ·  SATA  ·  812.4 GB free of 2.0 TB · removable"
-        );
+        assert_eq!(volume_text(&v, Some('C')), "F: \"Games\"  Foo A · 812.4 GB free · removable");
     }
 }

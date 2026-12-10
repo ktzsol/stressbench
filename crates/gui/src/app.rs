@@ -5,7 +5,7 @@ use crate::controller::{
 };
 use crate::drives;
 use crate::export;
-use crate::form::{Field, FieldKind, FieldValue, FormState, selected_option_hints};
+use crate::form::{Field, FieldKind, FieldValue, FormState};
 use crate::history::{HistoryAction, HistoryView};
 use crate::live::LiveStatus;
 use crate::monitor;
@@ -182,7 +182,6 @@ pub struct GuiApp {
     repeats: u32,
     pinning: Pinning,
     core_ids: Vec<u32>,
-    core_lps: Vec<usize>,
     core_sel: Vec<bool>,
     cycle_dwell_secs: f64,
     /// Idle<->load schedule ticked (never persisted).
@@ -346,17 +345,11 @@ fn suite_header(ui: &mut egui::Ui, p: &SuiteProgress, export_enabled: bool) -> O
         ui.colored_label(theme::error(ui), e);
     }
     match suite_score(p) {
-        Some(store::score::SuiteScore::Scored { score, steps, caveat_steps }) => {
-            ui.horizontal(|ui| {
-                ui.label(egui::RichText::new(format!("Suite score {}", fmt_score(score))).size(20.0).strong())
-                    .on_hover_text(analysis::score::SCORE_HELP);
-                ui.weak(format!("geomean of {steps} {}", if steps == 1 { "step" } else { "steps" }));
-            });
+        Some(store::score::SuiteScore::Scored { score, caveat_steps, .. }) => {
+            ui.label(egui::RichText::new(format!("Suite score {}", fmt_score(score))).size(20.0).strong());
             ui.weak(store::score::reference_note());
             if !caveat_steps.is_empty() {
-                ui.weak(format!("With caveats: {}", caveat_steps.join(", "))).on_hover_text(
-                    "These steps ran at settings or with results that differ from the reference run",
-                );
+                ui.weak(format!("With caveats: {}", caveat_steps.join(", ")));
             }
         }
         Some(store::score::SuiteScore::NotScored(reason)) => {
@@ -430,13 +423,8 @@ impl GuiApp {
                 }
             }
         }
-        let (core_ids, core_lps): (Vec<u32>, Vec<usize>) = platform::cached()
-            .topology
-            .cores
-            .iter()
-            .filter(|c| !c.lps.is_empty())
-            .map(|c| (c.id, c.lps.len()))
-            .unzip();
+        let core_ids: Vec<u32> =
+            platform::cached().topology.cores.iter().filter(|c| !c.lps.is_empty()).map(|c| c.id).collect();
         let default_module_dir = resolve_module_dir(None).display().to_string();
         let (suites, suite_notices) = suite::load_all(suite::user_dir().as_deref());
         // The initial selection (index 0; descriptors are sorted by id) may be CPU Clock, which wants core-cycle.
@@ -457,7 +445,6 @@ impl GuiApp {
             pinning,
             core_sel: vec![true; core_ids.len()],
             core_ids,
-            core_lps,
             cycle_dwell_secs: 30.0,
             transitions: false,
             load_ms: engine::LoadSchedule::DEFAULT_LOAD_MS,
@@ -697,7 +684,7 @@ impl GuiApp {
             return Some("Checking the suite\u{2026}".into());
         };
         let k = checks.iter().position(|c| matches!(c, suite::StepCheck::Invalid(_)))?;
-        Some(format!("Step {} is invalid; edit the suite file or pick another", k + 1))
+        Some(format!("Step {} is invalid", k + 1))
     }
 
     /// The params a run of `d` gets from `form`: only the options the screen shows (`options::shown`; None = all
@@ -887,7 +874,6 @@ impl GuiApp {
             let progress = self.ctrl.suite_progress();
             let live = self.ctrl.live();
             if progress.is_none() && live.is_none() {
-                ui.weak("Choose what to run and press Start.");
                 return;
             }
             if let Some(p) = &progress {
@@ -1032,7 +1018,7 @@ impl GuiApp {
                 self.refresh_reminder();
             }
             if ui.ctx().input(|i| !i.raw.hovered_files.is_empty()) {
-                ui.strong("Drop .sbrun to import into History");
+                ui.strong("Drop to import");
             }
             if self.ctrl.is_running() {
                 ui.weak("● Running");
@@ -1067,7 +1053,7 @@ impl GuiApp {
                     let text = egui::RichText::new(ellipsize(&msg, PLUGIN_NOTICE_CHARS)).color(theme::warn(ui));
                     let resp = ui
                         .add(egui::Label::new(text).sense(egui::Sense::click()))
-                        .on_hover_text(format!("{msg}\nClick to open Track"));
+                        .on_hover_text(msg.as_str());
                     if resp.clicked() {
                         self.view = View::Track;
                         self.track.mark_stale();
@@ -1120,17 +1106,25 @@ impl GuiApp {
             }
         });
         if let Some(reason) = &blocker {
+            let shown = ellipsize(reason, 70).into_owned();
             let hover = if reason.starts_with("Invalid option") {
-                self.descriptors
-                    .get(self.selected)
-                    .and_then(|d| self.run_params(d, self.forms.get(&d.id)?).err())
-                    .map_or_else(|| reason.clone(), |errs| errs.join("\n"))
+                Some(
+                    self.descriptors
+                        .get(self.selected)
+                        .and_then(|d| self.run_params(d, self.forms.get(&d.id)?).err())
+                        .map_or_else(|| reason.clone(), |errs| errs.join("\n")),
+                )
             } else {
-                reason.clone()
+                // Only a cut line needs its full text on hover.
+                (shown != *reason).then(|| reason.clone())
             };
-            let text = egui::RichText::new(ellipsize(reason, 70).into_owned());
-            let text = if reason == "Run in progress" { text.weak() } else { text.color(theme::warn(ui)) };
-            ui.add(egui::Label::new(text).wrap()).on_hover_text(hover);
+            // The disabled Start, the enabled Stop and the nav "Running" already say a run is active.
+            if reason != "Run in progress" {
+                let resp = ui.add(egui::Label::new(egui::RichText::new(shown).color(theme::warn(ui))).wrap());
+                if let Some(h) = hover {
+                    resp.on_hover_text(h);
+                }
+            }
         }
         if let Some(e) = self.last_error.clone() {
             let (cause, action) = error_lines(&e);
@@ -1179,19 +1173,12 @@ impl GuiApp {
         let n = a.enabled_count();
         let base = if for_suite { "Extra abort limits" } else { "Abort limits" };
         let title = if n > 0 { format!("{base} ({n} on)") } else { base.to_string() };
-        let sustain_hover = if for_suite {
-            "Consecutive sensor samples at or over a temperature/power limit needed to stop the run. 1 = keep the suite's own sustain; above 1 replaces it for all temperature/power/channel limits."
-        } else {
-            "Consecutive sensor samples at or over a temperature/power limit needed to stop the run."
-        };
         let shown = egui::CollapsingHeader::new(title)
             .id_salt(if for_suite { "suite-abort-limits" } else { "abort-limits" })
             .default_open(false)
             .show(ui, |ui| {
                 ui.horizontal(|ui| {
-                    ui.checkbox(&mut a.temp_on, "Temperature ≥").on_hover_text(
-                        "Stop the run when any temperature sensor reaches this value. Needs sensors.",
-                    );
+                    ui.checkbox(&mut a.temp_on, "Temperature ≥");
                     ui.add_enabled(
                         a.temp_on,
                         egui::DragValue::new(&mut a.temp_c).range(1.0..=150.0).speed(0.5).suffix(" °C"),
@@ -1201,27 +1188,22 @@ impl GuiApp {
                     ui.colored_label(theme::warn(ui), "Needs sensors");
                 }
                 ui.horizontal(|ui| {
-                    ui.checkbox(&mut a.power_on, "Power ≥").on_hover_text(
-                        "Stop the run when any measured power sensor (CPU package, per-core, GPU board) reaches this value. Needs sensors.",
-                    );
+                    ui.checkbox(&mut a.power_on, "Power ≥");
                     ui.add_enabled(a.power_on, egui::DragValue::new(&mut a.power_w).range(1.0..=5000.0).suffix(" W"));
                 });
                 if a.power_on && needs_tele {
                     ui.colored_label(theme::warn(ui), "Needs sensors");
                 }
                 ui.horizontal(|ui| {
-                    ui.checkbox(&mut a.hw_on, "Hardware errors ≥").on_hover_text(
-                        "Stop the run after this many counted WHEA/MCA hardware errors. Replaces stop-on-first-hardware-error. Needs hardware error detection.",
-                    );
+                    ui.checkbox(&mut a.hw_on, "Hardware errors ≥")
+                        .on_hover_text("Stops after this many hardware errors instead of the first");
                     ui.add_enabled(a.hw_on, egui::DragValue::new(&mut a.hw_errors).range(1..=100_000));
                 });
                 if a.hw_on && needs_hw {
                     ui.colored_label(theme::warn(ui), "Needs hardware error detection");
                 }
                 ui.horizontal(|ui| {
-                    ui.checkbox(&mut a.stall_on, "Iteration stall >").on_hover_text(
-                        "Watchdog: stop the run when one iteration takes longer than this. Workers still stuck 10 s after the stop are abandoned; restart Stressbench afterwards.",
-                    );
+                    ui.checkbox(&mut a.stall_on, "Iteration stall >");
                     ui.add_enabled(
                         a.stall_on,
                         egui::DragValue::new(&mut a.stall_secs).range(1.0..=86_400.0).suffix(" s"),
@@ -1229,14 +1211,14 @@ impl GuiApp {
                 });
                 ui.horizontal(|ui| {
                     ui.label("Sustain (samples)");
-                    ui.add(egui::DragValue::new(&mut a.sustain).range(1..=100)).on_hover_text(sustain_hover);
+                    let sustain = ui.add(egui::DragValue::new(&mut a.sustain).range(1..=100));
+                    if for_suite {
+                        sustain.on_hover_text("1 = keep each step's own");
+                    }
                 });
             });
         if for_suite {
-            shown.header_response.on_hover_text(concat!(
-                "Apply to every step on top of the suite's own limits; a value set here replaces the suite's. ",
-                "Start fails if a needed sensor or hardware-error source is missing."
-            ));
+            shown.header_response.on_hover_text("Applies to every step; replaces the suite's value where set");
         }
     }
 
@@ -1257,11 +1239,7 @@ impl GuiApp {
                     ui.selectable_value(&mut self.pinning, Pinning::Cores, "Specific cores");
                 })
                 .response
-                .on_hover_text(concat!(
-                    "All: every core, OS-scheduled\n",
-                    "Core cycle: one core at a time, in turn\n",
-                    "Specific cores: only the ticked cores",
-                ));
+                .on_hover_text("Core cycle: one core at a time");
         });
         if matches!(self.pinning, Pinning::Cores | Pinning::CoreCycle) {
             self.core_picker(ui);
@@ -1283,11 +1261,7 @@ impl GuiApp {
         ui.horizontal_wrapped(|ui| {
             for i in 0..self.core_ids.len() {
                 let id = self.core_ids[i];
-                ui.checkbox(&mut self.core_sel[i], format!("C{id}"))
-                    .on_hover_text(format!(
-                        "Core {id}: {} logical processors",
-                        self.core_lps[i]
-                    ));
+                ui.checkbox(&mut self.core_sel[i], format!("C{id}"));
             }
         });
         if self.pinning == Pinning::CoreCycle {
@@ -1321,8 +1295,7 @@ impl GuiApp {
     /// temperature over it.
     fn ambient_row(&mut self, ui: &mut egui::Ui) {
         ui.horizontal(|ui| {
-            ui.checkbox(&mut self.ambient_on, "Room temperature")
-                .on_hover_text("Optional, entered by you: thermal results also show the steady temperature over it.");
+            ui.checkbox(&mut self.ambient_on, "Room temperature");
             if self.ambient_on {
                 ui.add(
                     egui::DragValue::new(&mut self.ambient_c)
@@ -1336,27 +1309,17 @@ impl GuiApp {
 
     fn suite_form(&mut self, ui: &mut egui::Ui) {
         self.ensure_suite_checks();
-        let names: Vec<(String, String)> = self
-            .suites
-            .iter()
-            .map(|l| {
-                let src = match &l.source {
-                    suite::Source::Builtin => "Built-in".to_string(),
-                    suite::Source::File(p) => p.display().to_string(),
-                };
-                (l.def.name.clone(), src)
-            })
-            .collect();
+        let names: Vec<String> = self.suites.iter().map(|l| l.def.name.clone()).collect();
         let rescan = match suite::user_dir() {
             Some(dir) => format!("Rescan {}", dir.display()),
             None => "Rescan the suite folder".to_string(),
         };
         ui.horizontal(|ui| {
             ui.label("Suite");
-            let shown = names.get(self.selected_suite).map_or("(none)", |n| n.0.as_str());
+            let shown = names.get(self.selected_suite).map_or("(none)", String::as_str);
             egui::ComboBox::from_id_salt("suite-pick").selected_text(shown).show_ui(ui, |ui| {
-                for (i, (n, src)) in names.iter().enumerate() {
-                    ui.selectable_value(&mut self.selected_suite, i, n.as_str()).on_hover_text(src.as_str());
+                for (i, n) in names.iter().enumerate() {
+                    ui.selectable_value(&mut self.selected_suite, i, n.as_str());
                 }
             });
             if ui.button("Reload").on_hover_text(rescan).clicked() {
@@ -1391,7 +1354,7 @@ impl GuiApp {
                 if s.optional {
                     step.push_str(" (optional)");
                 }
-                ui.label(step).on_hover_text(s.workload.as_str());
+                ui.label(step);
                 ui.label(match s.mode {
                     Mode::Stress => "Stress",
                     Mode::Bench => "Bench",
@@ -1414,11 +1377,10 @@ impl GuiApp {
         ui.separator();
         ui.horizontal(|ui| {
             ui.label("Label");
-            ui.add(egui::TextEdit::singleline(&mut self.label).hint_text("optional, e.g. PBO +200"))
-                .on_hover_text("Replaces the label of the suite and its runs");
+            ui.add(egui::TextEdit::singleline(&mut self.label).hint_text("e.g. PBO +200"))
+                .on_hover_text("Overrides the suite's labels");
         });
-        ui.checkbox(&mut self.store_enabled, "Save run to history")
-            .on_hover_text(self.db_path.display().to_string());
+        ui.checkbox(&mut self.store_enabled, "Save run to history");
         let title = advanced_title(self.advanced_changed());
         egui::CollapsingHeader::new(title).id_salt("suite-advanced").default_open(false).show(ui, |ui| {
             self.ambient_row(ui);
@@ -1430,7 +1392,6 @@ impl GuiApp {
 
     /// Telemetry, hardware-error and PawnIO module settings shared by both run kinds.
     fn sources_section(&mut self, ui: &mut egui::Ui) {
-        ui.strong("Sources");
         ui.horizontal(|ui| {
             ui.label("Sensors");
             egui::ComboBox::from_id_salt("telemetry")
@@ -1447,16 +1408,7 @@ impl GuiApp {
                     ui.selectable_value(&mut self.telemetry, TelemetryChoice::Nvml, "NVIDIA (NVML)");
                     ui.selectable_value(&mut self.telemetry, TelemetryChoice::Synthetic, "Synthetic (fake data)");
                     ui.selectable_value(&mut self.telemetry, TelemetryChoice::None, "None");
-                })
-                .response
-                .on_hover_text(
-                    concat!(
-                        "Clock, temperature and power sampling\n",
-                        "Auto: PawnIO (AMD or Intel CPU) and NVML (NVIDIA GPU), each if available\n",
-                        "NVIDIA: GPU clocks, power, temperature, utilisation and clock-limit reasons via NVML\n",
-                        "Synthetic: fake data for testing the GUI",
-                    ),
-                );
+                });
         });
         ui.horizontal(|ui| {
             ui.label("Hardware errors");
@@ -1472,49 +1424,30 @@ impl GuiApp {
                     ui.selectable_value(&mut self.hw_errors, HwErrorsChoice::Whea, "WHEA");
                     ui.selectable_value(&mut self.hw_errors, HwErrorsChoice::Mca, "MCA");
                     ui.selectable_value(&mut self.hw_errors, HwErrorsChoice::None, "None");
-                })
-                .response
-                .on_hover_text(
-                    concat!(
-                        "WHEA: Windows hardware error events\n",
-                        "MCA: machine-check bank polling (needs PawnIO)\n",
-                        "Auto: both",
-                    ),
-                );
+                });
         });
         if matches!(self.telemetry, TelemetryChoice::Auto | TelemetryChoice::Pawnio)
             || matches!(self.hw_errors, HwErrorsChoice::Auto | HwErrorsChoice::Mca)
         {
             ui.label("PawnIO module folder");
-            let hover = format!("folder containing AMDFamily17.bin / IntelMSR.bin / RyzenSMU.bin\n{}", self.module_dir);
-            ui.add(egui::TextEdit::singleline(&mut self.module_dir).desired_width(f32::INFINITY))
-                .on_hover_text(hover);
+            ui.add(egui::TextEdit::singleline(&mut self.module_dir).desired_width(f32::INFINITY));
         }
     }
 
     /// Load transitions, soak phases, room temperature, sources and abort limits of a single run: the body of the
     /// collapsed "Advanced" section.
     fn workload_advanced(&mut self, ui: &mut egui::Ui) {
-        let mut transitions_tip = String::from(concat!(
-            "Alternate load and idle: all workers run for the load window, then idle together for the next ",
-            "idle length.\n",
-            "Faults of an undervolt or Curve Optimizer setting often show at the load step after an idle.\n",
-            "Live throughput includes the idle time."
-        ));
+        let mut transitions_tip = String::from("Live throughput includes the idle time");
         if self.effective_pinning() != Pinning::None {
-            transitions_tip.push_str(
-                "\nPer-core clock and power appear only when the idles are short next to the load window.",
-            );
+            transitions_tip.push_str("\nPer-core clocks need short idles");
         }
         ui.checkbox(&mut self.transitions, "Load transitions").on_hover_text(transitions_tip);
         if self.transitions {
             ui.horizontal(|ui| {
                 ui.label("Load");
-                ui.add(egui::DragValue::new(&mut self.load_ms).range(10..=600_000).speed(5).suffix(" ms"))
-                    .on_hover_text("Load window per cycle");
+                ui.add(egui::DragValue::new(&mut self.load_ms).range(10..=600_000).speed(5).suffix(" ms"));
                 ui.label("Idle");
-                ui.add(egui::TextEdit::singleline(&mut self.idle_text).desired_width(140.0))
-                    .on_hover_text("Idle lengths in ms, comma-separated, used in turn");
+                ui.add(egui::TextEdit::singleline(&mut self.idle_text).desired_width(140.0));
                 ui.weak("ms");
             });
         }
@@ -1525,10 +1458,7 @@ impl GuiApp {
             }
             Err(_) => {}
         }
-        ui.checkbox(&mut self.soak, "Soak phases").on_hover_text(concat!(
-            "Idle baseline before the load and a cooldown after it, with sensors running. ",
-            "°C/W needs the idle baseline; the cooldown measures recovery."
-        ));
+        ui.checkbox(&mut self.soak, "Soak phases");
         if self.soak {
             ui.horizontal(|ui| {
                 ui.label("Idle before");
@@ -1536,13 +1466,11 @@ impl GuiApp {
                 ui.label("Cooldown");
                 ui.add(egui::DragValue::new(&mut self.cooldown_secs).range(0..=3600).suffix(" s"));
             });
-            if self.idle_before_secs == 0 && self.cooldown_secs == 0 {
-                ui.colored_label(theme::error(ui), "Set an idle baseline or a cooldown");
-            } else if self.idle_before_secs == 0 {
-                ui.weak("Without an idle baseline there is no °C/W.");
+            if self.idle_before_secs == 0 && self.cooldown_secs > 0 {
+                ui.weak("°C/W needs Idle before");
             }
             if !self.store_enabled {
-                ui.weak("The thermal analysis is only computed for saved runs.");
+                ui.weak("Thermal analysis needs Save run to history");
             }
         }
         self.ambient_row(ui);
@@ -1553,7 +1481,6 @@ impl GuiApp {
 
     fn setup_form(&mut self, ui: &mut egui::Ui) {
         ui.horizontal(|ui| {
-            ui.label("Run");
             ui.radio_value(&mut self.run_kind, RunKind::Workload, "Workload");
             ui.radio_value(&mut self.run_kind, RunKind::Suite, "Suite");
         });
@@ -1570,7 +1497,6 @@ impl GuiApp {
         let groups = picker::group_workloads(&self.descriptors, &self.plugin_labels);
         let shown = self.shown_category();
         ui.horizontal_wrapped(|ui| {
-            ui.label("Workload");
             for (c, _) in &groups {
                 if ui.selectable_label(Some(*c) == shown, c.label()).clicked() {
                     self.select_category(*c);
@@ -1599,26 +1525,16 @@ impl GuiApp {
         ui.horizontal(|ui| {
             ui.label("Mode");
             ui.radio_value(&mut self.mode, Mode::Stress, "Stress")
-                .on_hover_text("Runs continuously for the duration (one repeat); for stability testing");
+                .on_hover_text("One continuous run");
             ui.radio_value(&mut self.mode, Mode::Bench, "Bench")
-                .on_hover_text("Timed repeats; History shows mean ± CI across repeats");
+                .on_hover_text("Timed repeats with a confidence interval");
         });
         ui.horizontal(|ui| {
-            ui.label("Duration");
-            let tip = "Run time per repeat (Bench) or total run time (Stress)";
+            ui.label(if self.mode == Mode::Bench { "Per repeat" } else { "Duration" });
             let (mut h, mut m, mut s) = split_hms(self.duration_secs);
-            let mut changed = ui
-                .add(egui::DragValue::new(&mut h).range(0..=24).suffix(" h"))
-                .on_hover_text(tip)
-                .changed();
-            changed |= ui
-                .add(egui::DragValue::new(&mut m).range(0..=59).suffix(" min"))
-                .on_hover_text(tip)
-                .changed();
-            changed |= ui
-                .add(egui::DragValue::new(&mut s).range(0..=59).suffix(" s"))
-                .on_hover_text(tip)
-                .changed();
+            let mut changed = ui.add(egui::DragValue::new(&mut h).range(0..=24).suffix(" h")).changed();
+            changed |= ui.add(egui::DragValue::new(&mut m).range(0..=59).suffix(" min")).changed();
+            changed |= ui.add(egui::DragValue::new(&mut s).range(0..=59).suffix(" s")).changed();
             if changed {
                 self.duration_secs = join_hms(h, m, s);
             }
@@ -1633,8 +1549,7 @@ impl GuiApp {
         if self.mode == Mode::Bench {
             ui.horizontal(|ui| {
                 ui.label("Repeats");
-                ui.add(egui::DragValue::new(&mut self.repeats).range(1..=100))
-                    .on_hover_text("Number of timed repeats; more repeats give a tighter confidence interval");
+                ui.add(egui::DragValue::new(&mut self.repeats).range(1..=100));
             });
         }
         let show_cores = pinning_applies(&cur) && !self.core_ids.is_empty();
@@ -1646,7 +1561,6 @@ impl GuiApp {
         };
         if show_cores || has_options {
             ui.separator();
-            ui.strong("Options");
         }
         if show_cores {
             self.cores_row(ui);
@@ -1674,7 +1588,7 @@ impl GuiApp {
                     ui.colored_label(theme::error(ui), e);
                 }
             }
-            if ui.button("Reset to defaults").clicked()
+            if ui.button("Reset").clicked()
                 && let Some(form) = self.forms.get_mut(&cur.id)
             {
                 form.reset();
@@ -1683,11 +1597,10 @@ impl GuiApp {
         ui.separator();
         ui.horizontal(|ui| {
             ui.label("Label");
-            ui.add(egui::TextEdit::singleline(&mut self.label).hint_text("optional, e.g. PBO +200"))
-                .on_hover_text("History and Compare group runs by this label");
+            ui.add(egui::TextEdit::singleline(&mut self.label).hint_text("e.g. PBO +200"))
+                .on_hover_text("Compare and Track group runs by label");
         });
-        ui.checkbox(&mut self.store_enabled, "Save run to history")
-            .on_hover_text(self.db_path.display().to_string());
+        ui.checkbox(&mut self.store_enabled, "Save run to history");
         let title = advanced_title(self.advanced_changed());
         egui::CollapsingHeader::new(title).id_salt("advanced").default_open(false).show(ui, |ui| {
             self.workload_advanced(ui);
@@ -1696,7 +1609,7 @@ impl GuiApp {
 }
 
 /// The generic field list of a workload without a curated option list (plugins): every field with its schema help and
-/// per-option hints.
+/// per-option help on hover.
 fn generic_options(ui: &mut egui::Ui, form: &mut FormState, volumes: &mut Option<Vec<platform::VolumeEntry>>) {
     for f in &mut form.fields {
         if let (Some("volume"), FieldKind::Text, FieldValue::Text(dir)) = (f.widget.as_deref(), &f.kind, &mut f.value) {
@@ -1738,12 +1651,6 @@ fn generic_options(ui: &mut egui::Ui, form: &mut FormState, volumes: &mut Option
             if let Some(h) = &f.help {
                 resp.on_hover_text(h);
             }
-        });
-    }
-    for (label, option, hint) in selected_option_hints(form) {
-        ui.horizontal_wrapped(|ui| {
-            ui.strong(format!("{label}: {option}"));
-            ui.label(egui::RichText::new(hint).weak());
         });
     }
 }
@@ -1839,21 +1746,18 @@ fn volume_picker(
     let vols = volumes.get_or_insert_with(platform::list_volumes);
     let temp = std::env::temp_dir().to_string_lossy().into_owned();
     let windows_drive = drives::drive_letter(&std::env::var("SystemDrive").unwrap_or_else(|_| "C:".into()));
-    ui.label("Drive to test").on_hover_text(concat!(
-        "Writes a temporary test file to this drive and deletes it afterwards. ",
-        "On the drive that holds the temp folder, the temp folder is used."
-    ));
+    ui.label("Drive to test").on_hover_text("Writes a temporary test file here and deletes it afterwards");
     if vols.is_empty() {
         ui.weak("No drives found");
     }
     for v in vols.iter() {
-        let text = drives::volume_text(v, windows_drive, &temp);
+        let text = drives::volume_text(v, windows_drive);
         if ui.selectable_label(drives::is_selected(v, dir, &temp), text).clicked() {
             *dir = drives::button_value(v, &temp);
         }
     }
     ui.weak(format!("Test file goes to: {}", drives::effective_folder(dir, &temp)));
-    if ui.small_button("Refresh drives").clicked() {
+    if ui.small_button("Refresh").clicked() {
         *volumes = Some(platform::list_volumes());
     }
     ui.horizontal(|ui| {
@@ -2314,7 +2218,6 @@ mod tests {
     fn empty_core_list_runs_unpinned() {
         let mut a = app_on("cpu.clock", engine::Pinning::Cores);
         a.core_ids.clear();
-        a.core_lps.clear();
         a.core_sel.clear();
         assert_eq!(a.start_blocker(), None);
         let spec = a.build_spec().expect("spec without a core list");
@@ -2526,7 +2429,6 @@ mod tests {
         render(&mut a, size);
         a.select_workload(idx(&a, "cpu.heat"));
         a.core_ids.clear();
-        a.core_lps.clear();
         a.core_sel.clear();
         render(&mut a, size);
         a.ctrl.shutdown();
@@ -2668,7 +2570,6 @@ mod tests {
         a.ambient_on = true;
         render_with(size, |ui| a.workload_advanced(ui));
         a.core_ids.clear();
-        a.core_lps.clear();
         a.core_sel.clear();
         a.pinning = engine::Pinning::Cores;
         render_with(size, |ui| a.workload_advanced(ui));

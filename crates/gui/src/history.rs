@@ -1,5 +1,5 @@
 //! History view: filtered run table with mean ±CI, multi-select for Compare, and a run detail panel.
-use crate::app::{workload_hover, workload_name};
+use crate::app::workload_name;
 use crate::{bundles, core_grid, export, theme};
 use analysis::fps::{derived_fps, with_fps};
 use analysis::units::{fmt_rate, fmt_score};
@@ -23,9 +23,9 @@ const COL_ERRORS: f32 = 46.0;
 const TABLE_HEIGHT: f32 = 260.0;
 
 /// Shown instead of the table while the database holds no runs.
-pub const EMPTY_DB_HINT: &str = "Saved runs appear here. Start one on the Run tab.";
+pub const EMPTY_DB_HINT: &str = "No runs yet.";
 /// Shown instead of the table when the filters match no run.
-pub const NO_MATCH_HINT: &str = "No runs match these filters.";
+pub const NO_MATCH_HINT: &str = "No matching runs.";
 
 /// How a status is coloured (same tones as the live monitor).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -182,8 +182,6 @@ struct Detail {
     /// Per-role table (header, rows) of a composite (sys.*) run, each role in its own unit.
     roles: Option<(Vec<String>, Vec<Vec<String>>)>,
     hw: Option<String>,
-    /// Hover of the hardware-errors line (the monitored sources).
-    hw_hover: Option<String>,
     /// The run is a verified pass: the hardware-errors line uses the pass colour.
     hw_pass: bool,
     /// No hardware error source ran: the line uses the warning colour.
@@ -218,7 +216,13 @@ fn detail_header(ui: &mut egui::Ui, d: &Detail, workloads: &[(String, String)]) 
     if let Some(l) = &d.label {
         add(format!(" \u{b7} {l}"), None);
     }
-    ui.label(job).on_hover_text(workload_hover(workloads, &d.workload_id));
+    ui.label(job);
+}
+
+/// `s` with its first letter upper-case ("role" -> "Role"); other text is unchanged.
+fn capitalise(s: &str) -> String {
+    let mut c = s.chars();
+    c.next().map_or_else(String::new, |f| f.to_uppercase().chain(c).collect())
 }
 
 fn pretty(s: &str) -> String {
@@ -231,7 +235,6 @@ fn load_detail(db: &Path, id: i64) -> Result<Detail, store::StoreError> {
     let store = Store::open(db)?;
     let d = store.get_run(id)?;
     let summary = store.summary(id)?;
-    let has_summary = summary.is_some();
     let r = &d.row;
     let hw_pass = row_passed(r, summary.as_ref());
     let (status, mut status_tone) = status_text(r.status.as_deref());
@@ -270,7 +273,7 @@ fn load_detail(db: &Path, id: i64) -> Result<Detail, store::StoreError> {
         }
     };
     let mut hw_unchecked = false;
-    let (repeats, hw, hw_hover) = match summary {
+    let (repeats, hw) = match summary {
         Some(s) => {
             // Load the per-repeat clock only when a confirmed drop has to be classified.
             let params = analysis::drift::DriftParams::default();
@@ -302,7 +305,6 @@ fn load_detail(db: &Path, id: i64) -> Result<Detail, store::StoreError> {
                 }
             }
             let monitored = !s.hw_sources.is_empty() || s.hw_errors > 0;
-            let sources = if s.hw_sources.is_empty() { "none".to_string() } else { s.hw_sources.join(", ") };
             let mem = if s.hw_memory_errors > 0 { format!(" ({} memory)", s.hw_memory_errors) } else { String::new() };
             if let Some(a) = &s.abort {
                 warnings.push(format!("Aborted: {}", a.detail));
@@ -311,20 +313,21 @@ fn load_detail(db: &Path, id: i64) -> Result<Detail, store::StoreError> {
                 warnings.push(crate::app::abandoned_warning(s.abandoned_workers));
             }
             failure = s.failure.as_ref().map(ToString::to_string);
-            let (hw, hover) = if monitored {
-                (format!("Hardware errors: {}{mem}", s.hw_errors), Some(format!("Checked by: {sources}")))
+            let hw = if monitored {
+                format!("Hardware errors: {}{mem}", s.hw_errors)
             } else {
                 hw_unchecked = true;
-                (
-                    "Hardware errors: not checked".to_string(),
-                    Some("No hardware error source ran (WHEA/MCA)".to_string()),
-                )
+                "Hardware errors: not checked".to_string()
             };
-            (s.repeats, Some(hw), hover)
+            (s.repeats, Some(hw))
         }
-        None => (Vec::new(), None, None),
+        None => (Vec::new(), None),
     };
-    let roles = role_tp.as_ref().map(|v| reportgen::role_table(v));
+    // The shared role table has lower-case headers (CLI words); the screen capitalises them.
+    let roles = role_tp.as_ref().map(|v| {
+        let (head, rows) = reportgen::role_table(v);
+        (head.iter().map(|h| capitalise(h)).collect(), rows)
+    });
     if let Some(c) = &d.crash {
         warnings.push(format!("Interrupted: {}", c.summary_line()));
     }
@@ -351,9 +354,6 @@ fn load_detail(db: &Path, id: i64) -> Result<Detail, store::StoreError> {
     }
     let frame_times = match store.frame_times(id) {
         Ok(Some(f)) => Some(f.summary_line()),
-        Ok(None) if has_summary && store::is_scene_workload(&r.workload_id) => {
-            Some(store::FRAME_TIMES_UNAVAILABLE.into())
-        }
         Ok(None) => None,
         Err(e) => {
             warnings.push(format!("Frame-time analysis unavailable: {e}"));
@@ -367,22 +367,16 @@ fn load_detail(db: &Path, id: i64) -> Result<Detail, store::StoreError> {
             Ok(Some(m)) => {
                 core_map = Some(m);
                 if cpu_role {
-                    core_note = Some(
-                        "Core map: CPU role workers only; cores used only by the memory and GPU roles show no iterations.".into(),
-                    );
+                    core_note = Some("CPU role workers only; other cores show no iterations".into());
                 }
             }
             Ok(None) => {
                 let pinning = serde_json::from_str::<serde_json::Value>(&d.spec_json)
                     .ok()
                     .and_then(|v| v.get("pinning").and_then(|p| p.as_str().map(str::to_string)));
-                core_hint = Some(if pinning.as_deref() == Some("none") && cpu_role {
-                    "No per-core map: set Pinning to physical first or cores.".into()
-                } else if pinning.as_deref() == Some("none") {
-                    "No per-core map: set Pinning to cores or core cycle.".into()
-                } else {
-                    "No per-core data for this run.".into()
-                });
+                if pinning.as_deref() == Some("none") {
+                    core_hint = Some("No core map".into());
+                }
             }
             Err(e) => warnings.push(format!("Per-core quality map unavailable: {e}")),
         }
@@ -411,7 +405,6 @@ fn load_detail(db: &Path, id: i64) -> Result<Detail, store::StoreError> {
         repeat_rates,
         roles,
         hw,
-        hw_hover,
         hw_pass,
         hw_unchecked,
         failure,
@@ -502,7 +495,7 @@ fn link_cell(ui: &mut egui::Ui, w: f32, text: &str, open: bool) -> bool {
         |ui| {
             ui.set_min_width(w);
             let text = if open { egui::RichText::new(text).strong() } else { egui::RichText::new(text) };
-            ui.link(text).on_hover_text("Open").clicked()
+            ui.link(text).clicked()
         },
     )
     .inner
@@ -598,7 +591,7 @@ struct DetailClicks {
     bundle: bool,
 }
 
-const IMPORT_BLOCKED: &str = "Import is unavailable while a run is in progress.";
+const IMPORT_BLOCKED: &str = "Can't import during a run.";
 
 impl Default for HistoryView {
     fn default() -> Self {
@@ -764,10 +757,7 @@ impl HistoryView {
         let mut refresh = false;
         let (workload_before, mode_before) = (self.workload.clone(), self.mode);
         ui.horizontal_wrapped(|ui| {
-            ui.label("Label");
-            let r = ui
-                .add(egui::TextEdit::singleline(&mut self.label).desired_width(140.0))
-                .on_hover_text("Exact label; empty = any");
+            let r = ui.add(egui::TextEdit::singleline(&mut self.label).hint_text("Label").desired_width(140.0));
             if r.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter)) {
                 refresh = true;
             }
@@ -794,7 +784,7 @@ impl HistoryView {
                     ui.selectable_value(&mut self.mode, Some(Mode::Bench), "Bench");
                 });
             ui.label("Last");
-            ui.add(egui::DragValue::new(&mut self.limit).range(10..=5000)).on_hover_text("Newest runs to show");
+            ui.add(egui::DragValue::new(&mut self.limit).range(10..=5000).suffix(" runs"));
             if ui.button("Refresh").clicked() {
                 refresh = true;
             }
@@ -826,8 +816,7 @@ impl HistoryView {
                         ui,
                         w,
                         t,
-                        "Mean per repeat ± 95% confidence interval. GPU Raster and GPU Ray runs also show their derived \
-                         wall-clock FPS (frames per second).",
+                        "Mean ± 95% CI. FPS: wall clock (GPU Raster/Ray).",
                     );
                 } else {
                     cell(ui, w, t);
@@ -865,12 +854,7 @@ impl HistoryView {
                             clicked = Some(t.id);
                         }
                         cell(ui, COL_STARTED, &t.started);
-                        hover_cell(
-                            ui,
-                            COL_WORKLOAD,
-                            workload_name(workloads, &t.workload),
-                            &workload_hover(workloads, &t.workload),
-                        );
+                        cell(ui, COL_WORKLOAD, workload_name(workloads, &t.workload));
                         cell(ui, COL_MODE, &t.mode);
                         status_cell(ui, COL_STATUS, &t.status, t.status_tone);
                         hover_cell(ui, COL_SCORE, &t.score, &t.score_hover);
@@ -902,7 +886,7 @@ impl HistoryView {
                 let export = export::buttons(ui, true);
                 let bundle = ui
                     .add(egui::Button::new("Save bundle").small())
-                    .on_hover_text("Save this run as a .sbrun file; user paths are removed")
+                    .on_hover_text("User paths are removed")
                     .clicked();
                 (export, bundle)
             })
@@ -921,14 +905,8 @@ impl HistoryView {
         for l in &d.thermal {
             ui.weak(l);
         }
-        match &d.frame_times {
-            Some(l) if l == store::FRAME_TIMES_UNAVAILABLE => {
-                ui.weak("Frame times: not available").on_hover_text(l);
-            }
-            Some(l) => {
-                ui.weak(l);
-            }
-            None => {}
+        if let Some(l) = &d.frame_times {
+            ui.weak(l);
         }
         if !d.repeats.is_empty() {
             egui::Grid::new("history-repeats").striped(true).show(ui, |ui| {
@@ -949,7 +927,7 @@ impl HistoryView {
             });
         }
         if let Some((head, rows)) = &d.roles {
-            ui.weak("Per role").on_hover_text("Each role in its own unit");
+            ui.weak("Per role");
             egui::Grid::new("history-roles").striped(true).show(ui, |ui| {
                 for h in head {
                     ui.strong(h);
@@ -971,13 +949,10 @@ impl HistoryView {
             } else {
                 None
             };
-            let resp = match colour {
+            match colour {
                 Some(c) => ui.colored_label(c, hw),
                 None => ui.label(hw),
             };
-            if let Some(h) = &d.hw_hover {
-                resp.on_hover_text(h);
-            }
         }
         if let Some(f) = &d.failure {
             ui.colored_label(theme::error(ui), format!("Failure: {f}"));
@@ -1058,7 +1033,7 @@ impl HistoryView {
         ui.horizontal_wrapped(|ui| {
             let n = self.rows.len();
             let count = if n == 1 { "1 run".to_string() } else { format!("{n} runs") };
-            ui.label(count).on_hover_text(format!("Database: {}", db.display()));
+            ui.label(count);
             if let Some(e) = &self.error {
                 ui.colored_label(theme::error(ui), e);
             }
@@ -1080,21 +1055,15 @@ impl HistoryView {
                     self.checked.clear();
                 }
                 let n = self.checked.len();
-                let compare = ui
-                    .add_enabled(n >= 1, egui::Button::new(format!("Compare ({n})")))
-                    .on_disabled_hover_text("Tick runs first");
+                let compare = ui.add_enabled(n >= 1, egui::Button::new(format!("Compare ({n})")));
                 if compare.clicked() {
                     action = HistoryAction::Compare(self.checked.iter().copied().collect());
                 }
                 let save = ui
                     .add_enabled(n >= 1, egui::Button::new(format!("Save bundle ({n})")))
-                    .on_disabled_hover_text("Tick runs first")
-                    .on_hover_text("Save the ticked runs as one .sbrun file; user paths are removed");
+                    .on_hover_text("User paths are removed");
                 if save.clicked() {
                     save_ids = Some(self.checked.iter().copied().collect());
-                }
-                if n == 0 {
-                    ui.weak("Tick runs first");
                 }
             });
         }
@@ -1159,12 +1128,11 @@ impl HistoryView {
             .id_salt("history-import")
             .default_open(false)
             .show(ui, |ui| {
-                ui.weak("Paste a .sbrun path, or drop the file here (Explorer must run as admin).");
                 ui.horizontal(|ui| {
                     let r = ui.add(
                         egui::TextEdit::singleline(&mut self.import_path)
                             .desired_width(420.0)
-                            .hint_text("C:\\path\\to\\file.sbrun"),
+                            .hint_text("Paste a .sbrun path"),
                     );
                     let parsed = bundles::parse_pasted_path(&self.import_path);
                     let enabled = !blocked && parsed.is_some();
@@ -1570,7 +1538,7 @@ mod tests {
         assert!(b.core_map.is_none() && b.core_hint.is_none());
         let c = c.unwrap();
         assert!(c.core_map.is_none());
-        assert_eq!(c.core_hint.as_deref(), Some("No per-core map: set Pinning to cores or core cycle."));
+        assert_eq!(c.core_hint.as_deref(), Some("No core map"));
     }
 
     #[test]

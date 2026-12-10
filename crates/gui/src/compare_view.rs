@@ -1,5 +1,5 @@
 //! Compare view: labelled run groups with mean, CI, Welch significance and a chart.
-use crate::app::{workload_hover, workload_name};
+use crate::app::workload_name;
 use crate::{export, theme};
 use analysis::RegressionParams;
 use analysis::units::fmt_compact;
@@ -7,7 +7,7 @@ use eframe::egui;
 use egui_plot::{GridMark, HLine, Line, Plot, PlotPoints, Points};
 use std::path::{Path, PathBuf};
 use store::compare::{
-    BASELINE_NOT_FOUND, CompareNote, CompareReport, CompareRequest, GROUP_COLUMNS, MULTIPLE_WORKLOADS, THERMAL_COLUMNS,
+    BASELINE_NOT_FOUND, CompareNote, CompareReport, CompareRequest, GROUP_COLUMNS, MULTIPLE_WORKLOADS,
     group_cells, thermal_cells,
 };
 use store::{RegressionInput, RegressionReport, Store, StoreError};
@@ -19,11 +19,11 @@ const JITTER_SPAN: f64 = 0.16;
 /// Shown instead of the view while no runs are selected.
 pub const EMPTY_HINT: &str = "Tick runs in History, then press Compare.";
 
-/// GUI table headers, same length and order as [`GROUP_COLUMNS`] (which are the CLI's and stay in the hovers' source).
+/// GUI table headers, same length and order as [`GROUP_COLUMNS`] (the CLI's names).
 pub const GROUP_HEADERS: [&str; 11] =
     ["Label", "Runs", "Repeats", "Errors", "Score", "Mean", "95% CI", "CV", "Min", "Max", "Vs baseline"];
 
-/// GUI thermal table headers, same length and order as [`THERMAL_COLUMNS`] (shown as the hovers).
+/// GUI thermal table headers, same length and order as `THERMAL_COLUMNS`.
 pub const THERMAL_HEADERS: [&str; 11] = [
     "Label",
     "Run",
@@ -38,8 +38,7 @@ pub const THERMAL_HEADERS: [&str; 11] = [
     "Cooldown",
 ];
 
-const CI_HOVER: &str = "95% confidence interval of the mean. Repeats are pooled across runs; repeats within one run are \
-    correlated, so the interval is optimistic when a label has several runs.";
+const CI_HOVER: &str = "95% CI of the mean; optimistic when a label has several runs";
 
 fn label_str(l: &Option<String>) -> &str {
     l.as_deref().unwrap_or("(unlabelled)")
@@ -99,7 +98,7 @@ fn user_error(e: &StoreError) -> String {
     match e {
         StoreError::MixedConfigs(d) => format!("Can't compare: runs differ in {}.", mixed_fields(d)),
         StoreError::Compare(m) if m.starts_with(MULTIPLE_WORKLOADS) => {
-            "Runs are from different workloads. Tick runs of one workload in History.".to_string()
+            "Runs are from different workloads.".to_string()
         }
         other => other.to_string(),
     }
@@ -131,9 +130,6 @@ pub struct CompareView {
     export_result: Option<Result<PathBuf, String>>,
     /// Full description of the last mixed-configuration refusal (the error line itself is short).
     mixed_refusal: Option<String>,
-    /// The last frame's compare section already showed the "error bars" advice (the regression section then skips its
-    /// own repeats advice).
-    repeats_hint_shown: bool,
 }
 
 impl Default for CompareView {
@@ -158,7 +154,6 @@ impl CompareView {
             regression: None,
             export_result: None,
             mixed_refusal: None,
-            repeats_hint_shown: false,
         }
     }
 
@@ -307,11 +302,7 @@ impl CompareView {
             if self.baseline != before {
                 self.stale = true;
             }
-            if ui
-                .checkbox(&mut self.include_failed, "Include failed")
-                .on_hover_text("Keep failed, cancelled and aborted runs")
-                .changed()
-            {
+            if ui.checkbox(&mut self.include_failed, "Include failed").changed() {
                 self.stale = true;
             }
             if ui.checkbox(&mut self.allow_mixed, "Allow mixed configs").changed() {
@@ -330,7 +321,7 @@ impl CompareView {
         if !matches!(self.result, Some(Ok(_))) {
             return;
         }
-        let section = egui::CollapsingHeader::new("Peak before regression").default_open(true).show(ui, |ui| {
+        egui::CollapsingHeader::new("Peak before regression").default_open(true).show(ui, |ui| {
             let mut p = self.params;
             ui.horizontal_wrapped(|ui| {
                 ui.label("Drop");
@@ -348,10 +339,9 @@ impl CompareView {
                 Some(Err(e)) => {
                     ui.colored_label(theme::error(ui), e);
                 }
-                Some(Ok(r)) => crate::regression_view::ui(ui, r, self.repeats_hint_shown),
+                Some(Ok(r)) => crate::regression_view::ui(ui, r),
             }
         });
-        section.header_response.on_hover_text("Clock-normalised: finds the best config before throughput drops");
     }
 
     /// Exports the current comparison (and its regression section, if any); blocking, on the UI thread.
@@ -386,7 +376,6 @@ impl CompareView {
             self.recompute(db);
         }
         let mut compare_anyway = false;
-        self.repeats_hint_shown = false;
         egui::ScrollArea::both().id_salt("compare-scroll").show(ui, |ui| {
             self.notes_ui(ui);
             match &self.result {
@@ -404,7 +393,7 @@ impl CompareView {
                         ui.colored_label(theme::error(ui), e);
                     }
                 },
-                Some(Ok(r)) => self.repeats_hint_shown = report_ui(ui, r, workloads),
+                Some(Ok(r)) => report_ui(ui, r, workloads),
             }
             self.regression_ui(ui);
         });
@@ -414,33 +403,25 @@ impl CompareView {
     }
 }
 
-/// Draws the comparison; returns whether it showed the "error bars" repeats advice.
-fn report_ui(ui: &mut egui::Ui, r: &CompareReport, workloads: &[(String, String)]) -> bool {
+/// Draws the comparison.
+fn report_ui(ui: &mut egui::Ui, r: &CompareReport, workloads: &[(String, String)]) {
     if r.groups.len() == 1 {
-        ui.weak("All runs share one label. To compare, give runs different labels (Label on the Run tab).");
+        ui.weak("All runs share one label.");
     }
     if let Some(d) = &r.mixed {
         ui.colored_label(theme::warn(ui), format!("Mixed configurations: {}", mixed_fields(d))).on_hover_text(d);
     }
-    ui.label(format!("Workload: {}", workload_name(workloads, &r.workload_id)))
-        .on_hover_text(workload_hover(workloads, &r.workload_id));
-    let repeats_hint = r.groups.iter().all(|g| g.group.stats.is_none_or(|s| s.n < 2));
-    if repeats_hint {
-        ui.weak("For error bars, use Bench mode or several runs per label.");
-    }
+    ui.label(format!("Workload: {}", workload_name(workloads, &r.workload_id)));
     egui::Grid::new("compare-table").striped(true).show(ui, |ui| {
         debug_assert_eq!(GROUP_HEADERS.len(), GROUP_COLUMNS.len());
         for (j, h) in GROUP_HEADERS.into_iter().enumerate() {
             let resp = ui.strong(h);
             match j {
-                4 => {
-                    resp.on_hover_text(analysis::score::SCORE_HELP);
-                }
                 6 => {
                     resp.on_hover_text(CI_HOVER);
                 }
                 10 => {
-                    resp.on_hover_text("Mean throughput vs the baseline label. Within noise: not significant at 95%");
+                    resp.on_hover_text("Within noise = not significant (95%)");
                 }
                 _ => {}
             }
@@ -470,20 +451,18 @@ fn report_ui(ui: &mut egui::Ui, r: &CompareReport, workloads: &[(String, String)
     }
     let unit = if r.ops_unit.is_empty() || r.ops_unit == "mixed" { "ops" } else { r.ops_unit.as_str() };
     let caption = if r.ops_unit == store::compare::MIXED_UNITS {
-        "Throughput per repeat (units differ between groups, see the table), higher is better".to_string()
+        "Throughput (units differ between groups, see the table), higher is better".to_string()
     } else {
-        format!("Throughput per repeat ({unit}/s), higher is better")
+        format!("Throughput ({unit}/s), higher is better")
     };
     ui.weak(caption).on_hover_text("Dots: repeats. Large dot: mean. Bars: 95% CI.");
     chart(ui, r);
     if !r.thermal.is_empty() {
-        ui.strong("Thermal").on_hover_text(
-            "°C/W needs an idle baseline. Compare runs that started from the same idle state, fans and room \
-             temperature.",
-        );
+        ui.strong("Thermal")
+            .on_hover_text("Compare only runs with the same idle start, fans and room temperature");
         egui::Grid::new("compare-thermal").striped(true).show(ui, |ui| {
-            for (h, full) in THERMAL_HEADERS.into_iter().zip(THERMAL_COLUMNS) {
-                ui.strong(h).on_hover_text(full);
+            for h in THERMAL_HEADERS {
+                ui.strong(h);
             }
             ui.end_row();
             for i in 0..r.thermal.len() {
@@ -494,7 +473,6 @@ fn report_ui(ui: &mut egui::Ui, r: &CompareReport, workloads: &[(String, String)
             }
         });
     }
-    repeats_hint
 }
 
 fn chart(ui: &mut egui::Ui, r: &CompareReport) {
@@ -593,7 +571,7 @@ mod tests {
     #[test]
     fn headers_match_store_columns() {
         assert_eq!(GROUP_HEADERS.len(), GROUP_COLUMNS.len());
-        assert_eq!(THERMAL_HEADERS.len(), THERMAL_COLUMNS.len());
+        assert_eq!(THERMAL_HEADERS.len(), store::compare::THERMAL_COLUMNS.len());
     }
 
     #[test]

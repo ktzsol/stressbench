@@ -142,8 +142,11 @@ fn paint_box(ui: &egui::Ui, rect: egui::Rect, v: CoreVerdict) -> egui::Color32 {
 pub(crate) fn ui(ui: &mut egui::Ui, m: &store::CoreMap, unit: &str) {
     let tested = m.cores.iter().filter(|c| c.tested()).count();
     let mut head = format!("{tested}/{} cores tested", m.cores.len());
-    if let Some(p) = &m.pinning {
-        head.push_str(&format!(" · pinning {p}"));
+    // The same words as the Cores control; any other pinning is not worth a segment.
+    match m.pinning.as_deref() {
+        Some("core_cycle") => head.push_str(" · core cycle"),
+        Some("cores") => head.push_str(" · specific cores"),
+        _ => {}
     }
     if m.interrupted {
         head.push_str(" · interrupted");
@@ -310,7 +313,7 @@ mod tests {
     }
 
     #[test]
-    fn render_explains_the_codes_and_hides_unknown_pinning() {
+    fn render_explains_the_codes_and_names_pinning_like_the_cores_control() {
         let mut stretched = q(1, Some(0), 100);
         stretched.stretch_pct = Some(4.0);
         let mut m = map(vec![q(0, Some(0), 100), stretched]);
@@ -322,7 +325,15 @@ mod tests {
         assert!(!lines.iter().any(|l| l.contains("pinning")), "{lines:?}");
         m.pinning = Some("core_cycle".into());
         let lines = crate::monitor::test_text::rendered_lines(800.0, |u| super::ui(u, &m, "ops"));
-        assert!(lines.iter().any(|l| l == "2/2 cores tested · pinning core_cycle"), "{lines:?}");
+        assert!(lines.iter().any(|l| l == "2/2 cores tested · core cycle"), "{lines:?}");
+        m.pinning = Some("cores".into());
+        let lines = crate::monitor::test_text::rendered_lines(800.0, |u| super::ui(u, &m, "ops"));
+        assert!(lines.iter().any(|l| l == "2/2 cores tested · specific cores"), "{lines:?}");
+        for other in ["none", "physical_first"] {
+            m.pinning = Some(other.into());
+            let lines = crate::monitor::test_text::rendered_lines(800.0, |u| super::ui(u, &m, "ops"));
+            assert!(lines.iter().any(|l| l == "2/2 cores tested"), "{other}: {lines:?}");
+        }
     }
 
 

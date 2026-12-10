@@ -558,9 +558,6 @@ impl LiveRun {
                 if let Some(&top) = self.pending.keys().next_back() {
                     self.flush_below(top + 1);
                 }
-                if self.late_dropped > 0 {
-                    self.push_log(format!("chart dropped late work from {} iterations", self.late_dropped));
-                }
                 let mut line = format!("finished: {}", status_word(summary.status).to_lowercase());
                 if let Some(f) = &summary.failure {
                     line.push_str(&format!(" ({f})"));
@@ -1090,7 +1087,7 @@ mod tests {
     }
 
     #[test]
-    fn late_drops_are_logged_at_the_end_of_the_run() {
+    fn late_drops_are_counted_but_not_logged() {
         let mut l = LiveRun::new();
         l.apply(&started(&[]));
         l.apply(&iter_ev(1, 7));
@@ -1098,12 +1095,7 @@ mod tests {
         l.apply(&iter_ev(1, 3)); // bucket 1 already flushed: dropped
         assert_eq!(l.late_dropped(), 1);
         l.apply(&RunEvent::Finished(summary()));
-        let n = l.log.len();
-        assert_eq!(l.log[n - 2], "chart dropped late work from 1 iterations");
-        assert_eq!(l.log[n - 1], "finished: completed");
-        let mut l = LiveRun::new();
-        l.apply(&started(&[]));
-        l.apply(&RunEvent::Finished(summary()));
+        assert_eq!(l.log.back().map(String::as_str), Some("finished: completed"));
         assert!(!l.log.iter().any(|s| s.starts_with("chart dropped")));
     }
 

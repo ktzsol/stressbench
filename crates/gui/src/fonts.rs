@@ -34,7 +34,7 @@ fn load() -> (FontDefinitions, Vec<String>) {
             Err(_) => warnings.push(if stem == "segoeui" {
                 format!("Segoe UI not found in {}; text may render as boxes", dir.display())
             } else {
-                format!("{file} not found in {}; some symbols/monospace text fall back", dir.display())
+                format!("{file} not found; some symbols may not render")
             }),
         }
     }
