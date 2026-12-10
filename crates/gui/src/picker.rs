@@ -3,7 +3,7 @@
 use std::collections::BTreeMap;
 use workload_api::{Descriptor, WorkloadClass};
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub(crate) enum Category {
     Cpu,
     Memory,
@@ -69,19 +69,6 @@ pub(crate) fn group_workloads(
         }
     }
     groups
-}
-
-/// First sentence of `text` (trimmed): up to and including the first '.', '!' or '?' that is followed by whitespace or
-/// ends the text; the whole trimmed text when there is none.
-pub(crate) fn first_sentence(text: &str) -> &str {
-    let text = text.trim();
-    let mut chars = text.char_indices().peekable();
-    while let Some((i, c)) = chars.next() {
-        if matches!(c, '.' | '!' | '?') && chars.peek().is_none_or(|&(_, n)| n.is_whitespace()) {
-            return &text[..i + c.len_utf8()];
-        }
-    }
-    text
 }
 
 #[cfg(test)]
@@ -173,20 +160,5 @@ mod tests {
             assert!(!idxs.is_empty());
             assert!(idxs.windows(2).all(|w| w[0] < w[1]));
         }
-    }
-
-    #[test]
-    fn first_sentence_cases() {
-        assert_eq!(first_sentence("One thing. Another thing."), "One thing.");
-        assert_eq!(first_sentence("Is it? Yes! Ok."), "Is it?");
-        assert_eq!(first_sentence("No terminator"), "No terminator");
-        assert_eq!(first_sentence("Uses e.g.x style. Then more"), "Uses e.g.x style.");
-        assert_eq!(first_sentence("Ends here."), "Ends here.");
-        assert_eq!(first_sentence("  padded text. More  "), "padded text.");
-        assert_eq!(first_sentence("  padded only  "), "padded only");
-        assert_eq!(first_sentence("Grüße. Zwei"), "Grüße.");
-        assert_eq!(first_sentence("Zürich\u{2014}ü?"), "Zürich\u{2014}ü?");
-        assert_eq!(first_sentence(""), "");
-        assert_eq!(first_sentence("   "), "");
     }
 }

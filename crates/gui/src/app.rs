@@ -22,7 +22,7 @@ use std::collections::{BTreeMap, HashMap};
 use std::sync::atomic::{AtomicI32, Ordering};
 use std::time::{Duration, Instant};
 use telemetry::amd_zen::resolve_module_dir;
-use workload_api::{Descriptor, Mode};
+use workload_api::{Descriptor, Mode, WorkloadClass};
 
 /// Exit code requested by smoke mode; read by the binary after `run_native` returns.
 pub static SMOKE_EXIT: AtomicI32 = AtomicI32::new(0);
@@ -78,6 +78,12 @@ pub(crate) fn pinning_for_selection(workload_id: &str, current: Pinning, cores_k
     } else {
         current
     }
+}
+
+/// Core selection applies to CPU-stress workloads only (id prefix "cpu.", class Cpu). sys.power (class Cpu, id "sys.")
+/// and memory/storage/GPU workloads always run unpinned from the GUI.
+pub(crate) fn pinning_applies(d: &Descriptor) -> bool {
+    d.class == WorkloadClass::Cpu && d.id.starts_with("cpu.")
 }
 
 /// `Some(k)` when a core-cycle run of `duration_s` does not give every one of `n_cores` a full dwell of
@@ -163,8 +169,8 @@ pub struct GuiApp {
     ctrl: RunController,
     descriptors: Vec<Descriptor>,
     selected: usize,
-    /// Category shown in the workload picker; None follows the selected workload's category.
-    picker_category: Option<picker::Category>,
+    /// Workload last selected in each picker category this session (never persisted).
+    last_in_category: HashMap<picker::Category, usize>,
     forms: HashMap<String, FormState>,
     mode: Mode,
     duration_secs: u64,
@@ -440,7 +446,7 @@ impl GuiApp {
             ctrl,
             descriptors,
             selected: 0,
-            picker_category: None,
+            last_in_category: HashMap::new(),
             forms,
             mode: Mode::Stress,
             duration_secs: 60,
@@ -518,7 +524,6 @@ impl GuiApp {
             .and_then(|id| self.descriptors.iter().position(|d| &d.id == id))
         {
             self.selected = i;
-            self.picker_category = None;
         }
         // Pinning is not persisted: derive it from scratch for the resolved selection (the one `new()` preselected
         // came from an implicit index 0, not a user choice). The core list is already known (filled in `new`).
@@ -554,14 +559,46 @@ impl GuiApp {
         self
     }
 
+    /// Records `i` as the last workload selected in its category.
+    fn remember_in_category(&mut self, i: usize) {
+        if let Some(d) = self.descriptors.get(i) {
+            self.last_in_category.insert(picker::workload_category(&d.id, d.class), i);
+        }
+    }
+
     /// Selects workload `i`; a change of selection may preselect a pinning mode (see `pinning_for_selection`).
     /// Re-selecting the current workload leaves the user's pinning alone.
     fn select_workload(&mut self, i: usize) {
         if i != self.selected && let Some(d) = self.descriptors.get(i) {
             self.pinning = pinning_for_selection(&d.id, self.pinning, !self.core_ids.is_empty());
         }
+        // `selected` may have been set directly (startup, settings, smoke), so the workload left is recorded here too.
+        self.remember_in_category(self.selected);
         self.selected = i;
-        self.picker_category = None;
+        self.remember_in_category(i);
+    }
+
+    /// Selects a workload of `cat`: the current one if it is in `cat`, else the one last selected there this session,
+    /// else the category's first. Always goes through `select_workload`.
+    fn select_category(&mut self, cat: picker::Category) {
+        let groups = picker::group_workloads(&self.descriptors, &self.plugin_labels);
+        let Some((_, rows)) = groups.iter().find(|(c, _)| *c == cat) else {
+            return;
+        };
+        if rows.contains(&self.selected) {
+            return;
+        }
+        let target = self.last_in_category.get(&cat).copied().filter(|i| rows.contains(i)).unwrap_or(rows[0]);
+        self.select_workload(target);
+    }
+
+    /// The pinning a run of the selected workload gets: the user's `pinning` where core selection applies and the core
+    /// list is known, else None.
+    fn effective_pinning(&self) -> Pinning {
+        match self.descriptors.get(self.selected) {
+            Some(d) if pinning_applies(d) && !self.core_ids.is_empty() => self.pinning,
+            _ => Pinning::None,
+        }
     }
 
     /// Shows `msg` in the nav bar (e.g. a settings file that could not be loaded).
@@ -582,12 +619,9 @@ impl GuiApp {
         display_name(d, &self.plugin_labels)
     }
 
-    /// Category the picker shows: `picker_category` when it is one of `groups`, else the selected workload's category.
-    fn shown_category(&self, groups: &[(picker::Category, Vec<usize>)]) -> Option<picker::Category> {
-        match self.picker_category {
-            Some(c) if groups.iter().any(|(g, _)| *g == c) => Some(c),
-            _ => self.descriptors.get(self.selected).map(|d| picker::workload_category(&d.id, d.class)),
-        }
+    /// Category the picker shows: the selected workload's.
+    fn shown_category(&self) -> Option<picker::Category> {
+        self.descriptors.get(self.selected).map(|d| picker::workload_category(&d.id, d.class))
     }
 
     fn settings_snapshot(&self) -> GuiSettings {
@@ -681,13 +715,9 @@ impl GuiApp {
         if let Err(errs) = form.build_params() {
             return Some(format!("Invalid parameter: {}", errs.first().map_or("", String::as_str)));
         }
-        if matches!(self.pinning, Pinning::Cores | Pinning::CoreCycle) {
-            if self.core_ids.is_empty() {
-                return Some("Core list unavailable; use another pinning mode".into());
-            }
-            if !self.core_sel.iter().any(|s| *s) {
-                return Some("Select at least one core (Advanced \u{203a} Pinning)".into());
-            }
+        let cores_wanted = matches!(self.effective_pinning(), Pinning::Cores | Pinning::CoreCycle);
+        if cores_wanted && !self.core_sel.iter().any(|s| *s) {
+            return Some("Select at least one core".into());
         }
         if self.transitions && settings::parse_idle_ms(&self.idle_text).is_err() {
             return Some("Invalid idle list (Advanced \u{203a} Load transitions)".into());
@@ -710,10 +740,7 @@ impl GuiApp {
         if self.run_kind == RunKind::Suite {
             n + usize::from(self.suite_abort.enabled_count() > 0)
         } else {
-            n + [self.pinning != Pinning::None, self.transitions, self.soak, self.abort.enabled_count() > 0]
-                .into_iter()
-                .filter(|c| *c)
-                .count()
+            n + [self.transitions, self.soak, self.abort.enabled_count() > 0].into_iter().filter(|c| *c).count()
         }
     }
 
@@ -790,18 +817,19 @@ impl GuiApp {
         if self.mode == Mode::Bench {
             spec.repeats = self.repeats;
         }
-        spec.pinning = self.pinning;
+        let pinning = self.effective_pinning();
+        spec.pinning = pinning;
         spec.abort = self.abort.to_limits();
         let label = self.label.trim();
         spec.label = (!label.is_empty()).then(|| label.to_string());
         spec.ambient_c = self.ambient_on.then_some(self.ambient_c);
-        if matches!(self.pinning, Pinning::Cores | Pinning::CoreCycle) {
+        if matches!(pinning, Pinning::Cores | Pinning::CoreCycle) {
             spec.cores = selected_core_ids(&self.core_ids, &self.core_sel);
             if spec.cores.is_empty() {
                 return None;
             }
         }
-        if self.pinning == Pinning::CoreCycle {
+        if pinning == Pinning::CoreCycle {
             spec.threads = 0;
             spec.cycle_dwell = Duration::from_secs_f64(self.cycle_dwell_secs.max(0.1));
         }
@@ -894,7 +922,6 @@ impl GuiApp {
                 return;
             };
             self.selected = idx;
-            self.picker_category = None;
             self.mode = Mode::Stress;
             self.duration_secs = 5;
             self.threads = 2;
@@ -1187,9 +1214,36 @@ impl GuiApp {
         }
     }
 
+    /// The "Cores" choice of a CPU-stress workload (All / Core cycle / Specific cores) and, for the last two, the core
+    /// picker. Only drawn where `pinning_applies` and the core list is known.
+    fn cores_row(&mut self, ui: &mut egui::Ui) {
+        ui.horizontal(|ui| {
+            ui.label("Cores");
+            egui::ComboBox::from_id_salt("pinning")
+                .selected_text(match self.pinning {
+                    Pinning::None | Pinning::PhysicalFirst => "All",
+                    Pinning::CoreCycle => "Core cycle",
+                    Pinning::Cores => "Specific cores",
+                })
+                .show_ui(ui, |ui| {
+                    ui.selectable_value(&mut self.pinning, Pinning::None, "All");
+                    ui.selectable_value(&mut self.pinning, Pinning::CoreCycle, "Core cycle");
+                    ui.selectable_value(&mut self.pinning, Pinning::Cores, "Specific cores");
+                })
+                .response
+                .on_hover_text(concat!(
+                    "All: every core, OS-scheduled\n",
+                    "Core cycle: one core at a time, in turn\n",
+                    "Specific cores: only the ticked cores",
+                ));
+        });
+        if matches!(self.pinning, Pinning::Cores | Pinning::CoreCycle) {
+            self.core_picker(ui);
+        }
+    }
+
     fn core_picker(&mut self, ui: &mut egui::Ui) {
         if self.core_ids.is_empty() {
-            ui.colored_label(theme::error(ui), "Core list unavailable; use another pinning mode");
             return;
         }
         ui.horizontal(|ui| {
@@ -1212,14 +1266,14 @@ impl GuiApp {
         });
         if self.pinning == Pinning::CoreCycle {
             ui.horizontal(|ui| {
-                ui.label("Dwell");
+                ui.label("Per core");
                 ui.add(
                     egui::DragValue::new(&mut self.cycle_dwell_secs)
                         .range(0.1..=3600.0)
                         .speed(0.5)
                         .suffix(" s"),
                 )
-                .on_hover_text("Time on each selected core before moving to the next");
+                .on_hover_text("Time on each core before moving to the next");
             });
             let n = self.core_sel.iter().filter(|s| **s).count();
             match cycle_shortfall(self.duration_secs as f64, self.cycle_dwell_secs, n) {
@@ -1416,48 +1470,16 @@ impl GuiApp {
         }
     }
 
-    /// Pinning, load transitions, soak phases, room temperature, sources and abort limits of a single run: the body of
-    /// the collapsed "Advanced" section.
+    /// Load transitions, soak phases, room temperature, sources and abort limits of a single run: the body of the
+    /// collapsed "Advanced" section.
     fn workload_advanced(&mut self, ui: &mut egui::Ui) {
-        ui.horizontal(|ui| {
-            ui.label("Pinning");
-            egui::ComboBox::from_id_salt("pinning")
-                .selected_text(match self.pinning {
-                    Pinning::None => "None",
-                    Pinning::PhysicalFirst => "Physical first",
-                    Pinning::Cores => "Selected cores",
-                    Pinning::CoreCycle => "Core cycle",
-                })
-                .show_ui(ui, |ui| {
-                    ui.selectable_value(&mut self.pinning, Pinning::None, "None");
-                    ui.selectable_value(
-                        &mut self.pinning,
-                        Pinning::PhysicalFirst,
-                        "Physical first",
-                    );
-                    ui.selectable_value(&mut self.pinning, Pinning::Cores, "Selected cores");
-                    ui.selectable_value(&mut self.pinning, Pinning::CoreCycle, "Core cycle");
-                })
-                .response
-                .on_hover_text(
-                    concat!(
-                        "None: the OS schedules threads\n",
-                        "Physical first: one thread per core first, then SMT siblings\n",
-                        "Selected cores: pin to the ticked cores\n",
-                        "Core cycle: one thread moves through the cores, Dwell per core",
-                    ),
-                );
-        });
-        if matches!(self.pinning, Pinning::Cores | Pinning::CoreCycle) {
-            self.core_picker(ui);
-        }
         let mut transitions_tip = String::from(concat!(
             "Alternate load and idle: all workers run for the load window, then idle together for the next ",
             "idle length.\n",
             "Faults of an undervolt or Curve Optimizer setting often show at the load step after an idle.\n",
             "Live throughput includes the idle time."
         ));
-        if self.pinning != Pinning::None {
+        if self.effective_pinning() != Pinning::None {
             transitions_tip.push_str(
                 "\nPer-core clock and power appear only when the idles are short next to the load window.",
             );
@@ -1518,43 +1540,39 @@ impl GuiApp {
             self.suite_form(ui);
             return;
         }
-        let Some(cur) = self.descriptors.get(self.selected).cloned() else {
+        if self.descriptors.get(self.selected).is_none() {
             ui.label("No workloads registered.");
             return;
-        };
+        }
         let names: Vec<String> = self.descriptors.iter().map(|d| self.workload_label(d)).collect();
         let groups = picker::group_workloads(&self.descriptors, &self.plugin_labels);
-        let shown = self.shown_category(&groups);
+        let shown = self.shown_category();
         ui.horizontal_wrapped(|ui| {
             ui.label("Workload");
             for (c, _) in &groups {
                 if ui.selectable_label(Some(*c) == shown, c.label()).clicked() {
-                    self.picker_category = Some(*c);
+                    self.select_category(*c);
                 }
             }
         });
+        // A tab click or a pick below changes the selection within this frame.
+        let shown = self.shown_category();
         let rows = groups.iter().find(|(c, _)| Some(*c) == shown).map(|(_, v)| v.as_slice()).unwrap_or(&[]);
-        egui::ScrollArea::vertical().id_salt("workload-list").max_height(280.0).auto_shrink([false, true]).show(
-            ui,
-            |ui| {
-                ui.with_layout(egui::Layout::top_down_justified(egui::Align::LEFT), |ui| {
-                    for &i in rows {
-                        let mut job = egui::text::LayoutJob::default();
-                        let name = egui::RichText::new(names[i].as_str()).strong();
-                        name.append_to(&mut job, ui.style(), egui::FontSelection::Default, egui::Align::LEFT);
-                        let first = picker::first_sentence(&self.descriptors[i].description);
-                        if !first.is_empty() {
-                            let line = egui::RichText::new(format!("\n{first}")).weak();
-                            line.append_to(&mut job, ui.style(), egui::FontSelection::Default, egui::Align::LEFT);
-                        }
-                        job.wrap.max_width = ui.available_width();
-                        if ui.selectable_label(i == self.selected, job).clicked() {
-                            self.select_workload(i);
-                        }
-                    }
-                });
-            },
-        );
+        let mut picked = self.selected;
+        egui::ComboBox::from_id_salt("workload")
+            .width(ui.available_width().min(320.0))
+            .selected_text(names[self.selected].as_str())
+            .show_ui(ui, |ui| {
+                for &i in rows {
+                    ui.selectable_value(&mut picked, i, names[i].as_str());
+                }
+            });
+        if picked != self.selected {
+            self.select_workload(picked);
+        }
+        let Some(cur) = self.descriptors.get(self.selected).cloned() else {
+            return;
+        };
         self.about_tile(ui);
         ui.horizontal(|ui| {
             ui.label("Mode");
@@ -1590,8 +1608,9 @@ impl GuiApp {
                 }
             }
         });
-        let cycle = self.pinning == Pinning::CoreCycle;
-        let thread_max = if self.pinning == Pinning::Cores {
+        let pinning = self.effective_pinning();
+        let cycle = pinning == Pinning::CoreCycle;
+        let thread_max = if pinning == Pinning::Cores {
             let n: usize = self
                 .core_lps
                 .iter()
@@ -1607,7 +1626,7 @@ impl GuiApp {
             ui.label("Threads");
             if cycle {
                 ui.add_enabled(false, egui::Label::new("1 (core cycle)"));
-            } else if self.pinning == Pinning::Cores {
+            } else if pinning == Pinning::Cores {
                 ui.add(egui::DragValue::new(&mut self.threads).range(0..=thread_max));
                 ui.weak("0 = one per selected core");
             } else {
@@ -1615,7 +1634,7 @@ impl GuiApp {
                 ui.weak("0 = all");
             }
         });
-        let no_cores = self.pinning == Pinning::Cores && !self.core_sel.iter().any(|s| *s);
+        let no_cores = pinning == Pinning::Cores && !self.core_sel.iter().any(|s| *s);
         if !cycle && !no_cores {
             self.threads = self.threads.min(thread_max);
         }
@@ -1626,10 +1645,16 @@ impl GuiApp {
                     .on_hover_text("Number of timed repeats; more repeats give a tighter confidence interval");
             });
         }
+        let show_cores = pinning_applies(&cur) && !self.core_ids.is_empty();
+        if show_cores || self.forms.get(&cur.id).is_some_and(|f| !f.fields.is_empty()) {
+            ui.separator();
+            ui.strong("Options");
+        }
+        if show_cores {
+            self.cores_row(ui);
+        }
         if let Some(form) = self.forms.get_mut(&cur.id) {
             if !form.fields.is_empty() {
-                ui.separator();
-                ui.strong("Parameters");
                 for f in &mut form.fields {
                     if let (Some("volume"), FieldKind::Text, FieldValue::Text(dir)) =
                         (f.widget.as_deref(), &f.kind, &mut f.value)
@@ -2166,12 +2191,7 @@ mod tests {
 
     #[test]
     fn start_blocker_reasons() {
-        let mut a = app();
-        a.pinning = engine::Pinning::Cores;
-        a.core_sel.fill(false);
-        if a.core_ids.is_empty() {
-            a.core_ids = vec![0];
-        }
+        let mut a = app_on("cpu.heat", engine::Pinning::Cores);
         a.core_sel = vec![false; a.core_ids.len()];
         let r = a.start_blocker().expect("no core ticked");
         assert!(r.contains("Select at least one core"), "{r}");
@@ -2200,18 +2220,116 @@ mod tests {
     }
 
     #[test]
-    fn empty_core_list_blocks_with_its_own_reason() {
-        let mut a = app();
+    fn empty_core_list_runs_unpinned() {
+        let mut a = app_on("cpu.clock", engine::Pinning::Cores);
         a.core_ids.clear();
         a.core_lps.clear();
         a.core_sel.clear();
-        a.pinning = engine::Pinning::Cores;
-        let r = a.start_blocker().expect("no cores");
-        assert!(r.contains("Core list unavailable"), "{r}");
-        assert!(a.build_spec().is_none());
+        assert_eq!(a.start_blocker(), None);
+        let spec = a.build_spec().expect("spec without a core list");
+        assert_eq!(spec.pinning, engine::Pinning::None);
+        assert!(spec.cores.is_empty());
         render_panel(&mut a, egui::vec2(960.0, 600.0));
         a.pinning = engine::Pinning::CoreCycle;
-        assert!(a.start_blocker().unwrap().contains("Core list unavailable"));
+        assert_eq!(a.start_blocker(), None);
+        assert_eq!(a.build_spec().unwrap().pinning, engine::Pinning::None);
+        a.ctrl.shutdown();
+    }
+
+    #[test]
+    fn pinning_never_reaches_a_non_cpu_run() {
+        let eng = engine::Engine::new(default_registry().unwrap());
+        let default_dwell = engine::RunSpec::new("x", workload_api::Mode::Stress).cycle_dwell;
+        let mut gpu_seen = 0;
+        for id in ["gpu.heat", "gpu.compute", "mem.latency", "storage.throughput", "sys.power"] {
+            for (from, pinning, no_cores_ticked) in [
+                ("cpu.clock", engine::Pinning::CoreCycle, false),
+                ("cpu.heat", engine::Pinning::Cores, true),
+            ] {
+                let mut a = app_on(from, pinning);
+                if no_cores_ticked {
+                    a.core_sel = vec![false; a.core_ids.len()];
+                }
+                let Some(i) = a.descriptors.iter().position(|d| d.id == id) else {
+                    a.ctrl.shutdown();
+                    continue;
+                };
+                a.select_workload(i);
+                match a.start_blocker() {
+                    None => {}
+                    Some(r) => {
+                        assert!(id.starts_with("storage."), "{id}: unexpected blocker {r}");
+                        assert!(!r.to_lowercase().contains("core"), "{id}: {r}");
+                    }
+                }
+                let spec = a.build_spec().unwrap_or_else(|| panic!("{id} from {from}: no spec"));
+                assert_eq!(spec.pinning, engine::Pinning::None, "{id} from {from}");
+                assert!(spec.cores.is_empty(), "{id} from {from}");
+                assert_eq!(spec.cycle_dwell, default_dwell, "{id} from {from}");
+                if id.starts_with("gpu.") {
+                    gpu_seen += 1;
+                    eng.validate(&spec).unwrap_or_else(|e| panic!("{id} from {from}: {e}"));
+                    if id == "gpu.heat" {
+                        // Negative control: the engine still refuses pinning on a GPU workload.
+                        let mut bad = spec.clone();
+                        bad.pinning = engine::Pinning::CoreCycle;
+                        bad.cores = vec![0];
+                        let e = eng.validate(&bad).expect_err("gpu workload with pinning").to_string();
+                        assert!(e.contains("gpu workloads do not support pinning"), "{e}");
+                    }
+                }
+                a.ctrl.shutdown();
+            }
+        }
+        assert_eq!(gpu_seen, 4, "gpu.heat and gpu.compute must both be registered");
+    }
+
+    #[test]
+    fn pinning_survives_a_detour_to_gpu() {
+        let mut a = app_on("cpu.heat", engine::Pinning::Cores);
+        a.select_workload(idx(&a, "gpu.heat"));
+        assert_eq!(a.effective_pinning(), engine::Pinning::None);
+        assert_eq!(a.build_spec().unwrap().pinning, engine::Pinning::None);
+        a.select_workload(idx(&a, "cpu.heat"));
+        assert_eq!(a.effective_pinning(), engine::Pinning::Cores);
+        assert_eq!(a.build_spec().unwrap().pinning, engine::Pinning::Cores);
+        a.ctrl.shutdown();
+    }
+
+    #[test]
+    fn pinning_applies_only_to_cpu_workloads() {
+        let mut a = app();
+        for d in &a.descriptors {
+            assert_eq!(super::pinning_applies(d), d.id.starts_with("cpu."), "{}", d.id);
+        }
+        for id in ["cpu.heat", "cpu.clock"] {
+            assert!(super::pinning_applies(&a.descriptors[idx(&a, id)]), "{id}");
+        }
+        for prefix in ["sys.", "mem.", "storage.", "gpu."] {
+            assert!(a.descriptors.iter().any(|d| d.id.starts_with(prefix)), "{prefix}");
+            for d in a.descriptors.iter().filter(|d| d.id.starts_with(prefix)) {
+                assert!(!super::pinning_applies(d), "{}", d.id);
+            }
+        }
+        a.ctrl.shutdown();
+    }
+
+    #[test]
+    fn setup_form_renders_the_cores_control_where_it_applies() {
+        let size = egui::vec2(960.0, 600.0);
+        let mut a = app_on("cpu.clock", engine::Pinning::CoreCycle);
+        render(&mut a, size);
+        a.select_workload(idx(&a, "cpu.heat"));
+        a.pinning = engine::Pinning::Cores;
+        render(&mut a, size);
+        a.pinning = engine::Pinning::CoreCycle;
+        a.select_workload(idx(&a, "gpu.heat"));
+        render(&mut a, size);
+        a.select_workload(idx(&a, "cpu.heat"));
+        a.core_ids.clear();
+        a.core_lps.clear();
+        a.core_sel.clear();
+        render(&mut a, size);
         a.ctrl.shutdown();
     }
 
@@ -2235,8 +2353,8 @@ mod tests {
     #[test]
     fn advanced_changed_counts() {
         let mut a = app();
-        // A fresh app on CPU Clock preselects core-cycle pinning, which is itself a changed advanced setting.
-        a.pinning = engine::Pinning::None;
+        // Pinning lives in the options section, not in Advanced.
+        a.pinning = engine::Pinning::CoreCycle;
         assert_eq!(a.advanced_changed(), 0);
         a.telemetry = crate::controller::TelemetryChoice::None;
         a.ambient_on = true;
@@ -2250,22 +2368,47 @@ mod tests {
     }
 
     #[test]
-    fn picker_shows_the_selected_category_unless_overridden() {
+    fn picker_shows_the_selected_workloads_category() {
         let mut a = app();
         let groups = picker::group_workloads(&a.descriptors, &a.plugin_labels);
         let (last_cat, last_idxs) = groups.last().unwrap().clone();
-        let first_cat = groups[0].0;
         let id = a.descriptors[last_idxs[0]].id.clone();
         let path = std::env::temp_dir().join(format!("sb-gui-settings-{}.json", uuid::Uuid::new_v4()));
         a.ctrl.shutdown();
         let gs = GuiSettings { workload_id: Some(id), ..GuiSettings::default() };
         let mut a = app().with_settings(gs, path);
         assert_eq!(a.selected, last_idxs[0]);
-        assert_eq!(a.shown_category(&groups), Some(last_cat));
-        a.picker_category = Some(first_cat);
-        assert_eq!(a.shown_category(&groups), Some(first_cat));
-        let without: Vec<_> = groups.iter().filter(|(c, _)| *c != first_cat).cloned().collect();
-        assert_eq!(a.shown_category(&without), Some(last_cat));
+        assert_eq!(a.shown_category(), Some(last_cat));
+        let first = groups[0].1[0];
+        a.select_workload(first);
+        assert_eq!(a.shown_category(), Some(groups[0].0));
+        a.ctrl.shutdown();
+    }
+
+    #[test]
+    fn category_tab_selects_a_workload() {
+        let mut a = app_on("cpu.heat", engine::Pinning::None);
+        a.select_category(picker::Category::Gpu);
+        assert!(a.descriptors[a.selected].id.starts_with("gpu."), "{}", a.descriptors[a.selected].id);
+        a.select_category(picker::Category::Gpu);
+        let gpu = a.selected;
+        a.select_category(picker::Category::Cpu);
+        assert_eq!(a.descriptors[a.selected].id, "cpu.heat");
+        a.select_workload(idx(&a, "cpu.clock"));
+        a.select_category(picker::Category::Cpu);
+        assert_eq!(a.descriptors[a.selected].id, "cpu.clock", "the current workload stays");
+        a.select_category(picker::Category::Gpu);
+        assert_eq!(a.selected, gpu);
+        a.ctrl.shutdown();
+    }
+
+    #[test]
+    fn category_tab_returns_to_the_last_workload() {
+        let mut a = app_on("cpu.heat", engine::Pinning::None);
+        a.select_category(picker::Category::Gpu);
+        a.select_category(picker::Category::Cpu);
+        assert_eq!(a.descriptors[a.selected].id, "cpu.heat");
+        assert_eq!(a.pinning, engine::Pinning::None);
         a.ctrl.shutdown();
     }
 
@@ -2274,10 +2417,10 @@ mod tests {
         let mut a = app();
         let groups = picker::group_workloads(&a.descriptors, &a.plugin_labels);
         for (c, _) in &groups {
-            a.picker_category = Some(*c);
+            a.select_category(*c);
+            assert_eq!(a.shown_category(), Some(*c));
             render_panel(&mut a, egui::vec2(960.0, 600.0));
         }
-        a.picker_category = None;
         a.descriptors[a.selected].description.clear();
         render_panel(&mut a, egui::vec2(960.0, 600.0));
         a.ctrl.shutdown();
