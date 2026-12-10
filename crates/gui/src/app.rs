@@ -1,12 +1,11 @@
 //! egui application: run-setup form, live dashboard and the headless-verifiable smoke mode.
-use crate::compare_view::CompareView;
 use crate::controller::{
     HwErrorsChoice, RunController, RunOptions, TelemetryChoice, default_db_path, lock_live,
 };
 use crate::drives;
 use crate::export;
 use crate::form::{Field, FieldKind, FieldValue, FormState};
-use crate::history::{HistoryAction, HistoryView};
+use crate::history::HistoryView;
 use crate::live::LiveStatus;
 use crate::monitor;
 use crate::options::{self, Widget};
@@ -160,7 +159,6 @@ fn advanced_title(n: usize) -> String {
 enum View {
     Run,
     History,
-    Compare,
     Track,
 }
 
@@ -212,7 +210,6 @@ pub struct GuiApp {
     label: String,
     view: View,
     history: HistoryView,
-    compare: CompareView,
     track: TrackView,
     track_reminder_days: f64,
     track_reminder: Option<String>,
@@ -223,6 +220,8 @@ pub struct GuiApp {
     /// "Other folder…" of the drive picker ticked (never persisted); a folder that is no drive also shows it.
     other_folder: bool,
     was_running: bool,
+    /// Finished steps of the running suite seen so far (0 outside a suite): a rise refreshes History and Track.
+    suite_steps_seen: usize,
     settings_path: Option<std::path::PathBuf>,
     saved: Option<GuiSettings>,
     dirty_since: Option<Instant>,
@@ -511,7 +510,6 @@ impl GuiApp {
             label: String::new(),
             view: View::Run,
             history: HistoryView::new(),
-            compare: CompareView::new(),
             track: TrackView::new(),
             track_reminder_days: 7.0,
             track_reminder: None,
@@ -520,6 +518,7 @@ impl GuiApp {
             volumes: None,
             other_folder: false,
             was_running: false,
+            suite_steps_seen: 0,
             settings_path: None,
             saved: None,
             dirty_since: None,
@@ -1040,21 +1039,54 @@ impl GuiApp {
         }
     }
 
+    /// A tab was clicked. Opening History or Track refreshes it (History keeps the page it was left on); clicking the
+    /// History tab while it is open goes back to its run list.
+    fn open_tab(&mut self, view: View) {
+        let before = self.view;
+        self.view = view;
+        match view {
+            View::History => {
+                if before == View::History {
+                    self.history.show_list();
+                }
+                self.history.mark_stale();
+            }
+            View::Track => self.track.mark_stale(),
+            View::Run => {}
+        }
+        if view != before {
+            self.refresh_reminder();
+        }
+    }
+
+    /// Notes the run state of this frame: History and Track refresh when a run ends, and when a step of a running
+    /// suite finishes (`suite_steps` counts the finished steps of the running suite, 0 outside one).
+    fn note_run_state(&mut self, running: bool, suite_steps: usize) {
+        let step_finished = suite_steps > self.suite_steps_seen;
+        self.suite_steps_seen = suite_steps;
+        if step_finished {
+            self.history.mark_stale();
+            self.track.mark_stale();
+        }
+        if self.was_running && !running {
+            self.history.mark_stale();
+            self.track.mark_stale();
+            self.refresh_reminder();
+        }
+        self.was_running = running;
+    }
+
     /// The navigation bar: view tabs, run state, theme buttons and the settings / startup / track notices.
     fn nav_bar(&mut self, ui: &mut egui::Ui) {
         ui.horizontal(|ui| {
-            let before = self.view;
-            ui.selectable_value(&mut self.view, View::Run, "Run");
-            ui.selectable_value(&mut self.view, View::History, "History");
-            ui.selectable_value(&mut self.view, View::Compare, "Compare");
-            ui.selectable_value(&mut self.view, View::Track, "Track");
-            if self.view != before {
-                match self.view {
-                    View::History => self.history.mark_stale(),
-                    View::Track => self.track.mark_stale(),
-                    _ => {}
+            let mut clicked = None;
+            for (view, name) in [(View::Run, "Run"), (View::History, "History"), (View::Track, "Track")] {
+                if ui.selectable_label(self.view == view, name).clicked() {
+                    clicked = Some(view);
                 }
-                self.refresh_reminder();
+            }
+            if let Some(view) = clicked {
+                self.open_tab(view);
             }
             if ui.ctx().input(|i| !i.raw.hovered_files.is_empty()) {
                 ui.strong("Drop to import");
@@ -1789,12 +1821,12 @@ impl eframe::App for GuiApp {
             self.reminder_checked = true;
             self.refresh_reminder();
         }
-        if self.was_running && !running {
-            self.history.mark_stale();
-            self.track.mark_stale();
-            self.refresh_reminder();
-        }
-        self.was_running = running;
+        let suite_steps = if self.ctrl.is_suite_running() {
+            self.ctrl.suite_progress().map_or(0, |p| lock_suite(&p).steps.len())
+        } else {
+            0
+        };
+        self.note_run_state(running, suite_steps);
         if self.suite_export.as_ref().is_some_and(std::thread::JoinHandle::is_finished)
             && let Some(h) = self.suite_export.take()
         {
@@ -1823,16 +1855,7 @@ impl eframe::App for GuiApp {
                 let picked = picker::group_workloads(&self.descriptors, &self.plugin_labels);
                 let groups: Vec<(&'static str, Vec<usize>)> =
                     picked.iter().map(|(c, v)| (c.label(), v.clone())).collect();
-                egui::CentralPanel::default().show(ui, |ui| {
-                    if let HistoryAction::Compare(ids) = self.history.ui(ui, &self.db_path, &workloads, &groups) {
-                        self.compare.set_runs(ids);
-                        self.view = View::Compare;
-                    }
-                });
-            }
-            View::Compare => {
-                let workloads = workload_names(&self.descriptors, &self.plugin_labels);
-                egui::CentralPanel::default().show(ui, |ui| self.compare.ui(ui, &self.db_path, &workloads));
+                egui::CentralPanel::default().show(ui, |ui| self.history.ui(ui, &self.db_path, &workloads, &groups));
             }
             View::Track => {
                 let workloads = workload_names(&self.descriptors, &self.plugin_labels);
@@ -1862,7 +1885,7 @@ mod tests {
     use super::{
         ABOUT_WARNINGS, GuiApp, SETTINGS_ERROR_CHARS, abandoned_warning, cycle_shortfall, duration_is_custom, ellipsize,
         first_sentence, is_info_note, selected_core_ids, step_outcome_text, suite_header, workload_hover, workload_name,
-        workload_names,
+        workload_names, View,
     };
     use crate::controller::{HwErrorsChoice, RunController, RunOptions, TelemetryChoice, default_registry};
     use crate::form::FieldValue;
@@ -2777,6 +2800,87 @@ mod tests {
         for gone in ["telemetry", "module_dir", "hw_errors"] {
             assert!(!snap.contains(gone), "{gone} in {snap}");
         }
+        a.ctrl.shutdown();
+    }
+
+    #[test]
+    fn stale_track_settings_are_ignored() {
+        let gs: GuiSettings = serde_json::from_str(
+            r#"{"track_reminder_days":3,"track_last":5,"track_include_failed":true,"track_drop_pct":1}"#,
+        )
+        .unwrap();
+        let mut a = app().with_settings(gs, temp_settings_path());
+        assert_eq!(a.track_reminder_days, 3.0);
+        let req = a.track.request(a.track_reminder_days, chrono::Utc::now());
+        assert_eq!(req.last, crate::track_view::DEFAULT_LAST);
+        assert!(!req.include_failed);
+        assert_eq!(crate::track_view::TrackView::params(), analysis::longitudinal::LongParams::default());
+        let snap = serde_json::to_string(&a.settings_snapshot()).unwrap();
+        for gone in ["track_last", "track_include_failed", "track_drop_pct"] {
+            assert!(!snap.contains(gone), "{gone} in {snap}");
+        }
+        a.ctrl.shutdown();
+    }
+
+    #[test]
+    fn history_and_track_refresh_on_tab_open_run_end_and_suite_step_end() {
+        let mut a = app();
+        // Fresh views start stale; draw them as fresh.
+        let fresh = |a: &mut GuiApp| {
+            a.history.refresh(&std::env::temp_dir());
+            a.track.recompute(&std::env::temp_dir(), 0.0, chrono::Utc::now());
+            assert!(!a.history.is_stale() && !a.track.is_stale());
+        };
+        fresh(&mut a);
+        // Tab open: History and Track refresh, Run does not.
+        a.open_tab(View::Run);
+        assert!(!a.history.is_stale() && !a.track.is_stale());
+        a.open_tab(View::History);
+        assert!(a.history.is_stale() && !a.track.is_stale());
+        fresh(&mut a);
+        a.open_tab(View::Track);
+        assert!(a.track.is_stale() && !a.history.is_stale());
+        fresh(&mut a);
+        // A run ends: both refresh, once.
+        a.note_run_state(true, 0);
+        assert!(!a.history.is_stale() && !a.track.is_stale());
+        a.note_run_state(false, 0);
+        assert!(a.history.is_stale() && a.track.is_stale());
+        fresh(&mut a);
+        a.note_run_state(false, 0);
+        assert!(!a.history.is_stale() && !a.track.is_stale());
+        // A step of a running suite finishes: both refresh while the suite is still running.
+        a.note_run_state(true, 0);
+        a.note_run_state(true, 1);
+        assert!(a.history.is_stale() && a.track.is_stale());
+        fresh(&mut a);
+        a.note_run_state(true, 1);
+        assert!(!a.history.is_stale() && !a.track.is_stale(), "no new step, no refresh");
+        a.note_run_state(true, 2);
+        assert!(a.history.is_stale() && a.track.is_stale());
+        fresh(&mut a);
+        // The suite ends (its step count resets), then a new one starts: its first step refreshes again.
+        a.note_run_state(false, 0);
+        fresh(&mut a);
+        a.note_run_state(true, 0);
+        a.note_run_state(true, 1);
+        assert!(a.history.is_stale());
+        a.ctrl.shutdown();
+    }
+
+    #[test]
+    fn clicking_the_open_history_tab_returns_to_the_list() {
+        let mut a = app();
+        a.open_tab(View::History);
+        a.history.open_compare(vec![1, 2]);
+        a.open_tab(View::Track);
+        a.open_tab(View::History);
+        assert_eq!(a.history.page(), crate::history::HistoryPage::Compare, "entering History keeps the page");
+        assert!(a.history.is_stale());
+        a.history.refresh(&std::env::temp_dir());
+        a.open_tab(View::History);
+        assert_eq!(a.history.page(), crate::history::HistoryPage::List);
+        assert!(a.history.is_stale(), "clicking the open tab refreshes it");
         a.ctrl.shutdown();
     }
 

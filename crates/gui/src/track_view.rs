@@ -10,7 +10,8 @@ use store::compare::CompareNote;
 use store::{DEFAULT_TRACK_LABEL, Series, Store, TrackReport, TrackRequest};
 
 const CHART_HEIGHT: f32 = 160.0;
-const DEFAULT_LAST: usize = 30;
+/// Newest runs per series the Track tab loads (not adjustable in the GUI; the CLI's `--last` default).
+pub const DEFAULT_LAST: usize = 30;
 const MAX_REMINDER_IDS: usize = 3;
 
 /// How a verdict is coloured.
@@ -171,9 +172,6 @@ pub struct TrackAction {
 pub struct TrackView {
     label: String,
     workload: Option<String>,
-    include_failed: bool,
-    last: usize,
-    params: LongParams,
     result: Option<Result<TrackReport, String>>,
     queried_max_age: f64,
     stale: bool,
@@ -206,9 +204,6 @@ impl TrackView {
         Self {
             label: DEFAULT_TRACK_LABEL.to_string(),
             workload: None,
-            include_failed: false,
-            last: DEFAULT_LAST,
-            params: LongParams::default(),
             result: None,
             queried_max_age: 0.0,
             stale: true,
@@ -218,6 +213,16 @@ impl TrackView {
     /// Recompute on the next `ui` call.
     pub fn mark_stale(&mut self) {
         self.stale = true;
+    }
+
+    /// Whether the next `ui` call recomputes the report first.
+    pub fn is_stale(&self) -> bool {
+        self.stale
+    }
+
+    /// The analysis thresholds of the Track tab: always the defaults (the GUI has no controls for them).
+    pub fn params() -> LongParams {
+        LongParams::default()
     }
 
     /// The last report; `None` before the first recompute.
@@ -231,8 +236,8 @@ impl TrackView {
             label: self.label.trim().to_string(),
             workload_id: self.workload.clone(),
             mode: None,
-            include_failed: self.include_failed,
-            last: self.last,
+            include_failed: false,
+            last: DEFAULT_LAST,
             max_age_days: (max_age_days > 0.0).then_some(max_age_days),
             now,
         }
@@ -243,7 +248,7 @@ impl TrackView {
         self.stale = false;
         self.queried_max_age = max_age_days;
         let req = self.request(max_age_days, now);
-        self.result = Some(Store::open(db).and_then(|s| s.track(&req, &self.params)).map_err(|e| e.to_string()));
+        self.result = Some(Store::open(db).and_then(|s| s.track(&req, &Self::params())).map_err(|e| e.to_string()));
     }
 
     /// Draws the tab. The nav reminder is never written here; only a committed "Remind after" is reported.
@@ -258,7 +263,7 @@ impl TrackView {
         if self.stale {
             self.recompute(db, *max_age_days, Utc::now());
         }
-        ui.horizontal(|ui| {
+        ui.horizontal_wrapped(|ui| {
             ui.label("Label");
             let resp = ui.add(egui::TextEdit::singleline(&mut self.label).desired_width(120.0));
             if resp.lost_focus() {
@@ -282,21 +287,6 @@ impl TrackView {
                         }
                     }
                 });
-            if ui.checkbox(&mut self.include_failed, "Include failed").changed() {
-                self.stale = true;
-            }
-            ui.label("Last");
-            let resp = ui
-                .add(egui::DragValue::new(&mut self.last).range(0..=1000))
-                .on_hover_text("Newest runs per series (0 = all)");
-            if resp.drag_stopped() || resp.lost_focus() {
-                self.stale = true;
-            }
-            if ui.button("Refresh").clicked() {
-                self.stale = true;
-            }
-        });
-        ui.horizontal(|ui| {
             ui.label("Remind after");
             let resp = ui
                 .add(egui::DragValue::new(max_age_days).range(0.0..=365.0).speed(0.5).suffix(" days"))
@@ -305,35 +295,6 @@ impl TrackView {
                 self.stale = true;
                 action.reminder_days_committed = true;
             }
-            egui::CollapsingHeader::new("Thresholds").id_salt("track-thresholds").default_open(false).show(ui, |ui| {
-                ui.horizontal(|ui| {
-                    let p = &mut self.params;
-                    let mut changed = false;
-                    let mut drag = |ui: &mut egui::Ui, label: &str, v: &mut f64, lo: f64, hi: f64, suffix: &str, tip: &str| {
-                        ui.label(label);
-                        let r = ui
-                            .add(egui::DragValue::new(v).range(lo..=hi).speed(0.1).suffix(suffix))
-                            .on_hover_text(tip);
-                        changed |= r.drag_stopped() || r.lost_focus();
-                    };
-                    drag(ui, "Drop", &mut p.drop_pct, 0.1, 50.0, " %", "Throughput change that counts as drift");
-                    drag(
-                        ui,
-                        "Clock tolerance",
-                        &mut p.clock_tol_pct,
-                        0.0,
-                        50.0,
-                        " %",
-                        "Clock fall above which a drop is put down to the clock",
-                    );
-                    let tip = "Rise in clock stretch that counts as drift";
-                    drag(ui, "Stretch", &mut p.stretch_pp, 0.1, 50.0, " pp", tip);
-                    drag(ui, "Min span", &mut p.min_span_days, 0.0, 365.0, " days", "Shortest series span to judge");
-                    if changed {
-                        self.stale = true;
-                    }
-                });
-            });
         });
         ui.separator();
         egui::ScrollArea::vertical().id_salt("track-scroll").show(ui, |ui| match &self.result {
@@ -368,8 +329,10 @@ fn show_report(ui: &mut egui::Ui, report: &TrackReport, interval_days: f64, work
         let ordinal = report.series.iter().take_while(|o| !std::ptr::eq(*o, se)).filter(|o| same(o)).count();
         seen.push((se, ordinal));
     }
-    for (se, ordinal) in seen {
-        series_ui(ui, se, ordinal, n, interval_days, workloads);
+    // Series that differ only in hardware or parameters (now in the hover) would read alike: number them.
+    let headers = number_duplicates(report.series.iter().map(|se| series_header(se, workloads)).collect());
+    for ((se, ordinal), header) in seen.into_iter().zip(headers) {
+        series_ui(ui, se, header, ordinal, n, interval_days, workloads);
     }
     if report.series.iter().any(latest_score_starred) {
         ui.weak(store::score::CAVEAT_LEGEND);
@@ -388,9 +351,65 @@ fn latest_score_starred(se: &Series) -> bool {
     se.runs.last().is_some_and(|l| l.score.is_some() && !l.score_caveats.is_empty())
 }
 
+/// The "Hardware: ..." line of a series (shown in the series header's hover).
+fn hardware_line(hw: &store::HardwareKey) -> String {
+    let mut parts = vec![hw.cpu.clone()];
+    parts.extend(hw.bios.as_ref().map(|b| format!("BIOS {b}")));
+    parts.extend(hw.board.as_ref().map(|b| format!("Board {b}")));
+    parts.extend(hw.memory.as_ref().map(|m| format!("Memory {m}")));
+    format!("Hardware: {}", parts.join(" \u{b7} "))
+}
+
+/// The header text of a series: "{workload} · {mode}" (a composite run's role in brackets after the workload), then
+/// the verdicts and the flagged thermal verdicts. The full configuration and the hardware are in the hover.
+fn series_header(se: &Series, workloads: &[(String, String)]) -> String {
+    let a = &se.analysis;
+    // The configuration summary starts with the stored mode ("stress" / "bench").
+    let mode = crate::history::mode_text(se.config.split(" \u{b7} ").next().unwrap_or_default());
+    let mut header = match &se.role {
+        None => format!("{} \u{b7} {mode}", workload_name(workloads, &se.workload_id)),
+        Some(r) => {
+            let name = workload_name(workloads, &se.workload_id);
+            let role_workload = workload_name(workloads, &r.workload);
+            format!("{name} [{}: {role_workload}, {}/s] \u{b7} {mode}", r.role, r.ops_unit)
+        }
+    };
+    if !a.verdicts.is_empty() {
+        let texts: Vec<String> = a.verdicts.iter().map(long_verdict_text).collect();
+        header.push_str(" \u{2014} ");
+        header.push_str(&texts.join("; "));
+    }
+    let flagged: Vec<String> = se
+        .thermal
+        .iter()
+        .flat_map(|t| t.analysis.verdicts.iter().map(move |v| (t, v)))
+        .filter(|(_, v)| matches!(verdict_tone(v), Tone::Bad | Tone::Warn))
+        .map(|(t, v)| format!("{}: {}", t.subject, long_verdict_text(v)))
+        .collect();
+    if !flagged.is_empty() {
+        header.push_str(if a.verdicts.is_empty() { " \u{2014} " } else { "; " });
+        header.push_str(&flagged.join("; "));
+    }
+    header
+}
+
+/// `headers` with " #k" appended to the k-th occurrence (k = 2, 3, ...) of a text seen before; the first of each stays.
+fn number_duplicates(headers: Vec<String>) -> Vec<String> {
+    let mut counts: std::collections::HashMap<String, usize> = std::collections::HashMap::new();
+    headers
+        .into_iter()
+        .map(|h| {
+            let k = counts.entry(h.clone()).or_insert(0);
+            *k += 1;
+            if *k == 1 { h } else { format!("{h} #{k}") }
+        })
+        .collect()
+}
+
 fn series_ui(
     ui: &mut egui::Ui,
     se: &Series,
+    header: String,
     ordinal: usize,
     n_series: usize,
     interval_days: f64,
@@ -409,37 +428,8 @@ fn series_ui(
         ordinal,
     ));
     let a = &se.analysis;
-    let mut header = match &se.role {
-        None => format!("{} · {}", workload_name(workloads, &se.workload_id), se.config),
-        Some(r) => {
-            let name = workload_name(workloads, &se.workload_id);
-            let role_workload = workload_name(workloads, &r.workload);
-            format!("{name} [{}: {role_workload}, {}/s] · {}", r.role, r.ops_unit, se.config)
-        }
-    };
-    if !a.verdicts.is_empty() {
-        let texts: Vec<String> = a.verdicts.iter().map(long_verdict_text).collect();
-        header.push_str(" — ");
-        header.push_str(&texts.join("; "));
-    }
-    let flagged: Vec<String> = se
-        .thermal
-        .iter()
-        .flat_map(|t| t.analysis.verdicts.iter().map(move |v| (t, v)))
-        .filter(|(_, v)| matches!(verdict_tone(v), Tone::Bad | Tone::Warn))
-        .map(|(t, v)| format!("{}: {}", t.subject, long_verdict_text(v)))
-        .collect();
-    if !flagged.is_empty() {
-        header.push_str(if a.verdicts.is_empty() { " — " } else { "; " });
-        header.push_str(&flagged.join("; "));
-    }
     let collapsing = egui::CollapsingHeader::new(header).id_salt(sid).default_open(default_open(se, n_series));
     let section = collapsing.show(ui, |ui| {
-        let mut parts = vec![hw.cpu.clone()];
-        parts.extend(hw.bios.as_ref().map(|b| format!("BIOS {b}")));
-        parts.extend(hw.board.as_ref().map(|b| format!("Board {b}")));
-        parts.extend(hw.memory.as_ref().map(|m| format!("Memory {m}")));
-        ui.colored_label(theme::muted(ui), format!("Hardware: {}", parts.join(" · ")));
         if let (Some(first), Some(last)) = (se.runs.first(), se.runs.last()) {
             let n = se.runs.len();
             ui.label(format!(
@@ -517,7 +507,12 @@ fn series_ui(
             chart(ui, se, sid);
         }
     });
-    section.header_response.on_hover_text(workload_hover(workloads, &se.workload_id));
+    section.header_response.on_hover_text(format!(
+        "{}\n{}\n{}",
+        workload_hover(workloads, &se.workload_id),
+        se.config,
+        hardware_line(hw)
+    ));
 }
 
 fn chart(ui: &mut egui::Ui, se: &Series, sid: egui::Id) {
@@ -780,8 +775,37 @@ mod tests {
         let r = v.request(0.0, now);
         assert_eq!(r.max_age_days, None);
         assert_eq!(r.label, "baseline");
-        assert_eq!(r.last, 30);
+        assert_eq!(r.last, DEFAULT_LAST);
+        assert_eq!(DEFAULT_LAST, 30);
         assert!(r.mode.is_none() && r.workload_id.is_none() && !r.include_failed);
         assert_eq!(v.request(7.0, now).max_age_days, Some(7.0));
+        assert_eq!(TrackView::params(), LongParams::default());
+    }
+
+    #[test]
+    fn header_suffixes_duplicates() {
+        let h = |s: &str| s.to_string();
+        let same = number_duplicates(vec![h("A · Bench"), h("B · Bench"), h("A · Bench"), h("A · Bench")]);
+        assert_eq!(same, ["A · Bench", "B · Bench", "A · Bench #2", "A · Bench #3"]);
+        assert_eq!(number_duplicates(vec![h("x"), h("y")]), ["x", "y"]);
+        assert!(number_duplicates(Vec::new()).is_empty());
+    }
+
+    #[test]
+    fn series_header_reads_workload_and_mode() {
+        let names = [("cpu.x".to_string(), "Mixed integer".to_string())];
+        let mut se = two("cpu.x", false);
+        se.analysis.verdicts.clear();
+        assert_eq!(series_header(&se, &names), "Mixed integer · Bench");
+        let mut stress = two("cpu.x", false);
+        stress.analysis.verdicts.clear();
+        stress.config = "stress · threads 8 · pinning none".into();
+        assert_eq!(series_header(&stress, &names), "Mixed integer · Stress");
+        // The configuration and the hardware are in the hover text, not the header.
+        assert!(!series_header(&stress, &names).contains("threads"));
+        assert_eq!(hardware_line(&se.hardware), "Hardware: CPU");
+        let mut flagged = two("cpu.x", false);
+        flagged.analysis.verdicts = vec![LongVerdict::StretchRising];
+        assert!(series_header(&flagged, &names).starts_with("Mixed integer · Bench — "), "{}", series_header(&flagged, &names));
     }
 }

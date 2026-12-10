@@ -1,5 +1,6 @@
 //! History view: filtered run table with mean ±CI, multi-select for Compare, and a run detail panel.
 use crate::app::workload_name;
+use crate::compare_view::CompareView;
 use crate::{bundles, core_grid, export, theme};
 use analysis::fps::{derived_fps, with_fps};
 use analysis::units::{fmt_rate, fmt_score};
@@ -15,7 +16,6 @@ const COL_CHECK: f32 = 22.0;
 const COL_ID: f32 = 40.0;
 const COL_STARTED: f32 = 120.0;
 const COL_WORKLOAD: f32 = 130.0;
-const COL_MODE: f32 = 50.0;
 const COL_STATUS: f32 = 170.0;
 const COL_SCORE: f32 = 70.0;
 const COL_OPS: f32 = 230.0;
@@ -74,7 +74,7 @@ pub fn started_text(started_at: &str) -> String {
 }
 
 /// "Stress" / "Bench" for the stored mode; anything else unchanged.
-fn mode_text(mode: &str) -> String {
+pub(crate) fn mode_text(mode: &str) -> String {
     match mode {
         "stress" => "Stress".to_string(),
         "bench" => "Bench".to_string(),
@@ -82,14 +82,17 @@ fn mode_text(mode: &str) -> String {
     }
 }
 
-/// What the History view asks the app to do.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub enum HistoryAction {
-    /// Nothing.
-    None,
-    /// Open Compare with these run ids (sorted ascending).
-    Compare(Vec<i64>),
+/// Which page of the History tab is showing.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum HistoryPage {
+    /// The run list with the run detail.
+    List,
+    /// The comparison of the ticked runs.
+    Compare,
 }
+
+/// The Last filter's default (and its value on a new view).
+const DEFAULT_LIMIT: u32 = 200;
 
 /// "<mean rate> ±9.1%" with at least two repeats, "<mean rate>" with one, "-" without samples (rate in human units).
 /// Scene runs (GPU Raster, GPU Ray) append " · <n> FPS" (derived wall-clock FPS at the same mean).
@@ -115,7 +118,6 @@ struct RowText {
     started: String,
     /// Workload id (resolved to a display name at draw time).
     workload: String,
-    mode: String,
     status: String,
     status_tone: StatusTone,
     /// Verified pass (see `row_passed`): the status and errors cells use the pass colour.
@@ -138,7 +140,6 @@ impl RowText {
             id_text: r.id.to_string(),
             started: started_text(&r.started_at),
             workload: r.workload_id.clone(),
-            mode: mode_text(&r.mode),
             status,
             status_tone,
             passed,
@@ -164,10 +165,12 @@ struct Detail {
     drift: Option<String>,
     /// Neutral per-role drift lines of a sys.* run (role warnings go to `warnings`).
     role_drift: Vec<String>,
-    /// PCIe link health lines (summary, throughput %, notes); the warning, if any, is in `warnings`.
-    link: Vec<String>,
-    /// Thermal analysis summary lines (one per subject); a still-heating warning, if any, is in `warnings`.
-    thermal: Vec<String>,
+    /// PCIe link health: the summary line and, as its hover, the throughput lines and notes (one per line); the
+    /// warning, if any, is in `warnings`.
+    link: Option<(String, String)>,
+    /// Thermal analysis per subject: the short line and, as its hover, the full summary line; a still-heating
+    /// warning, if any, is in `warnings`.
+    thermal: Vec<(String, String)>,
     /// Frame-time line of an M6 scene run (or the "not available" line).
     frame_times: Option<String>,
     repeats: Vec<RepeatSummary>,
@@ -331,11 +334,9 @@ fn load_detail(db: &Path, id: i64) -> Result<Detail, store::StoreError> {
     if let Some(c) = &d.crash {
         warnings.push(format!("Interrupted: {}", c.summary_line()));
     }
-    let mut link = Vec::new();
+    let mut link = None;
     if let Ok(Some(h)) = store.link_health(id) {
-        link.push(h.summary_line());
-        link.extend(h.throughput_lines());
-        link.extend(h.notes());
+        link = Some(link_lines(&h));
         if let Some(w) = h.warning() {
             warnings.push(w);
         }
@@ -345,7 +346,8 @@ fn load_detail(db: &Path, id: i64) -> Result<Detail, store::StoreError> {
         Ok(Some(ts)) => {
             let channels: Vec<telemetry::ChannelDesc> = serde_json::from_str(&d.channels_json).unwrap_or_default();
             for t in &ts {
-                thermal.push(plain_subject(t, &channels).summary_line());
+                let plain = plain_subject(t, &channels);
+                thermal.push((thermal_short(&plain), plain.summary_line()));
                 warnings.extend(t.warning());
             }
         }
@@ -416,6 +418,38 @@ fn load_detail(db: &Path, id: i64) -> Result<Detail, store::StoreError> {
         spec: pretty(&d.spec_json),
         system: d.system_json.as_deref().map(pretty).unwrap_or_else(|| "Not recorded".to_string()),
     })
+}
+
+/// The link health line of the run detail (the summary) and its hover (the throughput lines, then the notes, one per
+/// line; empty when there are none).
+fn link_lines(h: &store::LinkHealth) -> (String, String) {
+    let mut more = h.throughput_lines();
+    more.extend(h.notes());
+    (h.summary_line(), more.join("\n"))
+}
+
+/// The short thermal line of the run detail: "CPU temperature: 40 → 78 °C, peak 80 °C, steady after 100 s". The sensor
+/// name is "CPU temperature" / "GPU temperature" for the CPU package / any GPU, else the subject's own label.
+fn thermal_short(t: &store::ThermalSubject) -> String {
+    let f = &t.fit;
+    let name = if t.label == "CPU package" {
+        "CPU temperature"
+    } else if t.label.starts_with("GPU") {
+        "GPU temperature"
+    } else {
+        t.label.as_str()
+    };
+    let steadiness = match (f.slope_c_per_min, f.steady, f.time_to_steady_s) {
+        (None, _, _) => "steadiness unknown".to_string(),
+        (Some(_), true, Some(s)) if s < 120.0 => format!("steady after {s:.0} s"),
+        (Some(_), true, Some(s)) => format!("steady after {}m", (s / 60.0).round() as u64),
+        (Some(_), true, None) => "steady".to_string(),
+        (Some(_), false, _) => "NOT steady".to_string(),
+    };
+    format!(
+        "{name}: {:.0} \u{2192} {:.0} \u{b0}C, peak {:.0} \u{b0}C, {steadiness}",
+        f.baseline_temp_c, f.steady_temp_c, f.peak_temp_c
+    )
 }
 
 /// The subject with its temperature channel id replaced by the channel's plain display name (the id when the channel
@@ -559,6 +593,9 @@ fn clickable_cell(ui: &mut egui::Ui, w: f32, text: &str, selected: bool) -> bool
 
 /// The History view state.
 pub struct HistoryView {
+    page: HistoryPage,
+    /// The comparison shown on the Compare page.
+    compare: CompareView,
     label: String,
     workload: Option<String>,
     mode: Option<Mode>,
@@ -571,10 +608,11 @@ pub struct HistoryView {
     stale: bool,
     /// Whether the last successful refresh used any filter.
     filtered: bool,
+    /// The row limit the listed rows were loaded with.
+    listed_limit: u32,
     /// Outcome of the last report export of the selected run.
     export_result: Option<Result<PathBuf, String>>,
     bundles_dir: PathBuf,
-    bundle_files: Vec<bundles::BundleFile>,
     /// Outcome of the last Save bundle.
     bundle_result: Option<Result<PathBuf, String>>,
     import_path: String,
@@ -582,13 +620,6 @@ pub struct HistoryView {
     import_results: Vec<Result<String, String>>,
     /// A run is in progress.
     import_blocked: bool,
-}
-
-/// Buttons clicked in the detail panel.
-#[derive(Default)]
-struct DetailClicks {
-    export: Option<reportgen::Format>,
-    bundle: bool,
 }
 
 const IMPORT_BLOCKED: &str = "Can't import during a run.";
@@ -603,10 +634,12 @@ impl HistoryView {
     /// Empty view that refreshes on the next `ui` call.
     pub fn new() -> Self {
         Self {
+            page: HistoryPage::List,
+            compare: CompareView::new(),
             label: String::new(),
             workload: None,
             mode: None,
-            limit: 200,
+            limit: DEFAULT_LIMIT,
             rows: Vec::new(),
             texts: Vec::new(),
             checked: BTreeSet::new(),
@@ -614,9 +647,9 @@ impl HistoryView {
             error: None,
             stale: true,
             filtered: false,
+            listed_limit: DEFAULT_LIMIT,
             export_result: None,
             bundles_dir: store::default_bundles_dir(),
-            bundle_files: Vec::new(),
             bundle_result: None,
             import_path: String::new(),
             import_results: Vec::new(),
@@ -629,6 +662,32 @@ impl HistoryView {
         self.stale = true;
     }
 
+    /// Whether the next `ui` call refreshes the list first.
+    pub fn is_stale(&self) -> bool {
+        self.stale
+    }
+
+    /// The page showing: the run list or the comparison.
+    pub fn page(&self) -> HistoryPage {
+        self.page
+    }
+
+    /// Shows the comparison of runs `ids` on the Compare page.
+    pub fn open_compare(&mut self, ids: Vec<i64>) {
+        self.compare.set_runs(ids);
+        self.page = HistoryPage::Compare;
+    }
+
+    /// Goes back to the run list.
+    pub fn show_list(&mut self) {
+        self.page = HistoryPage::List;
+    }
+
+    /// The comparison of the Compare page.
+    pub fn compare(&self) -> &CompareView {
+        &self.compare
+    }
+
     /// Sets the label filter (exact match; empty = any).
     pub fn set_label_filter(&mut self, label: &str) {
         self.label = label.to_string();
@@ -637,6 +696,7 @@ impl HistoryView {
     /// Reloads the rows matching the filters; on failure keeps the old rows and records the error.
     pub fn refresh(&mut self, db: &Path) {
         self.stale = false;
+        self.listed_limit = self.limit;
         let label = self.label.trim();
         let filter = RunFilter {
             label: (!label.is_empty()).then(|| label.to_string()),
@@ -669,27 +729,16 @@ impl HistoryView {
             }
             Err(e) => self.error = Some(e.to_string()),
         }
-        self.rescan_bundles();
     }
 
-    fn rescan_bundles(&mut self) {
-        self.bundle_files = bundles::list_bundles(&self.bundles_dir);
-    }
-
-    /// Sets the bundles folder and rescans it.
+    /// Sets the bundles folder.
     pub fn set_bundles_dir(&mut self, dir: PathBuf) {
         self.bundles_dir = dir;
-        self.rescan_bundles();
     }
 
     /// The bundles folder.
     pub fn bundles_dir(&self) -> &Path {
         &self.bundles_dir
-    }
-
-    /// The `.sbrun` files found at the last scan.
-    pub fn bundle_files(&self) -> &[bundles::BundleFile] {
-        &self.bundle_files
     }
 
     /// Blocks imports while a run is in progress.
@@ -715,6 +764,25 @@ impl HistoryView {
     /// Ids ticked for Compare.
     pub fn checked(&self) -> &BTreeSet<i64> {
         &self.checked
+    }
+
+    /// Whether every listed run is ticked (false for an empty list).
+    fn all_checked(&self) -> bool {
+        !self.rows.is_empty() && self.rows.iter().all(|r| self.checked.contains(&r.id))
+    }
+
+    /// Whether some but not all listed runs are ticked (the header checkbox shows its "indeterminate" mark).
+    fn some_checked(&self) -> bool {
+        !self.checked.is_empty() && !self.all_checked()
+    }
+
+    /// The header checkbox: ticks every listed run, or clears the ticks when all are ticked.
+    fn toggle_all(&mut self) {
+        if self.all_checked() {
+            self.checked.clear();
+        } else {
+            self.checked = self.rows.iter().map(|r| r.id).collect();
+        }
     }
 
     /// Ticks or unticks a run.
@@ -758,7 +826,8 @@ impl HistoryView {
         let (workload_before, mode_before) = (self.workload.clone(), self.mode);
         ui.horizontal_wrapped(|ui| {
             let r = ui.add(egui::TextEdit::singleline(&mut self.label).hint_text("Label").desired_width(140.0));
-            if r.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter)) {
+            // Enter ends the edit like a click elsewhere does: both refresh.
+            if r.lost_focus() {
                 refresh = true;
             }
             egui::ComboBox::from_id_salt("history-workload")
@@ -772,22 +841,31 @@ impl HistoryView {
                         }
                     }
                 });
-            egui::ComboBox::from_id_salt("history-mode")
-                .selected_text(match self.mode {
-                    None => "Any mode",
-                    Some(Mode::Stress) => "Stress",
-                    Some(Mode::Bench) => "Bench",
-                })
-                .show_ui(ui, |ui| {
-                    ui.selectable_value(&mut self.mode, None, "Any mode");
-                    ui.selectable_value(&mut self.mode, Some(Mode::Stress), "Stress");
-                    ui.selectable_value(&mut self.mode, Some(Mode::Bench), "Bench");
-                });
-            ui.label("Last");
-            ui.add(egui::DragValue::new(&mut self.limit).range(10..=5000).suffix(" runs"));
-            if ui.button("Refresh").clicked() {
-                refresh = true;
-            }
+        });
+        // Mode and Last are rarely changed: they sit in a collapsible section whose title counts the active ones, so
+        // an active filter is never hidden without a cue.
+        let on = self.active_filters();
+        let title = if on == 0 { "Filter".to_string() } else { format!("Filter ({on} on)") };
+        egui::CollapsingHeader::new(title).id_salt("history-filter").default_open(on > 0).show(ui, |ui| {
+            ui.horizontal_wrapped(|ui| {
+                egui::ComboBox::from_id_salt("history-mode")
+                    .selected_text(match self.mode {
+                        None => "Any mode",
+                        Some(Mode::Stress) => "Stress",
+                        Some(Mode::Bench) => "Bench",
+                    })
+                    .show_ui(ui, |ui| {
+                        ui.selectable_value(&mut self.mode, None, "Any mode");
+                        ui.selectable_value(&mut self.mode, Some(Mode::Stress), "Stress");
+                        ui.selectable_value(&mut self.mode, Some(Mode::Bench), "Bench");
+                    });
+                ui.label("Last");
+                let r = ui.add(egui::DragValue::new(&mut self.limit).range(10..=5000).suffix(" runs"));
+                // Only a finished edit or drag reloads, and only when the listed limit is out of date.
+                if (r.drag_stopped() || r.lost_focus()) && self.limit != self.listed_limit {
+                    refresh = true;
+                }
+            });
         });
         if self.workload != workload_before || self.mode != mode_before {
             refresh = true;
@@ -795,17 +873,34 @@ impl HistoryView {
         refresh
     }
 
+    /// How many of the filters inside the Filter section (Mode, Last) are off their defaults.
+    fn active_filters(&self) -> usize {
+        usize::from(self.mode.is_some()) + usize::from(self.limit != DEFAULT_LIMIT)
+    }
+
     fn table(&mut self, ui: &mut egui::Ui, workloads: &[(String, String)]) -> Option<i64> {
         let mut clicked = None;
         let h = ui.spacing().interact_size.y;
+        let (all, some) = (self.all_checked(), self.some_checked());
+        let mut toggle = false;
         ui.horizontal(|ui| {
             ui.set_height(h);
-            cell(ui, COL_CHECK, "");
+            // The header checkbox ticks every listed run, or clears them when all are ticked.
+            ui.allocate_ui_with_layout(
+                egui::vec2(COL_CHECK, h),
+                egui::Layout::left_to_right(egui::Align::Center),
+                |ui| {
+                    ui.set_min_width(COL_CHECK);
+                    let mut on = all;
+                    if ui.add(egui::Checkbox::without_text(&mut on).indeterminate(some)).clicked() {
+                        toggle = true;
+                    }
+                },
+            );
             for (w, t) in [
                 (COL_ID, "Run"),
                 (COL_STARTED, "Started"),
                 (COL_WORKLOAD, "Workload"),
-                (COL_MODE, "Mode"),
                 (COL_STATUS, "Status"),
                 (COL_SCORE, "Score"),
                 (COL_OPS, "Throughput"),
@@ -824,6 +919,9 @@ impl HistoryView {
             }
             padded_cell(ui, ui.available_width().max(60.0), "Label");
         });
+        if toggle {
+            self.toggle_all();
+        }
         let detail_id = self.detail_id();
         let texts = &self.texts;
         let checked = &mut self.checked;
@@ -855,7 +953,6 @@ impl HistoryView {
                         }
                         cell(ui, COL_STARTED, &t.started);
                         cell(ui, COL_WORKLOAD, workload_name(workloads, &t.workload));
-                        cell(ui, COL_MODE, &t.mode);
                         status_cell(ui, COL_STATUS, &t.status, t.status_tone);
                         hover_cell(ui, COL_SCORE, &t.score, &t.score_hover);
                         cell(ui, COL_OPS, &t.ops);
@@ -872,25 +969,16 @@ impl HistoryView {
         clicked
     }
 
-    /// Draws the detail panel; returns which buttons were clicked.
-    fn detail_ui(&self, ui: &mut egui::Ui, workloads: &[(String, String)]) -> DetailClicks {
-        let Some((_, d)) = self.detail.as_ref() else { return DetailClicks::default() };
+    /// Draws the detail panel; returns the Export menu entry that was clicked.
+    fn detail_ui(&self, ui: &mut egui::Ui, workloads: &[(String, String)]) -> Option<export::ExportAction> {
+        let (_, d) = self.detail.as_ref()?;
         ui.separator();
         detail_header(ui, d, workloads);
         crate::monitor::score_line(ui, &d.score, 20.0);
         if matches!(d.score, store::score::RunScore::Scored { .. }) {
             ui.weak(store::score::reference_note());
         }
-        let (export, bundle) = ui
-            .horizontal(|ui| {
-                let export = export::buttons(ui, true);
-                let bundle = ui
-                    .add(egui::Button::new("Save bundle").small())
-                    .on_hover_text("User paths are removed")
-                    .clicked();
-                (export, bundle)
-            })
-            .inner;
+        let action = export::export_menu(ui, true, true);
         export::result_ui(ui, &self.export_result);
         ui.label(&d.stats);
         if let Some(line) = &d.drift {
@@ -899,11 +987,14 @@ impl HistoryView {
         for l in &d.role_drift {
             ui.weak(l);
         }
-        for l in &d.link {
-            ui.weak(l);
+        if let Some((line, more)) = &d.link {
+            let resp = ui.weak(line);
+            if !more.is_empty() {
+                resp.on_hover_text(more);
+            }
         }
-        for l in &d.thermal {
-            ui.weak(l);
+        for (line, full) in &d.thermal {
+            ui.weak(line).on_hover_text(full);
         }
         if let Some(l) = &d.frame_times {
             ui.weak(l);
@@ -972,15 +1063,13 @@ impl HistoryView {
         } else if let Some(hint) = &d.core_hint {
             ui.weak(hint);
         }
-        // The id salts keep the old titles so the open state survives the rename.
-        for (title, salt, text) in
-            [("Parameters", "Params", &d.params), ("Run spec", "Spec", &d.spec), ("System", "System", &d.system)]
-        {
-            egui::CollapsingHeader::new(title).id_salt(("history-detail", salt)).show(ui, |ui| {
+        egui::CollapsingHeader::new("Details").id_salt(("history-detail", "Details")).default_open(false).show(ui, |ui| {
+            for (title, text) in [("Parameters", &d.params), ("Run spec", &d.spec), ("System", &d.system)] {
+                ui.strong(title);
                 ui.monospace(text);
-            });
-        }
-        DetailClicks { export, bundle }
+            }
+        });
+        action
     }
 
     /// Exports the selected run's report (blocking, on the UI thread).
@@ -1014,10 +1103,17 @@ impl HistoryView {
         db: &Path,
         workloads: &[(String, String)],
         groups: &[(&'static str, Vec<usize>)],
-    ) -> HistoryAction {
-        let mut action = HistoryAction::None;
+    ) {
         if self.stale {
             self.refresh(db);
+        }
+        if self.page == HistoryPage::Compare {
+            if ui.button("\u{2190} Back").clicked() {
+                self.show_list();
+            } else {
+                self.compare.ui(ui, db, workloads);
+                return;
+            }
         }
         // Nothing saved yet: filters, count and table would only be noise.
         let empty_db = self.error.is_none() && self.rows.is_empty() && !self.filtered;
@@ -1025,7 +1121,7 @@ impl HistoryView {
             ui.weak(EMPTY_DB_HINT);
             self.import_section(ui, db);
             export::bundle_result_ui(ui, &self.bundle_result);
-            return action;
+            return;
         }
         if self.filter_row(ui, workloads, groups) {
             self.refresh(db);
@@ -1041,6 +1137,7 @@ impl HistoryView {
         self.import_section(ui, db);
         export::bundle_result_ui(ui, &self.bundle_result);
         let mut save_ids: Option<Vec<i64>> = None;
+        let mut compare_ids: Option<Vec<i64>> = None;
         if let Some(h) = self.empty_hint() {
             ui.weak(h);
         } else {
@@ -1048,20 +1145,17 @@ impl HistoryView {
                 self.open_detail(db, id);
             }
             ui.horizontal(|ui| {
-                if ui.button("Select all").clicked() {
-                    self.checked = self.rows.iter().map(|r| r.id).collect();
-                }
-                if ui.button("Clear").clicked() {
-                    self.checked.clear();
-                }
                 let n = self.checked.len();
-                let compare = ui.add_enabled(n >= 1, egui::Button::new(format!("Compare ({n})")));
+                let compare = ui
+                    .add_enabled(n >= 1, egui::Button::new(format!("Compare ({n})")))
+                    .on_disabled_hover_text("Tick runs to compare");
                 if compare.clicked() {
-                    action = HistoryAction::Compare(self.checked.iter().copied().collect());
+                    compare_ids = Some(self.checked.iter().copied().collect());
                 }
                 let save = ui
                     .add_enabled(n >= 1, egui::Button::new(format!("Save bundle ({n})")))
-                    .on_hover_text("User paths are removed");
+                    .on_hover_text("User paths are removed")
+                    .on_disabled_hover_text("Tick runs to save");
                 if save.clicked() {
                     save_ids = Some(self.checked.iter().copied().collect());
                 }
@@ -1070,34 +1164,34 @@ impl HistoryView {
         if let Some(ids) = save_ids {
             self.save_bundle(db, &ids);
         }
-        let clicks = egui::ScrollArea::vertical()
+        if let Some(ids) = compare_ids {
+            self.open_compare(ids);
+        }
+        let action = egui::ScrollArea::vertical()
             .id_salt("history-detail-scroll")
             .show(ui, |ui| self.detail_ui(ui, workloads))
             .inner;
-        if let Some(fmt) = clicks.export {
-            self.export_run(db, fmt);
+        match action {
+            Some(export::ExportAction::Report(fmt)) => self.export_run(db, fmt),
+            Some(export::ExportAction::SaveBundle) => {
+                if let Some((id, _)) = &self.detail {
+                    let id = *id;
+                    self.save_bundle(db, &[id]);
+                }
+            }
+            None => {}
         }
-        if clicks.bundle
-            && let Some((id, _)) = &self.detail
-        {
-            let id = *id;
-            self.save_bundle(db, &[id]);
-        }
-        action
     }
 
     /// Saves the given runs as a redacted bundle in the bundles folder (blocking, on the UI thread).
     pub fn save_bundle(&mut self, db: &Path, ids: &[i64]) {
-        let result = bundles::save_bundle_in(db, &self.bundles_dir, ids);
-        let ok = result.is_ok();
-        self.bundle_result = Some(result);
-        if ok {
-            self.rescan_bundles();
-        }
+        self.bundle_result = Some(bundles::save_bundle_in(db, &self.bundles_dir, ids));
     }
 
-    /// Imports each path in order; replaces `import_results` with one line per path.
+    /// Imports each path in order; replaces `import_results` with one line per path. Goes back to the run list, where
+    /// the result lines are.
     pub fn import_paths(&mut self, db: &Path, paths: &[PathBuf]) {
+        self.page = HistoryPage::List;
         if self.import_blocked {
             self.import_results = vec![Err(IMPORT_BLOCKED.to_string())];
             return;
@@ -1105,7 +1199,6 @@ impl HistoryView {
         self.import_results = paths.iter().map(|p| bundles::import_into(db, p)).collect();
         if self.import_results.iter().any(Result::is_ok) {
             self.stale = true;
-            self.rescan_bundles();
         }
     }
 
@@ -1124,61 +1217,30 @@ impl HistoryView {
         let mut import: Option<Vec<PathBuf>> = None;
         let mut clear_path = false;
         let blocked = self.import_blocked;
-        egui::CollapsingHeader::new(format!("Import bundle ({} in folder)", self.bundle_files.len()))
-            .id_salt("history-import")
-            .default_open(false)
-            .show(ui, |ui| {
-                ui.horizontal(|ui| {
-                    let r = ui.add(
-                        egui::TextEdit::singleline(&mut self.import_path)
-                            .desired_width(420.0)
-                            .hint_text("Paste a .sbrun path"),
-                    );
-                    let parsed = bundles::parse_pasted_path(&self.import_path);
-                    let enabled = !blocked && parsed.is_some();
-                    let enter = r.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter));
-                    if (ui.add_enabled(enabled, egui::Button::new("Import")).clicked() || enter)
-                        && enabled
-                        && let Some(p) = parsed
-                    {
-                        import = Some(vec![p]);
-                        clear_path = true;
-                    }
-                });
-                ui.horizontal_wrapped(|ui| {
-                    ui.label(format!("Bundles folder: {}", self.bundles_dir.display()));
-                    if ui.small_button("Open folder").clicked() {
-                        let _ = std::fs::create_dir_all(&self.bundles_dir);
-                        export::explorer(&self.bundles_dir);
-                    }
-                    if ui.small_button("Rescan").clicked() {
-                        self.bundle_files = bundles::list_bundles(&self.bundles_dir);
-                    }
-                });
-                if self.bundle_files.is_empty() {
-                    ui.weak("No .sbrun files in the bundles folder.");
-                } else {
-                    egui::ScrollArea::vertical()
-                        .id_salt("history-bundle-files-scroll")
-                        .max_height(110.0)
-                        .auto_shrink([false, true])
-                        .show(ui, |ui| {
-                        egui::Grid::new("history-bundle-files").striped(true).show(ui, |ui| {
-                            for f in &self.bundle_files {
-                                ui.add(egui::Label::new(&f.name).truncate());
-                                ui.label(bundles::size_text(f.size_bytes));
-                                if ui.add_enabled(!blocked, egui::Button::new("Import").small()).clicked() {
-                                    import = Some(vec![f.path.clone()]);
-                                }
-                                ui.end_row();
-                            }
-                        });
-                        });
+        egui::CollapsingHeader::new("Import bundle").id_salt("history-import").default_open(false).show(ui, |ui| {
+            ui.horizontal_wrapped(|ui| {
+                let r = ui.add(
+                    egui::TextEdit::singleline(&mut self.import_path).desired_width(420.0).hint_text("Paste a .sbrun path"),
+                );
+                let parsed = bundles::parse_pasted_path(&self.import_path);
+                let enabled = !blocked && parsed.is_some();
+                let enter = r.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter));
+                if (ui.add_enabled(enabled, egui::Button::new("Import")).clicked() || enter)
+                    && enabled
+                    && let Some(p) = parsed
+                {
+                    import = Some(vec![p]);
+                    clear_path = true;
                 }
-                if blocked {
-                    ui.colored_label(theme::warn(ui), IMPORT_BLOCKED);
+                if ui.button("Open bundles folder").clicked() {
+                    let _ = std::fs::create_dir_all(&self.bundles_dir);
+                    export::explorer(&self.bundles_dir);
                 }
             });
+            if blocked {
+                ui.colored_label(theme::warn(ui), IMPORT_BLOCKED);
+            }
+        });
         if let Some(paths) = import {
             self.import_paths(db, &paths);
             if clear_path && matches!(self.import_results.as_slice(), [Ok(_)]) {
@@ -1610,9 +1672,140 @@ mod tests {
         let (g, c) = (load_detail(&db, gpu), load_detail(&db, cpu));
         let _ = std::fs::remove_file(&db);
         let g = g.unwrap();
-        assert!(!g.link.is_empty());
-        assert!(g.link[0].contains("Gen3 x16 under load"), "{:?}", g.link);
+        let (line, _) = g.link.as_ref().expect("a GPU run has a link line");
+        assert!(line.contains("Gen3 x16 under load"), "{line}");
         assert!(g.warnings.iter().any(|w| w.contains("below the slot's capability")), "{:?}", g.warnings);
-        assert!(c.unwrap().link.is_empty());
+        assert!(c.unwrap().link.is_none());
+    }
+
+    #[test]
+    fn link_lines_hover_holds_the_throughput_lines_and_notes() {
+        use store::{LinkCaps, LinkHealth, LinkSubject, LinkThroughput, LinkVerdict};
+        let mut h = LinkHealth {
+            subject: LinkSubject::Gpu { name: "RTX".into() },
+            loaded_gen: Some(4),
+            loaded_width: Some(16),
+            caps: LinkCaps {
+                slot_max_gen: Some(3),
+                slot_max_width: Some(16),
+                device_max_gen: Some(4),
+                device_max_width: Some(16),
+            },
+            verdict: LinkVerdict::AtCapability,
+            slot_limited: true,
+            throughput: vec![LinkThroughput { name: "h2d".into(), gbs: 20.0, theoretical_gbs: Some(31.5), pct: Some(63.5) }],
+        };
+        let (line, hover) = link_lines(&h);
+        assert_eq!(line, h.summary_line());
+        let mut want = h.throughput_lines();
+        want.extend(h.notes());
+        assert_eq!(want.len(), 2, "{want:?}");
+        assert_eq!(hover, want.join("\n"));
+        assert!(!hover.contains(&line));
+        h.throughput.clear();
+        h.slot_limited = false;
+        assert_eq!(link_lines(&h).1, "");
+    }
+
+    fn subject(label: &str, steady: bool, slope: Option<f64>, time_to_steady_s: Option<f64>) -> store::ThermalSubject {
+        let fit = analysis::thermal::ThermalFit {
+            baseline_kind: analysis::thermal::BaselineKind::Idle,
+            baseline_temp_c: 40.4,
+            baseline_power_w: None,
+            load_s: 300.0,
+            peak_temp_c: 82.2,
+            steady_window_s: 60.0,
+            steady_temp_c: 78.6,
+            steady_power_w: None,
+            rise_c: 38.0,
+            slope_c_per_min: slope,
+            steady,
+            time_to_steady_s,
+            c_per_w: None,
+            cooldown: None,
+            ambient_c: None,
+            over_ambient_c: None,
+        };
+        store::ThermalSubject { label: label.into(), temp_channel: "amd.tctl".into(), power_channel: None, fit }
+    }
+
+    #[test]
+    fn thermal_short_names_the_sensor_and_the_steadiness() {
+        let cpu = |steady, slope, tts| thermal_short(&subject("CPU package", steady, slope, tts));
+        assert_eq!(cpu(true, Some(0.0), Some(95.0)), "CPU temperature: 40 \u{2192} 79 \u{b0}C, peak 82 \u{b0}C, steady after 95 s");
+        assert!(cpu(true, Some(0.0), Some(200.0)).ends_with(", steady after 3m"), "{}", cpu(true, Some(0.0), Some(200.0)));
+        assert!(cpu(true, Some(0.0), None).ends_with(", steady"));
+        assert!(cpu(false, Some(1.5), None).ends_with(", NOT steady"));
+        assert!(cpu(false, None, None).ends_with(", steadiness unknown"));
+        assert!(cpu(true, None, Some(30.0)).ends_with(", steadiness unknown"), "unknown slope wins");
+        assert!(thermal_short(&subject("GPU RTX 4090", true, Some(0.0), None)).starts_with("GPU temperature: "));
+        assert!(thermal_short(&subject("GPU", true, Some(0.0), None)).starts_with("GPU temperature: "));
+        assert!(thermal_short(&subject("Memory", true, Some(0.0), None)).starts_with("Memory: "));
+    }
+
+    #[test]
+    fn toggle_all_cycles_none_all_none_and_reports_the_partial_state() {
+        let mut h = HistoryView::new();
+        let rows: Vec<RunRow> = (1..=3)
+            .map(|id| {
+                let mut r = row(&[]);
+                r.id = id;
+                r
+            })
+            .collect();
+        h.texts = rows.iter().map(|r| RowText::new(r, false)).collect();
+        h.rows = rows;
+        assert!(!h.all_checked() && !h.some_checked());
+        h.toggle_all();
+        assert!(h.all_checked() && !h.some_checked());
+        assert_eq!(h.checked().len(), 3);
+        h.toggle_all();
+        assert!(h.checked().is_empty() && !h.all_checked());
+        h.set_checked(2, true);
+        assert!(!h.all_checked() && h.some_checked(), "one of three ticked is the indeterminate state");
+        h.toggle_all();
+        assert!(h.all_checked(), "a partial selection is completed, not cleared");
+        // No rows: nothing to tick, never "all".
+        let mut empty = HistoryView::new();
+        empty.toggle_all();
+        assert!(!empty.all_checked() && empty.checked().is_empty());
+    }
+
+    #[test]
+    fn active_filters_count_mode_and_last() {
+        let mut h = HistoryView::new();
+        assert_eq!(h.active_filters(), 0);
+        h.mode = Some(Mode::Bench);
+        assert_eq!(h.active_filters(), 1);
+        h.limit = 50;
+        assert_eq!(h.active_filters(), 2);
+        h.mode = None;
+        h.limit = DEFAULT_LIMIT;
+        assert_eq!(h.active_filters(), 0);
+    }
+
+    #[test]
+    fn open_compare_and_show_list_switch_pages() {
+        let mut h = HistoryView::new();
+        assert_eq!(h.page(), HistoryPage::List);
+        h.open_compare(vec![1, 2]);
+        assert_eq!(h.page(), HistoryPage::Compare);
+        h.show_list();
+        assert_eq!(h.page(), HistoryPage::List);
+        // A drop or paste import returns to the list, where its result lines are, even when it is refused.
+        h.open_compare(vec![1]);
+        h.set_import_blocked(true);
+        h.import_paths(Path::new("none.db"), &[PathBuf::from("x.sbrun")]);
+        assert_eq!(h.page(), HistoryPage::List);
+    }
+
+    #[test]
+    fn a_failed_import_leaves_the_list_fresh() {
+        let mut h = HistoryView::new();
+        h.stale = false;
+        h.import_paths(Path::new("nonexistent-dir/none.db"), &[PathBuf::from("x.txt")]);
+        assert!(!h.is_stale(), "a failed import changes nothing");
+        h.mark_stale();
+        assert!(h.is_stale());
     }
 }

@@ -16,9 +16,6 @@ const CHART_HEIGHT: f32 = 260.0;
 const CAP_HALF_WIDTH: f64 = 0.1;
 const JITTER_SPAN: f64 = 0.16;
 
-/// Shown instead of the view while no runs are selected.
-pub const EMPTY_HINT: &str = "Tick runs in History, then press Compare.";
-
 /// GUI table headers, same length and order as [`GROUP_COLUMNS`] (the CLI's names).
 pub const GROUP_HEADERS: [&str; 11] =
     ["Label", "Runs", "Repeats", "Errors", "Score", "Mean", "95% CI", "CV", "Min", "Max", "Vs baseline"];
@@ -37,6 +34,17 @@ pub const THERMAL_HEADERS: [&str; 11] = [
     "Vs baseline",
     "Cooldown",
 ];
+
+/// Columns of the group table that are shown: indices into [`GROUP_HEADERS`] / the store's `GROUP_COLUMNS` (CV, Min
+/// and Max are left out).
+pub const GROUP_SHOWN: [usize; 8] = [0, 1, 2, 3, 4, 5, 6, 10];
+
+/// Columns of the thermal table that are shown: indices into [`THERMAL_HEADERS`] / the store's `THERMAL_COLUMNS`. The
+/// others (Start temp, Over ambient, Time to steady, Cooldown) are the hover of the Steady cell.
+pub const THERMAL_SHOWN: [usize; 7] = [0, 1, 2, 4, 5, 8, 9];
+
+/// Index of the Steady column in [`THERMAL_HEADERS`] (it carries the hover with the dropped columns).
+const THERMAL_STEADY: usize = 4;
 
 const CI_HOVER: &str = "95% CI of the mean; optimistic when a label has several runs";
 
@@ -279,7 +287,8 @@ impl CompareView {
 
     fn header(&mut self, ui: &mut egui::Ui) {
         let ids = self.run_ids.iter().map(|i| format!("#{i}")).collect::<Vec<_>>().join(", ");
-        ui.label(format!("Runs: {ids}"));
+        let n = self.run_ids.len();
+        ui.label(if n == 1 { "1 run".to_string() } else { format!("{n} runs") }).on_hover_text(ids);
         // The store resolves "no baseline" to the first group, so that entry is shown under the first group's label.
         let (first, others): (String, Vec<String>) = match &self.result {
             Some(Ok(r)) => (
@@ -317,29 +326,38 @@ impl CompareView {
         }
     }
 
+    /// The "Peak before regression" section: only for a successful comparison whose regression has at least two
+    /// configs (a single config has no progression to show); a regression error is always shown.
     fn regression_ui(&mut self, ui: &mut egui::Ui) {
         if !matches!(self.result, Some(Ok(_))) {
             return;
         }
-        egui::CollapsingHeader::new("Peak before regression").default_open(true).show(ui, |ui| {
-            let mut p = self.params;
-            ui.horizontal_wrapped(|ui| {
-                ui.label("Drop");
-                ui.add(egui::DragValue::new(&mut p.drop_pct).range(0.1..=50.0).speed(0.1).suffix(" %"))
-                    .on_hover_text("Throughput drop that counts as a regression");
-                ui.label("Clock tolerance");
-                ui.add(egui::DragValue::new(&mut p.clock_tol_pct).range(0.0..=50.0).speed(0.1).suffix(" %"))
-                    .on_hover_text("Clock change allowed between configs");
-            });
-            if p != self.params {
-                self.set_regression_params(p);
+        match &self.regression {
+            None => return,
+            Some(Err(e)) => {
+                ui.colored_label(theme::error(ui), e);
+                return;
             }
-            match &self.regression {
-                None => {}
-                Some(Err(e)) => {
-                    ui.colored_label(theme::error(ui), e);
+            Some(Ok(r)) if r.progression.configs.len() < 2 => return,
+            Some(Ok(_)) => {}
+        }
+        egui::CollapsingHeader::new("Peak before regression").default_open(false).show(ui, |ui| {
+            egui::CollapsingHeader::new("Thresholds").id_salt("compare-thresholds").default_open(false).show(ui, |ui| {
+                let mut p = self.params;
+                ui.horizontal_wrapped(|ui| {
+                    ui.label("Drop");
+                    ui.add(egui::DragValue::new(&mut p.drop_pct).range(0.1..=50.0).speed(0.1).suffix(" %"))
+                        .on_hover_text("Throughput drop that counts as a regression");
+                    ui.label("Clock tolerance");
+                    ui.add(egui::DragValue::new(&mut p.clock_tol_pct).range(0.0..=50.0).speed(0.1).suffix(" %"))
+                        .on_hover_text("Clock change allowed between configs");
+                });
+                if p != self.params {
+                    self.set_regression_params(p);
                 }
-                Some(Ok(r)) => crate::regression_view::ui(ui, r),
+            });
+            if let Some(Ok(r)) = &self.regression {
+                crate::regression_view::ui(ui, r);
             }
         });
     }
@@ -363,12 +381,11 @@ impl CompareView {
             self.recompute(db);
         }
         if self.run_ids.is_empty() {
-            ui.weak(EMPTY_HINT);
             return;
         }
         self.header(ui);
         let ok = matches!(self.result, Some(Ok(_)));
-        if let Some(fmt) = export::buttons(ui, ok) {
+        if let Some(export::ExportAction::Report(fmt)) = export::export_menu(ui, ok, false) {
             self.export(fmt);
         }
         export::result_ui(ui, &self.export_result);
@@ -414,8 +431,8 @@ fn report_ui(ui: &mut egui::Ui, r: &CompareReport, workloads: &[(String, String)
     ui.label(format!("Workload: {}", workload_name(workloads, &r.workload_id)));
     egui::Grid::new("compare-table").striped(true).show(ui, |ui| {
         debug_assert_eq!(GROUP_HEADERS.len(), GROUP_COLUMNS.len());
-        for (j, h) in GROUP_HEADERS.into_iter().enumerate() {
-            let resp = ui.strong(h);
+        for j in GROUP_SHOWN {
+            let resp = ui.strong(GROUP_HEADERS[j]);
             match j {
                 6 => {
                     resp.on_hover_text(CI_HOVER);
@@ -428,8 +445,10 @@ fn report_ui(ui: &mut egui::Ui, r: &CompareReport, workloads: &[(String, String)
         }
         ui.end_row();
         for i in 0..r.groups.len() {
-            let cells = group_cells(r, i);
-            for (j, c) in cells.into_iter().enumerate() {
+            let mut cells = group_cells(r, i);
+            for j in GROUP_SHOWN {
+                // Cell `j` of the store's list; the per-column cases below match on that store index.
+                let c = std::mem::take(&mut cells[j]);
                 let resp = match j {
                     0 if i == r.baseline => ui.label(egui::RichText::new(c).strong()),
                     10 if i != r.baseline => ui.label(vs_text(r.groups[i].vs_baseline.as_ref())),
@@ -461,18 +480,34 @@ fn report_ui(ui: &mut egui::Ui, r: &CompareReport, workloads: &[(String, String)
         ui.strong("Thermal")
             .on_hover_text("Compare only runs with the same idle start, fans and room temperature");
         egui::Grid::new("compare-thermal").striped(true).show(ui, |ui| {
-            for h in THERMAL_HEADERS {
-                ui.strong(h);
+            for j in THERMAL_SHOWN {
+                ui.strong(THERMAL_HEADERS[j]);
             }
             ui.end_row();
             for i in 0..r.thermal.len() {
-                for cell in thermal_cells(r, i) {
-                    ui.label(cell);
+                let (shown, dropped) = thermal_shown(&thermal_cells(r, i));
+                for (j, cell) in THERMAL_SHOWN.into_iter().zip(shown) {
+                    let resp = ui.label(cell);
+                    if j == THERMAL_STEADY {
+                        resp.on_hover_text(&dropped);
+                    }
                 }
                 ui.end_row();
             }
         });
     }
+}
+
+/// The shown cells of a thermal row (`cells` in the store's order, one per [`THERMAL_SHOWN`] entry) and the hover of
+/// its Steady cell: one "{header}: {value}" line per column that is not shown.
+fn thermal_shown(cells: &[String]) -> (Vec<String>, String) {
+    let shown = THERMAL_SHOWN.iter().map(|&j| cells[j].clone()).collect();
+    let hover = (0..cells.len())
+        .filter(|j| !THERMAL_SHOWN.contains(j))
+        .map(|j| format!("{}: {}", THERMAL_HEADERS[j], cells[j]))
+        .collect::<Vec<_>>()
+        .join("\n");
+    (shown, hover)
 }
 
 fn chart(ui: &mut egui::Ui, r: &CompareReport) {
@@ -570,8 +605,115 @@ mod tests {
 
     #[test]
     fn headers_match_store_columns() {
+        // The headers pair with the store's 11-wide lists by index; the shown columns are index maps into them.
         assert_eq!(GROUP_HEADERS.len(), GROUP_COLUMNS.len());
         assert_eq!(THERMAL_HEADERS.len(), store::compare::THERMAL_COLUMNS.len());
+        assert_eq!(GROUP_SHOWN.len(), 8);
+        assert!(GROUP_SHOWN.iter().all(|&j| j < GROUP_COLUMNS.len()));
+        assert_eq!(GROUP_COLUMNS[GROUP_SHOWN[6]], "±CI95");
+        assert_eq!(GROUP_HEADERS[GROUP_SHOWN[6]], "95% CI");
+        assert_eq!(GROUP_COLUMNS[GROUP_SHOWN[GROUP_SHOWN.len() - 1]], "vs baseline");
+        assert_eq!(GROUP_COLUMNS[GROUP_SHOWN[5]], "mean");
+        assert_eq!(THERMAL_SHOWN.len(), 7);
+        assert!(THERMAL_SHOWN.iter().all(|&j| j < store::compare::THERMAL_COLUMNS.len()));
+        assert_eq!(store::compare::THERMAL_COLUMNS[THERMAL_SHOWN[THERMAL_SHOWN.len() - 1]], "vs baseline");
+        assert_eq!(store::compare::THERMAL_COLUMNS[THERMAL_SHOWN[5]], "°C/W");
+        assert_eq!(store::compare::THERMAL_COLUMNS[THERMAL_SHOWN[3]], "steady");
+        assert_eq!(THERMAL_SHOWN[3], THERMAL_STEADY);
+        // Both maps ascend, so the shown columns keep the store's order.
+        assert!(GROUP_SHOWN.windows(2).all(|w| w[0] < w[1]));
+        assert!(THERMAL_SHOWN.windows(2).all(|w| w[0] < w[1]));
+    }
+
+    /// A one-group report with one thermal row (every optional value present except the cooldown).
+    fn thermal_report() -> CompareReport {
+        use store::compare::{GroupReport, ThermalRow};
+        let fit = analysis::thermal::ThermalFit {
+            baseline_kind: analysis::thermal::BaselineKind::Idle,
+            baseline_temp_c: 40.0,
+            baseline_power_w: Some(20.0),
+            load_s: 300.0,
+            peak_temp_c: 80.0,
+            steady_window_s: 60.0,
+            steady_temp_c: 78.0,
+            steady_power_w: Some(120.0),
+            rise_c: 38.0,
+            slope_c_per_min: Some(0.0),
+            steady: true,
+            time_to_steady_s: Some(100.0),
+            c_per_w: Some(0.3),
+            cooldown: None,
+            ambient_c: Some(22.0),
+            over_ambient_c: Some(56.0),
+        };
+        let subject =
+            store::ThermalSubject { label: "CPU package".into(), temp_channel: "amd.tctl".into(), power_channel: None, fit };
+        CompareReport {
+            workload_id: "w".into(),
+            baseline: 0,
+            groups: vec![GroupReport {
+                group: analysis::ConfigGroup { label: Some("a".into()), run_ids: vec![7], samples: vec![1.0], stats: None },
+                run_means: Vec::new(),
+                errors: 0,
+                vs_baseline: None,
+                score: None,
+                score_caveats: Vec::new(),
+                ops_unit: "ops".into(),
+            }],
+            notes: Vec::new(),
+            mixed: None,
+            thermal: vec![ThermalRow { group: 0, run_id: 7, subject, vs_baseline_pct: Some(5.0) }],
+            ops_unit: "ops".into(),
+        }
+    }
+
+    #[test]
+    fn thermal_shown_lines_up_with_the_shown_headers() {
+        let r = thermal_report();
+        let cells = thermal_cells(&r, 0);
+        assert_eq!(cells.len(), THERMAL_HEADERS.len());
+        let (shown, hover) = thermal_shown(&cells);
+        assert_eq!(shown.len(), THERMAL_SHOWN.len());
+        let at = |header: &str| THERMAL_SHOWN.iter().position(|&j| THERMAL_HEADERS[j] == header).expect(header);
+        assert_eq!(shown[at("Label")], "a");
+        assert_eq!(shown[at("Run")], "7");
+        assert_eq!(shown[at("°C/W")], "0.300");
+        assert_eq!(shown[at("Vs baseline")], "+5.0 %");
+        assert_eq!(shown[at("Steady")], cells[THERMAL_STEADY]);
+        // The Steady hover holds the four columns that are not shown, with their headers.
+        let lines: Vec<&str> = hover.lines().collect();
+        assert_eq!(lines.len(), 4, "{hover}");
+        for (line, j) in lines.iter().zip([3, 6, 7, 10]) {
+            assert_eq!(*line, format!("{}: {}", THERMAL_HEADERS[j], cells[j]));
+        }
+        assert!(hover.contains("Over ambient: +56.0 °C"), "{hover}");
+    }
+
+    #[test]
+    fn thermal_table_renders_only_the_shown_columns() {
+        let r = thermal_report();
+        let lines = crate::monitor::test_text::rendered_lines(1400.0, |ui| report_ui(ui, &r, &[]));
+        let has = |t: &str| lines.iter().any(|l| l == t);
+        for j in THERMAL_SHOWN {
+            assert!(has(THERMAL_HEADERS[j]), "missing header {}: {lines:?}", THERMAL_HEADERS[j]);
+        }
+        for j in (0..THERMAL_HEADERS.len()).filter(|j| !THERMAL_SHOWN.contains(j)) {
+            assert!(!has(THERMAL_HEADERS[j]), "dropped header shown: {}", THERMAL_HEADERS[j]);
+        }
+        assert!(has("0.300"), "{lines:?}");
+        assert!(!has("+56.0 °C"), "{lines:?}");
+    }
+
+    #[test]
+    fn group_table_renders_only_the_shown_columns() {
+        let r = thermal_report();
+        let lines = crate::monitor::test_text::rendered_lines(1400.0, |ui| report_ui(ui, &r, &[]));
+        for j in GROUP_SHOWN {
+            assert!(lines.iter().any(|l| l == GROUP_HEADERS[j]), "missing {}: {lines:?}", GROUP_HEADERS[j]);
+        }
+        for j in (0..GROUP_HEADERS.len()).filter(|j| !GROUP_SHOWN.contains(j)) {
+            assert!(!lines.iter().any(|l| l == GROUP_HEADERS[j]), "dropped header shown: {}", GROUP_HEADERS[j]);
+        }
     }
 
     #[test]

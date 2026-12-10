@@ -10,6 +10,18 @@ All notable changes to Stressbench are documented here. The format follows Keep 
 - `cpu.memory` (CPU + Memory): an application-style workload that loads the cores and RAM together and checks every
   step; listed under System in the GUI. It has no reference score until one is measured.
 
+### Changed
+
+- GUI run setup: workload category tabs with Suites as a tab; each workload shows only the options that matter (core
+  selection in Options, no core pinning for non-CPU workloads, `storage.sustained` amount in GiB); duration chips with
+  Custom; "Save run to history" and the drive folder moved under Advanced and "Other folder…".
+- The GUI now always uses the automatic sensor and hardware-error sources and the default PawnIO module folder, and
+  offers only temperature and power abort limits. The other sources and limits (`--telemetry`, `--hw-errors`,
+  `--pawnio-modules`, `--abort-hw-errors`, `--abort-stall`, `--abort-sustain`, `--abort-channel`) remain in the CLI.
+- GUI results: Compare is part of History; one Export menu; shorter run details, failure line and thermal lines; fewer
+  columns in History, Compare and Track (Track uses the default window and thresholds).
+- GUI text cut to labels, values and warnings throughout.
+
 ## [0.2.0] - 2026-12-10
 
 ### Upgrading from 0.1.x

@@ -160,7 +160,7 @@ The verdicts are:
 Each row's throughput is shown in its own unit ("mixed units" when that configuration's own runs differ). The line
 under the table names the peak and the first regression, or says that none was detected. Notes list runs without a
 reference clock and the reason (for example "unpinned or recorded before LP tracking"). Flags and defaults are in
-[cli.md](cli.md). The GUI Compare view uses the same analysis.
+[cli.md](cli.md). The Compare page of the GUI History tab uses the same analysis.
 
 ## Load transitions
 
@@ -282,12 +282,13 @@ cooldown phases.
 
 ### Comparing thermal results
 
-`compare`, `report compare` and the GUI Compare view show one thermal row per compared run and subject (baseline and
+`compare`, `report compare` and the GUI Compare page show one thermal row per compared run and subject (baseline and
 steady temperature, rise, over ambient (when a room temperature was entered), time to steady, °C/W, cooldown) under
 the comparison table. Only runs recorded with a soak (an idle baseline or a cooldown) get a row. `vs baseline` is the change of °C/W against the mean °C/W of the baseline group's
 steady runs for the same subject; only runs with an idle baseline have a °C/W, and a run that did not reach steady state
 is marked `(not steady)`, gets no `vs baseline` and is left out of the baseline mean. Compare runs that started from the
-same idle state, fan profile and room temperature.
+same idle state, fan profile and room temperature. The GUI table shows the steady temperature, rise, °C/W and
+vs baseline; the other values are in the hover of the steady cell.
 
 Every `thermal-soak` run carries the label `thermal-soak` and the suite stores two workloads, so give each setup its own
 label and pick the workload:
@@ -298,7 +299,7 @@ stressbench suite run thermal-soak --label paste-b
 stressbench compare --workload cpu.heat --label paste-a --label paste-b
 ```
 
-In the GUI set the suite Label in the Run setup, then compare those labels in the Compare view.
+In the GUI set the suite Label in the Run setup, then compare those labels on the Compare page of the History tab.
 
 ## Frame-time analysis
 
@@ -446,8 +447,8 @@ series. The cpu and gpu roles carry clock and ops/MHz; the mem role shows throug
 series have no clock stretch or °C/W and never trigger the reminder. The GUI Track tab shows them as extra series headed
 `sys.power [cpu: cpu.heat, ops/s]`. The whole-run `sys.*` ops/s sums roles in mixed units.
 
-In the GUI: the Track tab shows the same series as `stressbench track` (label, workload, include-failed, last and the
-thresholds are editable). Each series has a chart of ops/s, clock and ops/MHz as a percentage of its first run. "Remind
+In the GUI: the Track tab shows the same series as `stressbench track` (label and workload are editable; failed runs,
+the 30-run window and the thresholds are the defaults). Each series has a chart of ops/s, clock and ops/MHz as a percentage of its first run. "Remind
 after" (default 7 days, 0 = off) is saved in `gui-settings.json`. At startup, after each run, after a bundle import and
 when switching tabs, the nav bar shows "baseline overdue: …" when a workload's newest series with the label `baseline`
 is older than that. Clicking it opens Track; ✕ hides it until restart. It never schedules or starts runs.
@@ -475,7 +476,7 @@ has thermal results, the comparison report also contains a Thermal table.
 - `--format html` (default) writes one self-contained HTML file. `--format md` writes Markdown.
 - Without `--out`, the report goes to a new file in `%LOCALAPPDATA%\Stressbench\reports` and its path is printed.
   File names are `run-<id>-<time>`, `suite-<id>-<time>` and `compare-<workload>-<time>`. `--out -` writes to standard output.
-- In the GUI, the History detail panel and the Compare view have **Export HTML** and **Export Markdown** buttons that
+- In the GUI, the History detail panel and the Compare page have an **Export** menu (HTML, Markdown) that
   write into the same reports folder.
 
 Reports contain the system information of the run (CPU model, GPUs, firmware strings). Check a report before you share
@@ -567,8 +568,8 @@ Run ids are the ids inside the bundle (`bundle info` lists them). Two warnings:
 
 ### In the GUI
 
-- **Save bundle**: in the History view, the detail panel of a run has a "Save bundle" button, and the run list has
+- **Save bundle**: in the History view, the Export menu of a run's detail panel has "Save bundle", and the run list has
   "Save bundle (n)" for the runs you ticked. The file goes to the bundles folder, redacted.
 - **Import**: drop one or more `.sbrun` files on the window, paste a path into the "Import bundle" section of the
-  History view, or pick a file from the bundles folder listed there. Dropping from Explorer works only when Explorer
+  History view ("Open bundles folder" opens the folder). Dropping from Explorer works only when Explorer
   also runs as administrator, because the GUI runs elevated.

@@ -1,23 +1,9 @@
-//! Report export helpers shared by the History and Compare views.
+//! Report export helpers shared by the History, Compare and live views.
 use crate::theme;
 use eframe::egui;
 use reportgen::Format;
 use std::path::{Path, PathBuf};
 use std::process::Command;
-
-/// Two small buttons "Export HTML" / "Export Markdown"; returns the clicked format.
-pub fn buttons(ui: &mut egui::Ui, enabled: bool) -> Option<Format> {
-    let mut clicked = None;
-    ui.horizontal(|ui| {
-        if ui.add_enabled(enabled, egui::Button::new("Export HTML").small()).clicked() {
-            clicked = Some(Format::Html);
-        }
-        if ui.add_enabled(enabled, egui::Button::new("Export Markdown").small()).clicked() {
-            clicked = Some(Format::Markdown);
-        }
-    });
-    clicked
-}
 
 /// What an entry of the "Export" menu asks for.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]

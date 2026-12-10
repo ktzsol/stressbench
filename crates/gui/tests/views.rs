@@ -1,7 +1,7 @@
 use eframe::egui;
 use gui::compare_view::CompareView;
 use gui::controller::{HwErrorsChoice, RunController, RunOptions, TelemetryChoice, default_registry, lock_live};
-use gui::history::HistoryView;
+use gui::history::{HistoryPage, HistoryView};
 use gui::live::StoreStatus;
 use gui::regression_view;
 use analysis::{RegressionKind, RegressionParams, Verdict};
@@ -311,7 +311,7 @@ fn history_save_and_import_bundle() {
     let path = h.bundle_result().cloned().unwrap().unwrap();
     assert_eq!(path.file_name().unwrap().to_string_lossy(), format!("stressbench-runs-{}-{}.sbrun", fx.a1, fx.b));
     assert!(path.exists());
-    assert_eq!(h.bundle_files().len(), 1);
+    assert_eq!(path.parent(), Some(tmp.as_path()), "the bundle goes to the bundles folder");
 
     let fresh = std::env::temp_dir().join(format!("sb-gui-views-{}.db", uuid::Uuid::new_v4()));
     let mut h2 = HistoryView::new();
@@ -320,6 +320,7 @@ fn history_save_and_import_bundle() {
     assert_eq!(h2.import_results().len(), 1);
     let ok = h2.import_results()[0].clone().unwrap();
     assert!(ok.contains("imported 2 runs as #"), "{ok}");
+    assert!(h2.is_stale(), "an import refreshes the list");
     frame(&mut |ui| {
         h2.ui(ui, &fresh, &[], &[]);
     });
@@ -495,5 +496,63 @@ fn history_detail_renders() {
         h.ui(ui, &fx.path, &[("cpu.clock".to_string(), "CPU Clock".to_string())], &[("CPU", vec![0])]);
     });
     assert_eq!(h.detail_id(), Some(fx.a1));
+    remove_db(&fx.path);
+}
+
+#[test]
+fn history_compare_subview_renders() {
+    let fx = fixture();
+    let workloads = vec![("cpu.clock".to_string(), "CPU Clock".to_string())];
+    let groups = vec![("CPU", vec![0usize])];
+    let mut h = HistoryView::new();
+    h.refresh(&fx.path);
+    assert_eq!(h.page(), HistoryPage::List);
+    h.open_compare(vec![fx.a1, fx.a2, fx.b]);
+    assert_eq!(h.page(), HistoryPage::Compare);
+    frame(&mut |ui| {
+        h.ui(ui, &fx.path, &workloads, &groups);
+    });
+    frame_sized(egui::vec2(960.0, 600.0), &mut |ui| {
+        h.ui(ui, &fx.path, &workloads, &groups);
+    });
+    assert_eq!(h.page(), HistoryPage::Compare, "drawing the comparison does not leave the page");
+    assert!(h.compare().result().expect("compared").is_ok());
+    assert_eq!(h.compare().result().unwrap().as_ref().unwrap().groups.len(), 2);
+    // A drop or paste import goes back to the list, where its result is shown.
+    h.import_paths(&fx.path, &[std::env::temp_dir().join("x.txt")]);
+    assert_eq!(h.page(), HistoryPage::List);
+    frame(&mut |ui| {
+        h.ui(ui, &fx.path, &workloads, &groups);
+    });
+    assert_eq!(h.page(), HistoryPage::List);
+    assert_eq!(h.rows().len(), 4);
+    h.open_compare(vec![fx.a1, 9999]);
+    frame(&mut |ui| {
+        h.ui(ui, &fx.path, &workloads, &groups);
+    });
+    assert!(h.compare().result().unwrap().is_err());
+    h.show_list();
+    assert_eq!(h.page(), HistoryPage::List);
+    remove_db(&fx.path);
+}
+
+#[test]
+fn track_controls_render() {
+    let fx = fixture();
+    let workloads = vec![("cpu.clock".to_string(), "CPU Clock".to_string())];
+    let mut track = gui::track_view::TrackView::new();
+    let mut days = 7.0;
+    frame(&mut |ui| {
+        track.ui(ui, &fx.path, &mut days, &workloads);
+    });
+    frame_sized(egui::vec2(960.0, 600.0), &mut |ui| {
+        track.ui(ui, &fx.path, &mut days, &workloads);
+    });
+    assert!(track.result().expect("recomputed").is_ok());
+    // The controls the GUI no longer has stay at their defaults.
+    let req = track.request(days, chrono::Utc::now());
+    assert_eq!(req.last, gui::track_view::DEFAULT_LAST);
+    assert!(!req.include_failed);
+    assert_eq!(gui::track_view::TrackView::params(), analysis::longitudinal::LongParams::default());
     remove_db(&fx.path);
 }
