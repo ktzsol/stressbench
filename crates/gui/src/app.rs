@@ -1786,6 +1786,17 @@ fn curated_option(
                 );
             });
         }
+        (Widget::MibAsGib, FieldKind::Integer { min, max }, FieldValue::Int(v)) => {
+            let lo = ((min.unwrap_or(1024) + 1023) / 1024).max(1);
+            let hi = (max.unwrap_or(i64::MAX) / 1024).max(lo);
+            let mut gib = *v / 1024;
+            ui.horizontal(|ui| {
+                ui.label(e.label);
+                if ui.add(egui::DragValue::new(&mut gib).range(lo..=hi).suffix(" GiB")).changed() {
+                    *v = gib * 1024;
+                }
+            });
+        }
         (Widget::Number(suffix), FieldKind::Number { min, max }, FieldValue::Num(v)) => {
             ui.horizontal(|ui| {
                 ui.label(e.label);
@@ -2403,6 +2414,15 @@ mod tests {
             }
             a.ctrl.shutdown();
         }
+    }
+
+    #[test]
+    fn mib_option_shows_in_gib() {
+        let mut a = app();
+        let default = schema_default(&a, "storage.sustained", "file_mib").as_i64().unwrap();
+        assert_eq!(default, 65536);
+        assert_eq!(default / 1024, 64);
+        a.ctrl.shutdown();
     }
 
     #[test]

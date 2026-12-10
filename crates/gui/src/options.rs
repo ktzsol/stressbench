@@ -7,6 +7,8 @@ pub(crate) enum Widget {
     Choice(&'static [(&'static str, &'static str)]),
     /// Integer/number param shown as a DragValue with this suffix ("" for none); range from the schema.
     Number(&'static str),
+    /// Integer MiB param shown and edited in whole GiB (value = GiB x 1024).
+    MibAsGib,
     /// Boolean param shown as a checkbox.
     Toggle,
     /// Storage folder param: the existing `volume_picker`.
@@ -57,7 +59,7 @@ static STORAGE_RESPONSIVENESS: [Shown; 2] = [
     shown_entry("kernel", "Access", Widget::Choice(&[("read", "Read"), ("write", "Write"), ("mixed", "Mixed")])),
 ];
 static STORAGE_SUSTAINED: [Shown; 2] =
-    [shown_entry("dir", "Drive to test", Widget::Drive), shown_entry("file_mib", "Amount to write", Widget::Number(" MiB"))];
+    [shown_entry("dir", "Drive to test", Widget::Drive), shown_entry("file_mib", "Amount to write", Widget::MibAsGib)];
 static SYS_POWER: [Shown; 1] = [shown_entry("gpu_device", "GPU", Widget::Gpu)];
 static GPU_COMPUTE: [Shown; 2] = [
     shown_entry("math", "Math", Widget::Choice(&[("fp32", "FP32"), ("fp16", "FP16"), ("int32", "INT32")])),
@@ -125,6 +127,10 @@ mod tests {
                         assert_eq!(have, want, "{}.{}: enum values differ from the schema", d.id, e.key);
                     }
                     Widget::Number(_) => assert!(matches!(ty, "integer" | "number"), "{}.{}: {ty}", d.id, e.key),
+                    Widget::MibAsGib => {
+                        assert_eq!(ty, "integer", "{}.{}", d.id, e.key);
+                        assert!(e.key.ends_with("_mib"), "{}.{}", d.id, e.key);
+                    }
                     Widget::Toggle => assert_eq!(ty, "boolean", "{}.{}", d.id, e.key),
                     Widget::Drive => assert_eq!(ty, "string", "{}.{}", d.id, e.key),
                     Widget::Gpu => {
