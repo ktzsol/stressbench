@@ -311,7 +311,7 @@ impl State {
         let mut ordered = true;
         let mut bad = 0u64;
         let mut first: Option<String> = None;
-        for (rec, out) in self.recs.iter().zip(self.raw.chunks_exact_mut(REC_RAW)) {
+        for (rec, out) in self.recs.iter().zip(self.raw.as_chunks_mut::<REC_RAW>().0) {
             ordered &= rec.key >= prev;
             prev = rec.key;
             let w = rec.key ^ rec.payload.rotate_left(32);
