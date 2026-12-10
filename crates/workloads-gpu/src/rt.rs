@@ -9,6 +9,7 @@ use crate::DEVICE_TEXT;
 use crate::api::ApiSwitch;
 use crate::chain::{MAX_SUBMIT_MS, param_bool, param_i64, param_u64, xorshift64star};
 use crate::check::{EqCheck, describe_report};
+use crate::diag;
 use crate::backend::{
     AccelInstance, Bind, BufCopy, BufKind, DisplayFrame, GpuAccel, GpuBackend, Job, MAX_TIMED_FRAMES, Mesh, Pass,
     QueueNeed, Shader,
@@ -410,6 +411,18 @@ struct Prepared<B: GpuBackend> {
     /// What prepare's warm-up did; None when no warm-up ran (the device does not need one).
     #[cfg_attr(not(test), allow(dead_code))]
     warmup: Option<WarmUpLog>,
+    /// Check submits so far (STRESSBENCH_RAY_DIAG log/dump numbering).
+    diag_seq: u64,
+    /// Failure dumps written so far (STRESSBENCH_RAY_DIAG=dump, capped).
+    diag_dumps: u32,
+}
+
+/// STRESSBENCH_RAY_DIAG=dump: write `words` as raw little-endian u32; a failure is logged, never propagated.
+fn diag_write(path: &std::path::Path, words: &[u32]) {
+    let bytes: Vec<u8> = words.iter().flat_map(|w| w.to_le_bytes()).collect();
+    if let Err(e) = std::fs::write(path, bytes) {
+        eprintln!("RAYDIAG dump failed: {e}");
+    }
 }
 
 impl<B: GpuBackend> Prepared<B> {
@@ -529,13 +542,54 @@ impl<B: GpuBackend> Prepared<B> {
     fn check_submit(&mut self) -> Result<Option<f64>, WlError> {
         let ns = self.submit(self.frames, Mode::Check, 0, 1)?;
         let report = self.eq.read(&self.gpu)?;
+        self.diag_seq += 1;
+        if diag::on("log") {
+            let ms = ns.map_or_else(|| "na".to_string(), |n| format!("{:.4}", n / 1e6 / f64::from(self.frames)));
+            eprintln!("RAYDIAG seq={} F={} ms_per_frame={} count={}", self.diag_seq, self.frames, ms, report.count);
+        }
         if report.count > 0 {
             self.pending_errors = self.pending_errors.saturating_add(u64::from(report.count));
             if self.first.is_none() {
                 self.first = Some(describe_report(&report));
             }
+            if diag::on("dump") && self.diag_dumps < 3 {
+                self.diag_dump(report.count)?;
+            }
         }
         Ok(ns)
+    }
+
+    /// STRESSBENCH_RAY_DIAG=dump: write the failing frame (`out`, still intact: the check pass only reads it) and, for
+    /// the first dump, the golden frame as raw little-endian u32 files. File errors are logged, GPU errors propagate.
+    fn diag_dump(&mut self, count: u32) -> Result<(), WlError> {
+        let dir = diag::dir();
+        let mut words = vec![0u32; self.pixels as usize];
+        self.gpu.transfer(&[], &[BufCopy { src: &self.out, dst: &self.readback }], self.timeout)?;
+        self.gpu.read(&self.readback, &mut words)?;
+        let path = dir.join(format!("ray_got_{}.bin", self.diag_seq));
+        diag_write(&path, &words);
+        if self.diag_dumps == 0 {
+            self.gpu.transfer(&[], &[BufCopy { src: &self.golden, dst: &self.readback }], self.timeout)?;
+            self.gpu.read(&self.readback, &mut words)?;
+            diag_write(&dir.join("ray_golden.bin"), &words);
+        }
+        self.diag_dumps += 1;
+        eprintln!("RAYDIAG dump seq={} count={} file={}", self.diag_seq, count, path.display());
+        if diag::on("dump1") {
+            // Overwrites `out` (the got dump is already taken; the next check submit zero-fills it again).
+            self.diag_one_frame(&dir.join(format!("ray_b1_{}.bin", self.diag_seq)))?;
+            eprintln!("RAYDIAG dump1 seq={}", self.diag_seq);
+        }
+        Ok(())
+    }
+
+    /// STRESSBENCH_RAY_DIAG=dump1: a 1-frame CopyOut submit (no check pass), its pixels written to `path`.
+    fn diag_one_frame(&mut self, path: &std::path::Path) -> Result<(), WlError> {
+        self.submit(1, Mode::CopyOut, 0, 1)?;
+        let mut words = vec![0u32; self.pixels as usize];
+        self.gpu.read(&self.readback, &mut words)?;
+        diag_write(path, &words);
+        Ok(())
     }
 
     /// One `check_submit` and its per-frame ms: GPU time when available, else wall clock.
@@ -648,6 +702,13 @@ impl<B: GpuBackend> Prepared<B> {
             dispatches: 1,
             frame_times: false,
         };
+        if diag::on("dispjob") {
+            // STRESSBENCH_RAY_DIAG=dispjob: the display kernel as a plain job; no acquire, copy, blit or present.
+            let job = Job { zero: &[], copies_in: &[], stress: pass, check: None, copies_out: &[] };
+            self.gpu.run(&job, self.timeout)?;
+            v.frame = v.frame.wrapping_add(1);
+            return Ok(());
+        }
         let frame = DisplayFrame::Compute { pass, pixels: &v.pixels, pitch: v.pitch, width: w, height: h };
         if self.gpu.present(&mut v.display, &frame, self.timeout)? {
             v.shown += 1;
@@ -738,6 +799,8 @@ impl<B: GpuBackend> Workload for Rt<B> {
             first: None,
             hit_pct: 0.0,
             warmup: None,
+            diag_seq: 0,
+            diag_dumps: 0,
         };
         p.frames = p.calibrate_frames(target_ms)?;
 
@@ -755,9 +818,20 @@ impl<B: GpuBackend> Workload for Rt<B> {
         p.hit_pct = f64::from(st[0]) * 100.0 / pixels as f64;
 
         p.build_golden()?;
+        if diag::on("dump1") {
+            p.diag_one_frame(&diag::dir().join("ray_a1.bin"))?;
+        }
         if let Some(accel) = display_accel {
             let v = p.open_visible(accel)?;
             p.visible = Some(v);
+        }
+        if diag::on("log") {
+            eprintln!(
+                "RAYDIAG phase=golden-built F={} hit_pct={:.3} visible={}",
+                p.frames,
+                p.hit_pct,
+                p.visible.is_some()
+            );
         }
         // Devices that start slow (NVIDIA Vulkan): the last GPU work is the measured job itself (see RtFactory). The
         // visible window has its own message-pump thread, so it stays responsive meanwhile. frame_ns is cleared by
@@ -765,7 +839,7 @@ impl<B: GpuBackend> Workload for Rt<B> {
         // once the device is fast it is re-sized on the fast cost (golden rebuilt, RESIZE_CONFIRM_N check submits to
         // confirm the device stayed fast; if it fell back, one more warm-up). One deadline covers all of it. Not in
         // visible mode: there the larger F made a pre-existing visible-mode verify failure far more frequent.
-        if p.gpu.rt_needs_warmup() {
+        if p.gpu.rt_needs_warmup() && !diag::on("nowarm") {
             let deadline = Instant::now() + warmup_cap(target_ms);
             let first = p.warm_up(deadline, None, &ctx.cancel)?;
             let mut log = WarmUpLog { first, resize: None, confirm_ms: None, second: None };
@@ -773,6 +847,7 @@ impl<B: GpuBackend> Workload for Rt<B> {
             if let Some(fast_ms) = first.fast_ms
                 && first.switched
                 && p.visible.is_none()
+                && !diag::on("noresize")
                 && !ctx.cancel.is_cancelled()
                 && time_left >= first.secs
                 && let Some(f) = resized_frames(p.frames, target_ms, fast_ms)
@@ -793,9 +868,15 @@ impl<B: GpuBackend> Workload for Rt<B> {
                     }
                 }
             }
+            if diag::on("regolden") && p.visible.is_some() {
+                p.build_golden()?;
+            }
             p.warmup = Some(log);
             #[cfg(test)]
             eprintln!("gpu.ray prepare: F {} (warm-up log {:?})", p.frames, log);
+        }
+        if diag::on("log") {
+            eprintln!("RAYDIAG phase=prepare-done F={} seq={}", p.frames, p.diag_seq);
         }
         self.state = Some(p);
         Ok(())
@@ -816,13 +897,16 @@ impl<B: GpuBackend> Workload for Rt<B> {
         extra.extend(workload_api::frametime::encode(p.gpu.frame_ns()));
         // Visible mode: one untimed display frame after the measured and checked pass (frame_ns was read above).
         if let Some(mut v) = p.visible.take() {
-            let shown = p.show(&mut v);
+            let shown = if diag::on("noshow") { Ok(()) } else { p.show(&mut v) };
+            // STRESSBENCH_RAY_DIAG=prime: one unchecked single-frame trace submit after the display frame.
+            let primed = if diag::on("prime") { p.submit(1, Mode::Calibrate, 0, 1).map(|_| ()) } else { Ok(()) };
             let fps = v.meter.tick(start, p.frames);
             let (w, h, rays) = (p.params.width as u32, p.params.height as u32, p.params.rays as u32);
             let title = ray_title(B::API_NAME, w, h, rays, Some(fps));
             B::set_display_title(&v.display, &title);
             p.visible = Some(v);
             shown?;
+            primed?;
         }
         Ok(IterationResult { ops, bytes: 0, extra })
     }

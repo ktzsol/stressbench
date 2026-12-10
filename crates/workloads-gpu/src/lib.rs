@@ -10,6 +10,7 @@ mod check;
 #[cfg(windows)]
 #[allow(unsafe_code)]
 mod d3d12;
+mod diag;
 mod fp16;
 mod fp32;
 mod int;
