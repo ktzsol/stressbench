@@ -3,7 +3,20 @@
 All notable changes to Stressbench are documented here. The format follows Keep a Changelog
 (https://keepachangelog.com/en/1.1.0/) and the project uses Semantic Versioning.
 
-## [Unreleased]
+## [0.2.0] - 2026-12-10
+
+### Upgrading from 0.1.x
+
+- **Workload ids changed.** Most workloads were renamed or merged (see Changed below); the old ids are removed, with
+  no aliases. Update saved suites and scripts that name them. Runs stored by 0.1.x keep their old ids in History;
+  those ids have no reference any more, so those runs show no score.
+- **Scores are not comparable with 0.1.x captures** for: `cpu.clock` (new; its default `cycle` method runs every
+  worker on the same method in lockstep, and `chase` has a reference re-measured on 2026-12-09), `gpu.ray` on Vulkan
+  with an NVIDIA GPU (a warm-up now runs before measuring), `mem.bandwidth` (one reference per `kernel`; `read` keeps
+  its reference) and `gpu.raster` and `gpu.ray` on both APIs (new scenes, new references). `cpu.heat`, `mem.latency`,
+  `gpu.compute`, `storage.throughput` and `storage.responsiveness` keep their 0.1.x references. Compare 0.2.0 scores
+  only with runs made by 0.2.0.
+- The database schema is unchanged (version 10): a database used by 0.1.1 opens in 0.2.0 without an upgrade step.
 
 ### Added
 
@@ -194,5 +207,6 @@ First public release.
 - Scores are not comparable with Cinebench, 3DMark or other tools. Compare only runs made with Stressbench on the
   same options.
 
+[0.2.0]: https://github.com/ktzsol/stressbench/releases/tag/v0.2.0
 [0.1.1]: https://github.com/ktzsol/stressbench/releases/tag/v0.1.1
 [0.1.0]: https://github.com/ktzsol/stressbench/releases/tag/v0.1.0

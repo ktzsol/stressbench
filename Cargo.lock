@@ -48,7 +48,7 @@ checksum = "683d7910e743518b0e34f1186f92494becacb047c7b6bf616c96772180fef923"
 
 [[package]]
 name = "analysis"
-version = "0.1.1"
+version = "0.2.0"
 dependencies = [
  "serde",
  "serde_json",
@@ -363,7 +363,7 @@ checksum = "e0921b3876b3a1df8a1c9f912e7f94342458022c2e84288015893d83c4d62a79"
 
 [[package]]
 name = "cli"
-version = "0.1.1"
+version = "0.2.0"
 dependencies = [
  "analysis",
  "chrono",
@@ -743,7 +743,7 @@ dependencies = [
 
 [[package]]
 name = "engine"
-version = "0.1.1"
+version = "0.2.0"
 dependencies = [
  "chrono",
  "crossbeam-channel",
@@ -1076,7 +1076,7 @@ dependencies = [
 
 [[package]]
 name = "gui"
-version = "0.1.1"
+version = "0.2.0"
 dependencies = [
  "analysis",
  "chrono",
@@ -2002,7 +2002,7 @@ dependencies = [
 
 [[package]]
 name = "pawnio"
-version = "0.1.1"
+version = "0.2.0"
 dependencies = [
  "libloading 0.9.1",
  "serde",
@@ -2068,7 +2068,7 @@ checksum = "b4596b6d070b27117e987119b4dac604f3c58cfb0b191112e24771b2faeac1a6"
 
 [[package]]
 name = "platform"
-version = "0.1.1"
+version = "0.2.0"
 dependencies = [
  "pawnio",
  "serde",
@@ -2079,11 +2079,11 @@ dependencies = [
 
 [[package]]
 name = "plugin-abi"
-version = "0.1.1"
+version = "0.2.0"
 
 [[package]]
 name = "plugin-host"
-version = "0.1.1"
+version = "0.2.0"
 dependencies = [
  "engine",
  "libloading 0.9.1",
@@ -2096,7 +2096,7 @@ dependencies = [
 
 [[package]]
 name = "plugin-sample"
-version = "0.1.1"
+version = "0.2.0"
 dependencies = [
  "plugin-abi",
  "serde_json",
@@ -2301,7 +2301,7 @@ checksum = "d902046e6a28a1e4c3cab97258a0ce11e994903f01c2d97a9447a0b3df85f4f6"
 
 [[package]]
 name = "reportgen"
-version = "0.1.1"
+version = "0.2.0"
 dependencies = [
  "analysis",
  "chrono",
@@ -2558,7 +2558,7 @@ checksum = "a2eb9349b6444b326872e140eb1cf5e7c522154d69e7a0ffb0fb81c06b37543f"
 
 [[package]]
 name = "store"
-version = "0.1.1"
+version = "0.2.0"
 dependencies = [
  "analysis",
  "chrono",
@@ -2602,7 +2602,7 @@ dependencies = [
 
 [[package]]
 name = "suite"
-version = "0.1.1"
+version = "0.2.0"
 dependencies = [
  "engine",
  "humantime",
@@ -2641,7 +2641,7 @@ dependencies = [
 
 [[package]]
 name = "telemetry"
-version = "0.1.1"
+version = "0.2.0"
 dependencies = [
  "nvml-wrapper",
  "pawnio",
@@ -3256,7 +3256,7 @@ checksum = "1ebf944e87a7c253233ad6766e082e3cd714b5d03812acc24c318f549614536e"
 
 [[package]]
 name = "workload-api"
-version = "0.1.1"
+version = "0.2.0"
 dependencies = [
  "serde",
  "serde_json",
@@ -3265,7 +3265,7 @@ dependencies = [
 
 [[package]]
 name = "workloads-cpu"
-version = "0.1.1"
+version = "0.2.0"
 dependencies = [
  "jsonschema",
  "serde_json",
@@ -3274,7 +3274,7 @@ dependencies = [
 
 [[package]]
 name = "workloads-gpu"
-version = "0.1.1"
+version = "0.2.0"
 dependencies = [
  "ash",
  "jsonschema",
@@ -3285,7 +3285,7 @@ dependencies = [
 
 [[package]]
 name = "workloads-mem"
-version = "0.1.1"
+version = "0.2.0"
 dependencies = [
  "jsonschema",
  "platform",
@@ -3295,7 +3295,7 @@ dependencies = [
 
 [[package]]
 name = "workloads-storage"
-version = "0.1.1"
+version = "0.2.0"
 dependencies = [
  "jsonschema",
  "platform",
@@ -3305,7 +3305,7 @@ dependencies = [
 
 [[package]]
 name = "workloads-sys"
-version = "0.1.1"
+version = "0.2.0"
 dependencies = [
  "jsonschema",
  "serde_json",
