@@ -52,6 +52,9 @@ const CLOCK_IGNORE_CHASE: &[&str] = &["hash_buffer_kib", "hash_rounds", "mix_ste
 /// replaced an older one (7.656e8) that ran ~18% below the reference system. The gpu.ray vulkan row was re-measured
 /// the same day after prepare began warming NVIDIA Vulkan devices up (1.409e10 before: a blend of slow and fast
 /// phases).
+///
+/// cpu.memory row: measured 2026-12-10 on the reference system as the user runs it (same tune as above), 32 threads;
+/// values as measured.
 pub static REFERENCES: &[Reference] = &[
     Reference {
         workload_id: "cpu.heat",
@@ -99,6 +102,14 @@ pub static REFERENCES: &[Reference] = &[
         variant: "cycle",
         ops_per_sec: 3.300e10,
         params_json: r#"{"chase_hops":2000000,"chase_size_kib":8192,"hash_buffer_kib":256,"hash_rounds":1500,"method":"cycle","mix_steps":3700000,"sort_elements":65536,"sort_rounds":110}"#,
+        ignore_params: &[],
+    },
+    Reference {
+        workload_id: "cpu.memory",
+        version: "1.0.0",
+        variant: "",
+        ops_per_sec: 7.340e7,
+        params_json: r#"{"records":65536,"size_mib":256}"#,
         ignore_params: &[],
     },
     Reference {

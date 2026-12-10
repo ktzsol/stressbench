@@ -8,7 +8,7 @@ All notable changes to Stressbench are documented here. The format follows Keep 
 ### Added
 
 - `cpu.memory` (CPU + Memory): an application-style workload that loads the cores and RAM together and checks every
-  step; listed under System in the GUI. It has no reference score until one is measured.
+  step; listed under System in the GUI. Its runs are scored against a reference measured on the reference system.
 
 ### Changed
 

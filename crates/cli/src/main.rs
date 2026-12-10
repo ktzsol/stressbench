@@ -2187,7 +2187,7 @@ mod tests {
     /// Built-in (workload id, variant) pairs that wait for a reference the user measures on the reference system;
     /// "" = a workload without a variant selector. Remove an entry when its row lands in
     /// analysis::score::REFERENCES.
-    const AWAITING_REFERENCE: &[(&str, &str)] = &[("cpu.memory", "")];
+    const AWAITING_REFERENCE: &[(&str, &str)] = &[];
 
     /// Scores are only comparable while the reference matches the workload: a version bump or a changed default
     /// parameter must come with a new measurement. A workload that declares a variant selector needs one reference
