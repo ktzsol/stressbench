@@ -50,6 +50,21 @@ pub fn factories() -> Vec<Arc<dyn WorkloadFactory>> {
     ]
 }
 
+/// Hardware GPU names in `device` order (Windows high-performance DXGI order, software adapters skipped); the Vec
+/// position is the `device` param. Empty on error or off Windows. Cheap: no device is created.
+pub fn gpu_names() -> Vec<String> {
+    #[cfg(windows)]
+    {
+        d3d12::hw_adapters()
+            .map(|a| a.iter().map(|(_, d)| d3d12::adapter_name(d)).collect())
+            .unwrap_or_default()
+    }
+    #[cfg(not(windows))]
+    {
+        Vec::new()
+    }
+}
+
 /// The embedded FP32 kernel (SPIR-V), for sanity tests.
 #[doc(hidden)]
 pub fn fp32_spirv() -> &'static [u8] {
@@ -125,4 +140,13 @@ pub fn spike_device_info() -> Result<String, WlError> {
         i.timestamp_period_ns,
         i.shader_float16
     ))
+}
+
+#[cfg(test)]
+mod tests {
+    #[test]
+    fn gpu_names_does_not_panic() {
+        // Content is hardware-dependent; only the call itself is checked.
+        let _ = super::gpu_names();
+    }
 }

@@ -283,7 +283,7 @@ fn create_buffer(device: &ID3D12Device5, bytes: u64, kind: BufKind) -> Result<Bu
 }
 
 /// Reads the NUL-terminated UTF-16 adapter name.
-fn adapter_name(d: &DXGI_ADAPTER_DESC1) -> String {
+pub(crate) fn adapter_name(d: &DXGI_ADAPTER_DESC1) -> String {
     let n = d.Description.iter().position(|&c| c == 0).unwrap_or(d.Description.len());
     String::from_utf16_lossy(&d.Description[..n])
 }

@@ -56,8 +56,6 @@ pub struct GuiSettings {
     pub mode: Mode,
     /// Run duration in seconds.
     pub duration_secs: u64,
-    /// Worker threads (0 = auto).
-    pub threads: u32,
     /// Bench repeats.
     pub repeats: u32,
     /// Core-cycle dwell in seconds.
@@ -222,7 +220,6 @@ impl Default for GuiSettings {
             workload_id: None,
             mode: Mode::Stress,
             duration_secs: 60,
-            threads: 0,
             repeats: 3,
             cycle_dwell_secs: 30.0,
             telemetry: TelemetryChoice::Auto,
@@ -244,11 +241,10 @@ impl Default for GuiSettings {
 }
 
 impl GuiSettings {
-    /// Clamps values to the UI ranges. `max_threads` is an upper bound only.
-    pub fn sanitized(mut self, max_threads: u32) -> Self {
+    /// Clamps values to the UI ranges.
+    pub fn sanitized(mut self) -> Self {
         self.duration_secs = self.duration_secs.clamp(1, 86_400);
         self.repeats = self.repeats.clamp(1, 100);
-        self.threads = self.threads.min(max_threads);
         self.cycle_dwell_secs = if self.cycle_dwell_secs.is_nan() {
             30.0
         } else {
@@ -349,9 +345,9 @@ mod tests {
         let s: GuiSettings = serde_json::from_str("{}").unwrap();
         assert_eq!(s.load_ms, 250);
         assert_eq!(s.idle_ms, vec![2, 20, 200, 2000]);
-        let s = GuiSettings { load_ms: 5, idle_ms: vec![0, 7, 600_001], ..GuiSettings::default() }.sanitized(8);
+        let s = GuiSettings { load_ms: 5, idle_ms: vec![0, 7, 600_001], ..GuiSettings::default() }.sanitized();
         assert_eq!((s.load_ms, s.idle_ms), (10, vec![7]));
-        let s = GuiSettings { idle_ms: vec![0], ..GuiSettings::default() }.sanitized(8);
+        let s = GuiSettings { idle_ms: vec![0], ..GuiSettings::default() }.sanitized();
         assert_eq!(s.idle_ms, vec![2, 20, 200, 2000]);
     }
 
@@ -365,7 +361,7 @@ mod tests {
         save(&path, &s).unwrap();
         assert_eq!(load(&path).unwrap(), Some(s));
         let _ = std::fs::remove_dir_all(&dir);
-        let s = GuiSettings { idle_before_secs: 99_999, cooldown_secs: 99_999, ..GuiSettings::default() }.sanitized(8);
+        let s = GuiSettings { idle_before_secs: 99_999, cooldown_secs: 99_999, ..GuiSettings::default() }.sanitized();
         assert_eq!((s.idle_before_secs, s.cooldown_secs), (3600, 3600));
     }
 
@@ -413,13 +409,13 @@ mod tests {
         let s: GuiSettings =
             serde_json::from_str(r#"{"repeats": 0, "duration_secs": 0, "threads": 999, "cycle_dwell_secs": -1}"#)
                 .unwrap();
-        let s = s.sanitized(16);
-        assert_eq!((s.duration_secs, s.repeats, s.threads, s.cycle_dwell_secs), (1, 1, 16, 0.1));
+        let s = s.sanitized();
+        assert_eq!((s.duration_secs, s.repeats, s.cycle_dwell_secs), (1, 1, 0.1));
         let n = GuiSettings {
             cycle_dwell_secs: f64::NAN,
             ..GuiSettings::default()
         }
-        .sanitized(4);
+        .sanitized();
         assert_eq!(n.cycle_dwell_secs, 30.0);
     }
 
@@ -445,7 +441,7 @@ mod tests {
             abort: AbortSettings { power_w: f64::INFINITY, ..AbortSettings::default() },
             ..GuiSettings::default()
         }
-        .sanitized(4);
+        .sanitized();
         assert_eq!(g.abort.power_w, 250.0);
     }
 
@@ -516,7 +512,7 @@ mod tests {
         assert_eq!(d.theme, ThemeChoice::System);
         assert_eq!(d.workload_id, None);
         assert_eq!(d.mode, Mode::Stress);
-        assert_eq!((d.duration_secs, d.threads, d.repeats), (60, 0, 3));
+        assert_eq!((d.duration_secs, d.repeats), (60, 3));
         assert_eq!(d.cycle_dwell_secs, 30.0);
         assert_eq!(d.telemetry, TelemetryChoice::Auto);
         assert_eq!(d.hw_errors, HwErrorsChoice::Auto);
@@ -536,7 +532,7 @@ mod tests {
 
     #[test]
     fn reminder_days_sanitized() {
-        let fix = |v: f64| GuiSettings { track_reminder_days: v, ..GuiSettings::default() }.sanitized(8).track_reminder_days;
+        let fix = |v: f64| GuiSettings { track_reminder_days: v, ..GuiSettings::default() }.sanitized().track_reminder_days;
         assert_eq!(fix(f64::NAN), 7.0);
         assert_eq!(fix(-3.0), 0.0);
         assert_eq!(fix(1000.0), 365.0);

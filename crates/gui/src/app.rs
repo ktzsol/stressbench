@@ -5,10 +5,11 @@ use crate::controller::{
 };
 use crate::drives;
 use crate::export;
-use crate::form::{FieldKind, FieldValue, FormState, selected_option_hints};
+use crate::form::{Field, FieldKind, FieldValue, FormState, selected_option_hints};
 use crate::history::{HistoryAction, HistoryView};
 use crate::live::LiveStatus;
 use crate::monitor;
+use crate::options::{self, Widget};
 use crate::picker;
 use crate::settings::{self, GuiSettings, RunKind, WindowChoice};
 use crate::suite_run::{SuiteProgress, lock_suite, suite_score};
@@ -174,8 +175,10 @@ pub struct GuiApp {
     forms: HashMap<String, FormState>,
     mode: Mode,
     duration_secs: u64,
+    /// Worker threads: 0 (auto) except in smoke mode (never persisted, no control).
     threads: u32,
-    max_threads: u32,
+    /// Hardware GPU names in `device` order (see `workloads_gpu::gpu_names`); filled once at start.
+    gpu_names: Vec<String>,
     repeats: u32,
     pinning: Pinning,
     core_ids: Vec<u32>,
@@ -427,8 +430,6 @@ impl GuiApp {
                 }
             }
         }
-        let max_threads =
-            std::thread::available_parallelism().map_or(1, |n| u32::try_from(n.get()).unwrap_or(1));
         let (core_ids, core_lps): (Vec<u32>, Vec<usize>) = platform::cached()
             .topology
             .cores
@@ -451,7 +452,7 @@ impl GuiApp {
             mode: Mode::Stress,
             duration_secs: 60,
             threads: 0,
-            max_threads,
+            gpu_names: workloads_gpu::gpu_names(),
             repeats: 3,
             pinning,
             core_sel: vec![true; core_ids.len()],
@@ -517,7 +518,7 @@ impl GuiApp {
 
     /// Applies loaded settings and enables persistence to `path`. Not used in smoke mode.
     pub fn with_settings(mut self, settings: GuiSettings, path: std::path::PathBuf) -> Self {
-        let s = settings.sanitized(self.max_threads);
+        let s = settings.sanitized();
         if let Some(i) = s
             .workload_id
             .as_ref()
@@ -531,7 +532,6 @@ impl GuiApp {
         self.pinning = pinning_for_selection(id, Pinning::None, !self.core_ids.is_empty());
         self.mode = s.mode;
         self.duration_secs = s.duration_secs;
-        self.threads = s.threads;
         self.repeats = s.repeats;
         self.cycle_dwell_secs = s.cycle_dwell_secs;
         self.load_ms = s.load_ms;
@@ -596,7 +596,11 @@ impl GuiApp {
     /// list is known, else None.
     fn effective_pinning(&self) -> Pinning {
         match self.descriptors.get(self.selected) {
-            Some(d) if pinning_applies(d) && !self.core_ids.is_empty() => self.pinning,
+            // The screen shows PhysicalFirst as "All".
+            Some(d) if pinning_applies(d) && !self.core_ids.is_empty() => match self.pinning {
+                Pinning::PhysicalFirst => Pinning::None,
+                p => p,
+            },
             _ => Pinning::None,
         }
     }
@@ -631,7 +635,6 @@ impl GuiApp {
             workload_id: self.descriptors.get(self.selected).map(|d| d.id.clone()),
             mode: self.mode,
             duration_secs: self.duration_secs,
-            threads: self.threads,
             repeats: self.repeats,
             cycle_dwell_secs: self.cycle_dwell_secs,
             load_ms: self.load_ms,
@@ -697,6 +700,30 @@ impl GuiApp {
         Some(format!("Step {} is invalid; edit the suite file or pick another", k + 1))
     }
 
+    /// The params a run of `d` gets from `form`: only the options the screen shows (`options::shown`; None = all
+    /// fields) come from the form, every other field is sent at its schema default. A GPU option is hidden (device
+    /// -1) unless 2+ GPUs exist, and with 2+ GPUs an index outside the GPU list is sent as -1.
+    fn run_params(&self, d: &Descriptor, form: &FormState) -> Result<serde_json::Value, Vec<String>> {
+        let Some(list) = options::shown(&d.id) else {
+            return form.build_params();
+        };
+        let gpus = self.gpu_names.len();
+        let keys: Vec<&str> =
+            list.iter().filter(|e| gpus >= 2 || !matches!(e.widget, Widget::Gpu)).map(|e| e.key).collect();
+        let mut params = form.build_params_shown(Some(&keys))?;
+        if gpus >= 2 {
+            for e in list.iter().filter(|e| matches!(e.widget, Widget::Gpu)) {
+                if let Some(v) = params.get_mut(e.key) {
+                    let in_range = v.as_i64().is_some_and(|i| i == -1 || usize::try_from(i).is_ok_and(|i| i < gpus));
+                    if !in_range {
+                        *v = serde_json::Value::from(-1);
+                    }
+                }
+            }
+        }
+        Ok(params)
+    }
+
     /// Why Start is disabled for the current run kind, or None when Start is allowed. The Start button is enabled iff
     /// this returns None. In Suite kind `ensure_suite_checks` must have run first.
     fn start_blocker(&self) -> Option<String> {
@@ -710,10 +737,10 @@ impl GuiApp {
             return Some("No workload selected".into());
         };
         let Some(form) = self.forms.get(&d.id) else {
-            return Some("Parameters unavailable for this workload".into());
+            return Some("Options unavailable".into());
         };
-        if let Err(errs) = form.build_params() {
-            return Some(format!("Invalid parameter: {}", errs.first().map_or("", String::as_str)));
+        if let Err(errs) = self.run_params(d, form) {
+            return Some(format!("Invalid option: {}", errs.first().map_or("", String::as_str)));
         }
         let cores_wanted = matches!(self.effective_pinning(), Pinning::Cores | Pinning::CoreCycle);
         if cores_wanted && !self.core_sel.iter().any(|s| *s) {
@@ -809,7 +836,7 @@ impl GuiApp {
 
     fn build_spec(&self) -> Option<RunSpec> {
         let d = self.descriptors.get(self.selected)?;
-        let params = self.forms.get(&d.id)?.build_params().ok()?;
+        let params = self.run_params(d, self.forms.get(&d.id)?).ok()?;
         let mut spec = RunSpec::new(d.id.clone(), self.mode);
         spec.params = params;
         spec.duration = Duration::from_secs(self.duration_secs);
@@ -1093,11 +1120,10 @@ impl GuiApp {
             }
         });
         if let Some(reason) = &blocker {
-            let hover = if reason.starts_with("Invalid parameter") {
+            let hover = if reason.starts_with("Invalid option") {
                 self.descriptors
                     .get(self.selected)
-                    .and_then(|d| self.forms.get(&d.id))
-                    .and_then(|f| f.build_params().err())
+                    .and_then(|d| self.run_params(d, self.forms.get(&d.id)?).err())
                     .map_or_else(|| reason.clone(), |errs| errs.join("\n"))
             } else {
                 reason.clone()
@@ -1272,8 +1298,7 @@ impl GuiApp {
                         .range(0.1..=3600.0)
                         .speed(0.5)
                         .suffix(" s"),
-                )
-                .on_hover_text("Time on each core before moving to the next");
+                );
             });
             let n = self.core_sel.iter().filter(|s| **s).count();
             match cycle_shortfall(self.duration_secs as f64, self.cycle_dwell_secs, n) {
@@ -1284,10 +1309,7 @@ impl GuiApp {
                     );
                 }
                 Some(_) => {
-                    ui.colored_label(
-                        theme::warn(ui),
-                        "The last core gets less than a full dwell",
-                    );
+                    ui.colored_label(theme::warn(ui), "Last core gets a shorter turn");
                 }
                 None => {}
             }
@@ -1608,36 +1630,6 @@ impl GuiApp {
                 }
             }
         });
-        let pinning = self.effective_pinning();
-        let cycle = pinning == Pinning::CoreCycle;
-        let thread_max = if pinning == Pinning::Cores {
-            let n: usize = self
-                .core_lps
-                .iter()
-                .zip(&self.core_sel)
-                .filter(|(_, s)| **s)
-                .map(|(n, _)| *n)
-                .sum();
-            u32::try_from(n).unwrap_or(u32::MAX)
-        } else {
-            self.max_threads
-        };
-        ui.horizontal(|ui| {
-            ui.label("Threads");
-            if cycle {
-                ui.add_enabled(false, egui::Label::new("1 (core cycle)"));
-            } else if pinning == Pinning::Cores {
-                ui.add(egui::DragValue::new(&mut self.threads).range(0..=thread_max));
-                ui.weak("0 = one per selected core");
-            } else {
-                ui.add(egui::DragValue::new(&mut self.threads).range(0..=thread_max));
-                ui.weak("0 = all");
-            }
-        });
-        let no_cores = pinning == Pinning::Cores && !self.core_sel.iter().any(|s| *s);
-        if !cycle && !no_cores {
-            self.threads = self.threads.min(thread_max);
-        }
         if self.mode == Mode::Bench {
             ui.horizontal(|ui| {
                 ui.label("Repeats");
@@ -1646,7 +1638,13 @@ impl GuiApp {
             });
         }
         let show_cores = pinning_applies(&cur) && !self.core_ids.is_empty();
-        if show_cores || self.forms.get(&cur.id).is_some_and(|f| !f.fields.is_empty()) {
+        let curated = options::shown(&cur.id);
+        let gpus = self.gpu_names.len();
+        let has_options = match curated {
+            Some(list) => list.iter().any(|e| gpus >= 2 || !matches!(e.widget, Widget::Gpu)),
+            None => self.forms.get(&cur.id).is_some_and(|f| !f.fields.is_empty()),
+        };
+        if show_cores || has_options {
             ui.separator();
             ui.strong("Options");
         }
@@ -1654,75 +1652,33 @@ impl GuiApp {
             self.cores_row(ui);
         }
         if let Some(form) = self.forms.get_mut(&cur.id) {
-            if !form.fields.is_empty() {
-                for f in &mut form.fields {
-                    if let (Some("volume"), FieldKind::Text, FieldValue::Text(dir)) =
-                        (f.widget.as_deref(), &f.kind, &mut f.value)
-                    {
-                        volume_picker(ui, &mut self.volumes, dir, f.help.as_deref());
-                        continue;
-                    }
-                    ui.horizontal(|ui| {
-                        ui.label(&f.label);
-                        let resp = match (&f.kind, &mut f.value) {
-                            (FieldKind::Integer { min, max }, FieldValue::Int(v)) => ui.add(
-                                egui::DragValue::new(v)
-                                    .range(min.unwrap_or(i64::MIN)..=max.unwrap_or(i64::MAX)),
-                            ),
-                            (FieldKind::Number { min, max }, FieldValue::Num(v)) => {
-                                ui.add(egui::DragValue::new(v).range(
-                                    min.unwrap_or(f64::NEG_INFINITY)..=max.unwrap_or(f64::INFINITY),
-                                ))
-                            }
-                            (FieldKind::Boolean, FieldValue::Bool(v)) => ui.checkbox(v, ""),
-                            (FieldKind::Enum(opts), FieldValue::Text(s)) => {
-                                egui::ComboBox::from_id_salt(&f.key)
-                                    .selected_text(s.as_str())
-                                    .show_ui(ui, |ui| {
-                                        for (i, o) in opts.iter().enumerate() {
-                                            let r = ui.selectable_value(s, o.clone(), o);
-                                            if let Some(h) = f.option_help.get(i) {
-                                                r.on_hover_text(h);
-                                            }
-                                        }
-                                    })
-                                    .response
-                            }
-                            (FieldKind::Text, FieldValue::Text(s)) => ui.text_edit_singleline(s),
-                            (FieldKind::Json, FieldValue::Text(s)) => ui.add(
-                                egui::TextEdit::multiline(s)
-                                    .font(egui::TextStyle::Monospace)
-                                    .desired_rows(3)
-                                    .desired_width(f32::INFINITY),
-                            ),
-                            _ => ui.label("(invalid field state)"),
-                        };
-                        if let Some(h) = &f.help {
-                            resp.on_hover_text(h);
+            match curated {
+                Some(list) => {
+                    for e in list {
+                        if let Some(f) = form.fields.iter_mut().find(|f| f.key == e.key) {
+                            curated_option(ui, e, f, &mut self.volumes, &self.gpu_names);
                         }
-                    });
-                }
-                for (label, option, hint) in selected_option_hints(form) {
-                    ui.horizontal_wrapped(|ui| {
-                        ui.strong(format!("{label}: {option}"));
-                        ui.label(egui::RichText::new(hint).weak());
-                    });
-                }
-                if let Err(errs) = form.build_params() {
-                    for e in errs {
-                        ui.colored_label(theme::error(ui), e);
                     }
                 }
-                if ui.button("Reset to defaults").clicked() {
-                    form.reset();
+                None => {
+                    generic_options(ui, form, &mut self.volumes);
                 }
             }
         } else {
             let why = self.form_errors.get(&cur.id).map_or("no form", String::as_str);
-            ui.colored_label(
-                theme::error(ui),
-                format!("This workload's parameters could not be shown: {why}"),
-            );
+            ui.colored_label(theme::error(ui), format!("Options unavailable: {why}"));
+        }
+        if has_options && let Some(form) = self.forms.get(&cur.id) {
+            if let Err(errs) = self.run_params(&cur, form) {
+                for e in errs {
+                    ui.colored_label(theme::error(ui), e);
+                }
+            }
+            if ui.button("Reset to defaults").clicked()
+                && let Some(form) = self.forms.get_mut(&cur.id)
+            {
+                form.reset();
+            }
         }
         ui.separator();
         ui.horizontal(|ui| {
@@ -1736,6 +1692,128 @@ impl GuiApp {
         egui::CollapsingHeader::new(title).id_salt("advanced").default_open(false).show(ui, |ui| {
             self.workload_advanced(ui);
         });
+    }
+}
+
+/// The generic field list of a workload without a curated option list (plugins): every field with its schema help and
+/// per-option hints.
+fn generic_options(ui: &mut egui::Ui, form: &mut FormState, volumes: &mut Option<Vec<platform::VolumeEntry>>) {
+    for f in &mut form.fields {
+        if let (Some("volume"), FieldKind::Text, FieldValue::Text(dir)) = (f.widget.as_deref(), &f.kind, &mut f.value) {
+            volume_picker(ui, volumes, dir, f.help.as_deref());
+            continue;
+        }
+        ui.horizontal(|ui| {
+            ui.label(&f.label);
+            let resp = match (&f.kind, &mut f.value) {
+                (FieldKind::Integer { min, max }, FieldValue::Int(v)) => {
+                    ui.add(egui::DragValue::new(v).range(min.unwrap_or(i64::MIN)..=max.unwrap_or(i64::MAX)))
+                }
+                (FieldKind::Number { min, max }, FieldValue::Num(v)) => {
+                    ui.add(egui::DragValue::new(v).range(min.unwrap_or(f64::NEG_INFINITY)..=max.unwrap_or(f64::INFINITY)))
+                }
+                (FieldKind::Boolean, FieldValue::Bool(v)) => ui.checkbox(v, ""),
+                (FieldKind::Enum(opts), FieldValue::Text(s)) => {
+                    egui::ComboBox::from_id_salt(&f.key)
+                        .selected_text(s.as_str())
+                        .show_ui(ui, |ui| {
+                            for (i, o) in opts.iter().enumerate() {
+                                let r = ui.selectable_value(s, o.clone(), o);
+                                if let Some(h) = f.option_help.get(i) {
+                                    r.on_hover_text(h);
+                                }
+                            }
+                        })
+                        .response
+                }
+                (FieldKind::Text, FieldValue::Text(s)) => ui.text_edit_singleline(s),
+                (FieldKind::Json, FieldValue::Text(s)) => ui.add(
+                    egui::TextEdit::multiline(s)
+                        .font(egui::TextStyle::Monospace)
+                        .desired_rows(3)
+                        .desired_width(f32::INFINITY),
+                ),
+                _ => ui.label("(invalid field state)"),
+            };
+            if let Some(h) = &f.help {
+                resp.on_hover_text(h);
+            }
+        });
+    }
+    for (label, option, hint) in selected_option_hints(form) {
+        ui.horizontal_wrapped(|ui| {
+            ui.strong(format!("{label}: {option}"));
+            ui.label(egui::RichText::new(hint).weak());
+        });
+    }
+}
+
+/// Drop-down entries for the GPU option: the names in `device` order; a name that occurs twice gets " ({i})".
+fn gpu_labels(names: &[String]) -> Vec<String> {
+    names
+        .iter()
+        .enumerate()
+        .map(|(i, n)| if names.iter().filter(|m| *m == n).count() > 1 { format!("{n} ({i})") } else { n.clone() })
+        .collect()
+}
+
+/// Draws one curated option of a built-in workload: its consumer label and widget, no hover text (the Drive picker
+/// keeps its data-safety hover).
+fn curated_option(
+    ui: &mut egui::Ui,
+    e: &options::Shown,
+    f: &mut Field,
+    volumes: &mut Option<Vec<platform::VolumeEntry>>,
+    gpu_names: &[String],
+) {
+    match (&e.widget, &f.kind, &mut f.value) {
+        (Widget::Choice(opts), _, FieldValue::Text(s)) => {
+            ui.horizontal(|ui| {
+                ui.label(e.label);
+                let shown = opts.iter().find(|(v, _)| *v == s.as_str()).map_or(s.as_str(), |(_, name)| *name);
+                egui::ComboBox::from_id_salt(e.key).selected_text(shown).show_ui(ui, |ui| {
+                    for (v, name) in *opts {
+                        ui.selectable_value(s, (*v).to_string(), *name);
+                    }
+                });
+            });
+        }
+        (Widget::Number(suffix), FieldKind::Integer { min, max }, FieldValue::Int(v)) => {
+            ui.horizontal(|ui| {
+                ui.label(e.label);
+                ui.add(
+                    egui::DragValue::new(v).range(min.unwrap_or(i64::MIN)..=max.unwrap_or(i64::MAX)).suffix(*suffix),
+                );
+            });
+        }
+        (Widget::Number(suffix), FieldKind::Number { min, max }, FieldValue::Num(v)) => {
+            ui.horizontal(|ui| {
+                ui.label(e.label);
+                ui.add(
+                    egui::DragValue::new(v)
+                        .range(min.unwrap_or(f64::NEG_INFINITY)..=max.unwrap_or(f64::INFINITY))
+                        .suffix(*suffix),
+                );
+            });
+        }
+        (Widget::Toggle, _, FieldValue::Bool(b)) => {
+            ui.checkbox(b, e.label);
+        }
+        (Widget::Drive, FieldKind::Text, FieldValue::Text(dir)) => volume_picker(ui, volumes, dir, None),
+        (Widget::Gpu, _, FieldValue::Int(v)) if gpu_names.len() >= 2 => {
+            let labels = gpu_labels(gpu_names);
+            ui.horizontal(|ui| {
+                ui.label(e.label);
+                let shown = usize::try_from(*v).ok().and_then(|i| labels.get(i)).map_or("Auto", String::as_str);
+                egui::ComboBox::from_id_salt(e.key).selected_text(shown).show_ui(ui, |ui| {
+                    ui.selectable_value(v, -1, "Auto");
+                    for (i, name) in labels.iter().enumerate() {
+                        ui.selectable_value(v, i64::try_from(i).unwrap_or(-1), name);
+                    }
+                });
+            });
+        }
+        _ => {}
     }
 }
 
@@ -1864,6 +1942,7 @@ mod tests {
         step_outcome_text, workload_hover, workload_name, workload_names,
     };
     use crate::controller::{RunController, default_registry};
+    use crate::form::FieldValue;
     use crate::picker;
     use crate::settings::{GuiSettings, RunKind};
     use eframe::egui;
@@ -1879,7 +1958,10 @@ mod tests {
     }
 
     fn app() -> GuiApp {
-        GuiApp::new(RunController::new(default_registry().unwrap()), None)
+        let mut a = GuiApp::new(RunController::new(default_registry().unwrap()), None);
+        // Tests do not depend on the host's GPUs.
+        a.gpu_names = Vec::new();
+        a
     }
 
     fn idx(a: &GuiApp, id: &str) -> usize {
@@ -2012,13 +2094,11 @@ mod tests {
         let path = std::env::temp_dir().join(format!("sb-gui-settings-{}.json", uuid::Uuid::new_v4()));
         let gs = GuiSettings {
             duration_secs: 42,
-            threads: u32::MAX,
             workload_id: Some("no.such.workload".into()),
             ..GuiSettings::default()
         };
         let mut a = app().with_settings(gs, path.clone());
         assert_eq!(a.duration_secs, 42);
-        assert!(a.threads <= a.max_threads);
         assert_eq!(a.selected, 0);
         assert_eq!(a.settings_path.as_ref(), Some(&path));
         assert_eq!(a.saved, Some(a.settings_snapshot()));
@@ -2214,7 +2294,7 @@ mod tests {
         let id = a.descriptors[a.selected].id.clone();
         a.forms.remove(&id);
         let r = a.start_blocker().expect("no form");
-        assert!(r.starts_with("Parameters unavailable"), "{r}");
+        assert!(r.starts_with("Options unavailable"), "{r}");
         assert!(a.build_spec().is_none());
         a.ctrl.shutdown();
     }
@@ -2293,6 +2373,105 @@ mod tests {
         a.select_workload(idx(&a, "cpu.heat"));
         assert_eq!(a.effective_pinning(), engine::Pinning::Cores);
         assert_eq!(a.build_spec().unwrap().pinning, engine::Pinning::Cores);
+        // The screen shows PhysicalFirst as "All", and so does the run.
+        a.pinning = engine::Pinning::PhysicalFirst;
+        assert_eq!(a.effective_pinning(), engine::Pinning::None);
+        a.ctrl.shutdown();
+    }
+
+    fn names(n: &[&str]) -> Vec<String> {
+        n.iter().map(|s| (*s).to_string()).collect()
+    }
+
+    fn set_field(a: &mut GuiApp, id: &str, key: &str, v: FieldValue) {
+        a.forms.get_mut(id).unwrap().fields.iter_mut().find(|f| f.key == key).unwrap().value = v;
+    }
+
+    fn schema_default(a: &GuiApp, id: &str, key: &str) -> serde_json::Value {
+        a.descriptors[idx(a, id)].params_schema["properties"][key]["default"].clone()
+    }
+
+    #[test]
+    fn default_run_params_are_unchanged() {
+        for gpus in [names(&["A", "B"]), Vec::new()] {
+            let mut a = app();
+            a.gpu_names = gpus.clone();
+            assert_eq!(a.descriptors.len(), 15);
+            for d in &a.descriptors {
+                let form = &a.forms[&d.id];
+                assert_eq!(a.run_params(d, form), form.build_params(), "{} with {} GPUs", d.id, gpus.len());
+            }
+            a.ctrl.shutdown();
+        }
+    }
+
+    #[test]
+    fn hidden_params_never_reach_a_run() {
+        let mut a = app();
+        set_field(&mut a, "cpu.clock", "hash_rounds", FieldValue::Int(7));
+        set_field(&mut a, "cpu.clock", "method", FieldValue::Text("mix".into()));
+        set_field(&mut a, "gpu.raster", "width", FieldValue::Int(999));
+        set_field(&mut a, "storage.sustained", "confirm", FieldValue::Int(9));
+        for (id, key) in [("cpu.clock", "hash_rounds"), ("gpu.raster", "width"), ("storage.sustained", "confirm")] {
+            a.select_workload(idx(&a, id));
+            let params = a.build_spec().unwrap().params;
+            assert_eq!(params[key], schema_default(&a, id, key), "{id}.{key}");
+            if id == "cpu.clock" {
+                assert_eq!(params["method"], "mix");
+            }
+        }
+        a.ctrl.shutdown();
+    }
+
+    #[test]
+    fn gpu_picker_maps_names_to_device() {
+        let mut a = app();
+        a.gpu_names = names(&["A", "B"]);
+        for (id, key) in [("gpu.heat", "device"), ("sys.power", "gpu_device")] {
+            a.select_workload(idx(&a, id));
+            set_field(&mut a, id, key, FieldValue::Int(1));
+            assert_eq!(a.build_spec().unwrap().params[key], 1, "{id}");
+            set_field(&mut a, id, key, FieldValue::Int(5));
+            assert_eq!(a.build_spec().unwrap().params[key], -1, "{id} out of range");
+            assert_eq!(a.start_blocker(), None, "{id}");
+        }
+        a.gpu_names = names(&["A"]);
+        for (id, key) in [("gpu.heat", "device"), ("sys.power", "gpu_device")] {
+            a.select_workload(idx(&a, id));
+            set_field(&mut a, id, key, FieldValue::Int(1));
+            assert_eq!(a.build_spec().unwrap().params[key], -1, "{id} with one GPU");
+            assert_eq!(a.start_blocker(), None, "{id}");
+        }
+        a.ctrl.shutdown();
+    }
+
+    #[test]
+    fn duplicate_gpu_names_get_an_index_suffix() {
+        assert_eq!(super::gpu_labels(&names(&["A", "B"])), names(&["A", "B"]));
+        assert_eq!(super::gpu_labels(&names(&["A", "A", "B"])), names(&["A (0)", "A (1)", "B"]));
+    }
+
+    #[test]
+    fn stale_threads_setting_is_ignored() {
+        let path = std::env::temp_dir().join(format!("sb-gui-settings-{}.json", uuid::Uuid::new_v4()));
+        let gs: GuiSettings = serde_json::from_str(r#"{"threads": 8, "workload_id": "cpu.heat"}"#).unwrap();
+        let mut a = app().with_settings(gs, path);
+        assert_eq!(a.descriptors[a.selected].id, "cpu.heat");
+        assert_eq!(a.build_spec().unwrap().threads, 0);
+        a.ctrl.shutdown();
+    }
+
+    #[test]
+    fn setup_form_renders_every_workload_with_and_without_gpu_names() {
+        let size = egui::vec2(960.0, 600.0);
+        let mut a = app();
+        for gpus in [Vec::new(), names(&["A", "B"]), names(&["A", "A"])] {
+            a.gpu_names = gpus;
+            for i in 0..a.descriptors.len() {
+                a.select_workload(i);
+                render(&mut a, size);
+            }
+        }
         a.ctrl.shutdown();
     }
 

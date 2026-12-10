@@ -192,37 +192,27 @@ impl FormState {
 
     /// Builds the params object from all fields and validates it against the schema.
     pub fn build_params(&self) -> Result<Value, Vec<String>> {
+        self.build_params_shown(None)
+    }
+
+    /// Like `build_params`, but every field whose key is not in `shown` is emitted exactly as `build_params()` emits
+    /// that field at its default value (reset state), and only shown fields can produce errors. `shown = None` ==
+    /// `build_params()`.
+    pub fn build_params_shown(&self, shown: Option<&[&str]>) -> Result<Value, Vec<String>> {
         let mut errors = Vec::new();
         let mut obj = Map::new();
         for f in &self.fields {
-            let v = match (&f.kind, &f.value) {
-                (FieldKind::Integer { .. }, FieldValue::Int(i)) => Value::from(*i),
-                (FieldKind::Number { .. }, FieldValue::Num(n)) => {
-                    match serde_json::Number::from_f64(*n) {
-                        Some(n) => Value::Number(n),
-                        None => {
-                            errors.push(format!("{}: value must be finite", f.label));
-                            continue;
-                        }
-                    }
-                }
-                (FieldKind::Boolean, FieldValue::Bool(b)) => Value::Bool(*b),
-                (FieldKind::Enum(_) | FieldKind::Text, FieldValue::Text(s)) => {
-                    Value::String(s.clone())
-                }
-                (FieldKind::Json, FieldValue::Text(s)) => match serde_json::from_str(s) {
-                    Ok(v) => v,
-                    Err(e) => {
-                        errors.push(format!("{}: invalid JSON: {e}", f.label));
-                        continue;
-                    }
-                },
-                _ => {
-                    errors.push(format!("{}: value does not match the field type", f.label));
-                    continue;
-                }
+            let v = if shown.is_none_or(|s| s.contains(&f.key.as_str())) {
+                field_json(f, &f.value)
+            } else {
+                field_json(f, &value_from_default(&f.kind, &f.default))
             };
-            obj.insert(f.key.clone(), v);
+            match v {
+                Ok(v) => {
+                    obj.insert(f.key.clone(), v);
+                }
+                Err(e) => errors.push(e),
+            }
         }
         let obj = Value::Object(obj);
         errors.extend(self.validator.iter_errors(&obj).map(|e| e.to_string()));
@@ -231,6 +221,22 @@ impl FormState {
         } else {
             Err(errors)
         }
+    }
+}
+
+/// JSON for one field holding `value`, or the error line for it.
+fn field_json(f: &Field, value: &FieldValue) -> Result<Value, String> {
+    match (&f.kind, value) {
+        (FieldKind::Integer { .. }, FieldValue::Int(i)) => Ok(Value::from(*i)),
+        (FieldKind::Number { .. }, FieldValue::Num(n)) => serde_json::Number::from_f64(*n)
+            .map(Value::Number)
+            .ok_or_else(|| format!("{}: value must be finite", f.label)),
+        (FieldKind::Boolean, FieldValue::Bool(b)) => Ok(Value::Bool(*b)),
+        (FieldKind::Enum(_) | FieldKind::Text, FieldValue::Text(s)) => Ok(Value::String(s.clone())),
+        (FieldKind::Json, FieldValue::Text(s)) => {
+            serde_json::from_str(s).map_err(|e| format!("{}: invalid JSON: {e}", f.label))
+        }
+        _ => Err(format!("{}: value does not match the field type", f.label)),
     }
 }
 
@@ -356,6 +362,20 @@ mod tests {
         assert_ne!(form.build_params().unwrap(), before);
         form.reset();
         assert_eq!(form.build_params().unwrap(), before);
+    }
+
+    #[test]
+    fn hidden_fields_are_built_at_their_defaults() {
+        let mut form = fft_form();
+        let before = form.build_params().unwrap();
+        field(&mut form, "isa").value = FieldValue::Text("sse2".into());
+        field(&mut form, "rounds").value = FieldValue::Int(-5);
+        // `rounds` hidden: its bad value is neither sent nor validated; `isa` shown: sent as set.
+        let p = form.build_params_shown(Some(&["isa"])).unwrap();
+        assert_eq!(p["isa"], "sse2");
+        assert_eq!(p["rounds"], before["rounds"]);
+        assert!(form.build_params_shown(Some(&["rounds"])).is_err());
+        assert_eq!(form.build_params_shown(None), form.build_params());
     }
 
     fn form_for(schema: Value) -> FormState {
