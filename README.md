@@ -66,6 +66,7 @@ The built-in workloads are listed below. Details, parameters and defaults are in
 |---|---|---|
 | CPU | `cpu.clock` | Light integer loads that hold each core at its top boost clock (`method`: hash, mix, sort, chase or cycle). |
 | CPU | `cpu.heat` | Forward and inverse FFT round-trips in f64 with SIMD dispatch: peak CPU power and heat. |
+| CPU | `cpu.memory` | Application-style records pipeline (sort, table updates, math, compression) on a 256 MiB working set per thread: cores and RAM together. |
 | Memory | `mem.bandwidth` | Streaming read, write and copy bandwidth. |
 | Memory | `mem.latency` | Dependent pointer chase through a large buffer. |
 | Memory | `mem.stability` | Pattern tester with inline checking of every word. |

@@ -36,8 +36,9 @@ of each parameter, as reported by `stressbench describe`.
 
 ## CPU
 
-Two CPU workloads: `cpu.heat` loads every core with floating-point SIMD math to the CPU's peak power and heat, and
-`cpu.clock` runs light integer loads that keep each core at its top boost clock.
+Three CPU workloads: `cpu.heat` loads every core with floating-point SIMD math to the CPU's peak power and heat,
+`cpu.clock` runs light integer loads that keep each core at its top boost clock, and `cpu.memory` runs
+application-style work on a large working set, loading the cores and RAM together.
 
 ### `cpu.clock` — CPU Clock
 
@@ -104,6 +105,35 @@ Throughput unit: `flop`.
 | `isa` | string | `auto` | `auto`, `sse2`, `avx2`, `avx512` |  |
 | `size_log2` | integer | `13` | 4 to 22 |  |
 | `rounds` | integer | `1400` | 1 to 65536 |  |
+
+### `cpu.memory` — CPU + Memory
+
+Use it to find out whether the CPU and memory hold up together under application-style work. It catches errors that
+appear only when the cores and RAM are loaded together, for example an undervolt plus a memory tune that each passed
+their own test. Errors mean one of the two is too aggressive: run `cpu.clock` and `mem.stability` to tell which part.
+The GUI lists it under System.
+
+Every thread works on its own working set (`size_mib`, 256 MiB by default) and repeats one pipeline over `records`
+records: generate the records, run a floating-point pass over them, sort them by key, join them against a large hash
+table (each record reads, checks and rewrites four table slots: two anywhere in the table and two in its first 1/64),
+write them out as a byte stream, compress that stream into an in-memory log and decode an older log entry. The table
+takes 3/4 of the working set or more and the log the rest, at most 64 entries. The memory uses ordinary 4 KiB pages. The
+table and the log are built before timing starts, so setup does not count toward throughput. Every stage is checked:
+each table slot carries a check word that is verified on every access, the sort is checked for order and for an
+unchanged content checksum, the numeric stage is compared with results computed at the start, and each log entry's
+checksum is compared when the entry is decoded later.
+
+Every thread needs its own working set: threads x `size_mib` must fit in 75% of RAM, otherwise the run stops before it
+starts. Lower `--threads` or `size_mib`.
+
+Stresses: CPU cores · RAM · L2/L3 cache · integer and floating-point math · branch prediction · high heat.
+
+Throughput unit: `records`.
+
+| Parameter | Type | Default | Allowed values | Description |
+|---|---|---|---|---|
+| `size_mib` | integer | `256` | 16 to 16384 | Working set per thread in MiB |
+| `records` | integer | `65536` | 1024 to 1048576 | Records per iteration |
 
 ## Memory
 

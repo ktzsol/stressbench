@@ -32,8 +32,13 @@ impl Category {
 /// Category of a workload from its id prefix (the text before the first '.', or the whole id without a '.'): "cpu" ->
 /// Cpu, "mem" -> Memory, "gpu" -> Gpu, "storage" -> Storage, "sys" -> System. Any other prefix falls back to the
 /// descriptor class, so such a workload still appears, in its class's category. The segment match is exact and
-/// case-sensitive.
+/// case-sensitive. The one exception is `cpu.memory`, which is listed under System.
 pub(crate) fn workload_category(id: &str, class: WorkloadClass) -> Category {
+    // CPU + Memory loads CPU and RAM together: listed with System Power (the id stays cpu.* so core selection and
+    // per-core results apply).
+    if id == "cpu.memory" {
+        return Category::System;
+    }
     match id.split('.').next().unwrap_or(id) {
         "cpu" => Category::Cpu,
         "mem" => Category::Memory,
@@ -108,6 +113,7 @@ mod tests {
         assert_eq!(workload_category("storage.v.x", W::Cpu), Storage);
         assert_eq!(workload_category("sys.anything", W::Cpu), System);
         assert_eq!(workload_category("gpu", W::Cpu), Gpu);
+        assert_eq!(workload_category("cpu.memory", W::Cpu), System);
     }
 
     #[test]
@@ -160,5 +166,20 @@ mod tests {
             assert!(!idxs.is_empty());
             assert!(idxs.windows(2).all(|w| w[0] < w[1]));
         }
+    }
+
+    #[test]
+    fn real_registry_lists_cpu_memory_under_system() {
+        let ds = registry();
+        let groups = group_workloads(&ds, &BTreeMap::new());
+        let ids = |cat: Category| -> Vec<&str> {
+            groups
+                .iter()
+                .filter(|(c, _)| *c == cat)
+                .flat_map(|(_, idxs)| idxs.iter().map(|&i| ds[i].id.as_str()))
+                .collect()
+        };
+        assert_eq!(ids(Category::System), ["cpu.memory", "sys.power"]);
+        assert_eq!(ids(Category::Cpu), ["cpu.clock", "cpu.heat"]);
     }
 }

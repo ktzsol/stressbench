@@ -6,7 +6,7 @@ use workload_api::CONTRACT_VERSION;
 fn all_descriptors_are_valid() {
     let mut ids = HashSet::new();
     let factories = workloads_cpu::factories();
-    assert_eq!(factories.len(), 2);
+    assert_eq!(factories.len(), 3);
     for f in factories {
         let d = f.descriptor();
         assert!(d.id.starts_with("cpu."), "{}", d.id);
@@ -28,7 +28,7 @@ fn lineup_ids_and_names() {
             (d.id, d.name)
         })
         .collect();
-    let want = [("cpu.heat", "CPU Heat"), ("cpu.clock", "CPU Clock")];
+    let want = [("cpu.heat", "CPU Heat"), ("cpu.clock", "CPU Clock"), ("cpu.memory", "CPU + Memory")];
     assert_eq!(got, want.iter().map(|(i, n)| (i.to_string(), n.to_string())).collect::<Vec<_>>());
 }
 
