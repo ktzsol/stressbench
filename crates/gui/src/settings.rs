@@ -1,5 +1,5 @@
 //! Persisted GUI settings (JSON next to the run database).
-use crate::controller::{HwErrorsChoice, TelemetryChoice, default_db_path};
+use crate::controller::default_db_path;
 use crate::theme::ThemeChoice;
 use std::path::{Path, PathBuf};
 use workload_api::Mode;
@@ -60,12 +60,6 @@ pub struct GuiSettings {
     pub repeats: u32,
     /// Core-cycle dwell in seconds.
     pub cycle_dwell_secs: f64,
-    /// Telemetry source.
-    pub telemetry: TelemetryChoice,
-    /// Hardware-error sources.
-    pub hw_errors: HwErrorsChoice,
-    /// Module directory; `None` = the startup default.
-    pub module_dir: Option<String>,
     /// Whether runs are stored.
     pub store_enabled: bool,
     /// Dashboard window.
@@ -121,7 +115,7 @@ pub fn idle_ms_text(idle: &[u64]) -> String {
     idle.iter().map(u64::to_string).collect::<Vec<_>>().join(", ")
 }
 
-/// User-set abort limits as edited in the setup form. Per-channel limits are CLI-only.
+/// User-set abort limits as edited in the setup form (temperature and power). Everything else is CLI-only.
 #[derive(Clone, Debug, PartialEq, serde::Serialize, serde::Deserialize)]
 #[serde(default)]
 pub struct AbortSettings {
@@ -133,16 +127,6 @@ pub struct AbortSettings {
     pub power_on: bool,
     /// Power limit in watts.
     pub power_w: f64,
-    /// Hardware-error count limit enabled.
-    pub hw_on: bool,
-    /// Counted hardware errors that stop the run.
-    pub hw_errors: u64,
-    /// Stall watchdog enabled.
-    pub stall_on: bool,
-    /// Stall watchdog limit in seconds.
-    pub stall_secs: f64,
-    /// Consecutive samples over a temperature/power limit.
-    pub sustain: u32,
 }
 
 impl Default for AbortSettings {
@@ -152,11 +136,6 @@ impl Default for AbortSettings {
             temp_c: 95.0,
             power_on: false,
             power_w: 250.0,
-            hw_on: false,
-            hw_errors: 1,
-            stall_on: false,
-            stall_secs: 60.0,
-            sustain: 1,
         }
     }
 }
@@ -168,9 +147,6 @@ impl AbortSettings {
         let fix = |v: f64, def: f64, lo: f64, hi: f64| if v.is_finite() { v.clamp(lo, hi) } else { def };
         self.temp_c = fix(self.temp_c, d.temp_c, 1.0, 150.0);
         self.power_w = fix(self.power_w, d.power_w, 1.0, 5000.0);
-        self.stall_secs = fix(self.stall_secs, d.stall_secs, 1.0, 86_400.0);
-        self.hw_errors = self.hw_errors.clamp(1, 100_000);
-        self.sustain = self.sustain.clamp(1, 100);
         self
     }
 
@@ -181,15 +157,15 @@ impl AbortSettings {
             temp_c: a.temp_on.then_some(a.temp_c),
             power_w: a.power_on.then_some(a.power_w),
             channels: Vec::new(),
-            hw_errors: a.hw_on.then_some(a.hw_errors),
-            stall: a.stall_on.then(|| std::time::Duration::from_secs_f64(a.stall_secs)),
-            sustain: if a.temp_on || a.power_on { a.sustain } else { 1 },
+            hw_errors: None,
+            stall: None,
+            sustain: 1,
         }
     }
 
     /// Strict suite overlay for the enabled rows (like `suite run --abort-*`); `None` when no row is enabled.
-    /// Values are sanitized first; `sustain` is only set when a temperature/power row is on and it is > 1
-    /// (an overlay sustain replaces the suite's own, so the form's default of 1 means "keep the suite's").
+    /// Values are sanitized first; the sustain, stall and hardware-error limits are never set here (CLI-only), so the
+    /// suite's own are kept.
     pub fn to_overlay(&self) -> Option<suite::AbortDef> {
         let a = self.clone().sanitized();
         if a.enabled_count() == 0 {
@@ -199,16 +175,16 @@ impl AbortSettings {
             temp_c: a.temp_on.then_some(a.temp_c),
             power_w: a.power_on.then_some(a.power_w),
             channels: Vec::new(),
-            hw_errors: a.hw_on.then_some(a.hw_errors),
-            stall: a.stall_on.then(|| std::time::Duration::from_secs_f64(a.stall_secs)),
-            sustain: ((a.temp_on || a.power_on) && a.sustain > 1).then_some(a.sustain),
+            hw_errors: None,
+            stall: None,
+            sustain: None,
             best_effort: false,
         })
     }
 
     /// Number of enabled limits.
     pub fn enabled_count(&self) -> usize {
-        [self.temp_on, self.power_on, self.hw_on, self.stall_on].iter().filter(|b| **b).count()
+        [self.temp_on, self.power_on].iter().filter(|b| **b).count()
     }
 }
 
@@ -222,9 +198,6 @@ impl Default for GuiSettings {
             duration_secs: 60,
             repeats: 3,
             cycle_dwell_secs: 30.0,
-            telemetry: TelemetryChoice::Auto,
-            hw_errors: HwErrorsChoice::Auto,
-            module_dir: None,
             store_enabled: true,
             window: WindowChoice::Min1,
             abort: AbortSettings::default(),
@@ -376,12 +349,8 @@ mod tests {
             abort: AbortSettings {
                 temp_on: true,
                 temp_c: 88.5,
-                hw_on: true,
-                hw_errors: 4,
-                stall_on: true,
-                stall_secs: 12.0,
-                sustain: 3,
-                ..AbortSettings::default()
+                power_on: true,
+                power_w: 180.0,
             },
             ..GuiSettings::default()
         };
@@ -429,14 +398,11 @@ mod tests {
     fn abort_sanitize_clamps() {
         let a = AbortSettings {
             temp_c: f64::NAN,
-            stall_secs: 0.2,
-            sustain: 0,
             power_w: 1e9,
-            hw_errors: 0,
             ..AbortSettings::default()
         }
         .sanitized();
-        assert_eq!((a.temp_c, a.stall_secs, a.sustain, a.power_w, a.hw_errors), (95.0, 1.0, 1, 5000.0, 1));
+        assert_eq!((a.temp_c, a.power_w), (95.0, 5000.0));
         let g = GuiSettings {
             abort: AbortSettings { power_w: f64::INFINITY, ..AbortSettings::default() },
             ..GuiSettings::default()
@@ -447,31 +413,21 @@ mod tests {
 
     #[test]
     fn abort_to_limits() {
-        let off = AbortSettings { sustain: 7, ..AbortSettings::default() };
-        assert_eq!(off.to_limits(), engine::AbortLimits::default());
-        let on = AbortSettings { temp_on: true, stall_on: true, ..AbortSettings::default() }.to_limits();
+        assert_eq!(AbortSettings::default().to_limits(), engine::AbortLimits::default());
+        let on = AbortSettings { temp_on: true, ..AbortSettings::default() }.to_limits();
         assert_eq!(on.temp_c, Some(95.0));
-        assert_eq!(on.stall, Some(std::time::Duration::from_secs(60)));
-        assert_eq!(on.hw_errors, None);
-        assert_eq!(on.power_w, None);
+        assert_eq!((on.stall, on.hw_errors, on.power_w, on.sustain), (None, None, None, 1));
     }
 
     #[test]
     fn suite_overlay_from_rows() {
         assert_eq!(AbortSettings::default().to_overlay(), None);
-        let t = AbortSettings { temp_on: true, temp_c: 90.0, sustain: 3, ..AbortSettings::default() }
-            .to_overlay()
-            .unwrap();
-        assert_eq!((t.temp_c, t.sustain), (Some(90.0), Some(3)));
+        let t = AbortSettings { temp_on: true, temp_c: 90.0, ..AbortSettings::default() }.to_overlay().unwrap();
+        assert_eq!((t.temp_c, t.sustain), (Some(90.0), None));
         assert_eq!((t.power_w, t.hw_errors, t.stall), (None, None, None));
         assert!(t.channels.is_empty());
         assert!(!t.best_effort);
-        let s = AbortSettings { stall_on: true, stall_secs: 30.0, sustain: 5, ..AbortSettings::default() }
-            .to_overlay()
-            .unwrap();
-        assert_eq!(s.stall, Some(std::time::Duration::from_secs(30)));
-        assert_eq!(s.sustain, None);
-        let p = AbortSettings { power_on: true, sustain: 1, ..AbortSettings::default() }.to_overlay().unwrap();
+        let p = AbortSettings { power_on: true, ..AbortSettings::default() }.to_overlay().unwrap();
         assert_eq!((p.power_w, p.sustain), (Some(250.0), None));
         let n = AbortSettings { temp_on: true, temp_c: f64::NAN, ..AbortSettings::default() }.to_overlay().unwrap();
         assert_eq!(n.temp_c, Some(95.0));
@@ -514,9 +470,6 @@ mod tests {
         assert_eq!(d.mode, Mode::Stress);
         assert_eq!((d.duration_secs, d.repeats), (60, 3));
         assert_eq!(d.cycle_dwell_secs, 30.0);
-        assert_eq!(d.telemetry, TelemetryChoice::Auto);
-        assert_eq!(d.hw_errors, HwErrorsChoice::Auto);
-        assert_eq!(d.module_dir, None);
         assert!(d.store_enabled);
         assert_eq!(d.window, WindowChoice::Min1);
         assert_eq!(d.abort, AbortSettings::default());

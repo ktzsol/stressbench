@@ -80,10 +80,10 @@ lost" reason. A limit that can no longer be checked is treated as a reason to st
 
 ### In the GUI
 
-The setup form has a collapsed "Abort limits" section (its title shows how many are on). It has rows for temperature,
-power, hardware error count and iteration stall, plus "Sustain (samples)". Per-channel limits (`--abort-channel`) are
-CLI only. The rows warn when they need telemetry or hardware error detection that is switched off. The settings are
-kept in `gui-settings.json`.
+The setup form has a collapsed "Abort limits" section under Advanced (its title shows how many are on). It has rows
+for temperature and power. The other limits (hardware error count, iteration stall, sustain samples and
+`--abort-channel`) are CLI only, and the GUI always uses the automatic sensor and hardware error sources. The settings
+are kept in `gui-settings.json`.
 
 ## Hardware error detection
 

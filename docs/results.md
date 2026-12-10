@@ -5,7 +5,7 @@ reports, and how to move runs between machines with bundles.
 
 ## Stored runs
 
-A run is stored in the database unless you pass `--no-store` (CLI) or clear "Save run to history" (GUI). Each run has an
+A run is stored in the database unless you pass `--no-store` (CLI) or clear "Save run to history" under Advanced (GUI). Each run has an
 id, a UUID, the workload, the mode (`stress` or `bench`), an optional label, and a status: `completed`,
 `completed_with_errors`, `failed`, `cancelled`, `aborted` or `interrupted`. A run that has not finished yet has no
 status and `history` shows it as `unfinished`. See [safety.md](safety.md) for aborted and interrupted runs.

@@ -31,6 +31,12 @@ pub(crate) fn is_selected(v: &VolumeEntry, dir: &str, temp_dir: &str) -> bool {
     letter.is_some() && letter == drive_letter(&v.root)
 }
 
+/// True when `dir` names a folder no drive button sets: not blank and not the value of any listed volume's button.
+pub(crate) fn is_custom_folder(dir: &str, vols: &[VolumeEntry], temp_dir: &str) -> bool {
+    let dir = dir.trim();
+    !dir.is_empty() && !vols.iter().any(|v| button_value(v, temp_dir) == dir)
+}
+
 /// Decimal size with one decimal, e.g. "812.4 GB", "1.8 TB".
 fn size_text(bytes: u64) -> String {
     let b = bytes as f64;
@@ -124,6 +130,24 @@ mod tests {
         assert!(is_selected(&d, "d:\\x", TEMP) && !is_selected(&c, "d:\\x", TEMP));
         assert!(!is_selected(&c, "\\\\server\\share", TEMP) && !is_selected(&d, "\\\\server\\share", TEMP));
         assert!(!is_selected(&c, "", "\\\\server\\tmp"));
+    }
+
+    #[test]
+    fn custom_folder_detection() {
+        let vols = [vol("C:\\", "", vec![]), vol("D:\\", "", vec![])];
+        // Blank (the temp folder) and a drive root are what the buttons set.
+        assert!(!is_custom_folder("", &vols, TEMP));
+        assert!(!is_custom_folder("  \t", &vols, TEMP));
+        assert!(!is_custom_folder("D:\\", &vols, TEMP));
+        assert!(!is_custom_folder("  D:\\ ", &vols, TEMP));
+        // A folder, a UNC path, an unlisted drive and a spelled-out temp folder are custom.
+        assert!(is_custom_folder("D:\\tests", &vols, TEMP));
+        assert!(is_custom_folder("\\\\server\\share", &vols, TEMP));
+        assert!(is_custom_folder("E:\\", &vols, TEMP));
+        assert!(is_custom_folder(TEMP, &vols, TEMP));
+        // No drives listed: any non-blank folder is custom.
+        assert!(is_custom_folder("D:\\", &[], TEMP));
+        assert!(!is_custom_folder("", &[], TEMP));
     }
 
     #[test]

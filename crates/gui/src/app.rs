@@ -22,7 +22,6 @@ use engine::{Pinning, RunSpec};
 use std::collections::{BTreeMap, HashMap};
 use std::sync::atomic::{AtomicI32, Ordering};
 use std::time::{Duration, Instant};
-use telemetry::amd_zen::resolve_module_dir;
 use workload_api::{Descriptor, Mode, WorkloadClass};
 
 /// Exit code requested by smoke mode; read by the binary after `run_native` returns.
@@ -175,6 +174,8 @@ pub struct GuiApp {
     forms: HashMap<String, FormState>,
     mode: Mode,
     duration_secs: u64,
+    /// "Custom" duration chip ticked (never persisted); a duration that matches no preset also counts as custom.
+    duration_custom: bool,
     /// Worker threads: 0 (auto) except in smoke mode (never persisted, no control).
     threads: u32,
     /// Hardware GPU names in `device` order (see `workloads_gpu::gpu_names`); filled once at start.
@@ -198,11 +199,8 @@ pub struct GuiApp {
     ambient_on: bool,
     /// Room temperature, °C (never persisted).
     ambient_c: f64,
-    telemetry: TelemetryChoice,
-    hw_errors: HwErrorsChoice,
     abort: settings::AbortSettings,
     suite_abort: settings::AbortSettings,
-    module_dir: String,
     store_enabled: bool,
     db_path: std::path::PathBuf,
     window: WindowChoice,
@@ -222,13 +220,14 @@ pub struct GuiApp {
     reminder_checked: bool,
     /// Drive letters offered by the "Drive to test" picker; None until the first storage form is shown.
     volumes: Option<Vec<platform::VolumeEntry>>,
+    /// "Other folder…" of the drive picker ticked (never persisted); a folder that is no drive also shows it.
+    other_folder: bool,
     was_running: bool,
     settings_path: Option<std::path::PathBuf>,
     saved: Option<GuiSettings>,
     dirty_since: Option<Instant>,
     theme: ThemeChoice,
     settings_error: Option<String>,
-    default_module_dir: String,
     plugin_notices: Vec<String>,
     plugin_labels: BTreeMap<String, String>,
     form_errors: HashMap<String, String>,
@@ -274,6 +273,7 @@ fn duration_presets(mode: Mode) -> &'static [(u64, &'static str)] {
     match mode {
         Mode::Bench => &[(10, "10 s"), (30, "30 s"), (60, "1 min"), (120, "2 min"), (300, "5 min")],
         Mode::Stress => &[
+            (60, "1 min"),
             (900, "15 min"),
             (1800, "30 min"),
             (3600, "1 h"),
@@ -283,6 +283,33 @@ fn duration_presets(mode: Mode) -> &'static [(u64, &'static str)] {
             (43_200, "12 h"),
         ],
     }
+}
+
+/// Whether the h/min/s fields show: the "Custom" chip is ticked or `secs` is none of the mode's presets.
+fn duration_is_custom(mode: Mode, secs: u64, flag: bool) -> bool {
+    flag || !duration_presets(mode).iter().any(|&(p, _)| p == secs)
+}
+
+/// The first sentence of `s`, trimmed: up to and including the first '.' that is followed by whitespace; the whole
+/// trimmed text when there is none ("v1.5" does not end a sentence).
+fn first_sentence(s: &str) -> &str {
+    let s = s.trim();
+    let mut chars = s.char_indices().peekable();
+    while let Some((i, c)) = chars.next() {
+        if c == '.' && chars.peek().is_some_and(|&(_, n)| n.is_whitespace()) {
+            return &s[..=i];
+        }
+    }
+    s
+}
+
+/// One-line warnings the About tile keeps from the description text after the first sentence (write size, wear, data
+/// loss), by workload id. A test checks each is still in the description.
+const ABOUT_WARNINGS: &[(&str, &str)] = &[("storage.sustained", "Writes a lot of data and wears the drive")];
+
+/// The kept one-line warning of workload `id`, if any.
+fn about_warning(id: &str) -> Option<&'static str> {
+    ABOUT_WARNINGS.iter().find(|(w, _)| *w == id).map(|(_, text)| *text)
 }
 
 /// Duration column of the suite step grid: the duration and/or the iteration bound.
@@ -425,7 +452,6 @@ impl GuiApp {
         }
         let core_ids: Vec<u32> =
             platform::cached().topology.cores.iter().filter(|c| !c.lps.is_empty()).map(|c| c.id).collect();
-        let default_module_dir = resolve_module_dir(None).display().to_string();
         let (suites, suite_notices) = suite::load_all(suite::user_dir().as_deref());
         // The initial selection (index 0; descriptors are sorted by id) may be CPU Clock, which wants core-cycle.
         let pinning = descriptors
@@ -439,6 +465,7 @@ impl GuiApp {
             forms,
             mode: Mode::Stress,
             duration_secs: 60,
+            duration_custom: false,
             threads: 0,
             gpu_names: workloads_gpu::gpu_names(),
             repeats: 3,
@@ -455,11 +482,8 @@ impl GuiApp {
             cooldown_secs: 300,
             ambient_on: false,
             ambient_c: 22.0,
-            telemetry: TelemetryChoice::Auto,
-            hw_errors: HwErrorsChoice::Auto,
             abort: settings::AbortSettings::default(),
             suite_abort: settings::AbortSettings::default(),
-            module_dir: default_module_dir.clone(),
             store_enabled: true,
             db_path: default_db_path(),
             window: WindowChoice::Min1,
@@ -483,13 +507,13 @@ impl GuiApp {
             reminder_dismissed: false,
             reminder_checked: false,
             volumes: None,
+            other_folder: false,
             was_running: false,
             settings_path: None,
             saved: None,
             dirty_since: None,
             theme: ThemeChoice::System,
             settings_error: None,
-            default_module_dir,
             plugin_notices: Vec::new(),
             plugin_labels: BTreeMap::new(),
             form_errors,
@@ -526,11 +550,8 @@ impl GuiApp {
         self.idle_ms = s.idle_ms.clone();
         self.idle_before_secs = s.idle_before_secs;
         self.cooldown_secs = s.cooldown_secs;
-        self.telemetry = s.telemetry;
-        self.hw_errors = s.hw_errors;
         self.abort = s.abort.clone();
         self.suite_abort = s.suite_abort.clone();
-        self.module_dir = s.module_dir.clone().unwrap_or_else(|| self.default_module_dir.clone());
         self.store_enabled = s.store_enabled;
         self.window = s.window;
         self.theme = s.theme;
@@ -558,6 +579,10 @@ impl GuiApp {
     fn select_workload(&mut self, i: usize) {
         if i != self.selected && let Some(d) = self.descriptors.get(i) {
             self.pinning = pinning_for_selection(&d.id, self.pinning, !self.core_ids.is_empty());
+            // Entering a storage workload re-lists the drives (free space and removable drives change).
+            if picker::workload_category(&d.id, d.class) == picker::Category::Storage {
+                self.volumes = None;
+            }
         }
         // `selected` may have been set directly (startup, settings, smoke), so the workload left is recorded here too.
         self.remember_in_category(self.selected);
@@ -577,6 +602,12 @@ impl GuiApp {
         }
         let target = self.last_in_category.get(&cat).copied().filter(|i| rows.contains(i)).unwrap_or(rows[0]);
         self.select_workload(target);
+    }
+
+    /// A click on a category tab: back to single-workload runs, on a workload of `cat`.
+    fn pick_category(&mut self, cat: picker::Category) {
+        self.run_kind = RunKind::Workload;
+        self.select_category(cat);
     }
 
     /// The pinning a run of the selected workload gets: the user's `pinning` where core selection applies and the core
@@ -628,15 +659,8 @@ impl GuiApp {
             idle_ms: self.idle_ms.clone(),
             idle_before_secs: self.idle_before_secs,
             cooldown_secs: self.cooldown_secs,
-            telemetry: self.telemetry,
-            hw_errors: self.hw_errors,
             abort: self.abort.clone(),
             suite_abort: self.suite_abort.clone(),
-            module_dir: if self.module_dir.trim() == self.default_module_dir {
-                None
-            } else {
-                Some(self.module_dir.clone())
-            },
             store_enabled: self.store_enabled,
             window: self.window,
             track_reminder_days: self.track_reminder_days,
@@ -744,12 +768,7 @@ impl GuiApp {
 
     /// Number of Advanced-section settings that differ from their defaults for the current run kind.
     fn advanced_changed(&self) -> usize {
-        let common = [
-            self.ambient_on,
-            self.telemetry != TelemetryChoice::Auto,
-            self.hw_errors != HwErrorsChoice::Auto,
-            self.module_dir.trim() != self.default_module_dir,
-        ];
+        let common = [self.ambient_on, !self.store_enabled];
         let n = common.into_iter().filter(|c| *c).count();
         if self.run_kind == RunKind::Suite {
             n + usize::from(self.suite_abort.enabled_count() > 0)
@@ -811,14 +830,23 @@ impl GuiApp {
         self.last_error = self.ctrl.start_with(spec, &opts).err();
     }
 
+    /// Sources and storage of a GUI run: every source on Auto, the default PawnIO module folder, stored unless
+    /// "Save run to history" is off.
     fn run_options(&self) -> RunOptions {
-        let md = self.module_dir.trim();
         RunOptions {
-            telemetry: self.telemetry,
-            hw_errors: self.hw_errors,
+            telemetry: TelemetryChoice::Auto,
+            hw_errors: HwErrorsChoice::Auto,
             store_path: self.store_enabled.then(|| self.db_path.clone()),
-            module_dir: (!md.is_empty()).then(|| std::path::PathBuf::from(md)),
+            module_dir: None,
         }
+    }
+
+    /// What a suite Start passes besides the suite: the label (trimmed, None when blank), the room temperature when
+    /// ticked and the extra abort limits (None when none is on).
+    fn suite_start_args(&self) -> (Option<String>, Option<f64>, Option<suite::AbortDef>) {
+        let label = self.label.trim();
+        let label = (!label.is_empty()).then(|| label.to_string());
+        (label, self.ambient_on.then_some(self.ambient_c), self.suite_abort.to_overlay())
     }
 
     fn build_spec(&self) -> Option<RunSpec> {
@@ -1087,13 +1115,10 @@ impl GuiApp {
             if ui.add_enabled(blocker.is_none(), start).clicked() {
                 if self.run_kind == RunKind::Suite {
                     if let Some(def) = self.suites.get(self.selected_suite).map(|l| l.def.clone()) {
-                        let label = self.label.trim();
-                        let label = (!label.is_empty()).then(|| label.to_string());
+                        let (label, ambient_c, overlay) = self.suite_start_args();
                         let opts = self.run_options();
                         self.suite_export_result = None;
                         self.suite_export = None;
-                        let overlay = self.suite_abort.to_overlay();
-                        let ambient_c = self.ambient_on.then_some(self.ambient_c);
                         self.last_error = self.ctrl.start_suite(def, label, ambient_c, overlay, &opts).err();
                     }
                 } else if let Some(spec) = self.build_spec() {
@@ -1136,39 +1161,45 @@ impl GuiApp {
         ui.add_space(4.0);
     }
 
-    /// The "About this run" tile directly under the workload or suite picker.
+    /// The "About this run" tile directly under the workload or suite picker: the first sentence of the description
+    /// and, for a workload, what it stresses. Nothing is drawn when there is nothing to show.
     fn about_tile(&self, ui: &mut egui::Ui) {
         if self.run_kind == RunKind::Suite {
             let Some(def) = self.suites.get(self.selected_suite).map(|l| &l.def) else {
                 return;
             };
-            monitor::card(ui, |ui| {
-                ui.strong(&def.name);
-                ui.add(egui::Label::new(egui::RichText::new(&def.description).weak()).wrap());
-            });
+            let about = first_sentence(&def.description);
+            if !about.is_empty() {
+                monitor::card(ui, |ui| {
+                    ui.add(egui::Label::new(egui::RichText::new(about).weak()).wrap());
+                });
+            }
             return;
         }
         let Some(cur) = self.descriptors.get(self.selected) else {
             return;
         };
+        let about = first_sentence(&cur.description);
+        let warning = about_warning(&cur.id);
+        if about.is_empty() && cur.stresses.is_empty() && warning.is_none() {
+            return;
+        }
         monitor::card(ui, |ui| {
-            ui.strong(self.workload_label(cur));
-            ui.add(egui::Label::new(egui::RichText::new(&cur.description).weak()).wrap());
+            if !about.is_empty() {
+                ui.add(egui::Label::new(egui::RichText::new(about).weak()).wrap());
+            }
             if !cur.stresses.is_empty() {
                 ui.add(egui::Label::new(format!("Stresses: {}", cur.stresses.join(" · "))).wrap());
             }
-            if let Some(label) = self.plugin_labels.get(&cur.id) {
-                ui.label(egui::RichText::new(format!("From {label}")).weak());
+            if let Some(w) = warning {
+                ui.add(egui::Label::new(egui::RichText::new(w).color(theme::warn(ui))).wrap());
             }
-            ui.label(format!("Unit: {}", cur.ops_unit));
         });
     }
 
-    /// Collapsed-by-default abort limit rows (per-channel limits are CLI-only).
+    /// Collapsed-by-default abort limit rows: temperature and power (the other limits are CLI-only).
     /// `for_suite` edits the separate suite overlay limits instead of the single-run ones.
     fn abort_section(&mut self, ui: &mut egui::Ui, for_suite: bool) {
-        let needs_tele = self.telemetry == TelemetryChoice::None;
-        let needs_hw = self.hw_errors == HwErrorsChoice::None;
         let a = if for_suite { &mut self.suite_abort } else { &mut self.abort };
         let n = a.enabled_count();
         let base = if for_suite { "Extra abort limits" } else { "Abort limits" };
@@ -1184,37 +1215,9 @@ impl GuiApp {
                         egui::DragValue::new(&mut a.temp_c).range(1.0..=150.0).speed(0.5).suffix(" °C"),
                     );
                 });
-                if a.temp_on && needs_tele {
-                    ui.colored_label(theme::warn(ui), "Needs sensors");
-                }
                 ui.horizontal(|ui| {
                     ui.checkbox(&mut a.power_on, "Power ≥");
                     ui.add_enabled(a.power_on, egui::DragValue::new(&mut a.power_w).range(1.0..=5000.0).suffix(" W"));
-                });
-                if a.power_on && needs_tele {
-                    ui.colored_label(theme::warn(ui), "Needs sensors");
-                }
-                ui.horizontal(|ui| {
-                    ui.checkbox(&mut a.hw_on, "Hardware errors ≥")
-                        .on_hover_text("Stops after this many hardware errors instead of the first");
-                    ui.add_enabled(a.hw_on, egui::DragValue::new(&mut a.hw_errors).range(1..=100_000));
-                });
-                if a.hw_on && needs_hw {
-                    ui.colored_label(theme::warn(ui), "Needs hardware error detection");
-                }
-                ui.horizontal(|ui| {
-                    ui.checkbox(&mut a.stall_on, "Iteration stall >");
-                    ui.add_enabled(
-                        a.stall_on,
-                        egui::DragValue::new(&mut a.stall_secs).range(1.0..=86_400.0).suffix(" s"),
-                    );
-                });
-                ui.horizontal(|ui| {
-                    ui.label("Sustain (samples)");
-                    let sustain = ui.add(egui::DragValue::new(&mut a.sustain).range(1..=100));
-                    if for_suite {
-                        sustain.on_hover_text("1 = keep each step's own");
-                    }
                 });
             });
         if for_suite {
@@ -1290,7 +1293,6 @@ impl GuiApp {
         }
     }
 
-    /// Suite mode of the setup form: suite picker, step list with pre-checks, label and the shared sources.
     /// Optional room temperature entered by the user (single runs and suites): thermal results also show the steady
     /// temperature over it.
     fn ambient_row(&mut self, ui: &mut egui::Ui) {
@@ -1307,6 +1309,13 @@ impl GuiApp {
         });
     }
 
+    /// The Advanced settings both run kinds share: room temperature and "Save run to history".
+    fn common_advanced(&mut self, ui: &mut egui::Ui) {
+        self.ambient_row(ui);
+        ui.checkbox(&mut self.store_enabled, "Save run to history");
+    }
+
+    /// Suite mode of the setup form: suite picker, step list with pre-checks, label and Advanced.
     fn suite_form(&mut self, ui: &mut egui::Ui) {
         self.ensure_suite_checks();
         let names: Vec<String> = self.suites.iter().map(|l| l.def.name.clone()).collect();
@@ -1380,62 +1389,15 @@ impl GuiApp {
             ui.add(egui::TextEdit::singleline(&mut self.label).hint_text("e.g. PBO +200"))
                 .on_hover_text("Overrides the suite's labels");
         });
-        ui.checkbox(&mut self.store_enabled, "Save run to history");
         let title = advanced_title(self.advanced_changed());
         egui::CollapsingHeader::new(title).id_salt("suite-advanced").default_open(false).show(ui, |ui| {
-            self.ambient_row(ui);
-            ui.separator();
-            self.sources_section(ui);
+            self.common_advanced(ui);
             self.abort_section(ui, true);
         });
     }
 
-    /// Telemetry, hardware-error and PawnIO module settings shared by both run kinds.
-    fn sources_section(&mut self, ui: &mut egui::Ui) {
-        ui.horizontal(|ui| {
-            ui.label("Sensors");
-            egui::ComboBox::from_id_salt("telemetry")
-                .selected_text(match self.telemetry {
-                    TelemetryChoice::Auto => "Auto",
-                    TelemetryChoice::Pawnio => "PawnIO",
-                    TelemetryChoice::Nvml => "NVIDIA (NVML)",
-                    TelemetryChoice::Synthetic => "Synthetic (fake data)",
-                    TelemetryChoice::None => "None",
-                })
-                .show_ui(ui, |ui| {
-                    ui.selectable_value(&mut self.telemetry, TelemetryChoice::Auto, "Auto");
-                    ui.selectable_value(&mut self.telemetry, TelemetryChoice::Pawnio, "PawnIO");
-                    ui.selectable_value(&mut self.telemetry, TelemetryChoice::Nvml, "NVIDIA (NVML)");
-                    ui.selectable_value(&mut self.telemetry, TelemetryChoice::Synthetic, "Synthetic (fake data)");
-                    ui.selectable_value(&mut self.telemetry, TelemetryChoice::None, "None");
-                });
-        });
-        ui.horizontal(|ui| {
-            ui.label("Hardware errors");
-            egui::ComboBox::from_id_salt("hw-errors")
-                .selected_text(match self.hw_errors {
-                    HwErrorsChoice::Auto => "Auto",
-                    HwErrorsChoice::Whea => "WHEA",
-                    HwErrorsChoice::Mca => "MCA",
-                    HwErrorsChoice::None => "None",
-                })
-                .show_ui(ui, |ui| {
-                    ui.selectable_value(&mut self.hw_errors, HwErrorsChoice::Auto, "Auto");
-                    ui.selectable_value(&mut self.hw_errors, HwErrorsChoice::Whea, "WHEA");
-                    ui.selectable_value(&mut self.hw_errors, HwErrorsChoice::Mca, "MCA");
-                    ui.selectable_value(&mut self.hw_errors, HwErrorsChoice::None, "None");
-                });
-        });
-        if matches!(self.telemetry, TelemetryChoice::Auto | TelemetryChoice::Pawnio)
-            || matches!(self.hw_errors, HwErrorsChoice::Auto | HwErrorsChoice::Mca)
-        {
-            ui.label("PawnIO module folder");
-            ui.add(egui::TextEdit::singleline(&mut self.module_dir).desired_width(f32::INFINITY));
-        }
-    }
-
-    /// Load transitions, soak phases, room temperature, sources and abort limits of a single run: the body of the
-    /// collapsed "Advanced" section.
+    /// Load transitions, room temperature, "Save run to history", soak phases and abort limits of a single run: the
+    /// body of the collapsed "Advanced" section.
     fn workload_advanced(&mut self, ui: &mut egui::Ui) {
         let mut transitions_tip = String::from("Live throughput includes the idle time");
         if self.effective_pinning() != Pinning::None {
@@ -1458,6 +1420,7 @@ impl GuiApp {
             }
             Err(_) => {}
         }
+        self.common_advanced(ui);
         ui.checkbox(&mut self.soak, "Soak phases");
         if self.soak {
             ui.horizontal(|ui| {
@@ -1473,18 +1436,29 @@ impl GuiApp {
                 ui.weak("Thermal analysis needs Save run to history");
             }
         }
-        self.ambient_row(ui);
-        ui.separator();
-        self.sources_section(ui);
         self.abort_section(ui, false);
     }
 
-    fn setup_form(&mut self, ui: &mut egui::Ui) {
-        ui.horizontal(|ui| {
-            ui.radio_value(&mut self.run_kind, RunKind::Workload, "Workload");
-            ui.radio_value(&mut self.run_kind, RunKind::Suite, "Suite");
+    /// The tab row at the top of the setup form: one tab per workload category, then "Suites".
+    fn run_tabs(&mut self, ui: &mut egui::Ui) {
+        let groups = picker::group_workloads(&self.descriptors, &self.plugin_labels);
+        let shown = self.shown_category();
+        let on_workloads = self.run_kind == RunKind::Workload;
+        ui.horizontal_wrapped(|ui| {
+            for (c, _) in &groups {
+                if ui.selectable_label(on_workloads && Some(*c) == shown, c.label()).clicked() {
+                    self.pick_category(*c);
+                }
+            }
+            if ui.selectable_label(!on_workloads, "Suites").clicked() {
+                self.run_kind = RunKind::Suite;
+            }
         });
         ui.separator();
+    }
+
+    fn setup_form(&mut self, ui: &mut egui::Ui) {
+        self.run_tabs(ui);
         if self.run_kind == RunKind::Suite {
             self.suite_form(ui);
             return;
@@ -1495,15 +1469,7 @@ impl GuiApp {
         }
         let names: Vec<String> = self.descriptors.iter().map(|d| self.workload_label(d)).collect();
         let groups = picker::group_workloads(&self.descriptors, &self.plugin_labels);
-        let shown = self.shown_category();
-        ui.horizontal_wrapped(|ui| {
-            for (c, _) in &groups {
-                if ui.selectable_label(Some(*c) == shown, c.label()).clicked() {
-                    self.select_category(*c);
-                }
-            }
-        });
-        // A tab click or a pick below changes the selection within this frame.
+        // A tab click above or a pick below changes the selection within this frame.
         let shown = self.shown_category();
         let rows = groups.iter().find(|(c, _)| Some(*c) == shown).map(|(_, v)| v.as_slice()).unwrap_or(&[]);
         let mut picked = self.selected;
@@ -1529,23 +1495,32 @@ impl GuiApp {
             ui.radio_value(&mut self.mode, Mode::Bench, "Bench")
                 .on_hover_text("Timed repeats with a confidence interval");
         });
-        ui.horizontal(|ui| {
-            ui.label(if self.mode == Mode::Bench { "Per repeat" } else { "Duration" });
-            let (mut h, mut m, mut s) = split_hms(self.duration_secs);
-            let mut changed = ui.add(egui::DragValue::new(&mut h).range(0..=24).suffix(" h")).changed();
-            changed |= ui.add(egui::DragValue::new(&mut m).range(0..=59).suffix(" min")).changed();
-            changed |= ui.add(egui::DragValue::new(&mut s).range(0..=59).suffix(" s")).changed();
-            if changed {
-                self.duration_secs = join_hms(h, m, s);
-            }
-        });
+        let custom = duration_is_custom(self.mode, self.duration_secs, self.duration_custom);
         ui.horizontal_wrapped(|ui| {
+            ui.label(if self.mode == Mode::Bench { "Per repeat" } else { "Duration" });
             for &(secs, label) in duration_presets(self.mode) {
-                if ui.selectable_label(self.duration_secs == secs, label).clicked() {
+                if ui.selectable_label(!custom && self.duration_secs == secs, label).clicked() {
                     self.duration_secs = secs;
+                    self.duration_custom = false;
                 }
             }
+            if ui.selectable_label(custom, "Custom").clicked() {
+                self.duration_custom = true;
+            }
         });
+        if duration_is_custom(self.mode, self.duration_secs, self.duration_custom) {
+            ui.horizontal(|ui| {
+                let (mut h, mut m, mut s) = split_hms(self.duration_secs);
+                let mut changed = ui.add(egui::DragValue::new(&mut h).range(0..=24).suffix(" h")).changed();
+                changed |= ui.add(egui::DragValue::new(&mut m).range(0..=59).suffix(" min")).changed();
+                changed |= ui.add(egui::DragValue::new(&mut s).range(0..=59).suffix(" s")).changed();
+                if changed {
+                    self.duration_secs = join_hms(h, m, s);
+                    // Keep the fields on screen when the edit lands on a preset value.
+                    self.duration_custom = true;
+                }
+            });
+        }
         if self.mode == Mode::Bench {
             ui.horizontal(|ui| {
                 ui.label("Repeats");
@@ -1570,12 +1545,12 @@ impl GuiApp {
                 Some(list) => {
                     for e in list {
                         if let Some(f) = form.fields.iter_mut().find(|f| f.key == e.key) {
-                            curated_option(ui, e, f, &mut self.volumes, &self.gpu_names);
+                            curated_option(ui, e, f, &mut self.volumes, &mut self.other_folder, &self.gpu_names);
                         }
                     }
                 }
                 None => {
-                    generic_options(ui, form, &mut self.volumes);
+                    generic_options(ui, form, &mut self.volumes, &mut self.other_folder);
                 }
             }
         } else {
@@ -1600,7 +1575,6 @@ impl GuiApp {
             ui.add(egui::TextEdit::singleline(&mut self.label).hint_text("e.g. PBO +200"))
                 .on_hover_text("Compare and Track group runs by label");
         });
-        ui.checkbox(&mut self.store_enabled, "Save run to history");
         let title = advanced_title(self.advanced_changed());
         egui::CollapsingHeader::new(title).id_salt("advanced").default_open(false).show(ui, |ui| {
             self.workload_advanced(ui);
@@ -1610,10 +1584,15 @@ impl GuiApp {
 
 /// The generic field list of a workload without a curated option list (plugins): every field with its schema help and
 /// per-option help on hover.
-fn generic_options(ui: &mut egui::Ui, form: &mut FormState, volumes: &mut Option<Vec<platform::VolumeEntry>>) {
+fn generic_options(
+    ui: &mut egui::Ui,
+    form: &mut FormState,
+    volumes: &mut Option<Vec<platform::VolumeEntry>>,
+    other_folder: &mut bool,
+) {
     for f in &mut form.fields {
         if let (Some("volume"), FieldKind::Text, FieldValue::Text(dir)) = (f.widget.as_deref(), &f.kind, &mut f.value) {
-            volume_picker(ui, volumes, dir, f.help.as_deref());
+            volume_picker(ui, volumes, other_folder, dir, f.help.as_deref());
             continue;
         }
         ui.horizontal(|ui| {
@@ -1671,6 +1650,7 @@ fn curated_option(
     e: &options::Shown,
     f: &mut Field,
     volumes: &mut Option<Vec<platform::VolumeEntry>>,
+    other_folder: &mut bool,
     gpu_names: &[String],
 ) {
     match (&e.widget, &f.kind, &mut f.value) {
@@ -1717,7 +1697,7 @@ fn curated_option(
         (Widget::Toggle, _, FieldValue::Bool(b)) => {
             ui.checkbox(b, e.label);
         }
-        (Widget::Drive, FieldKind::Text, FieldValue::Text(dir)) => volume_picker(ui, volumes, dir, None),
+        (Widget::Drive, FieldKind::Text, FieldValue::Text(dir)) => volume_picker(ui, volumes, other_folder, dir, None),
         (Widget::Gpu, _, FieldValue::Int(v)) if gpu_names.len() >= 2 => {
             let labels = gpu_labels(gpu_names);
             ui.horizontal(|ui| {
@@ -1735,11 +1715,13 @@ fn curated_option(
     }
 }
 
-/// The "Drive to test" picker for a storage `dir` field: one selectable line per drive letter, the effective test
-/// folder, and a free-text folder for anything else. Lines wrap in the narrow setup panel.
+/// The "Drive to test" picker for a storage `dir` field: one selectable line per drive letter and the effective test
+/// folder. A free-text folder (and Refresh) sits behind "Other folder…", open while `dir` is not a listed drive. Lines
+/// wrap in the narrow setup panel.
 fn volume_picker(
     ui: &mut egui::Ui,
     volumes: &mut Option<Vec<platform::VolumeEntry>>,
+    other_folder: &mut bool,
     dir: &mut String,
     help: Option<&str>,
 ) {
@@ -1747,7 +1729,8 @@ fn volume_picker(
     let temp = std::env::temp_dir().to_string_lossy().into_owned();
     let windows_drive = drives::drive_letter(&std::env::var("SystemDrive").unwrap_or_else(|_| "C:".into()));
     ui.label("Drive to test").on_hover_text("Writes a temporary test file here and deletes it afterwards");
-    if vols.is_empty() {
+    let none_found = vols.is_empty();
+    if none_found {
         ui.weak("No drives found");
     }
     for v in vols.iter() {
@@ -1757,16 +1740,29 @@ fn volume_picker(
         }
     }
     ui.weak(format!("Test file goes to: {}", drives::effective_folder(dir, &temp)));
-    if ui.small_button("Refresh").clicked() {
+    let show_other = *other_folder || drives::is_custom_folder(dir, vols, &temp);
+    let mut refresh = false;
+    if none_found {
+        refresh |= ui.small_button("Refresh").clicked();
+    }
+    if ui.selectable_label(show_other, "Other folder\u{2026}").clicked() {
+        *other_folder = !*other_folder;
+    }
+    if show_other {
+        if !none_found {
+            refresh |= ui.small_button("Refresh").clicked();
+        }
+        ui.horizontal(|ui| {
+            ui.label("Folder");
+            let resp = ui.text_edit_singleline(dir);
+            if let Some(h) = help {
+                resp.on_hover_text(h);
+            }
+        });
+    }
+    if refresh {
         *volumes = Some(platform::list_volumes());
     }
-    ui.horizontal(|ui| {
-        ui.label("Folder");
-        let resp = ui.text_edit_singleline(dir);
-        if let Some(h) = help {
-            resp.on_hover_text(h);
-        }
-    });
 }
 
 impl eframe::App for GuiApp {
@@ -1853,10 +1849,10 @@ impl eframe::App for GuiApp {
 #[cfg(test)]
 mod tests {
     use super::{
-        GuiApp, SETTINGS_ERROR_CHARS, abandoned_warning, cycle_shortfall, ellipsize, selected_core_ids,
-        step_outcome_text, workload_hover, workload_name, workload_names,
+        ABOUT_WARNINGS, GuiApp, SETTINGS_ERROR_CHARS, abandoned_warning, cycle_shortfall, duration_is_custom, ellipsize,
+        first_sentence, selected_core_ids, step_outcome_text, workload_hover, workload_name, workload_names,
     };
-    use crate::controller::{RunController, default_registry};
+    use crate::controller::{HwErrorsChoice, RunController, RunOptions, TelemetryChoice, default_registry};
     use crate::form::FieldValue;
     use crate::picker;
     use crate::settings::{GuiSettings, RunKind};
@@ -2457,7 +2453,7 @@ mod tests {
         // Pinning lives in the options section, not in Advanced.
         a.pinning = engine::Pinning::CoreCycle;
         assert_eq!(a.advanced_changed(), 0);
-        a.telemetry = crate::controller::TelemetryChoice::None;
+        a.store_enabled = false;
         a.ambient_on = true;
         a.abort.temp_on = true;
         assert_eq!(a.advanced_changed(), 3);
@@ -2575,8 +2571,7 @@ mod tests {
         render_with(size, |ui| a.workload_advanced(ui));
         a.run_kind = RunKind::Suite;
         render_with(size, |ui| {
-            a.ambient_row(ui);
-            a.sources_section(ui);
+            a.common_advanced(ui);
             a.abort_section(ui, true);
         });
         a.ctrl.shutdown();
@@ -2702,15 +2697,13 @@ mod tests {
     #[test]
     fn suite_progress_header_renders() {
         let mut a = app();
-        a.telemetry = crate::controller::TelemetryChoice::Synthetic;
-        a.hw_errors = crate::controller::HwErrorsChoice::None;
-        a.store_enabled = false;
         a.run_kind = RunKind::Suite;
         let text = r#"{"name": "hdr", "description": "d", "steps": [
             {"workload": "cpu.clock", "params": {"method": "mix"}, "mode": "stress", "duration": "1s",
              "threads": 1}]}"#;
         let def = suite::SuiteDef::from_json(text, "test").unwrap();
-        a.ctrl.start_suite(def, None, None, None, &a.run_options()).unwrap();
+        // Synthetic telemetry, no hardware sources, not stored: the test never opens real PawnIO, WHEA or NVML.
+        a.ctrl.start_suite(def, None, None, None, &RunOptions::default()).unwrap();
         let ctx = egui::Context::default();
         let input = egui::RawInput {
             screen_rect: Some(egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(960.0, 600.0))),
@@ -2750,6 +2743,200 @@ mod tests {
         assert_eq!(b.selected_suite, 0);
         assert_eq!(b.run_kind, RunKind::Workload);
         b.ctrl.shutdown();
+    }
+
+    fn temp_settings_path() -> std::path::PathBuf {
+        std::env::temp_dir().join(format!("sb-gui-settings-{}.json", uuid::Uuid::new_v4()))
+    }
+
+    #[test]
+    fn stale_source_settings_are_ignored() {
+        let gs: GuiSettings = serde_json::from_str(
+            r#"{"telemetry":"none","hw_errors":"mca","module_dir":"X:\\nope","workload_id":"cpu.heat"}"#,
+        )
+        .unwrap();
+        let mut a = app().with_settings(gs, temp_settings_path());
+        assert_eq!(a.descriptors[a.selected].id, "cpu.heat");
+        let o = a.run_options();
+        assert_eq!(o.telemetry, TelemetryChoice::Auto);
+        assert_eq!(o.hw_errors, HwErrorsChoice::Auto);
+        assert_eq!(o.module_dir, None);
+        let snap = serde_json::to_string(&a.settings_snapshot()).unwrap();
+        for gone in ["telemetry", "module_dir", "hw_errors"] {
+            assert!(!snap.contains(gone), "{gone} in {snap}");
+        }
+        a.ctrl.shutdown();
+    }
+
+    #[test]
+    fn stale_abort_extras_are_ignored() {
+        let stale = r#"{"temp_on":true,"hw_on":true,"hw_errors":5,"stall_on":true,"stall_secs":3,"sustain":9}"#;
+        let gs: GuiSettings =
+            serde_json::from_str(&format!(r#"{{"abort":{stale},"suite_abort":{stale}}}"#)).unwrap();
+        let mut a = app().with_settings(gs, temp_settings_path());
+        let lim = a.build_spec().unwrap().abort;
+        assert_eq!(lim.temp_c, Some(95.0));
+        assert_eq!((lim.hw_errors, lim.stall, lim.power_w, lim.sustain), (None, None, None, 1));
+        let overlay = a.suite_start_args().2.expect("temperature is on");
+        assert_eq!(overlay.temp_c, Some(95.0));
+        assert_eq!((overlay.hw_errors, overlay.stall, overlay.sustain), (None, None, None));
+        a.ctrl.shutdown();
+        // Only a removed limit on: nothing is on any more.
+        let gs: GuiSettings =
+            serde_json::from_str(r#"{"suite_abort":{"hw_on":true},"abort":{"stall_on":true},"run_kind":"suite"}"#)
+                .unwrap();
+        let mut b = app().with_settings(gs, temp_settings_path());
+        assert!(b.suite_start_args().2.is_none());
+        assert_eq!(b.advanced_changed(), 0);
+        assert!(b.build_spec().unwrap().abort.is_empty());
+        b.ctrl.shutdown();
+    }
+
+    #[test]
+    fn suite_start_args_trim_the_label_and_follow_the_ticks() {
+        let mut a = app();
+        assert_eq!(a.suite_start_args(), (None, None, None));
+        a.label = "  PBO +200 ".into();
+        a.ambient_c = 21.5;
+        assert_eq!(a.suite_start_args(), (Some("PBO +200".into()), None, None));
+        a.ambient_on = true;
+        a.label = "   ".into();
+        a.suite_abort.power_on = true;
+        let (label, ambient, overlay) = a.suite_start_args();
+        assert_eq!((label, ambient), (None, Some(21.5)));
+        assert_eq!(overlay.expect("power is on").power_w, Some(250.0));
+        a.ctrl.shutdown();
+    }
+
+    #[test]
+    fn saved_store_off_reaches_the_run_and_counts() {
+        let mut d = app();
+        assert!(d.run_options().store_path.is_some());
+        d.ctrl.shutdown();
+        let gs: GuiSettings = serde_json::from_str(r#"{"store_enabled":false}"#).unwrap();
+        let mut a = app().with_settings(gs, temp_settings_path());
+        assert_eq!(a.run_options().store_path, None);
+        assert_eq!(a.advanced_changed(), 1);
+        a.run_kind = RunKind::Suite;
+        assert_eq!(a.advanced_changed(), 1);
+        a.store_enabled = true;
+        assert!(a.run_options().store_path.is_some());
+        assert_eq!(a.advanced_changed(), 0);
+        a.ctrl.shutdown();
+    }
+
+    #[test]
+    fn setup_panel_renders_suite_tab() {
+        let mut a = app();
+        a.run_kind = RunKind::Suite;
+        render_panel(&mut a, egui::vec2(960.0, 600.0));
+        render_panel(&mut a, egui::vec2(1400.0, 900.0));
+        a.descriptors.clear();
+        render_panel(&mut a, egui::vec2(960.0, 600.0));
+        a.run_kind = RunKind::Workload;
+        render_panel(&mut a, egui::vec2(960.0, 600.0));
+        a.ctrl.shutdown();
+    }
+
+    #[test]
+    fn category_tab_leaves_suite_kind() {
+        let mut a = app_on("cpu.heat", engine::Pinning::None);
+        a.run_kind = RunKind::Suite;
+        a.pick_category(picker::Category::Gpu);
+        assert_eq!(a.run_kind, RunKind::Workload);
+        assert!(a.descriptors[a.selected].id.starts_with("gpu."), "{}", a.descriptors[a.selected].id);
+        a.ctrl.shutdown();
+    }
+
+    #[test]
+    fn duration_custom_rules() {
+        use super::Mode;
+        assert!(super::duration_presets(Mode::Stress).iter().any(|&(s, _)| s == 60));
+        for mode in [Mode::Stress, Mode::Bench] {
+            for &(secs, _) in super::duration_presets(mode) {
+                assert!(!duration_is_custom(mode, secs, false), "{secs}");
+                assert!(duration_is_custom(mode, secs, true), "{secs}");
+            }
+            assert!(duration_is_custom(mode, 61, false));
+        }
+        // Presets belong to their mode.
+        assert!(duration_is_custom(Mode::Stress, 10, false));
+        assert!(duration_is_custom(Mode::Bench, 3600, false));
+        let size = egui::vec2(960.0, 600.0);
+        let mut a = app();
+        render(&mut a, size);
+        a.duration_custom = true;
+        render(&mut a, size);
+        a.duration_secs = 61;
+        a.duration_custom = false;
+        render(&mut a, size);
+        a.mode = Mode::Bench;
+        render(&mut a, size);
+        a.ctrl.shutdown();
+    }
+
+    #[test]
+    fn selecting_storage_relists_drives() {
+        let mut a = app();
+        a.select_workload(idx(&a, "cpu.heat"));
+        a.volumes = Some(Vec::new());
+        a.select_workload(idx(&a, "gpu.heat"));
+        assert!(a.volumes.is_some(), "a non-storage workload keeps the list");
+        let st = idx(&a, "storage.throughput");
+        a.select_workload(st);
+        assert!(a.volumes.is_none());
+        a.volumes = Some(Vec::new());
+        a.select_workload(st);
+        assert!(a.volumes.is_some(), "re-selecting keeps the list");
+        a.ctrl.shutdown();
+    }
+
+    #[test]
+    fn drive_picker_renders_with_and_without_other_folder() {
+        let size = egui::vec2(960.0, 600.0);
+        let mut a = app_on("storage.throughput", engine::Pinning::None);
+        render(&mut a, size);
+        a.other_folder = true;
+        render(&mut a, size);
+        a.other_folder = false;
+        set_field(&mut a, "storage.throughput", "dir", FieldValue::Text("D:\\no\\such\\folder".into()));
+        render(&mut a, size);
+        a.volumes = Some(Vec::new());
+        render(&mut a, size);
+        a.other_folder = true;
+        render(&mut a, size);
+        a.ctrl.shutdown();
+    }
+
+    #[test]
+    fn first_sentence_edges() {
+        assert_eq!(first_sentence(""), "");
+        assert_eq!(first_sentence("   "), "");
+        assert_eq!(first_sentence("One."), "One.");
+        assert_eq!(first_sentence("One. Two."), "One.");
+        assert_eq!(first_sentence("No dot"), "No dot");
+        assert_eq!(first_sentence("v1.5 is x. Y"), "v1.5 is x.");
+        assert_eq!(first_sentence("  Padded.  Next"), "Padded.");
+        assert_eq!(first_sentence("Line one.\nLine two."), "Line one.");
+        assert_eq!(first_sentence("é. ü"), "é.");
+    }
+
+    #[test]
+    fn about_tile_text_comes_from_the_descriptions() {
+        let mut a = app();
+        for d in &a.descriptors {
+            let first = first_sentence(&d.description);
+            assert!(!first.is_empty(), "{}", d.id);
+            assert!(first.ends_with('.'), "{}: {first}", d.id);
+        }
+        // Each kept warning is still in the description text after the first sentence.
+        for (id, text) in ABOUT_WARNINGS {
+            let d = &a.descriptors[idx(&a, id)];
+            let rest = &d.description[first_sentence(&d.description).len()..];
+            assert!(rest.contains("wears"), "{id}: {rest}");
+            assert!(!text.contains('\n') && text.chars().count() <= 48, "{text}");
+        }
+        a.ctrl.shutdown();
     }
 
     #[test]
