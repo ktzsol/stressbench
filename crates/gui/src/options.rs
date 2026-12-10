@@ -82,6 +82,7 @@ pub(crate) fn shown(workload_id: &str) -> Option<&'static [Shown]> {
     Some(match workload_id {
         "cpu.heat" => &CPU_HEAT,
         "cpu.clock" => &CPU_CLOCK,
+        "cpu.memory" => &[],
         "mem.bandwidth" => &MEM_BANDWIDTH,
         "mem.latency" => &[],
         "mem.stability" => &MEM_STABILITY,
@@ -107,7 +108,7 @@ mod tests {
     #[test]
     fn every_builtin_workload_is_curated_and_matches_its_schema() {
         let descriptors = RunController::new(default_registry().unwrap()).descriptors();
-        assert_eq!(descriptors.len(), 15, "built-in workload count changed: curate the new one");
+        assert_eq!(descriptors.len(), 16, "built-in workload count changed: curate the new one");
         for d in &descriptors {
             let list = shown(&d.id).unwrap_or_else(|| panic!("{} is not curated", d.id));
             let props = d.params_schema["properties"].as_object().expect("properties");

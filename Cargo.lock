@@ -3268,6 +3268,7 @@ name = "workloads-cpu"
 version = "0.2.0"
 dependencies = [
  "jsonschema",
+ "platform",
  "serde_json",
  "workload-api",
 ]

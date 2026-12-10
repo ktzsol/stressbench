@@ -3,6 +3,13 @@
 All notable changes to Stressbench are documented here. The format follows Keep a Changelog
 (https://keepachangelog.com/en/1.1.0/) and the project uses Semantic Versioning.
 
+## [Unreleased]
+
+### Added
+
+- `cpu.memory` (CPU + Memory): an application-style workload that loads the cores and RAM together and checks every
+  step; listed under System in the GUI. It has no reference score until one is measured.
+
 ## [0.2.0] - 2026-12-10
 
 ### Upgrading from 0.1.x

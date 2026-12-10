@@ -10,6 +10,8 @@ mod fft;
 mod int_mix;
 mod integer_hash;
 mod isa;
+mod lz;
+mod memory;
 mod sort;
 
 use std::sync::Arc;
@@ -20,5 +22,6 @@ pub fn factories() -> Vec<Arc<dyn WorkloadFactory>> {
     vec![
         Arc::new(fft::FftFactory),
         Arc::new(clock::ClockFactory),
+        Arc::new(memory::MemoryFactory),
     ]
 }

@@ -2407,7 +2407,7 @@ mod tests {
         for gpus in [names(&["A", "B"]), Vec::new()] {
             let mut a = app();
             a.gpu_names = gpus.clone();
-            assert_eq!(a.descriptors.len(), 15);
+            assert_eq!(a.descriptors.len(), 16);
             for d in &a.descriptors {
                 let form = &a.forms[&d.id];
                 assert_eq!(a.run_params(d, form), form.build_params(), "{} with {} GPUs", d.id, gpus.len());
