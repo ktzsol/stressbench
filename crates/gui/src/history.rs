@@ -345,9 +345,10 @@ fn load_detail(db: &Path, id: i64) -> Result<Detail, store::StoreError> {
     match store.thermal(id) {
         Ok(Some(ts)) => {
             let channels: Vec<telemetry::ChannelDesc> = serde_json::from_str(&d.channels_json).unwrap_or_default();
+            let one_gpu = ts.iter().filter(|t| t.label.starts_with("GPU")).count() <= 1;
             for t in &ts {
                 let plain = plain_subject(t, &channels);
-                thermal.push((thermal_short(&plain), plain.summary_line()));
+                thermal.push((thermal_short(&plain, one_gpu), plain.summary_line()));
                 warnings.extend(t.warning());
             }
         }
@@ -429,27 +430,33 @@ fn link_lines(h: &store::LinkHealth) -> (String, String) {
 }
 
 /// The short thermal line of the run detail: "CPU temperature: 40 → 78 °C, peak 80 °C, steady after 100 s". The sensor
-/// name is "CPU temperature" / "GPU temperature" for the CPU package / any GPU, else the subject's own label.
-fn thermal_short(t: &store::ThermalSubject) -> String {
+/// name is "CPU temperature" for the CPU package, "GPU temperature" for the only GPU (`one_gpu`), else the subject's label.
+fn thermal_short(t: &store::ThermalSubject, one_gpu: bool) -> String {
     let f = &t.fit;
     let name = if t.label == "CPU package" {
         "CPU temperature"
-    } else if t.label.starts_with("GPU") {
+    } else if one_gpu && t.label.starts_with("GPU") {
         "GPU temperature"
     } else {
         t.label.as_str()
     };
     let steadiness = match (f.slope_c_per_min, f.steady, f.time_to_steady_s) {
         (None, _, _) => "steadiness unknown".to_string(),
+        // The same duration format as the hover text (the store's summary line), so the two never disagree.
         (Some(_), true, Some(s)) if s < 120.0 => format!("steady after {s:.0} s"),
-        (Some(_), true, Some(s)) => format!("steady after {}m", (s / 60.0).round() as u64),
+        (Some(_), true, Some(s)) => {
+            let t = s.round() as u64;
+            format!("steady after {}m{:02}s", t / 60, t % 60)
+        }
         (Some(_), true, None) => "steady".to_string(),
         (Some(_), false, _) => "NOT steady".to_string(),
     };
-    format!(
-        "{name}: {:.0} \u{2192} {:.0} \u{b0}C, peak {:.0} \u{b0}C, {steadiness}",
-        f.baseline_temp_c, f.steady_temp_c, f.peak_temp_c
-    )
+    let first = if f.baseline_kind == analysis::thermal::BaselineKind::LoadStart {
+        format!("{:.0} \u{b0}C at load start \u{2192} {:.0}", f.baseline_temp_c, f.steady_temp_c)
+    } else {
+        format!("{:.0} \u{2192} {:.0}", f.baseline_temp_c, f.steady_temp_c)
+    };
+    format!("{name}: {first} \u{b0}C, peak {:.0} \u{b0}C, {steadiness}", f.peak_temp_c)
 }
 
 /// The subject with its temperature channel id replaced by the channel's plain display name (the id when the channel
@@ -736,11 +743,6 @@ impl HistoryView {
         self.bundles_dir = dir;
     }
 
-    /// The bundles folder.
-    pub fn bundles_dir(&self) -> &Path {
-        &self.bundles_dir
-    }
-
     /// Blocks imports while a run is in progress.
     pub fn set_import_blocked(&mut self, blocked: bool) {
         self.import_blocked = blocked;
@@ -846,6 +848,7 @@ impl HistoryView {
         // an active filter is never hidden without a cue.
         let on = self.active_filters();
         let title = if on == 0 { "Filter".to_string() } else { format!("Filter ({on} on)") };
+        let mut editing = false;
         egui::CollapsingHeader::new(title).id_salt("history-filter").default_open(on > 0).show(ui, |ui| {
             ui.horizontal_wrapped(|ui| {
                 egui::ComboBox::from_id_salt("history-mode")
@@ -861,12 +864,13 @@ impl HistoryView {
                     });
                 ui.label("Last");
                 let r = ui.add(egui::DragValue::new(&mut self.limit).range(10..=5000).suffix(" runs"));
-                // Only a finished edit or drag reloads, and only when the listed limit is out of date.
-                if (r.drag_stopped() || r.lost_focus()) && self.limit != self.listed_limit {
-                    refresh = true;
-                }
+                editing = r.has_focus() || r.dragged();
             });
         });
+        // Reload once the edit is over (also when the section is closed mid-edit) and the list is out of date.
+        if !editing && self.limit != self.listed_limit {
+            refresh = true;
+        }
         if self.workload != workload_before || self.mode != mode_before {
             refresh = true;
         }
@@ -1731,16 +1735,62 @@ mod tests {
 
     #[test]
     fn thermal_short_names_the_sensor_and_the_steadiness() {
-        let cpu = |steady, slope, tts| thermal_short(&subject("CPU package", steady, slope, tts));
+        let cpu = |steady, slope, tts| thermal_short(&subject("CPU package", steady, slope, tts), true);
         assert_eq!(cpu(true, Some(0.0), Some(95.0)), "CPU temperature: 40 \u{2192} 79 \u{b0}C, peak 82 \u{b0}C, steady after 95 s");
-        assert!(cpu(true, Some(0.0), Some(200.0)).ends_with(", steady after 3m"), "{}", cpu(true, Some(0.0), Some(200.0)));
+        assert!(cpu(true, Some(0.0), Some(119.4)).ends_with(", steady after 119 s"));
+        // The same format as the hover text (the store's summary line).
+        assert!(cpu(true, Some(0.0), Some(150.0)).ends_with(", steady after 2m30s"), "{}", cpu(true, Some(0.0), Some(150.0)));
+        assert!(cpu(true, Some(0.0), Some(180.0)).ends_with(", steady after 3m00s"), "{}", cpu(true, Some(0.0), Some(180.0)));
+        assert!(cpu(true, Some(0.0), Some(200.0)).ends_with(", steady after 3m20s"), "{}", cpu(true, Some(0.0), Some(200.0)));
         assert!(cpu(true, Some(0.0), None).ends_with(", steady"));
         assert!(cpu(false, Some(1.5), None).ends_with(", NOT steady"));
         assert!(cpu(false, None, None).ends_with(", steadiness unknown"));
         assert!(cpu(true, None, Some(30.0)).ends_with(", steadiness unknown"), "unknown slope wins");
-        assert!(thermal_short(&subject("GPU RTX 4090", true, Some(0.0), None)).starts_with("GPU temperature: "));
-        assert!(thermal_short(&subject("GPU", true, Some(0.0), None)).starts_with("GPU temperature: "));
-        assert!(thermal_short(&subject("Memory", true, Some(0.0), None)).starts_with("Memory: "));
+        let gpu = subject("GPU RTX 4090", true, Some(0.0), None);
+        assert!(thermal_short(&gpu, true).starts_with("GPU temperature: "));
+        assert!(thermal_short(&gpu, false).starts_with("GPU RTX 4090: "));
+        assert!(thermal_short(&subject("GPU", true, Some(0.0), None), true).starts_with("GPU temperature: "));
+        assert!(thermal_short(&subject("Memory", true, Some(0.0), None), true).starts_with("Memory: "));
+        let idle = thermal_short(&subject("CPU package", true, Some(0.0), None), true);
+        assert!(!idle.contains("at load start"), "{idle}");
+        let mut warm = subject("CPU package", true, Some(0.0), None);
+        warm.fit.baseline_kind = analysis::thermal::BaselineKind::LoadStart;
+        assert_eq!(
+            thermal_short(&warm, true),
+            "CPU temperature: 40 \u{b0}C at load start \u{2192} 79 \u{b0}C, peak 82 \u{b0}C, steady"
+        );
+    }
+
+    /// Runs `f` for one headless frame.
+    fn frame(mut f: impl FnMut(&mut egui::Ui)) {
+        let ctx = egui::Context::default();
+        let input = egui::RawInput {
+            screen_rect: Some(egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(960.0, 600.0))),
+            ..Default::default()
+        };
+        ctx.run_ui(input, &mut f).drop_without_applying_deltas();
+    }
+
+    #[test]
+    fn filter_section_renders_when_a_filter_is_on() {
+        let mut h = HistoryView::new();
+        h.mode = Some(Mode::Bench);
+        frame(|ui| {
+            h.filter_row(ui, &[], &[]);
+        });
+        assert_eq!(h.active_filters(), 1);
+    }
+
+    #[test]
+    fn an_out_of_date_limit_reloads_once_the_edit_is_over() {
+        let mut h = HistoryView::new();
+        h.limit = 50;
+        let mut refresh = false;
+        frame(|ui| refresh = h.filter_row(ui, &[], &[]));
+        assert!(refresh, "the listed limit is out of date and nothing is being edited");
+        h.listed_limit = h.limit;
+        frame(|ui| refresh = h.filter_row(ui, &[], &[]));
+        assert!(!refresh);
     }
 
     #[test]
