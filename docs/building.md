@@ -35,6 +35,17 @@ variable `STRESSBENCH_PAWNIO_MODULES`, to point somewhere else. The installer an
 plain `cargo build` does not, so a development build reports PawnIO as unavailable and runs without those features
 unless you point it at the modules.
 
+To build the current checkout and open the GUI in one step, run `dev.cmd` from the repository root. It builds
+`stressbench-gui` (release; `-DevProfile` for a debug build) and starts it, which asks for administrator rights.
+`-Modules <dir>` copies the PawnIO module files from `<dir>` next to the development executable, so later runs find
+them; it defaults to `STRESSBENCH_PAWNIO_MODULES`. Other arguments go to the GUI. `-NoLaunch` builds without starting
+it.
+
+```
+.\dev.cmd -Modules <dir with the PawnIO .bin files>
+.\dev.cmd
+```
+
 ## Tests
 
 ```

@@ -113,6 +113,8 @@ cargo build --release
 
 This needs Rust 1.94 or newer (edition 2024). See [docs/building.md](docs/building.md).
 
+To build and open the GUI from the current checkout in one step, run `.\dev.cmd` (see [docs/building.md](docs/building.md)).
+
 ## Licence
 
 Stressbench is licensed under GPL-3.0-or-later (see `LICENSE`). The workloads are clean-room implementations. The
