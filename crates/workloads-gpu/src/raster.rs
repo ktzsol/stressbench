@@ -75,12 +75,7 @@ impl WorkloadFactory for RasterFactory {
             version: "0.2.0".into(),
             class: WorkloadClass::Gpu,
             name: "GPU Raster".into(),
-            description: "Use it to check that the GPU is stable and fast under a game-like 3D load. Errors mean the \
-                          core overclock or undervolt fails under 3D: back off. A low score points to throttling, the \
-                          power limit or the driver. A wide frame-time spread shows stutter. Renders a scene of \
-                          animated objects off-screen with depth test and lighting, and checks the image on the GPU \
-                          against a golden. Runs on DirectX 12 or Vulkan (api)."
-                .into(),
+            description: "Game-like 3D rendering to maximize rasterization throughput.".into(),
             stresses: vec!["GPU 3D pipeline".to_string(), "GPU shader cores".to_string(), "game-like load".to_string(), "high GPU heat".to_string()],
             params_schema: json!({
                 "$schema": "https://json-schema.org/draft/2020-12/schema",

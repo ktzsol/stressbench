@@ -45,8 +45,8 @@ application-style work on a large working set, loading the cores and RAM togethe
 Use it to find out whether each core stays stable at its top boost clock under light integer loads, where per-core
 undervolts usually fail first. Errors mean that core's undervolt or Curve Optimizer step is too aggressive: loosen it.
 A low score means boost is held back by the power plan, temperature or power limits. Per-core top boost needs
-core-cycle pinning (`--pin core-cycle`; the GUI selects it when you pick CPU Clock). Every result is checked against a
-golden value, so a core that computes wrongly is reported as an error.
+core-cycle pinning (`--pin core-cycle`, or Cores: Core cycle in the GUI; by default it runs on all cores). Every result
+is checked against a golden value, so a core that computes wrongly is reported as an error.
 
 The `method` parameter picks the load:
 

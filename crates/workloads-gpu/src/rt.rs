@@ -110,12 +110,7 @@ impl WorkloadFactory for RtFactory {
             version: "0.2.0".into(),
             class: WorkloadClass::Gpu,
             name: "GPU Ray".into(),
-            description: "Use it to check that the ray-tracing units are stable and fast. They can fail before the \
-                          shader cores on an overclock or undervolt, so errors here mean back off even when other GPU \
-                          tests pass. A low score points to throttling or the power limit. Traces several rays per \
-                          pixel through a scene of objects with inline ray queries and checks the image on the GPU \
-                          against a golden. Runs on DirectX 12 or Vulkan (api)."
-                .into(),
+            description: "Ray-traced rendering to maximize load on the ray-tracing units.".into(),
             stresses: vec!["GPU ray-tracing units".to_string(), "VRAM access".to_string(), "high GPU heat".to_string()],
             params_schema: json!({
                 "$schema": "https://json-schema.org/draft/2020-12/schema",

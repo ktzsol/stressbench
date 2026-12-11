@@ -1383,6 +1383,16 @@ fn exit_code(s: RunStatus) -> u8 {
     }
 }
 
+/// The engine pinning for a `--pin` value.
+fn pinning_of(pin: PinArg) -> Pinning {
+    match pin {
+        PinArg::None => Pinning::None,
+        PinArg::PhysicalFirst => Pinning::PhysicalFirst,
+        PinArg::Cores => Pinning::Cores,
+        PinArg::CoreCycle => Pinning::CoreCycle,
+    }
+}
+
 fn cmd_run(a: RunArgs, db: &std::path::Path) -> Result<u8, String> {
     let engine = Engine::new(registry(&a.plugins)?.0);
     let mode = match a.mode {
@@ -1404,12 +1414,7 @@ fn cmd_run(a: RunArgs, db: &std::path::Path) -> Result<u8, String> {
     spec.label = a.label.clone();
     spec.seed = a.seed;
     spec.telemetry_interval = a.telemetry_interval;
-    spec.pinning = match a.pin {
-        PinArg::None => Pinning::None,
-        PinArg::PhysicalFirst => Pinning::PhysicalFirst,
-        PinArg::Cores => Pinning::Cores,
-        PinArg::CoreCycle => Pinning::CoreCycle,
-    };
+    spec.pinning = pinning_of(a.pin);
     spec.cores = a.cores.clone();
     spec.cycle_dwell = a.dwell;
     spec.load_schedule = load_schedule_of(&a);
@@ -2073,9 +2078,11 @@ impl Live {
 #[cfg(test)]
 mod tests {
     use super::{
-        Cli, Cmd, LoadSchedule, PcieRow, build_rows, describe_json, exit_code, list_row, load_schedule_of,
-        nvme_health_lines, parse_ambient, parse_channel_limit, pcie_row_lines, soak_of, spd_port_note, take_hint_with,
+        Cli, Cmd, LoadSchedule, PcieRow, PinArg, build_rows, describe_json, exit_code, list_row, load_schedule_of,
+        nvme_health_lines, parse_ambient, parse_channel_limit, pcie_row_lines, pinning_of, soak_of, spd_port_note,
+        take_hint_with,
     };
+    use engine::Pinning;
     use clap::{CommandFactory, Parser};
     use std::sync::atomic::AtomicBool;
 
@@ -2127,6 +2134,52 @@ mod tests {
     #[test]
     fn cli_definition_is_consistent() {
         Cli::command().debug_assert();
+    }
+
+    /// The tooltip (descriptor description) of every built-in workload: one short sentence, "<kind of load> to
+    /// <specific point it is optimized for>".
+    const TOOLTIPS: &[(&str, &str)] = &[
+        ("cpu.clock", "Simple integer operations to maximize clock speeds."),
+        ("cpu.heat", "Heavy floating point operations to maximize heat."),
+        ("cpu.memory", "Application-style data processing to stress the CPU and memory together."),
+        ("mem.bandwidth", "Streaming reads and writes to maximize memory bandwidth."),
+        ("mem.latency", "Dependent random reads to measure memory latency."),
+        ("mem.stability", "Pattern writes and checks to expose RAM bit errors."),
+        ("storage.throughput", "Large sequential reads or writes to maximize drive throughput."),
+        ("storage.responsiveness", "Small random reads and writes to maximize drive IOPS."),
+        ("storage.sustained", "Long sequential writes to exhaust the drive's fast write cache."),
+        ("sys.power", "CPU, memory and GPU loads at once to maximize total system power draw."),
+        ("gpu.compute", "Long shader math chains to maximize GPU compute throughput."),
+        ("gpu.heat", "Mixed shader math and VRAM reads to maximize GPU power and heat."),
+        ("gpu.raster", "Game-like 3D rendering to maximize rasterization throughput."),
+        ("gpu.ray", "Ray-traced rendering to maximize load on the ray-tracing units."),
+        ("gpu.vram", "Pattern writes and checks to expose VRAM bit errors."),
+        ("gpu.pcie", "Host-to-GPU and GPU-to-host copies to maximize PCIe transfer rate."),
+    ];
+
+    #[test]
+    fn builtin_descriptions_are_one_sentence_tooltips() {
+        let all = workloads_cpu::factories()
+            .into_iter()
+            .chain(workloads_mem::factories())
+            .chain(workloads_gpu::factories())
+            .chain(workloads_storage::factories())
+            .chain(workloads_sys::factories());
+        let descriptors: Vec<_> = all.map(|f| f.descriptor()).collect();
+        let mut ids: Vec<&str> = descriptors.iter().map(|d| d.id.as_str()).collect();
+        let mut want: Vec<&str> = TOOLTIPS.iter().map(|(id, _)| *id).collect();
+        ids.sort_unstable();
+        want.sort_unstable();
+        assert_eq!(ids, want, "every built-in workload needs exactly one TOOLTIPS row");
+        for (id, text) in TOOLTIPS {
+            let d = descriptors.iter().find(|d| d.id == *id).unwrap();
+            assert_eq!(d.description, *text, "{id}");
+            assert!(text.ends_with('.'), "{id}: {text}");
+            assert!(!text.contains(". "), "{id}: more than one sentence");
+            assert!(text.chars().count() <= 80, "{id}: {} chars", text.chars().count());
+            let j = describe_json(d, None).unwrap();
+            assert_eq!(j["description"], *text, "{id}: describe shows the same text");
+        }
     }
 
     #[test]
@@ -2317,6 +2370,19 @@ mod tests {
                 workload_ids: vec!["cpu.sample.xorshift".into()],
             },
             registered: vec!["cpu.sample.xorshift".into()],
+        }
+    }
+
+    #[test]
+    fn run_defaults_to_all_cores() {
+        for id in ["cpu.heat", "cpu.clock", "cpu.memory"] {
+            let Cmd::Run(r) = Cli::try_parse_from(["stressbench", "run", id]).unwrap().cmd else {
+                panic!("{id}: not run");
+            };
+            assert!(matches!(r.pin, PinArg::None), "{id}");
+            assert_eq!(r.threads, 0, "{id}");
+            assert!(r.cores.is_empty(), "{id}");
+            assert_eq!(pinning_of(r.pin), Pinning::None, "{id}");
         }
     }
 

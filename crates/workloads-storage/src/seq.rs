@@ -24,11 +24,7 @@ impl WorkloadFactory for SeqFactory {
             version: "0.1.0".into(),
             class: WorkloadClass::Storage,
             name: "Storage Throughput".into(),
-            description: "Measures the drive's top sequential read or write speed. A low result: check the PCIe link \
-                          speed and slot, or whether the drive is hot. A verify error means a drive, cable or \
-                          controller fault. Reads or writes a large test file from start to end with unbuffered I/O \
-                          at a fixed queue depth; every 4 KiB chunk carries a header that is checked."
-                .into(),
+            description: "Large sequential reads or writes to maximize drive throughput.".into(),
             stresses: vec!["SSD sequential speed".to_string(), "drive controller".to_string(), "moderate drive heat".to_string()],
             params_schema,
             default_params,

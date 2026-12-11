@@ -27,7 +27,8 @@ fn all_descriptors_are_valid() {
         let range = (dev["minimum"].as_i64(), dev["maximum"].as_i64(), dev["default"].as_i64());
         assert_eq!(range, (Some(-1), Some(15), Some(-1)), "{}", d.id);
         assert_eq!(d.default_params["device"], -1, "{}", d.id);
-        assert!(d.description.starts_with("Use it to check"), "{}: {}", d.id, d.description);
+        assert!(d.description.ends_with('.'), "{}: {}", d.id, d.description);
+        assert!(!d.description.contains(". "), "{}: more than one sentence: {}", d.id, d.description);
         assert!(!d.description.contains("  "), "{}: double space in description", d.id);
     }
 }
@@ -221,7 +222,6 @@ fn check_api_selector(d: &workload_api::Descriptor, unit: &str) {
     assert!(v.is_valid(&serde_json::json!({ "api": "d3d12" })));
     assert!(!v.is_valid(&serde_json::json!({ "api": "both" })));
     assert!(!v.is_valid(&serde_json::json!({ "api": 1 })));
-    assert!(d.description.contains("DirectX 12 or Vulkan (api)"), "{}", d.description);
 }
 
 #[test]

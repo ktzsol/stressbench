@@ -69,16 +69,6 @@ pub(crate) fn selected_core_ids(ids: &[u32], sel: &[bool]) -> Vec<u32> {
         .collect()
 }
 
-/// Pinning to use after selecting `workload_id`: CPU Clock wants per-core top boost, so it preselects core-cycle
-/// pinning when the core list is known; every other workload keeps the user's `current` choice.
-pub(crate) fn pinning_for_selection(workload_id: &str, current: Pinning, cores_known: bool) -> Pinning {
-    if workload_id == "cpu.clock" && cores_known {
-        Pinning::CoreCycle
-    } else {
-        current
-    }
-}
-
 /// Core selection applies to CPU-stress workloads only (id prefix "cpu.", class Cpu). sys.power (class Cpu, id "sys.")
 /// and memory/storage/GPU workloads always run unpinned from the GUI.
 pub(crate) fn pinning_applies(d: &Descriptor) -> bool {
@@ -302,8 +292,8 @@ fn first_sentence(s: &str) -> &str {
     s
 }
 
-/// One-line warnings the About tile keeps from the description text after the first sentence (write size, wear, data
-/// loss), by workload id. A test checks each is still in the description.
+/// One-line warnings the About tile shows under the description (write size, wear, data loss), by workload id. A test
+/// checks each id is a built-in workload.
 const ABOUT_WARNINGS: &[(&str, &str)] = &[("storage.sustained", "Writes a lot of data and wears the drive")];
 
 /// The kept one-line warning of workload `id`, if any.
@@ -463,10 +453,6 @@ impl GuiApp {
         let core_ids: Vec<u32> =
             platform::cached().topology.cores.iter().filter(|c| !c.lps.is_empty()).map(|c| c.id).collect();
         let (suites, suite_notices) = suite::load_all(suite::user_dir().as_deref());
-        // The initial selection (index 0; descriptors are sorted by id) may be CPU Clock, which wants core-cycle.
-        let pinning = descriptors
-            .first()
-            .map_or(Pinning::None, |d| pinning_for_selection(&d.id, Pinning::None, !core_ids.is_empty()));
         Self {
             ctrl,
             descriptors,
@@ -479,7 +465,7 @@ impl GuiApp {
             threads: 0,
             gpu_names: workloads_gpu::gpu_names(),
             repeats: 3,
-            pinning,
+            pinning: Pinning::None,
             core_sel: vec![true; core_ids.len()],
             core_ids,
             cycle_dwell_secs: 30.0,
@@ -547,10 +533,8 @@ impl GuiApp {
         {
             self.selected = i;
         }
-        // Pinning is not persisted: derive it from scratch for the resolved selection (the one `new()` preselected
-        // came from an implicit index 0, not a user choice). The core list is already known (filled in `new`).
-        let id = self.descriptors.get(self.selected).map_or("", |d| d.id.as_str());
-        self.pinning = pinning_for_selection(id, Pinning::None, !self.core_ids.is_empty());
+        // Pinning is not persisted: every restore starts on all cores.
+        self.pinning = Pinning::None;
         self.mode = s.mode;
         self.duration_secs = s.duration_secs;
         self.repeats = s.repeats;
@@ -584,11 +568,10 @@ impl GuiApp {
         }
     }
 
-    /// Selects workload `i`; a change of selection may preselect a pinning mode (see `pinning_for_selection`).
-    /// Re-selecting the current workload leaves the user's pinning alone.
+    /// Selects workload `i`; the pinning choice carries over unchanged. Entering a storage workload re-lists the
+    /// drives.
     fn select_workload(&mut self, i: usize) {
         if i != self.selected && let Some(d) = self.descriptors.get(i) {
-            self.pinning = pinning_for_selection(&d.id, self.pinning, !self.core_ids.is_empty());
             // Entering a storage workload re-lists the drives (free space and removable drives change).
             if picker::workload_category(&d.id, d.class) == picker::Category::Storage {
                 self.volumes = None;
@@ -1921,12 +1904,14 @@ mod tests {
     }
 
     #[test]
-    fn selecting_cpu_clock_preselects_core_cycle() {
+    fn selecting_cpu_clock_keeps_all_cores() {
         let mut a = app_on("cpu.heat", engine::Pinning::None);
+        assert!(!a.core_ids.is_empty());
         let i = idx(&a, "cpu.clock");
         a.select_workload(i);
         assert_eq!(a.selected, i);
-        assert_eq!(a.pinning, engine::Pinning::CoreCycle);
+        assert_eq!(a.pinning, engine::Pinning::None);
+        assert_eq!(a.effective_pinning(), engine::Pinning::None);
         a.ctrl.shutdown();
     }
 
@@ -1936,7 +1921,7 @@ mod tests {
         let i = idx(&a, "cpu.heat");
         a.select_workload(i);
         assert_eq!(a.pinning, engine::Pinning::PhysicalFirst);
-        // User pinning chosen after the preselect survives leaving CPU Clock.
+        // User pinning chosen on CPU Clock survives leaving it.
         let mut b = app_on("cpu.heat", engine::Pinning::None);
         let clock = idx(&b, "cpu.clock");
         b.select_workload(clock);
@@ -1951,48 +1936,45 @@ mod tests {
     #[test]
     fn reselecting_cpu_clock_keeps_the_users_pinning() {
         let mut a = app_on("cpu.heat", engine::Pinning::None);
+        assert!(!a.core_ids.is_empty());
         let i = idx(&a, "cpu.clock");
         a.select_workload(i);
-        a.pinning = engine::Pinning::None;
+        a.pinning = engine::Pinning::CoreCycle;
         a.select_workload(i);
-        assert_eq!(a.pinning, engine::Pinning::None);
+        assert_eq!(a.pinning, engine::Pinning::CoreCycle);
+        assert_eq!(a.effective_pinning(), engine::Pinning::CoreCycle);
         a.ctrl.shutdown();
     }
 
     #[test]
-    fn unknown_cores_leave_the_pinning_alone() {
-        let mut a = app_on("cpu.heat", engine::Pinning::None);
-        a.core_ids.clear();
-        a.core_sel.clear();
-        let i = idx(&a, "cpu.clock");
-        a.select_workload(i);
+    fn fresh_app_runs_cpu_workloads_on_all_cores() {
+        let fresh = app();
+        assert_eq!(fresh.pinning, engine::Pinning::None);
+        assert_eq!(fresh.effective_pinning(), engine::Pinning::None);
+        let path = std::env::temp_dir().join(format!("sb-gui-settings-{}.json", uuid::Uuid::new_v4()));
+        let mut a = fresh.with_settings(GuiSettings::default(), path);
         assert_eq!(a.pinning, engine::Pinning::None);
-        a.ctrl.shutdown();
-        assert_eq!(
-            super::pinning_for_selection("cpu.clock", engine::Pinning::Cores, false),
-            engine::Pinning::Cores
-        );
-        assert_eq!(
-            super::pinning_for_selection("cpu.heat", engine::Pinning::None, true),
-            engine::Pinning::None
-        );
-    }
-
-    #[test]
-    fn fresh_app_does_not_start_on_cpu_clock_without_core_cycle() {
-        let mut a = app();
-        let on_clock = a.descriptors[a.selected].id == "cpu.clock";
-        if on_clock && !a.core_ids.is_empty() {
-            assert_eq!(a.pinning, engine::Pinning::CoreCycle);
-        } else {
-            // Not on CPU Clock, or no core list to cycle over: the preselect does not apply.
-            assert_eq!(a.pinning, engine::Pinning::None);
+        assert_eq!(a.effective_pinning(), engine::Pinning::None);
+        // A known core list, so the checks below cannot pass just because there are no cores.
+        if a.core_ids.is_empty() {
+            a.core_ids = vec![0, 1];
+            a.core_sel = vec![true; 2];
+        }
+        for id in ["cpu.heat", "cpu.clock", "cpu.memory"] {
+            let i = idx(&a, id);
+            a.select_workload(i);
+            assert_eq!(a.pinning, engine::Pinning::None, "{id}");
+            assert_eq!(a.effective_pinning(), engine::Pinning::None, "{id}");
+            let spec = a.build_spec().unwrap_or_else(|| panic!("{id}: no spec"));
+            assert_eq!(spec.pinning, engine::Pinning::None, "{id}");
+            assert_eq!(spec.threads, 0, "{id}");
+            assert!(spec.cores.is_empty(), "{id}");
         }
         a.ctrl.shutdown();
     }
 
     #[test]
-    fn restoring_another_workload_drops_the_initial_preselect() {
+    fn restoring_a_workload_resets_pinning_to_all_cores() {
         let mut a = app();
         a.core_ids = vec![0, 1];
         a.core_sel = vec![true; 2];
@@ -2006,12 +1988,16 @@ mod tests {
     }
 
     #[test]
-    fn restoring_cpu_clock_preselects_core_cycle() {
+    fn restoring_cpu_clock_runs_all_cores() {
+        let mut a = app();
+        a.core_ids = vec![0, 1];
+        a.core_sel = vec![true; 2];
         let path = std::env::temp_dir().join(format!("sb-gui-settings-{}.json", uuid::Uuid::new_v4()));
         let gs = GuiSettings { workload_id: Some("cpu.clock".into()), ..GuiSettings::default() };
-        let mut a = app().with_settings(gs, path);
+        let mut a = a.with_settings(gs, path);
         assert_eq!(a.descriptors[a.selected].id, "cpu.clock");
-        assert_eq!(a.pinning == engine::Pinning::CoreCycle, !a.core_ids.is_empty());
+        assert_eq!(a.pinning, engine::Pinning::None);
+        assert_eq!(a.effective_pinning(), engine::Pinning::None);
         a.ctrl.shutdown();
     }
 
@@ -3040,12 +3026,11 @@ mod tests {
             let first = first_sentence(&d.description);
             assert!(!first.is_empty(), "{}", d.id);
             assert!(first.ends_with('.'), "{}: {first}", d.id);
+            assert_eq!(first, d.description.trim(), "{}: one sentence", d.id);
         }
-        // Each kept warning is still in the description text after the first sentence.
+        // Each warning belongs to a built-in workload.
         for (id, text) in ABOUT_WARNINGS {
-            let d = &a.descriptors[idx(&a, id)];
-            let rest = &d.description[first_sentence(&d.description).len()..];
-            assert!(rest.contains("wears"), "{id}: {rest}");
+            assert!(a.descriptors.iter().any(|d| d.id == *id), "{id}: not a registered workload");
             assert!(!text.contains('\n') && text.chars().count() <= 48, "{text}");
         }
         a.ctrl.shutdown();

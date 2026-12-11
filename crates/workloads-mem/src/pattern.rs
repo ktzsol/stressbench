@@ -27,12 +27,7 @@ impl WorkloadFactory for PatternFactory {
             version: "1.0.0".into(),
             class: WorkloadClass::Memory,
             name: "Memory Stability".into(),
-            description: "Finds out whether RAM returns bit errors after tuning. Any error means the memory is \
-                          unstable: loosen the timings or raise the voltage, then retest one DIMM per slot to find a \
-                          bad module. Tests: moving inversions (71 patterns), random data and each word's own \
-                          address, written with non-temporal stores and every word checked; cycle runs them in turn. \
-                          Not a benchmark (no score)."
-                .into(),
+            description: "Pattern writes and checks to expose RAM bit errors.".into(),
             stresses: vec!["RAM stability".to_string(), "memory controller".to_string(), "Infinity Fabric / uncore".to_string(), "moderate heat".to_string()],
             params_schema: json!({
                 "$schema": "https://json-schema.org/draft/2020-12/schema",

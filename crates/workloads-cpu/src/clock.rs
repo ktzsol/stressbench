@@ -70,15 +70,7 @@ impl WorkloadFactory for ClockFactory {
             version: "1.0.0".into(),
             class: WorkloadClass::Cpu,
             name: "CPU Clock".into(),
-            description: "Finds out whether each core stays stable at its top boost clock under light integer loads, \
-                          where per-core undervolts usually fail first. Errors mean that core's undervolt or Curve \
-                          Optimizer step is too aggressive: loosen it. A low score means boost is held back by the \
-                          power plan, temperature or power limits. Per-core top boost needs core-cycle pinning (the \
-                          GUI selects it for CPU Clock). Methods: hash (serial xor, rotate and multiply chain), mix \
-                          (multiply, popcount and 64-bit divide lanes), sort (branchy sort), chase (dependent pointer \
-                          chase through L2/L3) and cycle (all four in turn, every worker on the same method, \
-                          switching each second). Every result is checked against a golden value."
-                .into(),
+            description: "Simple integer operations to maximize clock speeds.".into(),
             stresses: vec![
                 "CPU cores".to_string(),
                 "high clocks".to_string(),

@@ -709,6 +709,21 @@ fn q2_core_cycle_invalid() {
 }
 
 #[test]
+fn run_spec_defaults_to_all_cores() {
+    for id in ["cpu.heat", "cpu.clock", "cpu.memory"] {
+        let s = RunSpec::new(id, Mode::Bench);
+        assert_eq!(s.pinning, Pinning::None, "{id}");
+        assert_eq!(s.threads, 0, "{id}");
+        assert!(s.cores.is_empty(), "{id}");
+        // A spec that went through its JSON form (store, GUI) is still unpinned.
+        let back: RunSpec = serde_json::from_value(serde_json::to_value(&s).unwrap()).unwrap();
+        assert_eq!(back.pinning, Pinning::None, "{id}");
+        assert_eq!(back.threads, 0, "{id}");
+        assert!(back.cores.is_empty(), "{id}");
+    }
+}
+
+#[test]
 fn r_serde_backcompat() {
     // (a) RunSpec without cores / cycle_dwell.
     let mut v = serde_json::to_value(RunSpec::new("x", Mode::Stress)).unwrap();

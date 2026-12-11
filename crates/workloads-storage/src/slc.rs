@@ -45,12 +45,7 @@ impl WorkloadFactory for SlcFactory {
             version: "0.1.0".into(),
             class: WorkloadClass::Storage,
             name: "Storage Sustained".into(),
-            description: "Finds where the drive's fast SLC write cache runs out and how fast it writes after that. \
-                          It writes 64 GiB per repeat by default, which wears the drive. An early drop is normal for \
-                          DRAM-less and QLC drives; a verify error means a drive fault. Writes sequentially in \
-                          windows, detects the speed cliff, then reads the data back and checks it. Not a benchmark \
-                          (no score)."
-                .into(),
+            description: "Long sequential writes to exhaust the drive's fast write cache.".into(),
             stresses: vec!["SSD write cache (SLC)".to_string(), "sustained writes".to_string(), "high drive heat".to_string()],
             params_schema,
             default_params,

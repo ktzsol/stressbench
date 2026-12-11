@@ -85,12 +85,7 @@ impl WorkloadFactory for ComputeFactory {
             version: "0.3.0".into(),
             class: WorkloadClass::Gpu,
             name: "GPU Compute".into(),
-            description: "Use it to check that the shader cores are stable and fast at raw math. Any error means the \
-                          core overclock or undervolt is unstable: lower the core offset or undo the undervolt. A low \
-                          score next to the reference or your history: check clocks, power limit and temperatures. \
-                          Runs long math chains on every shader core (fp32 or fp16 multiply-add, or int32 hashes) \
-                          and compares every result bit for bit with a stored golden."
-                .into(),
+            description: "Long shader math chains to maximize GPU compute throughput.".into(),
             stresses: ["GPU shader cores", "FP32, FP16 or INT32 math", "moderate GPU heat"]
                 .iter()
                 .map(|s| s.to_string())

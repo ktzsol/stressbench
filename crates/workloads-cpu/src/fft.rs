@@ -24,13 +24,7 @@ impl WorkloadFactory for FftFactory {
             version: "1.0.0".into(),
             class: WorkloadClass::Cpu,
             name: "CPU Heat".into(),
-            description: "Finds out whether cooling, power limits and an undervolt hold at the CPU's peak power and \
-                          heat. Errors mean the undervolt or Curve Optimizer is too aggressive: back it off and \
-                          retest. Throttling or a low score points to cooling: check the cooler mount, paste and fan \
-                          curve. Runs a radix-2 double-precision FFT forward and back on every thread (SSE2, AVX2 or \
-                          AVX-512, chosen by isa), sized to stay in L2, and checks every result bit for bit against \
-                          a golden copy."
-                .into(),
+            description: "Heavy floating point operations to maximize heat.".into(),
             stresses: vec!["CPU cores".to_string(), "floating-point SIMD (SSE2/AVX2/AVX-512)".to_string(), "L2 cache".to_string(), "maximum heat".to_string()],
             params_schema: json!({
                 "$schema": "https://json-schema.org/draft/2020-12/schema",

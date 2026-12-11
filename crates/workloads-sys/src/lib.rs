@@ -186,12 +186,7 @@ fn build_descriptor(cpu: &Candidates, mem: &Candidates, gpu: &Candidates) -> Des
         version: "1.0.0".into(),
         class: WorkloadClass::Cpu,
         name: "System Power".into(),
-        description: "Finds out whether the power supply and the board's VRMs hold with the CPU, RAM and GPU loaded \
-                      at once. A crash, reboot or errors: run CPU Heat, Memory Stability and GPU Heat one at a time \
-                      to isolate the part; if each passes alone, suspect the PSU. Splits the workers into concurrent \
-                      roles: CPU (default CPU Heat), memory (default Memory Stability) and GPU (default GPU Heat); \
-                      each role's workload and parameters can be changed. Not a benchmark (no score)."
-            .into(),
+        description: "CPU, memory and GPU loads at once to maximize total system power draw.".into(),
         stresses: vec!["CPU cores".to_string(), "RAM".to_string(), "GPU".to_string(), "power supply (PSU)".to_string(), "maximum heat".to_string()],
         params_schema,
         default_params,

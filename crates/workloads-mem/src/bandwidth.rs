@@ -29,12 +29,7 @@ impl WorkloadFactory for BandwidthFactory {
             version: "1.1.0".into(),
             class: WorkloadClass::Memory,
             name: "Memory Bandwidth".into(),
-            description: "Measures how fast data moves between the CPU and RAM, to compare EXPO/XMP profiles, FCLK \
-                          and channel setups. A low result: check that the memory profile is enabled and the DIMMs \
-                          sit in the recommended slots. A checksum error means unstable memory: run Memory \
-                          Stability. Kernels: read (sum), write (fill), copy, and SSE2 non-temporal write and copy \
-                          that bypass the cache; buffers sit on each thread's NUMA node, optionally on large pages."
-                .into(),
+            description: "Streaming reads and writes to maximize memory bandwidth.".into(),
             stresses: vec!["RAM bandwidth".to_string(), "memory controller".to_string(), "Infinity Fabric / uncore".to_string(), "moderate heat".to_string()],
             params_schema: json!({
                 "$schema": "https://json-schema.org/draft/2020-12/schema",

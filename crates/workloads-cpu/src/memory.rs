@@ -56,12 +56,7 @@ impl WorkloadFactory for MemoryFactory {
             version: "1.0.0".into(),
             class: WorkloadClass::Cpu,
             name: "CPU + Memory".into(),
-            description: "Finds out whether the CPU and memory hold up together under application-style work, where an \
-                          undervolt plus a memory tune can fail after each passed its own test. Errors mean one of \
-                          them is too aggressive: run CPU Clock and Memory Stability to tell which. Each thread \
-                          generates, sorts, joins, computes on and compresses records against a 256 MiB working set \
-                          and checks every step."
-                .into(),
+            description: "Application-style data processing to stress the CPU and memory together.".into(),
             stresses: vec![
                 "CPU cores".to_string(),
                 "RAM".to_string(),

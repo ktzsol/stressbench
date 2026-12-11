@@ -52,12 +52,7 @@ impl WorkloadFactory for PowerFactory {
             version: "0.2.0".into(),
             class: WorkloadClass::Gpu,
             name: "GPU Heat".into(),
-            description: "Use it to check that cooling and power delivery hold the GPU at maximum power. Errors mean \
-                          the GPU is unstable at full power: back off the overclock or undervolt, or check the power \
-                          supply. Clocks that fall as temperatures rise point to cooling or the power limit. Mixes \
-                          FP32 multiply-add chains, INT32 hash chains and random VRAM reads in one kernel and checks \
-                          the results on the GPU every pass."
-                .into(),
+            description: "Mixed shader math and VRAM reads to maximize GPU power and heat.".into(),
             stresses: vec!["GPU power delivery".to_string(), "GPU cooling".to_string(), "GPU shader cores".to_string(), "maximum GPU heat".to_string()],
             params_schema: json!({
                 "$schema": "https://json-schema.org/draft/2020-12/schema",

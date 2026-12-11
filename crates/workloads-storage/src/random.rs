@@ -38,12 +38,7 @@ impl WorkloadFactory for RandomFactory {
             version: "0.1.0".into(),
             class: WorkloadClass::Storage,
             name: "Storage Responsiveness".into(),
-            description: "Measures small random reads and writes (IOPS), the speed that makes everyday use feel \
-                          snappy. A low result: check the drive temperature, or free up space on a nearly full \
-                          drive. A verify error means a drive fault. Sends unbuffered I/O to random offsets of a \
-                          test file (reads, writes or a mix); writes follow a plan and every block header is \
-                          checked."
-                .into(),
+            description: "Small random reads and writes to maximize drive IOPS.".into(),
             stresses: vec!["SSD random access (IOPS)".to_string(), "drive controller".to_string(), "moderate drive heat".to_string()],
             params_schema,
             default_params,
