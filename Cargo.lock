@@ -373,6 +373,7 @@ dependencies = [
  "embed-resource",
  "engine",
  "humantime",
+ "jsonschema",
  "platform",
  "plugin-host",
  "reportgen",
@@ -3308,12 +3309,14 @@ dependencies = [
 name = "workloads-sys"
 version = "0.2.0"
 dependencies = [
+ "analysis",
  "jsonschema",
  "serde_json",
  "workload-api",
  "workloads-cpu",
  "workloads-gpu",
  "workloads-mem",
+ "workloads-storage",
 ]
 
 [[package]]

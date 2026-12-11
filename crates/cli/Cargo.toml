@@ -28,6 +28,9 @@ suite.workspace = true
 plugin-host.workspace = true
 uuid.workspace = true
 
+[dev-dependencies]
+jsonschema.workspace = true
+
 [build-dependencies]
 embed-manifest.workspace = true
 embed-resource.workspace = true

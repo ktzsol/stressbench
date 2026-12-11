@@ -55,6 +55,12 @@ const CLOCK_IGNORE_CHASE: &[&str] = &["hash_buffer_kib", "hash_rounds", "mix_ste
 ///
 /// cpu.memory row: measured 2026-12-10 on the reference system as the user runs it (same tune as above), 32 threads;
 /// values as measured.
+///
+/// bench.* rows (the parts no workload row covers): measured 2026-12-11 on the reference system as the user runs it
+/// (same tune as above), as the 3-repeat mean of one `stressbench bench` run each; values as measured. bench.cpu
+/// `single` is the cpu.clock cycle workload on one worker; bench.storage `seq_write` and `rand_write` are the
+/// storage.throughput and storage.responsiveness write kernels on the default folder (temp), the same files and block
+/// sizes as the read rows. Their params are "{}": the benchmark fixes the settings.
 pub static REFERENCES: &[Reference] = &[
     Reference {
         workload_id: "cpu.heat",
@@ -231,6 +237,30 @@ pub static REFERENCES: &[Reference] = &[
         ops_per_sec: 2.010e5,
         params_json: r#"{"block_kib":4,"check":"full","dir":"","file_mib":1024,"kernel":"read","ops":65536,"qd":32,"read_pct":70,"write_through":false}"#,
         ignore_params: STORAGE_IGNORE,
+    },
+    Reference {
+        workload_id: "bench.cpu",
+        version: "1.0.0",
+        variant: "single",
+        ops_per_sec: 2.202e9,
+        params_json: "{}",
+        ignore_params: &[],
+    },
+    Reference {
+        workload_id: "bench.storage",
+        version: "1.0.0",
+        variant: "seq_write",
+        ops_per_sec: 6.401e3,
+        params_json: "{}",
+        ignore_params: &[],
+    },
+    Reference {
+        workload_id: "bench.storage",
+        version: "1.0.0",
+        variant: "rand_write",
+        ops_per_sec: 1.665e5,
+        params_json: "{}",
+        ignore_params: &[],
     },
 ];
 
@@ -529,8 +559,17 @@ mod tests {
                 assert!(!same, "duplicate {} v{} variant {:?}", a.workload_id, a.version, a.variant);
             }
         }
+        // A row of a benchmark id (`bench.*`) names one of the benchmark's part keys, at the benchmark's version and
+        // with no params to compare.
+        for r in REFERENCES.iter().filter(|r| crate::bench::is_benchmark(r.workload_id)) {
+            let def = crate::bench::bench_def(r.workload_id).unwrap_or_else(|| panic!("{} is not a benchmark", r.workload_id));
+            assert_eq!(r.version, def.version, "{} row version", r.workload_id);
+            assert!(def.parts.iter().any(|p| p.key == r.variant), "{} has no part {:?}", r.workload_id, r.variant);
+            assert_eq!(r.params_json, "{}", "{} {}", r.workload_id, r.variant);
+            assert!(r.ignore_params.is_empty(), "{} {}", r.workload_id, r.variant);
+        }
         // A row names a variant exactly when its workload declares a selector, and the variant is a declared one.
-        for r in REFERENCES {
+        for r in REFERENCES.iter().filter(|r| !crate::bench::is_benchmark(r.workload_id)) {
             match selector(r.workload_id) {
                 None => assert_eq!(r.variant, "", "{} declares no selector but its row has a variant", r.workload_id),
                 Some(sel) => {

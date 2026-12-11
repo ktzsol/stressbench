@@ -213,7 +213,7 @@ impl Store {
         let wid = detail.row.workload_id.as_str();
         let composite = wid.starts_with("sys.");
         let mut subjects: Vec<(String, String, Option<String>)> = Vec::new();
-        if (wid.starts_with("cpu.") || composite)
+        if (crate::devices::in_family(wid, "cpu.") || composite)
             && let Some((t, p)) = CPU_PAIRS.iter().find(|(t, _)| have.contains(t))
         {
             subjects.push(("CPU package".into(), (*t).into(), have.contains(p).then(|| (*p).to_string())));

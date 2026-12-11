@@ -56,7 +56,7 @@ pub(crate) fn workload_category(id: &str, class: WorkloadClass) -> Category {
 
 /// Descriptor indices per category in `CATEGORIES` order; categories without workloads are omitted. Inside a category,
 /// built-ins (ids not in `plugin_labels`) come first, then plugin workloads, each part in registry order. Every index
-/// appears exactly once.
+/// appears exactly once, except the fixed benchmarks (`bench.*`), which the Run page does not list.
 pub(crate) fn group_workloads(
     descriptors: &[Descriptor],
     plugin_labels: &BTreeMap<String, String>,
@@ -64,6 +64,7 @@ pub(crate) fn group_workloads(
     let mut groups = Vec::new();
     for cat in CATEGORIES {
         let in_cat: Vec<usize> = (0..descriptors.len())
+            .filter(|&i| !analysis::bench::is_benchmark(&descriptors[i].id))
             .filter(|&i| workload_category(&descriptors[i].id, descriptors[i].class) == cat)
             .collect();
         let (builtin, plugin): (Vec<usize>, Vec<usize>) =
@@ -158,7 +159,10 @@ mod tests {
         let groups = group_workloads(&ds, &BTreeMap::new());
         let mut seen: Vec<usize> = groups.iter().flat_map(|(_, v)| v.iter().copied()).collect();
         seen.sort_unstable();
-        assert_eq!(seen, (0..ds.len()).collect::<Vec<_>>());
+        // Every workload once; the fixed benchmarks are not listed.
+        let listed: Vec<usize> = (0..ds.len()).filter(|&i| !analysis::bench::is_benchmark(&ds[i].id)).collect();
+        assert_eq!(listed.len(), 16);
+        assert_eq!(seen, listed);
         let pos: Vec<usize> =
             groups.iter().map(|(c, _)| CATEGORIES.iter().position(|o| o == c).unwrap()).collect();
         assert!(pos.windows(2).all(|w| w[0] < w[1]), "{pos:?}");

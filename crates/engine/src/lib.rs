@@ -332,6 +332,23 @@ pub struct RepeatSummary {
     pub iterations: u64,
     /// Verify errors.
     pub errors: u64,
+    /// Per-part results of a workload that attributes its iterations to parts (see `Workload::part`), in order of
+    /// first appearance; empty (and not serialized) for every other workload.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub parts: Vec<PartSummary>,
+}
+
+/// One part of a repeat of a composite workload (`Workload::part`).
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct PartSummary {
+    /// The part's label.
+    pub part: String,
+    /// Sum over workers of the ops of iterations attributed to this part.
+    pub ops: u64,
+    /// Sum over workers of the timed duration of those iterations.
+    pub busy_ns: u64,
+    /// Sum over workers of part ops / part busy seconds (workers with zero busy time contribute 0).
+    pub ops_per_sec: f64,
 }
 
 /// Summary of a whole run.

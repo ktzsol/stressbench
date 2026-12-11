@@ -95,6 +95,8 @@ pub(crate) fn shown(workload_id: &str) -> Option<&'static [Shown]> {
         "gpu.raster" | "gpu.ray" => &GPU_FRAME,
         "gpu.vram" => &GPU_VRAM,
         "gpu.pcie" => &GPU_PCIE,
+        // A fixed benchmark has no options on the Run page.
+        id if analysis::bench::is_benchmark(id) => &[],
         _ => return None,
     })
 }
@@ -107,8 +109,10 @@ mod tests {
 
     #[test]
     fn every_builtin_workload_is_curated_and_matches_its_schema() {
-        let descriptors = RunController::new(default_registry().unwrap()).descriptors();
+        let all = RunController::new(default_registry().unwrap()).descriptors();
+        let (benches, descriptors): (Vec<_>, Vec<_>) = all.into_iter().partition(|d| analysis::bench::is_benchmark(&d.id));
         assert_eq!(descriptors.len(), 16, "built-in workload count changed: curate the new one");
+        assert_eq!(benches.len(), if cfg!(windows) { 4 } else { 3 }, "fixed benchmark count changed");
         for d in &descriptors {
             let list = shown(&d.id).unwrap_or_else(|| panic!("{} is not curated", d.id));
             let props = d.params_schema["properties"].as_object().expect("properties");

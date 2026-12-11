@@ -330,6 +330,15 @@ pub trait Workload: Send {
     fn describe(&self) -> Option<serde_json::Value> {
         None
     }
+    /// Label of the part the most recent `run_iteration` call belonged to; None = not attributed to a part.
+    fn part(&self) -> Option<&str> {
+        None
+    }
+    /// True once the workload has no more work for this repeat; the engine then ends this worker's loop as if the
+    /// repeat's deadline had been reached.
+    fn finished(&self) -> bool {
+        false
+    }
 }
 
 /// Creates workload instances.

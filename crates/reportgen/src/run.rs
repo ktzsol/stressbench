@@ -925,6 +925,7 @@ mod tests {
                 ops_per_sec,
                 iterations: 2,
                 errors: 0,
+                parts: Vec::new(),
             })
             .collect();
         let summary = engine::RunSummary {

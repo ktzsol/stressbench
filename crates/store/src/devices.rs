@@ -32,9 +32,15 @@ impl StressedGpu {
     }
 }
 
-/// True for GPU-class workload ids (the store has no class column): id starts with "gpu.".
+/// True for GPU-class workload ids (the store has no class column): id starts with "gpu.", or is `bench.gpu`.
 pub fn is_gpu_workload(workload_id: &str) -> bool {
-    workload_id.starts_with("gpu.")
+    in_family(workload_id, "gpu.")
+}
+
+/// True when `workload_id` belongs to the workload family with the id prefix `prefix` (dot included, e.g. "cpu."): its
+/// own id starts with it, or it is a benchmark of that family (`bench.cpu` is in "cpu.").
+pub(crate) fn in_family(workload_id: &str, prefix: &str) -> bool {
+    analysis::bench::family_prefix(workload_id) == prefix
 }
 
 /// "DDDD...:BB:DD.F" hex (any case, any domain width) -> (domain, bus, device, function).
@@ -104,13 +110,16 @@ pub fn roles_of_json(devices_json: Option<&str>) -> Option<Vec<RoleInfo>> {
 
 /// `devices` is the devices_json object {"telemetry": [TelemetryDevice..], "workload": {..}}.
 /// None unless "workload"."kind" == "gpu"; for a composite (sys.*) workload (has "roles") the GPU role's description
-/// ("workload"."info", worker 0 = the GPU worker) is used, and None when there is no GPU role.
+/// ("workload"."info", worker 0 = the GPU worker) is used, and None when there is no GPU role. A benchmark (has
+/// "parts", `bench.gpu`) carries the description of the GPU it stresses in "workload"."info" as well.
 pub fn stressed_gpu(devices: &Value) -> Option<StressedGpu> {
     let wl = devices.get("workload")?;
     let w = if wl.get("roles").is_some() {
         if !roles_of(devices)?.iter().any(|r| r.role == "gpu") {
             return None;
         }
+        wl.get("info")?.as_object()?
+    } else if wl.get("parts").is_some() {
         wl.get("info")?.as_object()?
     } else {
         wl.as_object()?
@@ -261,5 +270,24 @@ mod tests {
     fn gpu_workload_ids() {
         assert!(is_gpu_workload("gpu.fp32"));
         assert!(!is_gpu_workload("cpu.int"));
+    }
+
+    #[test]
+    fn benchmarks_are_in_their_family() {
+        assert!(is_gpu_workload("bench.gpu"));
+        for id in ["bench.cpu", "bench.memory", "bench.storage", "sys.power", "gpu"] {
+            assert!(!is_gpu_workload(id), "{id}");
+        }
+        assert!(in_family("bench.cpu", "cpu.") && in_family("cpu.heat", "cpu.") && !in_family("bench.gpu", "cpu."));
+        assert!(in_family("bench.storage", "storage.") && in_family("bench.memory", "mem."));
+    }
+
+    #[test]
+    fn a_benchmark_description_hands_over_its_gpu_info_only_with_a_gpu() {
+        let with = json!({"workload": {"parts": [], "info": {"kind": "gpu", "name": "RTX", "api": "d3d12", "d3d12_index": 1}}});
+        let g = stressed_gpu(&with).expect("gpu");
+        assert_eq!((g.name.as_str(), g.api_and_index()), ("RTX", ("D3D12", "1".to_string())));
+        assert!(stressed_gpu(&json!({"workload": {"parts": [], "info": null}})).is_none());
+        assert!(stressed_gpu(&json!({"workload": {"parts": []}})).is_none());
     }
 }

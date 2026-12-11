@@ -110,6 +110,7 @@ fn record_as(
             ops_per_sec: *o,
             iterations: 1,
             errors: 0,
+            parts: Vec::new(),
         })
         .collect();
     rec.record(&RunEvent::Finished(RunSummary {

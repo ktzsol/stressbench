@@ -558,7 +558,7 @@ mod tests {
     }
 
     fn repeat(i: u32, ops_per_sec: f64) -> RepeatSummary {
-        RepeatSummary { repeat: i, wall_ns: 10, busy_ns: 9, ops: 5, bytes: 6, ops_per_sec, iterations: 2, errors: 0 }
+        RepeatSummary { repeat: i, wall_ns: 10, busy_ns: 9, ops: 5, bytes: 6, ops_per_sec, iterations: 2, errors: 0, parts: Vec::new() }
     }
 
     fn seeded_store() -> store::Store {

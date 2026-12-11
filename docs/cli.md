@@ -33,7 +33,8 @@ Commands: `list`, `describe`, `run`, `history`, `compare`, `regress`, `track`, `
 
 ## list
 
-List the workloads: id, version, class and name. Plugins named with `--plugin` are included.
+List the workloads: id, version, class and name, then the fixed benchmarks as a group of their own. Plugins named
+with `--plugin` are included.
 
 | Flag | Value | Default | Meaning |
 |---|---|---|---|
@@ -150,6 +151,33 @@ Store and label:
 stressbench run cpu.heat --duration 10s --no-store
 stressbench run cpu.heat --mode bench --label baseline
 stressbench run mem.bandwidth -p kernel=copy -p size_mib=512 --threads 4 --pin physical-first
+```
+
+## bench
+
+Run one of the four fixed benchmarks: a fixed mix of workloads in one run with one score and a per-part table. See
+[benchmarks.md](benchmarks.md). The mix, the duration and the three repeats are fixed. The result is stored in the
+database unless `--no-store` is given.
+
+```
+stressbench bench <cpu|memory|gpu|storage> [options]
+```
+
+| Flag | Value | Default | Meaning |
+|---|---|---|---|
+| `--label` | text | | Label for this run. `compare` and `regress` group runs by label. |
+| `--no-store` | | | Do not store the run. |
+| `--telemetry` | `auto`, `pawnio`, `nvml`, `synthetic`, `none` | `auto` | Sensor source, as for `run`. |
+| `--no-telemetry` | | | Same as `--telemetry none`. |
+| `--pawnio-modules` | path | | Directory holding the PawnIO module blobs. |
+| `--hw-errors` | `auto`, `whea`, `mca`, `none` | `auto` | Hardware error detection. |
+| `--device` | 0 to 15 | first GPU | `bench gpu` only: the GPU to use. |
+| `--dir` | path | temp folder | `bench storage` only: the folder for the test file; its drive is the one measured. |
+
+```
+stressbench bench cpu
+stressbench bench gpu --device 1 --no-store
+stressbench bench storage --dir D:\bench
 ```
 
 ## history

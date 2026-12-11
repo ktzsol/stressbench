@@ -60,6 +60,7 @@ fn record_as(
         ops_per_sec: 1000.0,
         iterations: 1,
         errors: 0,
+        parts: Vec::new(),
     }];
     rec.record(&RunEvent::Finished(RunSummary {
         status: RunStatus::Completed,
@@ -167,4 +168,47 @@ fn same_name_without_pci_is_told_apart_by_index() {
     record_as(&mut store, "gpu.fp32", "a", json!({"device": -1}), gpu_devices_events(None, 0));
     record_as(&mut store, "gpu.fp32", "b", json!({"device": 0}), gpu_devices_events(None, 0));
     assert!(store.compare(&by_labels()).expect("same index").mixed.is_none());
+}
+
+/// The `bench.gpu` composite describes itself as {"parts": [...], "info": <the GPU>}.
+fn bench_gpu_events(name: &str, d3d12_index: u32) -> Vec<RunEvent> {
+    let tele = telemetry::TelemetryDevice {
+        provider: "nvml".into(),
+        channel_prefix: "nvml.gpu0_".into(),
+        name: name.into(),
+        pci_bus_id: Some("00000000:01:00.0".into()),
+        ..Default::default()
+    };
+    vec![
+        RunEvent::TelemetryDevices { t_ns: 0, devices: vec![tele] },
+        RunEvent::WorkloadInfo {
+            repeat: 0,
+            worker: 0,
+            t_ns: 1,
+            info: json!({
+                "parts": [{"key": "compute", "workload": "gpu.compute", "version": "0.3.0", "params": {"device": -1}}],
+                "info": {"kind": "gpu", "api": "d3d12", "name": name, "d3d12_index": d3d12_index},
+            }),
+        },
+    ]
+}
+
+#[test]
+fn bench_gpu_records_its_gpu_and_strips_the_device_selector_like_a_gpu_workload() {
+    let mut store = Store::open_in_memory().unwrap();
+    let a = record_as(&mut store, "bench.gpu", "a", json!({"device": -1}), bench_gpu_events("RTX", 0));
+    record_as(&mut store, "bench.gpu", "b", json!({"device": 0}), bench_gpu_events("RTX", 0));
+    // The same GPU under a different selector is not a difference; the GPU is identified, not "unresolved".
+    let r = store.compare(&by_labels()).expect("compare");
+    assert!(r.mixed.is_none());
+    let detail = store.get_run(a).unwrap();
+    let g = store::stressed_gpu_json(detail.devices_json.as_deref()).expect("bench.gpu has a stressed GPU");
+    assert_eq!((g.name.as_str(), g.api.as_deref(), g.d3d12_index), ("RTX", Some("d3d12"), Some(0)));
+    assert_eq!(g.telemetry_prefix.as_deref(), Some("nvml.gpu0_"));
+    assert!(store::is_gpu_workload("bench.gpu") && !store::is_gpu_workload("bench.cpu"));
+    // Another GPU is a difference.
+    record_as(&mut store, "bench.gpu", "c", json!({"device": 0}), bench_gpu_events("Other", 1));
+    let req = CompareRequest { labels: vec!["a".into(), "c".into()], ..CompareRequest::default() };
+    let d = mixed_desc(store.compare(&req).expect_err("mixed"));
+    assert!(d.contains("stressed GPU"), "{d}");
 }

@@ -115,8 +115,24 @@ pub fn run_json(d: &RunDetail, counts: store::RunCounts) -> Value {
             RunScore::NotScored(_) => Vec::new(),
         };
         m.insert("repeat_scores".into(), json!(repeat_scores));
+        // A benchmark run also lists the result of each of its parts.
+        if let Some(parts) =
+            store::score::part_scores_json(&d.row.workload_id, &d.row.workload_version, d.summary_json.as_deref())
+        {
+            m.insert("parts".into(), part_scores_json(&parts));
+        }
     }
     v
+}
+
+/// The per-part results of a benchmark run as a JSON array.
+pub fn part_scores_json(parts: &[store::score::PartScore]) -> Value {
+    Value::Array(
+        parts
+            .iter()
+            .map(|p| json!({"key": p.key, "name": p.name, "unit": p.unit, "ops_per_sec": p.ops_per_sec, "score": p.score}))
+            .collect(),
+    )
 }
 
 /// JSON array for `history --json`.
@@ -1294,7 +1310,7 @@ mod tests {
     }
 
     fn repeat(i: u32, ops_per_sec: f64) -> RepeatSummary {
-        RepeatSummary { repeat: i, wall_ns: 10, busy_ns: 9, ops: 5, bytes: 6, ops_per_sec, iterations: 2, errors: 0 }
+        RepeatSummary { repeat: i, wall_ns: 10, busy_ns: 9, ops: 5, bytes: 6, ops_per_sec, iterations: 2, errors: 0, parts: Vec::new() }
     }
 
     fn populated() -> Store {

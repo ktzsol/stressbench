@@ -325,7 +325,7 @@ impl Store {
         let first = items[0].at;
         let last = items[items.len() - 1].at;
         let role = items[0].role.clone();
-        let cpu = workload_id.starts_with("cpu.");
+        let cpu = crate::devices::in_family(workload_id, "cpu.");
         let role_clock = role.as_ref().is_some_and(|r| crate::roles::clock_applicable(&r.workload));
         let mut runs = Vec::with_capacity(items.len());
         let mut first_reason = None;

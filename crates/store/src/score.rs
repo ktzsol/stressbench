@@ -2,6 +2,7 @@
 //! The arithmetic and the reference table live in `analysis::score`; this module decides which runs are scorable.
 //! A run is scored at any settings: errors, an unfinished status and settings that differ from the reference run are
 //! caveats shown next to the score, never a reason to hide it.
+use analysis::bench::{BenchDef, BenchPart};
 use analysis::score::{NOT_BENCHMARKS, REFERENCES, RefLookup, Reference, VARIANT_SELECTORS, VariantSelector};
 use analysis::units::fmt_score;
 use engine::{Pinning, RunSpec, RunStatus, RunSummary};
@@ -375,6 +376,9 @@ fn evaluate_in(
     resolved_params: Option<&Value>,
     summary: Option<&RunSummary>,
 ) -> RunScore {
+    if let Some(def) = analysis::bench::bench_def(workload_id) {
+        return evaluate_bench(refs, def, workload_version, spec, resolved_params, summary);
+    }
     match lookup_run(refs, selectors, workload_id, workload_version, resolved_params) {
         Ok(r) => evaluate_with(r, spec, resolved_params, summary),
         Err(n) => RunScore::NotScored(n),
@@ -450,6 +454,20 @@ fn evaluate_json_in(
     summary_json: Option<&str>,
 ) -> RunScore {
     let resolved = resolved_params_json.and_then(|s| serde_json::from_str::<Value>(s).ok());
+    if let Some(def) = analysis::bench::bench_def(workload_id) {
+        if workload_version != def.version {
+            return RunScore::NotScored(bench_no_reference(def.id, workload_version, None));
+        }
+        let summary = match summary_json {
+            None => None,
+            Some(s) => match serde_json::from_str::<RunSummary>(s) {
+                Ok(v) => Some(v),
+                Err(_) => return RunScore::NotScored(NotScored::NoData),
+            },
+        };
+        let spec = spec_json.and_then(|s| serde_json::from_str::<RunSpec>(s).ok());
+        return evaluate_bench(refs, def, workload_version, spec.as_ref(), resolved.as_ref(), summary.as_ref());
+    }
     let r = match lookup_run(refs, selectors, workload_id, workload_version, resolved.as_ref()) {
         Ok(r) => r,
         Err(n) => return RunScore::NotScored(n),
@@ -463,6 +481,153 @@ fn evaluate_json_in(
     };
     let spec = spec_json.and_then(|s| serde_json::from_str::<RunSpec>(s).ok());
     evaluate_with(r, spec.as_ref(), resolved.as_ref(), summary.as_ref())
+}
+
+fn bench_no_reference(workload_id: &str, version: &str, part: Option<&str>) -> NotScored {
+    NotScored::NoReference {
+        workload_id: workload_id.to_string(),
+        version: version.to_string(),
+        variant: part.map(|k| format!("part {k}")),
+    }
+}
+
+/// The row a benchmark part is scored against: exactly its (id, version, variant) triple.
+fn part_row(refs: &'static [Reference], part: &BenchPart) -> Option<&'static Reference> {
+    let (id, version, variant) = part.reference;
+    refs.iter().find(|r| r.workload_id == id && r.version == version && r.variant == variant)
+}
+
+/// The throughput of `key` in a repeat when it is usable (finite and above zero).
+fn part_ops(rep: &engine::RepeatSummary, key: &str) -> Option<f64> {
+    rep.parts.iter().find(|p| p.part == key).map(|p| p.ops_per_sec).filter(|v| v.is_finite() && *v > 0.0)
+}
+
+/// Score of a benchmark run: the geometric mean over the parts of each part's score is the score of a repeat, the
+/// mean over the usable repeats (those that contain every part) the score of the run. The first matching rule wins:
+/// another version, no summary, no usable repeat, a part without a reference row. The caveats are those of any run:
+/// errors, an unfinished status, custom settings (a thread count, pinning and so on; the forwarded `device` / `dir`
+/// param is not one).
+fn evaluate_bench(
+    refs: &'static [Reference],
+    def: &BenchDef,
+    version: &str,
+    spec: Option<&RunSpec>,
+    resolved_params: Option<&Value>,
+    summary: Option<&RunSummary>,
+) -> RunScore {
+    if version != def.version {
+        return RunScore::NotScored(bench_no_reference(def.id, version, None));
+    }
+    let Some(summary) = summary else { return RunScore::NotScored(NotScored::Incomplete) };
+    let usable: Vec<&engine::RepeatSummary> =
+        summary.repeats.iter().filter(|rep| def.parts.iter().all(|p| part_ops(rep, p.key).is_some())).collect();
+    if usable.is_empty() {
+        return RunScore::NotScored(NotScored::NoData);
+    }
+    let mut rows = Vec::with_capacity(def.parts.len());
+    for p in def.parts {
+        match part_row(refs, p) {
+            Some(r) => rows.push(r),
+            None => return RunScore::NotScored(bench_no_reference(def.id, version, Some(p.key))),
+        }
+    }
+    let repeat_scores: Vec<f64> = usable
+        .iter()
+        .filter_map(|rep| {
+            let scores: Vec<f64> = def
+                .parts
+                .iter()
+                .zip(&rows)
+                .filter_map(|(p, r)| part_ops(rep, p.key).map(|ops| analysis::score::score(ops, r)))
+                .collect();
+            analysis::score::geomean(&scores)
+        })
+        .collect();
+    if repeat_scores.is_empty() {
+        return RunScore::NotScored(NotScored::NoData);
+    }
+    let mut caveats = Vec::new();
+    if summary.errors > 0 || summary.hw_errors > 0 || summary.abandoned_workers > 0 {
+        caveats.push(Caveat::Errors);
+    }
+    if !matches!(summary.status, RunStatus::Completed | RunStatus::CompletedWithErrors) {
+        caveats.push(Caveat::Unfinished);
+    }
+    match (spec, resolved_params) {
+        (Some(spec), Some(resolved)) => {
+            let ignore: &'static [&'static str] = match def.forward_param {
+                Some("device") => &["device"],
+                Some("dir") => &["dir"],
+                _ => &[],
+            };
+            // The benchmark has no settings of its own: its defaults are an empty object plus the forwarded param.
+            let reference = Reference {
+                workload_id: def.id,
+                version: def.version,
+                variant: "",
+                ops_per_sec: 1.0,
+                params_json: "{}",
+                ignore_params: ignore,
+            };
+            let custom = custom_settings(&reference, spec, resolved);
+            if !custom.is_empty() {
+                caveats.push(Caveat::CustomSettings(custom));
+            }
+        }
+        _ => caveats.push(Caveat::CustomSettings(vec!["settings unavailable".to_string()])),
+    }
+    let score = repeat_scores.iter().sum::<f64>() / repeat_scores.len() as f64;
+    let ci95_half = analysis::sample_stats(&repeat_scores).filter(|s| s.n >= 2).map(|s| s.ci95_half);
+    RunScore::Scored { score, repeat_scores, ci95_half, caveats }
+}
+
+/// The result of one part of a benchmark run.
+#[derive(Debug, Clone, PartialEq)]
+pub struct PartScore {
+    /// Part key.
+    pub key: String,
+    /// Display name.
+    pub name: String,
+    /// Throughput unit of the part.
+    pub unit: String,
+    /// Mean of the part's ops/s over the repeats that contain it.
+    pub ops_per_sec: f64,
+    /// `ops_per_sec` / reference x 10,000; None while the part's reference row is missing.
+    pub score: Option<f64>,
+}
+
+/// Per-part results of a benchmark run, in the benchmark's part order: only parts with a usable throughput in at
+/// least one repeat, so an unfinished run lists what it got through. None for an id that is not a benchmark;
+/// Some(empty) without a summary, for another version, or without usable data.
+pub fn part_scores(workload_id: &str, workload_version: &str, summary: Option<&RunSummary>) -> Option<Vec<PartScore>> {
+    part_scores_in(REFERENCES, analysis::bench::bench_def(workload_id)?, workload_version, summary)
+}
+
+/// `part_scores` over the JSON column as stored; an unparsable summary gives Some(empty).
+pub fn part_scores_json(workload_id: &str, workload_version: &str, summary_json: Option<&str>) -> Option<Vec<PartScore>> {
+    let def = analysis::bench::bench_def(workload_id)?;
+    let summary = summary_json.and_then(|s| serde_json::from_str::<RunSummary>(s).ok());
+    part_scores_in(REFERENCES, def, workload_version, summary.as_ref())
+}
+
+fn part_scores_in(
+    refs: &'static [Reference],
+    def: &BenchDef,
+    version: &str,
+    summary: Option<&RunSummary>,
+) -> Option<Vec<PartScore>> {
+    let mut out = Vec::new();
+    let Some(summary) = summary.filter(|_| version == def.version) else { return Some(out) };
+    for p in def.parts {
+        let rates: Vec<f64> = summary.repeats.iter().filter_map(|rep| part_ops(rep, p.key)).collect();
+        if rates.is_empty() {
+            continue;
+        }
+        let ops_per_sec = rates.iter().sum::<f64>() / rates.len() as f64;
+        let score = part_row(refs, p).map(|r| analysis::score::score(ops_per_sec, r));
+        out.push(PartScore { key: p.key.to_string(), name: p.name.to_string(), unit: p.unit.to_string(), ops_per_sec, score });
+    }
+    Some(out)
 }
 
 /// What makes the run differ from the reference run, user-readable; empty when the run is at reference settings.
@@ -551,7 +716,7 @@ mod tests {
     }
 
     fn repeat(i: u32, ops_per_sec: f64) -> RepeatSummary {
-        RepeatSummary { repeat: i, wall_ns: 1, busy_ns: 1, ops: 1, bytes: 0, ops_per_sec, iterations: 1, errors: 0 }
+        RepeatSummary { repeat: i, wall_ns: 1, busy_ns: 1, ops: 1, bytes: 0, ops_per_sec, iterations: 1, errors: 0, parts: Vec::new() }
     }
 
     fn summary(status: RunStatus, errors: u64, ops: &[f64]) -> RunSummary {
@@ -1397,5 +1562,295 @@ mod tests {
         assert!((scored(&detail.row.score).0 - 10_000.0).abs() < 1e-6);
         let again = store.get_runs(&[good, errored]).unwrap();
         assert_eq!(again[1].score.caveats(), [Caveat::Errors]);
+    }
+}
+
+#[cfg(test)]
+mod bench_tests {
+    use super::*;
+    use analysis::bench::PartThreads;
+    use engine::{PartSummary, RepeatSummary};
+    use serde_json::json;
+    use workload_api::Mode;
+
+    const fn row(id: &'static str, variant: &'static str, ops: f64) -> Reference {
+        Reference { workload_id: id, version: "1.0.0", variant, ops_per_sec: ops, params_json: "{}", ignore_params: &[] }
+    }
+
+    static T_REFS: &[Reference] = &[row("x.one", "", 100.0), row("x.two", "", 50.0), row("bench.t", "three", 10.0)];
+
+    const fn part(key: &'static str, reference: (&'static str, &'static str, &'static str)) -> BenchPart {
+        BenchPart {
+            key,
+            name: key,
+            workload_id: "x.one",
+            version: "1.0.0",
+            params_json: "{}",
+            threads: PartThreads::All,
+            unit: "ops",
+            reference,
+            reason: "test",
+        }
+    }
+
+    static PARTS: [BenchPart; 3] = [
+        part("one", ("x.one", "1.0.0", "")),
+        part("two", ("x.two", "1.0.0", "")),
+        part("three", ("bench.t", "1.0.0", "three")),
+    ];
+    static PARTS_MISSING: [BenchPart; 3] = [
+        part("one", ("x.one", "1.0.0", "")),
+        part("two", ("x.nope", "1.0.0", "")),
+        part("three", ("bench.t", "1.0.0", "three")),
+    ];
+    static DEF: BenchDef =
+        BenchDef { id: "bench.t", name: "T", version: "1.0.0", description: "T.", parts: &PARTS, forward_param: Some("device") };
+    static DEF_MISSING: BenchDef = BenchDef {
+        id: "bench.t",
+        name: "T",
+        version: "1.0.0",
+        description: "T.",
+        parts: &PARTS_MISSING,
+        forward_param: Some("device"),
+    };
+
+    fn rep(i: u32, parts: &[(&str, f64)]) -> RepeatSummary {
+        RepeatSummary {
+            repeat: i,
+            wall_ns: 1,
+            busy_ns: 1,
+            ops: 1,
+            bytes: 0,
+            ops_per_sec: 12345.0,
+            iterations: 1,
+            errors: 0,
+            parts: parts
+                .iter()
+                .map(|(k, v)| PartSummary { part: (*k).to_string(), ops: 1, busy_ns: 1, ops_per_sec: *v })
+                .collect(),
+        }
+    }
+
+    fn run(status: RunStatus, errors: u64, reps: Vec<RepeatSummary>) -> RunSummary {
+        RunSummary {
+            status,
+            wall_ns: 10,
+            iterations: 1,
+            errors,
+            repeats: reps,
+            failure: None,
+            hw_errors: 0,
+            hw_memory_errors: 0,
+            hw_sources: Vec::new(),
+            abort: None,
+            abandoned_workers: 0,
+        }
+    }
+
+    fn spec() -> RunSpec {
+        RunSpec::new("bench.t", Mode::Bench)
+    }
+
+    fn eval(def: &BenchDef, version: &str, sp: Option<&RunSpec>, sum: Option<&RunSummary>) -> RunScore {
+        evaluate_bench(T_REFS, def, version, sp, Some(&json!({"device": -1})), sum)
+    }
+
+    /// Two repeats: parts at (200, 25, 40) and (400, 100, 10) against references (100, 50, 10).
+    fn two_repeats() -> RunSummary {
+        run(
+            RunStatus::Completed,
+            0,
+            vec![
+                rep(0, &[("one", 200.0), ("two", 25.0), ("three", 40.0)]),
+                rep(1, &[("one", 400.0), ("two", 100.0), ("three", 10.0)]),
+            ],
+        )
+    }
+
+    fn scored(s: &RunScore) -> (f64, Vec<f64>, Option<f64>) {
+        match s {
+            RunScore::Scored { score, repeat_scores, ci95_half, .. } => (*score, repeat_scores.clone(), *ci95_half),
+            other => panic!("expected Scored, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn repeat_score_is_the_geomean_of_the_part_scores_and_the_run_score_their_mean() {
+        let s = eval(&DEF, "1.0.0", Some(&spec()), Some(&two_repeats()));
+        // Repeat 0: scores 20000, 5000, 40000 -> cbrt(4e12); repeat 1: 40000, 20000, 10000 -> cbrt(8e12).
+        let (r0, r1) = ((2.0e4_f64 * 5.0e3 * 4.0e4).cbrt(), (4.0e4_f64 * 2.0e4 * 1.0e4).cbrt());
+        let (score, reps, ci) = scored(&s);
+        assert!((reps[0] - r0).abs() < 1e-6 && (reps[1] - r1).abs() < 1e-6, "{reps:?}");
+        assert!((score - (r0 + r1) / 2.0).abs() < 1e-6, "{score}");
+        assert!(ci.is_some());
+        assert!(s.caveats().is_empty(), "{:?}", s.caveats());
+    }
+
+    #[test]
+    fn a_repeat_missing_a_part_is_skipped() {
+        let mut sum = two_repeats();
+        sum.repeats.push(rep(2, &[("one", 1.0e9), ("two", 1.0e9)]));
+        sum.repeats[0].parts[1].ops_per_sec = f64::NAN;
+        let (score, reps, ci) = scored(&eval(&DEF, "1.0.0", Some(&spec()), Some(&sum)));
+        assert_eq!(reps.len(), 1);
+        assert!((score - (4.0e4_f64 * 2.0e4 * 1.0e4).cbrt()).abs() < 1e-6);
+        assert_eq!(ci, None);
+        // A zero part is as unusable as a missing one.
+        let mut sum = two_repeats();
+        sum.repeats[1].parts[0].ops_per_sec = 0.0;
+        assert_eq!(scored(&eval(&DEF, "1.0.0", Some(&spec()), Some(&sum))).1.len(), 1);
+    }
+
+    #[test]
+    fn no_usable_repeat_is_no_data_and_no_summary_is_incomplete() {
+        let sum = run(RunStatus::Completed, 0, vec![rep(0, &[("one", 1.0), ("two", 1.0)])]);
+        assert_eq!(eval(&DEF, "1.0.0", Some(&spec()), Some(&sum)), RunScore::NotScored(NotScored::NoData));
+        let sum = run(RunStatus::Completed, 0, Vec::new());
+        assert_eq!(eval(&DEF, "1.0.0", Some(&spec()), Some(&sum)), RunScore::NotScored(NotScored::NoData));
+        // A run of the engine without parts (old runs, plugins) has none either.
+        let sum = run(RunStatus::Completed, 0, vec![rep(0, &[])]);
+        assert_eq!(eval(&DEF, "1.0.0", Some(&spec()), Some(&sum)), RunScore::NotScored(NotScored::NoData));
+        assert_eq!(eval(&DEF, "1.0.0", Some(&spec()), None), RunScore::NotScored(NotScored::Incomplete));
+    }
+
+    #[test]
+    fn another_version_has_no_reference() {
+        assert_eq!(
+            eval(&DEF, "2.0.0", Some(&spec()), Some(&two_repeats())),
+            RunScore::NotScored(NotScored::NoReference {
+                workload_id: "bench.t".into(),
+                version: "2.0.0".into(),
+                variant: None
+            })
+        );
+    }
+
+    #[test]
+    fn a_part_without_a_row_blocks_the_score_but_not_the_part_results() {
+        let sum = two_repeats();
+        let s = eval(&DEF_MISSING, "1.0.0", Some(&spec()), Some(&sum));
+        let RunScore::NotScored(n) = &s else { panic!("{s:?}") };
+        assert_eq!(
+            *n,
+            NotScored::NoReference { workload_id: "bench.t".into(), version: "1.0.0".into(), variant: Some("part two".into()) }
+        );
+        assert_eq!(n.short(), "no reference (v1.0.0, part two)");
+        assert!(n.detail().contains("(part two)"), "{}", n.detail());
+        let parts = part_scores_in(T_REFS, &DEF_MISSING, "1.0.0", Some(&sum)).unwrap();
+        let scores: Vec<(&str, Option<f64>)> = parts.iter().map(|p| (p.key.as_str(), p.score)).collect();
+        assert_eq!(scores, [("one", Some(30_000.0)), ("two", None), ("three", Some(25_000.0))]);
+    }
+
+    #[test]
+    fn part_scores_average_the_repeats_that_contain_the_part() {
+        let mut sum = two_repeats();
+        sum.status = RunStatus::Cancelled;
+        sum.repeats.push(rep(2, &[("one", 300.0)]));
+        let parts = part_scores_in(T_REFS, &DEF, "1.0.0", Some(&sum)).unwrap();
+        assert_eq!(parts.len(), 3);
+        assert_eq!((parts[0].key.as_str(), parts[0].name.as_str(), parts[0].unit.as_str()), ("one", "one", "ops"));
+        assert!((parts[0].ops_per_sec - 300.0).abs() < 1e-9 && (parts[0].score.unwrap() - 30_000.0).abs() < 1e-6);
+        assert!((parts[1].ops_per_sec - 62.5).abs() < 1e-9 && (parts[1].score.unwrap() - 12_500.0).abs() < 1e-6);
+        assert!((parts[2].ops_per_sec - 25.0).abs() < 1e-9);
+        // Only what was run is listed; nothing without a summary, other versions or unusable numbers.
+        let sum = run(RunStatus::Cancelled, 0, vec![rep(0, &[("two", 50.0), ("one", f64::INFINITY)])]);
+        let parts = part_scores_in(T_REFS, &DEF, "1.0.0", Some(&sum)).unwrap();
+        assert_eq!(parts.iter().map(|p| p.key.as_str()).collect::<Vec<_>>(), ["two"]);
+        assert_eq!(part_scores_in(T_REFS, &DEF, "1.0.0", None), Some(Vec::new()));
+        assert_eq!(part_scores_in(T_REFS, &DEF, "9.9.9", Some(&two_repeats())), Some(Vec::new()));
+    }
+
+    #[test]
+    fn part_scores_json_and_non_benchmarks() {
+        assert_eq!(part_scores("cpu.heat", "1.0.0", None), None);
+        assert_eq!(part_scores_json("cpu.heat", "1.0.0", Some("{}")), None);
+        assert_eq!(part_scores_json("bench.cpu", "1.0.0", None), Some(Vec::new()));
+        assert_eq!(part_scores_json("bench.cpu", "1.0.0", Some("not json")), Some(Vec::new()));
+        let sum = serde_json::to_string(&run(RunStatus::Completed, 0, vec![rep(0, &[("single", 3.0)])])).unwrap();
+        let parts = part_scores_json("bench.cpu", "1.0.0", Some(&sum)).unwrap();
+        assert_eq!(parts.len(), 1);
+        assert_eq!((parts[0].key.as_str(), parts[0].name.as_str(), parts[0].unit.as_str()), ("single", "Single thread", "hash-words"));
+    }
+
+    #[test]
+    fn the_usual_caveats_apply() {
+        let at = |sum: &RunSummary, sp: &RunSpec| eval(&DEF, "1.0.0", Some(sp), Some(sum));
+        let mut sum = two_repeats();
+        sum.errors = 2;
+        assert_eq!(at(&sum, &spec()).caveats(), [Caveat::Errors]);
+        let sum = run(RunStatus::Cancelled, 1, two_repeats().repeats);
+        assert_eq!(at(&sum, &spec()).caveats(), [Caveat::Errors, Caveat::Unfinished]);
+        // Custom threads, in the usual order after the other caveats.
+        let mut sp = spec();
+        sp.threads = 8;
+        let sum = run(RunStatus::Aborted, 0, two_repeats().repeats);
+        let s = at(&sum, &sp);
+        let [Caveat::Unfinished, Caveat::CustomSettings(list)] = s.caveats() else { panic!("{:?}", s.caveats()) };
+        assert!(list.iter().any(|l| l.contains("threads 8")), "{list:?}");
+        // The engine's own resolution of automatic threads is the reference setting.
+        sp.threads_auto = true;
+        assert!(at(&two_repeats(), &sp).caveats().is_empty());
+        // Unknown settings.
+        let s = evaluate_bench(T_REFS, &DEF, "1.0.0", None, None, Some(&two_repeats()));
+        assert_eq!(s.caveats(), [Caveat::CustomSettings(vec!["settings unavailable".to_string()])]);
+        // A param that is not the forwarded one differs; the forwarded one does not.
+        let s = evaluate_bench(T_REFS, &DEF, "1.0.0", Some(&spec()), Some(&json!({"device": 1, "x": 2})), Some(&two_repeats()));
+        let [Caveat::CustomSettings(list)] = s.caveats() else { panic!("{:?}", s.caveats()) };
+        assert_eq!(list, &["x 2 (reference unset)".to_string()]);
+    }
+
+    #[test]
+    fn the_real_definitions_are_clean_at_their_defaults_and_scored_through_evaluate() {
+        for (def, params) in analysis::bench::BENCHMARKS.iter().zip([json!({}), json!({}), json!({"device": 1}), json!({"dir": "D:\\x"})]) {
+            let mut sp = RunSpec::new(def.id, Mode::Bench);
+            sp.threads = 12;
+            sp.threads_auto = true;
+            let reps: Vec<RepeatSummary> = (0..3)
+                .map(|i| {
+                    let parts: Vec<(&str, f64)> = def.parts.iter().map(|p| (p.key, 1.0e6)).collect();
+                    rep(i, &parts)
+                })
+                .collect();
+            let sum = run(RunStatus::Completed, 0, reps);
+            let s = evaluate(def.id, def.version, Some(&sp), Some(&params), Some(&sum));
+            // The three new rows are measured last; until then a benchmark that depends on one has none.
+            let missing = def.parts.iter().find(|p| part_row(REFERENCES, p).is_none());
+            match missing {
+                Some(p) => assert_eq!(
+                    s,
+                    RunScore::NotScored(NotScored::NoReference {
+                        workload_id: def.id.into(),
+                        version: def.version.into(),
+                        variant: Some(format!("part {}", p.key))
+                    })
+                ),
+                None => assert!(s.value().is_some() && s.caveats().is_empty(), "{}: {s:?}", def.id),
+            }
+            // No benchmark has a whole-run reference: the single-row path stays None.
+            assert_eq!(repeat_score_for(def.id, def.version, Some(&params), 1.0), None);
+            assert_eq!(repeat_score(def.id, def.version, 1.0), None);
+            // The JSON path agrees.
+            let j = evaluate_json(
+                def.id,
+                def.version,
+                Some(&serde_json::to_string(&sp).unwrap()),
+                Some(&params.to_string()),
+                Some(&serde_json::to_string(&sum).unwrap()),
+            );
+            assert_eq!(j, s, "{}", def.id);
+        }
+        assert_eq!(
+            evaluate_json("bench.cpu", "0.1.0", None, None, None),
+            RunScore::NotScored(NotScored::NoReference { workload_id: "bench.cpu".into(), version: "0.1.0".into(), variant: None })
+        );
+        assert_eq!(evaluate_json("bench.cpu", "1.0.0", None, None, Some("junk")), RunScore::NotScored(NotScored::NoData));
+        assert_eq!(evaluate_json("bench.cpu", "1.0.0", None, None, None), RunScore::NotScored(NotScored::Incomplete));
+    }
+
+    #[test]
+    fn a_benchmark_step_scores_in_a_suite() {
+        let s = eval(&DEF, "1.0.0", Some(&spec()), Some(&two_repeats()));
+        let step = SuiteStep { name: "cpu", workload_id: "bench.cpu", skipped: false, score: Some(&s) };
+        assert!(matches!(suite_composite(&[step]), SuiteScore::Scored { steps: 1, .. }));
     }
 }

@@ -3,6 +3,7 @@
 
 use serde::Serialize;
 
+pub mod bench;
 pub mod drift;
 pub mod fps;
 pub mod longitudinal;

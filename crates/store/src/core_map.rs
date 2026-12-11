@@ -312,7 +312,7 @@ pub(crate) struct CoreMapScan {
 impl CoreMapScan {
     /// `Ok(None)` when the run has no core map (not `cpu.*` or a sys run with a CPU role, no topology, unpinned).
     pub(crate) fn new(id: RunId, detail: &RunDetail) -> Result<Option<Self>, StoreError> {
-        let workers = if detail.row.workload_id.starts_with("cpu.") {
+        let workers = if crate::devices::in_family(&detail.row.workload_id, "cpu.") {
             None
         } else if detail.row.workload_id.starts_with("sys.") {
             let roles = roles_of_json(detail.devices_json.as_deref());

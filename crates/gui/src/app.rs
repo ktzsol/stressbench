@@ -2323,7 +2323,10 @@ mod tests {
         for gpus in [names(&["A", "B"]), Vec::new()] {
             let mut a = app();
             a.gpu_names = gpus.clone();
-            assert_eq!(a.descriptors.len(), 16);
+            let (benches, workloads): (Vec<_>, Vec<_>) =
+                a.descriptors.iter().partition(|d| analysis::bench::is_benchmark(&d.id));
+            assert_eq!(workloads.len(), 16);
+            assert_eq!(benches.len(), if cfg!(windows) { 4 } else { 3 });
             for d in &a.descriptors {
                 let form = &a.forms[&d.id];
                 assert_eq!(a.run_params(d, form), form.build_params(), "{} with {} GPUs", d.id, gpus.len());
@@ -3022,7 +3025,7 @@ mod tests {
     #[test]
     fn about_tile_text_comes_from_the_descriptions() {
         let mut a = app();
-        for d in &a.descriptors {
+        for d in a.descriptors.iter().filter(|d| !analysis::bench::is_benchmark(&d.id)) {
             let first = first_sentence(&d.description);
             assert!(!first.is_empty(), "{}", d.id);
             assert!(first.ends_with('.'), "{}: {first}", d.id);

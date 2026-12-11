@@ -61,6 +61,7 @@ fn record(store: &mut Store, label: &str, system: SystemInfo) -> i64 {
         ops_per_sec: 100.0,
         iterations: 1,
         errors: 0,
+        parts: Vec::new(),
     }];
     rec.record(&RunEvent::Finished(RunSummary {
         status: RunStatus::Completed,

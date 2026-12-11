@@ -2020,6 +2020,7 @@ mod tests {
                         ops_per_sec,
                         iterations: 400,
                         errors: 0,
+                        parts: Vec::new(),
                     })
                     .collect(),
                 failure: None,
@@ -2335,6 +2336,7 @@ mod tests {
                 ops_per_sec: 1.0e9,
                 iterations: 1234,
                 errors: 0,
+                parts: Vec::new(),
             }],
             failure: None,
             hw_errors: 0,
@@ -2605,6 +2607,7 @@ mod tests {
                 ops_per_sec,
                 iterations: 400,
                 errors: 0,
+                parts: Vec::new(),
             })
             .collect()
     }

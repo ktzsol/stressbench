@@ -117,6 +117,10 @@ pub fn default_registry() -> Result<Registry, String> {
     for f in workloads_sys::factories() {
         r.register(f).map_err(|e| e.to_string())?;
     }
+    // The fixed benchmarks; the Run page does not list them yet (`picker::group_workloads` skips them).
+    for f in workloads_sys::bench_factories() {
+        r.register(f).map_err(|e| e.to_string())?;
+    }
     Ok(r)
 }
 

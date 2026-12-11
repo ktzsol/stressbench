@@ -1,5 +1,6 @@
 //! System workloads (`sys.*`): composites that load several components at once by delegating each engine worker to
-//! an existing built-in sub-workload.
+//! an existing built-in sub-workload. Also the four fixed benchmarks (`bench.*`, module `bench`): composites that run
+//! existing workloads one after another.
 #![forbid(unsafe_code)]
 
 use serde_json::{Map, Value, json};
@@ -9,8 +10,11 @@ use workload_api::{
     Workload, WorkloadClass, WorkloadFactory, WorkerCtx,
 };
 
+mod bench;
 #[cfg(test)]
 mod tests;
+
+pub use bench::bench_factories;
 
 const ID: &str = "sys.power";
 const MAX_MEM_THREADS: u64 = 256;

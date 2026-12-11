@@ -7,7 +7,7 @@ mod report;
 mod report_cmd;
 mod suite_cmd;
 
-use clap::{Args, Parser, Subcommand, ValueEnum};
+use clap::{Args, FromArgMatches, Parser, Subcommand, ValueEnum};
 use engine::{Engine, LoadSchedule, Pinning, Registry, RunEvent, RunSpec, RunStatus, RunSummary, Soak, SoakPhase, SystemInfo};
 use serde_json::Value;
 use std::collections::{BTreeMap, HashMap, VecDeque};
@@ -54,6 +54,9 @@ enum Cmd {
     },
     /// Run a workload.
     Run(RunArgs),
+    /// Run a fixed benchmark: a defined mix of workloads, one score.
+    #[command(subcommand)]
+    Bench(BenchCmd),
     /// Show recent runs.
     History {
         /// Maximum rows.
@@ -421,6 +424,9 @@ fn registry(plugins: &[PathBuf]) -> Result<(Registry, plugin_host::PluginReport)
     for f in workloads_sys::factories() {
         r.register(f).map_err(|e| e.to_string())?;
     }
+    for f in workloads_sys::bench_factories() {
+        r.register(f).map_err(|e| e.to_string())?;
+    }
     let report = plugin_host::load_into(&mut r, plugin_host::exe_plugins_dir().as_deref(), plugins)?;
     for n in &report.notices {
         eprintln!("{n}");
@@ -478,6 +484,7 @@ fn main() -> ExitCode {
         Cmd::List { plugins } => cmd_list(&plugins),
         Cmd::Describe { id, plugins } => cmd_describe(&id, &plugins),
         Cmd::Run(a) => cmd_run(a, &db),
+        Cmd::Bench(b) => cmd_bench(b, &db),
         Cmd::History { limit, label, workload, mode, json } => cmd_history(&db, limit, label, workload, mode, json),
         Cmd::Compare(a) => cmd_compare(&db, &a),
         Cmd::Regress(a) => cmd_regress(&db, &a),
@@ -512,10 +519,25 @@ fn pretty(v: &Value) -> String {
 
 fn cmd_list(plugins: &[PathBuf]) -> Result<u8, String> {
     let (reg, report) = registry(plugins)?;
-    for d in reg.list() {
-        println!("{}", list_row(&d, report.provenance(&d.id)));
+    for line in list_lines(&reg.list(), |id| report.provenance(id)) {
+        println!("{line}");
     }
     Ok(0)
+}
+
+/// The `list` output: the workloads, then the fixed benchmarks as a group of their own.
+fn list_lines<'a>(
+    descs: &[workload_api::Descriptor],
+    prov: impl Fn(&str) -> Option<&'a plugin_host::PluginLoad>,
+) -> Vec<String> {
+    let (benches, workloads): (Vec<_>, Vec<_>) = descs.iter().partition(|d| analysis::bench::is_benchmark(&d.id));
+    let mut lines: Vec<String> = workloads.iter().map(|d| list_row(d, prov(&d.id))).collect();
+    if !benches.is_empty() {
+        lines.push(String::new());
+        lines.push("Benchmarks (stressbench bench <cpu|memory|gpu|storage>):".to_string());
+        lines.extend(benches.iter().map(|d| list_row(d, prov(&d.id))));
+    }
+    lines
 }
 
 /// One `list` line; plugin workloads get a provenance suffix, built-ins are unchanged.
@@ -530,6 +552,10 @@ fn list_row(d: &workload_api::Descriptor, prov: Option<&plugin_host::PluginLoad>
 /// `describe` output; plugin workloads additionally carry a `plugin` object.
 fn describe_json(d: &workload_api::Descriptor, prov: Option<&plugin_host::PluginLoad>) -> Result<Value, String> {
     let mut v = serde_json::to_value(d).map_err(|e| e.to_string())?;
+    if let (Some(def), Some(obj)) = (analysis::bench::bench_def(&d.id), v.as_object_mut()) {
+        obj.insert("run".into(), bench_run_json(def));
+        obj.insert("parts".into(), bench_parts_json(def));
+    }
     if let (Some(p), Some(obj)) = (prov, v.as_object_mut()) {
         obj.insert(
             "plugin".into(),
@@ -542,6 +568,39 @@ fn describe_json(d: &workload_api::Descriptor, prov: Option<&plugin_host::Plugin
         );
     }
     Ok(v)
+}
+
+/// What a benchmark run does: repeats, the measured window of each part and the run duration cap.
+fn bench_run_json(def: &analysis::bench::BenchDef) -> Value {
+    serde_json::json!({
+        "repeats": analysis::bench::BENCH_REPEATS,
+        "part_seconds": analysis::bench::PART_SECS,
+        "duration_seconds": analysis::bench::run_duration_secs(def),
+    })
+}
+
+/// The parts of a benchmark in run order, for `describe`.
+fn bench_parts_json(def: &analysis::bench::BenchDef) -> Value {
+    Value::Array(
+        def.parts
+            .iter()
+            .map(|p| {
+                serde_json::json!({
+                    "key": p.key,
+                    "name": p.name,
+                    "workload": p.workload_id,
+                    "version": p.version,
+                    "params": serde_json::from_str::<Value>(p.params_json).unwrap_or(Value::Null),
+                    "threads": match p.threads {
+                        analysis::bench::PartThreads::All => "all",
+                        analysis::bench::PartThreads::Single => "single",
+                    },
+                    "unit": p.unit,
+                    "reason": p.reason,
+                })
+            })
+            .collect(),
+    )
 }
 
 fn class_str(d: &workload_api::Descriptor) -> String {
@@ -1456,6 +1515,85 @@ fn cmd_run(a: RunArgs, db: &std::path::Path) -> Result<u8, String> {
     Ok(exit_code(summary.status))
 }
 
+/// Options every benchmark takes: the `run` options that make sense for a fixed mix.
+#[derive(Args)]
+struct BenchCommon {
+    /// Do not store the run.
+    #[arg(long)]
+    no_store: bool,
+    /// Label for this run, used by compare and track.
+    #[arg(long)]
+    label: Option<String>,
+    #[command(flatten)]
+    src: SourceArgs,
+}
+
+/// `stressbench bench <cpu|memory|gpu|storage>`.
+#[derive(Subcommand)]
+enum BenchCmd {
+    /// CPU: single-thread, integer, vector and memory loads in turn.
+    Cpu(BenchCommon),
+    /// Memory: read, write, copy and random-access loads in turn.
+    Memory(BenchCommon),
+    /// GPU: compute, raster and ray-tracing loads in turn.
+    Gpu(GpuBench),
+    /// Storage: sequential and random reads and writes in turn (the write parts write real data).
+    Storage(StorageBench),
+}
+
+#[derive(Args)]
+struct GpuBench {
+    /// GPU to use, in Windows high-performance order (default: the first GPU).
+    #[arg(long, value_name = "N", value_parser = clap::value_parser!(u8).range(0..=15))]
+    device: Option<u8>,
+    #[command(flatten)]
+    common: BenchCommon,
+}
+
+#[derive(Args)]
+struct StorageBench {
+    /// Folder for the test file; its drive is the one measured (default: the temp folder).
+    #[arg(long, value_name = "PATH")]
+    dir: Option<PathBuf>,
+    #[command(flatten)]
+    common: BenchCommon,
+}
+
+/// The `run` arguments of a benchmark run: every `run` default, the benchmark's own repeats and duration, mode bench,
+/// and the forwarded param when given.
+fn bench_run_args(id: &str, forward: Option<(&str, Value)>, c: BenchCommon) -> Result<RunArgs, String> {
+    let def = analysis::bench::bench_def(id).ok_or_else(|| format!("unknown benchmark {id}"))?;
+    let m = RunArgs::augment_args(clap::Command::new("run")).try_get_matches_from(["run", id]).map_err(|e| e.to_string())?;
+    let mut a = RunArgs::from_arg_matches(&m).map_err(|e| e.to_string())?;
+    a.mode = ModeArg::Bench;
+    a.duration = Duration::from_secs(analysis::bench::run_duration_secs(def));
+    a.repeats = Some(analysis::bench::BENCH_REPEATS);
+    a.label = c.label;
+    a.no_store = c.no_store;
+    a.src = c.src;
+    a.params = forward.into_iter().map(|(k, v)| (k.to_string(), v)).collect();
+    Ok(a)
+}
+
+fn cmd_bench(b: BenchCmd, db: &std::path::Path) -> Result<u8, String> {
+    let a = match b {
+        BenchCmd::Cpu(c) => bench_run_args("bench.cpu", None, c)?,
+        BenchCmd::Memory(c) => bench_run_args("bench.memory", None, c)?,
+        BenchCmd::Gpu(g) => {
+            let device = g.device.map(|d| ("device", serde_json::json!(d)));
+            bench_run_args("bench.gpu", device, g.common)?
+        }
+        BenchCmd::Storage(s) => {
+            let dir = match s.dir {
+                Some(p) => Some(("dir", Value::String(p.into_os_string().into_string().map_err(|_| "--dir is not valid UTF-8")?))),
+                None => None,
+            };
+            bench_run_args("bench.storage", dir, s.common)?
+        }
+    };
+    cmd_run(a, db)
+}
+
 /// 0 = every available core (fallback 1), else `n`.
 fn resolve_threads(n: u32) -> u32 {
     if n == 0 {
@@ -1977,24 +2115,19 @@ impl Live {
     ) {
         println!("status: {:?}", s.status);
         let score = self.score(s);
-        match &score {
-            Some(store::score::RunScore::NotScored(n)) => println!("score: — ({})", n.detail()),
-            Some(sc @ store::score::RunScore::Scored { .. }) => {
-                if self.score_note {
-                    println!("score: {}  ({})", sc.text(), store::score::reference_note());
-                } else {
-                    println!("score: {}", sc.text());
-                }
-                if !sc.caveats().is_empty() {
-                    let details: Vec<String> = sc.caveats().iter().map(store::score::Caveat::detail).collect();
-                    println!("  caveats: {}", details.join("; "));
-                }
-            }
-            None => {}
+        // A benchmark prints its score after its parts, at the end.
+        let bench = analysis::bench::bench_def(workload_id);
+        if bench.is_none() {
+            self.print_score(score.as_ref());
         }
         println!("wall: {:.2}s  iterations: {}  errors: {}", s.wall_ns as f64 / 1e9, s.iterations, s.errors);
         let scored = matches!(score, Some(store::score::RunScore::Scored { .. }));
         for r in &s.repeats {
+            if let Some(def) = bench {
+                // The summed ops of different units mean nothing: the repeat is its parts, in ops/s as measured.
+                println!("{}", bench_repeat_line(def, r));
+                continue;
+            }
             let part = match (&self.score_ctx, scored) {
                 (Some((id, version, _, resolved)), true) => {
                     store::score::repeat_score_for(id, version, Some(resolved), r.ops_per_sec)
@@ -2010,7 +2143,7 @@ impl Live {
                 r.errors
             );
         }
-        if s.repeats.len() > 1 {
+        if s.repeats.len() > 1 && bench.is_none() {
             let xs: Vec<f64> = s.repeats.iter().map(|r| r.ops_per_sec).collect();
             if let Some(st) = analysis::sample_stats(&xs) {
                 let ci = if st.mean != 0.0 { st.ci95_half / st.mean.abs() * 100.0 } else { 0.0 };
@@ -2072,7 +2205,66 @@ impl Live {
             Some(id) => println!("stored run id: {id}"),
             None => println!("run not stored"),
         }
+        if let Some((_, version, _, _)) = self.score_ctx.as_ref().filter(|_| bench.is_some()) {
+            let parts = store::score::part_scores(workload_id, version, Some(s)).unwrap_or_default();
+            for line in part_table_lines(&parts) {
+                println!("{line}");
+            }
+            self.print_score(score.as_ref());
+        }
     }
+
+    /// The `score:` line with its caveats; the reference note is on it once (not in a suite, whose composite carries it).
+    fn print_score(&self, score: Option<&store::score::RunScore>) {
+        match score {
+            Some(store::score::RunScore::NotScored(n)) => println!("score: — ({})", n.detail()),
+            Some(sc @ store::score::RunScore::Scored { .. }) => {
+                if self.score_note {
+                    println!("score: {}  ({})", sc.text(), store::score::reference_note());
+                } else {
+                    println!("score: {}", sc.text());
+                }
+                if !sc.caveats().is_empty() {
+                    let details: Vec<String> = sc.caveats().iter().map(store::score::Caveat::detail).collect();
+                    println!("  caveats: {}", details.join("; "));
+                }
+            }
+            None => {}
+        }
+    }
+}
+
+/// One repeat of a benchmark run: the throughput of each part in raw ops/s (4 significant digits), as the engine
+/// measured it, and the repeat's iteration and error counts.
+fn bench_repeat_line(def: &analysis::bench::BenchDef, r: &engine::RepeatSummary) -> String {
+    let parts: Vec<String> = def
+        .parts
+        .iter()
+        .map(|p| match r.parts.iter().find(|x| x.part == p.key) {
+            Some(x) => format!("{} {:.3e}", p.key, x.ops_per_sec),
+            None => format!("{} —", p.key),
+        })
+        .collect();
+    format!("  repeat {}: {} ops/s  ({} iterations, {} errors)", r.repeat + 1, parts.join("  "), r.iterations, r.errors)
+}
+
+/// The per-part results of a benchmark run: name, mean throughput in the part's unit, score or "no reference".
+fn part_table_lines(parts: &[store::score::PartScore]) -> Vec<String> {
+    if parts.is_empty() {
+        return Vec::new();
+    }
+    let width = parts.iter().map(|p| p.name.chars().count()).max().unwrap_or(0);
+    let rates: Vec<String> = parts.iter().map(|p| analysis::units::fmt_rate(p.ops_per_sec, &p.unit)).collect();
+    let rate_width = rates.iter().map(|r| r.chars().count()).max().unwrap_or(0);
+    let mut lines = vec!["parts:".to_string()];
+    for (p, rate) in parts.iter().zip(&rates) {
+        let score = match p.score {
+            Some(v) => format!("score {}", analysis::units::fmt_score(v)),
+            None => "no reference".to_string(),
+        };
+        lines.push(format!("  {:<width$}  {:>rate_width$}  {score}", p.name, rate));
+    }
+    lines
 }
 
 #[cfg(test)]
@@ -2213,6 +2405,255 @@ mod tests {
         }
     }
 
+    /// The tooltip of every fixed benchmark; the 16 workloads' are in `TOOLTIPS`.
+    const BENCH_TOOLTIPS: &[(&str, &str)] = &[
+        ("bench.cpu", "Single-thread, integer, vector and memory loads in turn to rate the whole CPU."),
+        ("bench.memory", "Read, write, copy and random-access loads in turn to rate memory speed."),
+        ("bench.gpu", "Compute, raster and ray-tracing loads in turn to rate the whole GPU."),
+        ("bench.storage", "Sequential and random reads and writes in turn to rate the whole drive."),
+    ];
+
+    #[test]
+    fn builtin_benchmark_descriptions_are_one_sentence_tooltips() {
+        let descriptors: Vec<_> = workloads_sys::bench_factories().iter().map(|f| f.descriptor()).collect();
+        let mut ids: Vec<&str> = descriptors.iter().map(|d| d.id.as_str()).collect();
+        let mut want: Vec<&str> = BENCH_TOOLTIPS.iter().map(|(id, _)| *id).collect();
+        // Storage workloads exist on Windows only, and so does bench.storage.
+        if !cfg!(windows) {
+            want.retain(|id| *id != "bench.storage");
+        }
+        ids.sort_unstable();
+        want.sort_unstable();
+        assert_eq!(ids, want, "every built-in benchmark needs exactly one BENCH_TOOLTIPS row");
+        let mut def_ids: Vec<&str> = analysis::bench::BENCHMARKS.iter().map(|d| d.id).collect();
+        def_ids.sort_unstable();
+        let mut tip_ids: Vec<&str> = BENCH_TOOLTIPS.iter().map(|(id, _)| *id).collect();
+        tip_ids.sort_unstable();
+        assert_eq!(def_ids, tip_ids);
+        assert!(def_ids.iter().all(|id| analysis::bench::is_benchmark(id)));
+        for (id, text) in BENCH_TOOLTIPS {
+            let Some(d) = descriptors.iter().find(|d| d.id == *id) else { continue };
+            assert_eq!(d.description, *text, "{id}");
+            assert!(text.ends_with('.'), "{id}: {text}");
+            assert!(!text.contains(". "), "{id}: more than one sentence");
+            assert!(text.chars().count() <= 80, "{id}: {} chars", text.chars().count());
+            let j = describe_json(d, None).unwrap();
+            assert_eq!(j["description"], *text, "{id}: describe shows the same text");
+        }
+    }
+
+    #[test]
+    fn docs_list_every_benchmark() {
+        let doc = include_str!("../../../docs/benchmarks.md");
+        for def in analysis::bench::BENCHMARKS {
+            let heading = format!("### `{}` ", def.id);
+            let start = doc.find(&heading).unwrap_or_else(|| panic!("docs/benchmarks.md has no heading `{}`", def.id));
+            let rest = &doc[start + 1..];
+            let end = ["\n## ", "\n### "].iter().filter_map(|m| rest.find(m)).min().map_or(doc.len(), |e| start + 1 + e);
+            let section = &doc[start..end];
+            assert!(section.contains(def.description), "`{}` section lacks its tooltip sentence", def.id);
+            for p in def.parts {
+                assert!(section.contains(&format!("`{}`", p.key)), "`{}` section does not name part `{}`", def.id, p.key);
+                assert!(section.contains(p.reason), "`{}` section lacks the reason of part `{}`", def.id, p.key);
+            }
+            // Parts are listed in run order.
+            let mut last = 0;
+            for p in def.parts {
+                let at = section.find(&format!("| `{}` |", p.key)).unwrap_or_else(|| panic!("`{}` has no row for `{}`", def.id, p.key));
+                assert!(at > last, "`{}`: row `{}` is out of order", def.id, p.key);
+                last = at;
+            }
+            assert!(section.contains(&format!("stressbench bench {}", def.id.trim_start_matches("bench."))), "{}", def.id);
+        }
+    }
+
+    /// The benchmark table and the workloads it names agree: ids, versions, params, units; the registry has the 16
+    /// workloads and the four benchmarks, and a benchmark never contains `sys.power`.
+    #[test]
+    fn benchmark_definitions_match_the_registry() {
+        let ids: Vec<&str> = analysis::bench::BENCHMARKS.iter().map(|d| d.id).collect();
+        assert_eq!(ids, ["bench.cpu", "bench.memory", "bench.gpu", "bench.storage"]);
+        let (reg, _) = super::registry(&[]).unwrap();
+        let all = reg.list();
+        let workloads: Vec<&workload_api::Descriptor> = all.iter().filter(|d| !analysis::bench::is_benchmark(&d.id)).collect();
+        let benches: Vec<&workload_api::Descriptor> = all.iter().filter(|d| analysis::bench::is_benchmark(&d.id)).collect();
+        if cfg!(windows) {
+            assert_eq!(workloads.len(), 16, "{:?}", workloads.iter().map(|d| &d.id).collect::<Vec<_>>());
+            assert_eq!(benches.len(), 4);
+        }
+        assert!(workloads.iter().any(|d| d.id == "sys.power"));
+        for def in analysis::bench::BENCHMARKS {
+            if !all.iter().any(|d| d.id == def.id) {
+                assert!(!cfg!(windows), "{} is not registered", def.id);
+                continue;
+            }
+            assert_ne!(def.id, "sys.power");
+            for p in def.parts {
+                assert_ne!(p.workload_id, "sys.power", "{}: a benchmark must not contain sys.power", def.id);
+                assert!(!analysis::bench::is_benchmark(p.workload_id), "{} part {} is a benchmark", def.id, p.key);
+                let d = workloads
+                    .iter()
+                    .find(|d| d.id == p.workload_id)
+                    .unwrap_or_else(|| panic!("{} part {}: no workload {}", def.id, p.key, p.workload_id));
+                assert_eq!(d.version, p.version, "{} part {}: {} changed version", def.id, p.key, p.workload_id);
+                let over: serde_json::Value = serde_json::from_str(p.params_json).unwrap();
+                let mut merged = d.default_params.clone();
+                for (k, v) in over.as_object().unwrap() {
+                    merged[k] = v.clone();
+                }
+                let schema = jsonschema::validator_for(&d.params_schema).unwrap();
+                assert!(schema.is_valid(&merged), "{} part {}: params {merged} do not validate", def.id, p.key);
+                assert_eq!(p.unit, d.ops_unit_for(&merged), "{} part {}: unit", def.id, p.key);
+                // The part is scored against the variant it runs.
+                let (rid, rversion, rvariant) = p.reference;
+                if rid != def.id {
+                    assert_eq!(rid, p.workload_id, "{} part {}", def.id, p.key);
+                    assert_eq!(rversion, p.version, "{} part {}", def.id, p.key);
+                    assert_eq!(rvariant, d.variant_of(&merged).unwrap_or_default(), "{} part {}", def.id, p.key);
+                }
+            }
+            // The forwarded param is a real param of every sub-workload and of the benchmark.
+            let b = benches.iter().find(|d| d.id == def.id).unwrap();
+            assert_eq!(b.version, def.version);
+            assert_eq!(b.ops_unit, "mixed");
+            let props: Vec<&str> = b.params_schema["properties"].as_object().unwrap().keys().map(String::as_str).collect();
+            assert_eq!(props, def.forward_param.into_iter().collect::<Vec<_>>(), "{}", def.id);
+            if let Some(f) = def.forward_param {
+                for p in def.parts {
+                    let d = workloads.iter().find(|d| d.id == p.workload_id).unwrap();
+                    assert!(d.params_schema["properties"].get(f).is_some(), "{} part {} has no {f}", def.id, p.key);
+                }
+            }
+        }
+    }
+
+    fn bench_parsed(args: &[&str]) -> Result<Cmd, clap::Error> {
+        let mut v = vec!["stressbench", "bench"];
+        v.extend_from_slice(args);
+        Cli::try_parse_from(v).map(|c| c.cmd)
+    }
+
+    #[test]
+    fn bench_command_takes_device_for_gpu_and_dir_for_storage_only() {
+        for which in ["cpu", "memory", "gpu", "storage"] {
+            assert!(bench_parsed(&[which]).is_ok(), "{which}");
+            assert!(bench_parsed(&[which, "--no-store", "--label", "x", "--no-telemetry"]).is_ok(), "{which}");
+            assert!(bench_parsed(&[which, "--telemetry", "none", "--hw-errors", "none"]).is_ok(), "{which}");
+        }
+        assert!(bench_parsed(&["gpu", "--device", "1"]).is_ok());
+        assert!(bench_parsed(&["gpu", "--device", "16"]).is_err());
+        assert!(bench_parsed(&["storage", "--dir", "D:\\bench"]).is_ok());
+        for which in ["cpu", "memory", "storage"] {
+            assert!(bench_parsed(&[which, "--device", "0"]).is_err(), "{which} must not take --device");
+        }
+        for which in ["cpu", "memory", "gpu"] {
+            assert!(bench_parsed(&[which, "--dir", "D:\\x"]).is_err(), "{which} must not take --dir");
+        }
+        assert!(bench_parsed(&["power"]).is_err());
+        assert!(bench_parsed(&[]).is_err());
+    }
+
+    #[test]
+    fn bench_command_builds_the_run_of_the_benchmark() {
+        let Ok(Cmd::Bench(super::BenchCmd::Gpu(g))) = bench_parsed(&["gpu", "--device", "2", "--no-store", "--label", "L"]) else {
+            panic!("not bench gpu");
+        };
+        let a = super::bench_run_args("bench.gpu", g.device.map(|d| ("device", serde_json::json!(d))), g.common).unwrap();
+        assert_eq!(a.id, "bench.gpu");
+        assert!(matches!(a.mode, super::ModeArg::Bench));
+        assert_eq!(a.repeats, Some(3));
+        assert_eq!(a.duration, std::time::Duration::from_secs(180));
+        assert_eq!((a.threads, a.no_store, a.label.as_deref()), (0, true, Some("L")));
+        assert!(matches!(a.pin, PinArg::None));
+        assert_eq!(a.params, vec![("device".to_string(), serde_json::json!(2))]);
+        // The rest is what `run` defaults to.
+        let Cmd::Run(r) = Cli::try_parse_from(["stressbench", "run", "bench.gpu"]).unwrap().cmd else { panic!() };
+        assert_eq!((a.seed, a.verify_every, a.telemetry_interval, a.iterations), (r.seed, r.verify_every, r.telemetry_interval, r.iterations));
+        let Ok(Cmd::Bench(super::BenchCmd::Cpu(c))) = bench_parsed(&["cpu"]) else { panic!("not bench cpu") };
+        let a = super::bench_run_args("bench.cpu", None, c).unwrap();
+        assert_eq!(a.duration, std::time::Duration::from_secs(240));
+        assert!(a.params.is_empty() && !a.no_store && a.label.is_none());
+        // `run bench.*` keeps every `run` option.
+        assert!(Cli::try_parse_from(["stressbench", "run", "bench.cpu", "--mode", "bench", "--duration", "30s", "--threads", "4"]).is_ok());
+    }
+
+    #[test]
+    fn list_shows_the_benchmarks_as_a_group_of_their_own() {
+        let (reg, _) = super::registry(&[]).unwrap();
+        let lines = super::list_lines(&reg.list(), |_| None);
+        let at = lines.iter().position(|l| l.starts_with("Benchmarks")).expect("benchmark group");
+        assert_eq!(lines[at - 1], "", "a blank line separates the group");
+        let (before, after) = (&lines[..at - 1], &lines[at + 1..]);
+        assert!(before.iter().all(|l| !l.starts_with("bench.")), "{before:?}");
+        assert!(after.iter().all(|l| l.starts_with("bench.")), "{after:?}");
+        assert_eq!(after.len(), if cfg!(windows) { 4 } else { 3 });
+        if cfg!(windows) {
+            assert_eq!(before.len(), 16);
+        }
+        assert!(after[0].starts_with("bench.cpu  1.0.0  cpu  CPU"), "{}", after[0]);
+        assert_eq!(super::list_lines(&[], |_| None), Vec::<String>::new());
+    }
+
+    #[test]
+    fn describe_shows_the_parts_of_a_benchmark_and_nothing_extra_for_a_workload() {
+        let d = workloads_sys::bench_factories().remove(0).descriptor();
+        let j = describe_json(&d, None).unwrap();
+        assert_eq!(j["id"], "bench.cpu");
+        let parts = j["parts"].as_array().unwrap();
+        let keys: Vec<&str> = parts.iter().map(|p| p["key"].as_str().unwrap()).collect();
+        assert_eq!(keys, ["single", "integer", "vector", "memory"]);
+        assert_eq!(parts[0]["workload"], "cpu.clock");
+        assert_eq!(parts[0]["threads"], "single");
+        assert_eq!(parts[2]["workload"], "cpu.heat");
+        assert!(parts.iter().all(|p| !p["reason"].as_str().unwrap().is_empty()));
+        assert_eq!(j["run"], serde_json::json!({"repeats": 3, "part_seconds": 20, "duration_seconds": 240}));
+        let w = describe_json(&workloads_cpu::factories().remove(0).descriptor(), None).unwrap();
+        assert!(w.get("parts").is_none() && w.get("run").is_none());
+    }
+
+    #[test]
+    fn part_table_names_rates_and_scores() {
+        use store::score::PartScore;
+        let p = |name: &str, unit: &str, ops: f64, score: Option<f64>| PartScore {
+            key: "k".into(),
+            name: name.into(),
+            unit: unit.into(),
+            ops_per_sec: ops,
+            score,
+        };
+        let lines = super::part_table_lines(&[
+            p("Single thread", "hash-words", 3.30e10, Some(10_000.0)),
+            p("Read", "MiB", 80_000.0, Some(10_204.0)),
+            p("Ray", "ray", 1.0e10, None),
+        ]);
+        assert_eq!(lines[0], "parts:");
+        assert_eq!(lines.len(), 4);
+        assert!(lines[1].starts_with("  Single thread  ") && lines[1].contains("33.0 G hash-words/s") && lines[1].ends_with("score 10,000"), "{}", lines[1]);
+        assert!(lines[2].contains("78.1 GiB/s") && lines[2].ends_with("score 10,204"), "{}", lines[2]);
+        assert!(lines[3].starts_with("  Ray  ") && lines[3].ends_with("no reference"), "{}", lines[3]);
+        assert!(super::part_table_lines(&[]).is_empty());
+    }
+
+    #[test]
+    fn bench_repeat_line_lists_parts_in_table_order_with_raw_rates() {
+        let r = engine::RepeatSummary {
+            repeat: 1,
+            wall_ns: 1,
+            busy_ns: 1,
+            ops: 1,
+            bytes: 0,
+            ops_per_sec: 1.0,
+            iterations: 40,
+            errors: 0,
+            parts: vec![
+                engine::PartSummary { part: "integer".into(), ops: 1, busy_ns: 1, ops_per_sec: 3.2995e10 },
+                engine::PartSummary { part: "single".into(), ops: 1, busy_ns: 1, ops_per_sec: 1.2e9 },
+            ],
+        };
+        let line = super::bench_repeat_line(&analysis::bench::BENCHMARKS[0], &r);
+        assert_eq!(line, "  repeat 2: single 1.200e9  integer 3.300e10  vector —  memory — ops/s  (40 iterations, 0 errors)");
+    }
+
     fn builtin_x_order(d: &workload_api::Descriptor) -> Vec<String> {
         let order = d.params_schema["x-order"].as_array().unwrap_or_else(|| panic!("`{}` has no x-order", d.id));
         order.iter().map(|k| k.as_str().unwrap_or_else(|| panic!("`{}` x-order has a non-string", d.id)).to_string()).collect()
@@ -2238,7 +2679,8 @@ mod tests {
     }
 
     /// Built-in (workload id, variant) pairs that wait for a reference the user measures on the reference system;
-    /// "" = a workload without a variant selector. Remove an entry when its row lands in
+    /// "" = a workload without a variant selector. A benchmark part with a row of its own names the benchmark id and
+    /// the part key, e.g. ("bench.cpu", "single"). Remove an entry when its row lands in
     /// analysis::score::REFERENCES.
     const AWAITING_REFERENCE: &[(&str, &str)] = &[];
 
@@ -2316,6 +2758,38 @@ mod tests {
                     d.id,
                     d.version
                 );
+            }
+        }
+        // Every part of a benchmark is scored against a row: an existing workload's, or one of its own. A part without
+        // a row is awaiting its measurement, and only then.
+        for f in workloads_sys::bench_factories() {
+            let d = f.descriptor();
+            let def = analysis::bench::bench_def(&d.id).unwrap_or_else(|| panic!("`{}` is not a benchmark definition", d.id));
+            ids.push(d.id.clone());
+            for p in def.parts {
+                let (rid, rversion, rvariant) = p.reference;
+                if rid == def.id {
+                    variants.push((def.id.to_string(), p.key.to_string()));
+                    assert_eq!(rvariant, p.key, "{} part {}: a row of its own is keyed by the part key", def.id, p.key);
+                }
+                match AWAITING_REFERENCE.iter().find(|(id, k)| *id == def.id && *k == p.key) {
+                    Some(a) => {
+                        seen_awaiting.push(*a);
+                        assert!(
+                            analysis::score::reference_variant(rid, rversion, rvariant).is_none(),
+                            "{} part {} has a row now: remove it from AWAITING_REFERENCE",
+                            def.id,
+                            p.key
+                        );
+                    }
+                    None => assert!(
+                        analysis::score::reference_variant(rid, rversion, rvariant).is_some(),
+                        "{} part {} has no reference row {:?}: measure it and add it to analysis::score::REFERENCES",
+                        def.id,
+                        p.key,
+                        p.reference
+                    ),
+                }
             }
         }
         // The storage factories exist on Windows only (D3D12 is the `api` param of gpu.raster / gpu.ray, so those
@@ -2854,6 +3328,7 @@ mod tests {
                 ops_per_sec: ops,
                 iterations: 1,
                 errors: 0,
+                parts: Vec::new(),
             }],
             failure: None,
             hw_errors: 0,

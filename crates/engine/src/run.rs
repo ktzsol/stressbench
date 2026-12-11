@@ -1,8 +1,8 @@
 //! Engine, run handle and the coordinator/worker/sampler threads.
 use crate::abort::{self, AbortInfo, Watch};
 use crate::{
-    EngineError, IDLE_BEFORE_METRIC, IterationRecord, LoadSchedule, Pinning, Registry, RepeatSummary, RunEvent, RunSpec,
-    RunStatus, RunSummary, Soak, SoakPhase,
+    EngineError, IDLE_BEFORE_METRIC, IterationRecord, LoadSchedule, PartSummary, Pinning, Registry, RepeatSummary,
+    RunEvent, RunSpec, RunStatus, RunSummary, Soak, SoakPhase,
 };
 use crossbeam_channel::{Receiver, RecvTimeoutError, Sender, unbounded};
 use serde_json::Value;
@@ -463,13 +463,28 @@ impl RunState {
     }
 }
 
-#[derive(Default, Clone, Copy)]
+#[derive(Default, Clone)]
 struct Totals {
     iterations: u64,
     ops: u64,
     bytes: u64,
     errors: u64,
     busy_ns: u64,
+    /// (part label, ops, busy ns) of the iterations the workload attributed to a part, in order of first appearance.
+    parts: Vec<(String, u64, u64)>,
+}
+
+impl Totals {
+    /// Add one iteration to its part's totals.
+    fn add_part(&mut self, part: &str, ops: u64, dt_ns: u64) {
+        match self.parts.iter_mut().find(|p| p.0 == part) {
+            Some(p) => {
+                p.1 = p.1.saturating_add(ops);
+                p.2 = p.2.saturating_add(dt_ns);
+            }
+            None => self.parts.push((part.to_string(), ops, dt_ns)),
+        }
+    }
 }
 
 /// Shared idle gate of one repeat: all workers idle together once the load window is over.
@@ -792,6 +807,9 @@ fn worker_main(a: WorkerArgs) -> Totals {
                 t.ops = t.ops.saturating_add(res.ops);
                 t.bytes = t.bytes.saturating_add(res.bytes);
                 t.busy_ns = t.busy_ns.saturating_add(dt);
+                if let Some(p) = w.part() {
+                    t.add_part(p, res.ops, dt);
+                }
                 a.st.send(RunEvent::Iteration(IterationRecord {
                     repeat: a.repeat,
                     worker: a.worker,
@@ -811,6 +829,11 @@ fn worker_main(a: WorkerArgs) -> Totals {
                         broke = true;
                         break;
                     }
+                }
+                // The workload has no more work for this repeat: leave as on the deadline (the end-of-repeat verify and
+                // the teardown below still run).
+                if w.finished() {
+                    break;
                 }
             }
         }
@@ -1115,6 +1138,7 @@ fn run_repeats(st: &Arc<RunState>, spec: &Arc<RunSpec>, factory: &Arc<dyn Worklo
             ops_per_sec: 0.0,
             iterations: 0,
             errors: 0,
+            parts: Vec::new(),
         };
         for t in &totals {
             rs.busy_ns = rs.busy_ns.saturating_add(t.busy_ns);
@@ -1124,6 +1148,21 @@ fn run_repeats(st: &Arc<RunState>, spec: &Arc<RunSpec>, factory: &Arc<dyn Worklo
             rs.errors += t.errors;
             if t.busy_ns > 0 {
                 rs.ops_per_sec += t.ops as f64 / (t.busy_ns as f64 / 1e9);
+            }
+            for (label, ops, busy_ns) in &t.parts {
+                let i = match rs.parts.iter().position(|p| &p.part == label) {
+                    Some(i) => i,
+                    None => {
+                        rs.parts.push(PartSummary { part: label.clone(), ops: 0, busy_ns: 0, ops_per_sec: 0.0 });
+                        rs.parts.len() - 1
+                    }
+                };
+                let p = &mut rs.parts[i];
+                p.ops = p.ops.saturating_add(*ops);
+                p.busy_ns = p.busy_ns.saturating_add(*busy_ns);
+                if *busy_ns > 0 {
+                    p.ops_per_sec += *ops as f64 / (*busy_ns as f64 / 1e9);
+                }
             }
         }
         st.repeats.lock().expect("poisoned").push(rs.clone());

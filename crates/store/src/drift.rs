@@ -141,7 +141,7 @@ fn kind_of(
 /// Drift of one run. `points` = `Store::repeat_points` for stored runs, None for live/unstored runs.
 pub fn run_drift(workload_id: &str, summary: &RunSummary, points: Option<&RunPoints>, params: &DriftParams) -> RunDrift {
     let (usable, excluded, ops) = usable_series(summary, |r| r.ops_per_sec);
-    let clock_applicable = workload_id.starts_with("cpu.") || workload_id.starts_with("gpu.");
+    let clock_applicable = crate::roles::clock_applicable(workload_id);
     let gpu = is_gpu_workload(workload_id);
     let xy = |v: &[(u32, f64)]| v.iter().map(|(r, y)| (*r as f64, *y)).collect::<Vec<_>>();
     let throughput = trend(&xy(&ops), params).map(|t| (t, classify(&t, params)));
@@ -152,7 +152,8 @@ pub fn run_drift(workload_id: &str, summary: &RunSummary, points: Option<&RunPoi
         (clock, efficiency, clock_note) = clock_fits(&usable, p, params);
     }
     let kind = kind_of(throughput, clock_applicable, clock, params);
-    let workload_class = workload_id.split('.').next().unwrap_or(workload_id).to_string();
+    // A benchmark is of its family's class ("cpu" for `bench.cpu`).
+    let workload_class = analysis::bench::family_prefix(workload_id).trim_end_matches('.').to_string();
     RunDrift {
         usable,
         excluded,
@@ -275,7 +276,7 @@ pub fn role_drifts(
                 usable_series(summary, |r| lookup.get(&r.repeat).copied().unwrap_or(f64::NAN));
             let xy = ops.iter().map(|(r, y)| (*r as f64, *y)).collect::<Vec<_>>();
             let throughput = trend(&xy, params).map(|t| (t, classify(&t, params)));
-            let clock_applicable = role.workload.starts_with("cpu.") || role.workload.starts_with("gpu.");
+            let clock_applicable = crate::roles::clock_applicable(&role.workload);
             let rp = points.and_then(|ps| ps.iter().find(|p| p.role == role.role));
             let points_loaded = rp.is_some();
             let (mut clock, mut efficiency, mut clock_note) = (None, None, None);
@@ -332,7 +333,7 @@ mod tests {
     const STEADY: [f64; 5] = [100.0, 100.5, 99.5, 100.0, 100.2];
 
     fn rep(i: u32, ops: f64, errors: u64) -> RepeatSummary {
-        RepeatSummary { repeat: i, wall_ns: 1, busy_ns: 1, ops: 1, bytes: 0, ops_per_sec: ops, iterations: 1, errors }
+        RepeatSummary { repeat: i, wall_ns: 1, busy_ns: 1, ops: 1, bytes: 0, ops_per_sec: ops, iterations: 1, errors, parts: Vec::new() }
     }
 
     fn summary_with(status: RunStatus, ys: &[f64]) -> RunSummary {
@@ -568,6 +569,19 @@ mod tests {
         let ds = role_drifts(&s, &[r], None, &dflt());
         assert_eq!(ds[0].drift.excluded, vec![2]);
         assert_eq!(ds[0].drift.usable.len(), 4);
+    }
+
+    #[test]
+    fn a_benchmark_drifts_like_its_family() {
+        for (id, clock, gpu, class) in [
+            ("bench.cpu", true, false, "cpu"),
+            ("bench.gpu", true, true, "gpu"),
+            ("bench.memory", false, false, "mem"),
+            ("bench.storage", false, false, "storage"),
+        ] {
+            let d = run_drift(id, &summary(&HEAT), None, &dflt());
+            assert_eq!((d.clock_applicable, d.gpu, d.workload_class.as_str()), (clock, gpu, class), "{id}");
+        }
     }
 
     #[test]

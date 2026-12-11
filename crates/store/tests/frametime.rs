@@ -174,6 +174,7 @@ fn finished() -> RunEvent {
             ops_per_sec: 1.0,
             iterations: 3,
             errors: 0,
+            parts: Vec::new(),
         }],
         failure: None,
         hw_errors: 0,

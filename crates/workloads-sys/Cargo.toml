@@ -11,6 +11,8 @@ serde_json.workspace = true
 workloads-cpu.workspace = true
 workloads-mem.workspace = true
 workloads-gpu.workspace = true
+workloads-storage.workspace = true
+analysis.workspace = true
 
 [dev-dependencies]
 jsonschema.workspace = true

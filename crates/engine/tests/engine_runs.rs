@@ -1690,3 +1690,98 @@ fn soak_idle_phases_are_not_a_stall() {
     assert_eq!(sum.status, RunStatus::Completed);
     assert_wraps(&evs, &sum, 1200, 1200);
 }
+
+/// A workload that attributes its iterations to parts: `plan` is (part label or None, ops, sleep ms) per iteration,
+/// `finished()` is true after the last one.
+struct PartsFactory(Vec<(Option<&'static str>, u64, u64)>);
+
+struct PartsWl {
+    plan: Vec<(Option<&'static str>, u64, u64)>,
+    at: usize,
+    last: Option<&'static str>,
+}
+
+impl WorkloadFactory for PartsFactory {
+    fn descriptor(&self) -> Descriptor {
+        let mut d = Mock(B::Ok).descriptor();
+        d.id = "test.parts".into();
+        d
+    }
+    fn create(&self) -> Box<dyn Workload> {
+        Box::new(PartsWl { plan: self.0.clone(), at: 0, last: None })
+    }
+}
+
+impl Workload for PartsWl {
+    fn prepare(&mut self, _c: &WorkerCtx, _p: &serde_json::Value) -> Result<(), WlError> {
+        Ok(())
+    }
+    fn run_iteration(&mut self, _c: &WorkerCtx) -> Result<IterationResult, WlError> {
+        let (part, ops, ms) = self.plan[self.at];
+        std::thread::sleep(Duration::from_millis(ms));
+        self.at += 1;
+        self.last = part;
+        Ok(IterationResult { ops, bytes: 0, extra: vec![] })
+    }
+    fn verify(&mut self, _c: &WorkerCtx, _l: VerifyLevel) -> VerifyOutcome {
+        VerifyOutcome::Pass
+    }
+    fn part(&self) -> Option<&str> {
+        self.last
+    }
+    fn finished(&self) -> bool {
+        self.at >= self.plan.len()
+    }
+}
+
+#[test]
+fn parts_are_summed_per_part_and_finished_ends_the_repeat() {
+    let plan = vec![(None, 0, 1), (Some("a"), 100, 10), (Some("a"), 100, 10), (Some("b"), 50, 20), (None, 0, 1)];
+    let s = {
+        let mut s = RunSpec::new("test.parts", Mode::Bench);
+        s.threads = 2;
+        s.repeats = 2;
+        s.duration = Duration::from_secs(60);
+        s.telemetry_interval = Duration::from_millis(50);
+        s
+    };
+    let (_, sum, el) = {
+        let h = engine_of(Arc::new(PartsFactory(plan))).start(s, vec![]).expect("start");
+        collect(h, |_, _| {})
+    };
+    assert!(el < Duration::from_secs(3), "the repeat must end on finished(), not the 60 s deadline: {el:?}");
+    assert_eq!(sum.status, RunStatus::Completed);
+    assert_eq!(sum.errors, 0);
+    assert_eq!(sum.repeats.len(), 2);
+    for r in &sum.repeats {
+        assert_eq!(r.iterations, 10, "5 iterations x 2 workers");
+        let names: Vec<&str> = r.parts.iter().map(|p| p.part.as_str()).collect();
+        assert_eq!(names, ["a", "b"]);
+        let (a, b) = (&r.parts[0], &r.parts[1]);
+        assert_eq!((a.ops, b.ops), (400, 100), "ops of both workers");
+        assert!(a.busy_ns >= 40_000_000 && b.busy_ns >= 40_000_000, "{a:?} {b:?}");
+        // Per worker 200 ops in >= 20 ms (a) and 50 ops in >= 20 ms (b); two workers add.
+        assert!(a.ops_per_sec > 0.0 && a.ops_per_sec <= 2.0 * 200.0 / 0.020 * 1.001, "{}", a.ops_per_sec);
+        assert!(b.ops_per_sec > 0.0 && b.ops_per_sec <= 2.0 * 50.0 / 0.020 * 1.001, "{}", b.ops_per_sec);
+        let want = a.ops as f64 / (a.busy_ns as f64 / 1e9 / 2.0);
+        assert!((a.ops_per_sec - want).abs() / want < 0.15, "{} vs {want}", a.ops_per_sec);
+    }
+}
+
+#[test]
+fn a_workload_without_parts_serializes_no_parts_key() {
+    let mut s = spec(Mode::Bench, 1);
+    s.max_iterations = Some(2);
+    s.repeats = 1;
+    let (_, sum, _) = run(B::Ok, s, vec![]);
+    assert!(sum.repeats[0].parts.is_empty());
+    let v = serde_json::to_value(&sum.repeats[0]).unwrap();
+    assert!(v.get("parts").is_none(), "{v}");
+    let old = json!({"repeat": 0, "wall_ns": 1, "busy_ns": 1, "ops": 1, "bytes": 0, "ops_per_sec": 1.0, "iterations": 1, "errors": 0});
+    let r: engine::RepeatSummary = serde_json::from_value(old).unwrap();
+    assert!(r.parts.is_empty());
+    let mut with = r.clone();
+    with.parts.push(engine::PartSummary { part: "x".into(), ops: 3, busy_ns: 4, ops_per_sec: 5.0 });
+    let back: engine::RepeatSummary = serde_json::from_value(serde_json::to_value(&with).unwrap()).unwrap();
+    assert_eq!(back.parts, with.parts);
+}

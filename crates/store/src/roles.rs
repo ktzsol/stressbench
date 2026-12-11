@@ -1,7 +1,7 @@
 //! Per-role throughput of composite (sys.*) runs: each role's workers in the role's own unit, computed from the stored
 //! iterations with the engine's formula and persisted in `derived_json` when the run finishes.
 
-use crate::devices::roles_of_json;
+use crate::devices::{in_family, roles_of_json};
 use crate::{NoClockReason, RepeatPoint, RunDetail, RunId, RunPoints, Store, StoreError};
 use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
@@ -55,7 +55,7 @@ pub struct RolePoints {
 }
 
 pub(crate) fn clock_applicable(workload: &str) -> bool {
-    workload.starts_with("cpu.") || workload.starts_with("gpu.")
+    in_family(workload, "cpu.") || in_family(workload, "gpu.")
 }
 
 impl Store {

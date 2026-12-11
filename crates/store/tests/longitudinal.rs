@@ -97,6 +97,7 @@ fn record(store: &mut Store, r: Rec) -> i64 {
             ops_per_sec: r.ops,
             iterations: 1,
             errors: 0,
+            parts: Vec::new(),
         }];
         w.record(&RunEvent::Finished(RunSummary {
             status,
@@ -315,6 +316,7 @@ fn record_tel(store: &mut Store, workload: &str, day: i64, ops: f64, chans: &[(&
         ops_per_sec: ops,
         iterations: 1,
         errors: 0,
+        parts: Vec::new(),
     }];
     w.record(&RunEvent::Finished(RunSummary {
         status: RunStatus::Completed,
@@ -472,6 +474,7 @@ fn record_thermal(store: &mut Store, day: i64, steady: Option<f64>, ops: f64) ->
         ops_per_sec: ops,
         iterations: 1,
         errors: 0,
+        parts: Vec::new(),
     }];
     w.record(&RunEvent::Finished(RunSummary {
         status: RunStatus::Completed,

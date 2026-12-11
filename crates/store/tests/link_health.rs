@@ -67,6 +67,7 @@ fn record_labelled(store: &mut Store, workload_id: &str, label: Option<&str>, ev
                 ops_per_sec: 1000.0,
                 iterations: 1,
                 errors: 0,
+                parts: Vec::new(),
             }],
             failure: None,
             hw_errors: 0,

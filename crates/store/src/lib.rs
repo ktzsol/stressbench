@@ -1443,6 +1443,7 @@ mod tests {
             ops_per_sec: 1.0,
             iterations: 1,
             errors: 0,
+            parts: Vec::new(),
         }))
         .unwrap(); // forces a flush
         // A second connection sees the still-running run.
