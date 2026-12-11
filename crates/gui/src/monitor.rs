@@ -418,10 +418,27 @@ pub(crate) fn chart_groups(descs: &[&ChannelDesc]) -> Vec<ChartGroup> {
     groups
 }
 
-/// Smallest value of the form {1, 1.2, 1.5, 2, 2.5, 3, 4, 5, 6, 8, 10} x 10^k that is at least `x`; 1.0 when `x` is
-/// not positive and finite.
+/// Mantissas of the nice y range tops.
+const NICE_STEPS: [f64; 11] = [1.0, 1.2, 1.5, 2.0, 2.5, 3.0, 4.0, 5.0, 6.0, 8.0, 10.0];
+
+/// Mantissas of the y grid steps (no 2.5, so ticks print exactly with the 1-decimal value formatters).
+const GRID_STEPS: [f64; 9] = [1.0, 1.5, 2.0, 3.0, 4.0, 5.0, 6.0, 8.0, 10.0];
+
+/// Smallest value of the form m x 10^k, m in {1, 1.2, 1.5, 2, 2.5, 3, 4, 5, 6, 8, 10}, that is at least `x`; 1.0 when
+/// `x` is not positive and finite.
 pub(crate) fn nice_ceil(x: f64) -> f64 {
-    const STEPS: [f64; 11] = [1.0, 1.2, 1.5, 2.0, 2.5, 3.0, 4.0, 5.0, 6.0, 8.0, 10.0];
+    ceil_to_steps(x, &NICE_STEPS)
+}
+
+/// Y grid step of a plot whose fixed range is 0..top: 3-4 labelled intervals, the step's mantissa in
+/// {1, 1.5, 2, 3, 4, 5, 6, 8, 10}.
+pub(crate) fn y_grid_step(top: f64) -> f64 {
+    ceil_to_steps(top / 4.0, &GRID_STEPS)
+}
+
+/// Smallest value of the form m x 10^k, m in `steps` (ascending, 1.0 first, 10.0 last), that is at least `x`; 1.0 when
+/// `x` is not positive and finite.
+fn ceil_to_steps(x: f64, steps: &[f64]) -> f64 {
     if !(x.is_finite() && x > 0.0) {
         return 1.0;
     }
@@ -436,7 +453,7 @@ pub(crate) fn nice_ceil(x: f64) -> f64 {
         base = 10f64.powi(k);
     }
     let m = x / base;
-    let step = STEPS.iter().copied().find(|s| *s >= m * (1.0 - 1e-9)).unwrap_or(10.0);
+    let step = steps.iter().copied().find(|s| *s >= m * (1.0 - 1e-9)).unwrap_or(10.0);
     step * base
 }
 
@@ -491,6 +508,8 @@ fn show_legend(lines: &[PlotLine<'_>]) -> bool {
 fn draw_plot(ui: &mut egui::Ui, id: &str, x: (f64, f64), y: (f64, f64), vf: ValFmt<'_>, lines: &[PlotLine<'_>]) {
     // A lone series is named by the card title, so its name is only repeated when several lines share the plot.
     let single = lines.len() == 1;
+    // The default log grid can pick steps too tight to label (top 80 M: 10 M apart) and then skips every label.
+    let step = y_grid_step(y.1);
     let mut plot = Plot::new(id)
         .height(PLOT_HEIGHT)
         .allow_drag(false)
@@ -499,6 +518,7 @@ fn draw_plot(ui: &mut egui::Ui, id: &str, x: (f64, f64), y: (f64, f64), vf: ValF
         .allow_boxed_zoom(false)
         .allow_double_click_reset(false)
         .y_axis_formatter(move |m, _| vf.fmt(m.value))
+        .y_grid_spacer(egui_plot::uniform_grid_spacer(move |_| [step, step * 2.0, step * 4.0]))
         .x_axis_formatter(|m, _| {
             if (m.value - m.value.round()).abs() < 1e-6 { fmt_clock(m.value.round()) } else { String::new() }
         })
@@ -1855,6 +1875,62 @@ mod tests {
         ] {
             let got = nice_ceil(x);
             assert!(close(got, want), "nice_ceil({x}) = {got}, want {want}");
+        }
+    }
+
+    fn rel_close(a: f64, b: f64) -> bool {
+        (a - b).abs() <= 1e-9 * b.abs()
+    }
+
+    #[test]
+    fn y_grid_step_known_values() {
+        for (top, want) in [(80e6, 20e6), (100.0, 30.0), (1.0, 0.3), (10.0, 3.0)] {
+            let got = y_grid_step(top);
+            assert!(rel_close(got, want), "y_grid_step({top}) = {got}, want {want}");
+        }
+    }
+
+    #[test]
+    fn y_grid_step_gives_three_to_four_intervals() {
+        for m in [1.0, 1.2, 1.5, 2.0, 2.5, 3.0, 4.0, 5.0, 6.0, 8.0, 10.0] {
+            for k in -3..=9 {
+                let top = nice_ceil(m * 10f64.powi(k));
+                let step = y_grid_step(top);
+                assert!(step.is_finite() && step > 0.0, "step({top}) = {step}");
+                let n = top / step;
+                assert!(n > 2.66 && n <= 4.0 + 1e-9, "top {top}, step {step}: {n} intervals");
+            }
+        }
+    }
+
+    #[test]
+    fn y_grid_step_degenerate_tops() {
+        for top in [0.0, -1.0, f64::NAN, f64::INFINITY] {
+            let step = y_grid_step(top);
+            assert!(step.is_finite() && step > 0.0, "y_grid_step({top}) = {step}");
+        }
+    }
+
+    #[test]
+    fn y_grid_labels_are_distinct() {
+        for (vf, top) in [
+            (ValFmt::Value("W"), 1.0),
+            (ValFmt::Value("W"), 10.0),
+            (ValFmt::Value("W"), 100.0),
+            (ValFmt::Value("W"), 400.0),
+            (ValFmt::Value("%"), 100.0),
+            (ValFmt::Value("\u{b0}C"), 100.0),
+            (ValFmt::Value("MHz"), 6000.0),
+            (ValFmt::Rate("records"), 80e6),
+            (ValFmt::Rate("FLOP"), 5e11),
+        ] {
+            let step = y_grid_step(top);
+            let labels: Vec<String> =
+                (0..4).map(|i| f64::from(i) * step).filter(|v| *v < top * (1.0 - 1e-9)).map(|v| vf.fmt(v)).collect();
+            assert!(labels.len() >= 3, "top {top}: only {labels:?}");
+            for (i, a) in labels.iter().enumerate() {
+                assert!(labels[i + 1..].iter().all(|b| a != b), "top {top}: duplicate labels in {labels:?}");
+            }
         }
     }
 
