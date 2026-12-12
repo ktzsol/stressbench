@@ -1787,11 +1787,12 @@ fn a_workload_without_parts_serializes_no_parts_key() {
     assert_eq!(back.parts, with.parts);
 }
 
-/// A workload that skips parts: worker `w` reports `skipped[w]` (labels) from `skipped_parts()` and finishes after one
-/// iteration.
-struct SkipFactory(Vec<Vec<&'static str>>, std::sync::atomic::AtomicUsize);
+/// A workload that skips parts: worker `w` (by its worker index, not by creation order) reports `skipped[w]` (labels)
+/// from `skipped_parts()` and finishes after one iteration.
+struct SkipFactory(Vec<Vec<&'static str>>);
 
 struct SkipWl {
+    table: Vec<Vec<&'static str>>,
     skipped: Vec<&'static str>,
     done: bool,
 }
@@ -1803,13 +1804,13 @@ impl WorkloadFactory for SkipFactory {
         d
     }
     fn create(&self) -> Box<dyn Workload> {
-        let i = self.1.fetch_add(1, std::sync::atomic::Ordering::SeqCst) % self.0.len();
-        Box::new(SkipWl { skipped: self.0[i].clone(), done: false })
+        Box::new(SkipWl { table: self.0.clone(), skipped: Vec::new(), done: false })
     }
 }
 
 impl Workload for SkipWl {
-    fn prepare(&mut self, _c: &WorkerCtx, _p: &serde_json::Value) -> Result<(), WlError> {
+    fn prepare(&mut self, c: &WorkerCtx, _p: &serde_json::Value) -> Result<(), WlError> {
+        self.skipped = self.table.get(c.worker_index as usize).cloned().unwrap_or_default();
         Ok(())
     }
     fn run_iteration(&mut self, _c: &WorkerCtx) -> Result<IterationResult, WlError> {
@@ -1829,7 +1830,7 @@ impl Workload for SkipWl {
 
 #[test]
 fn skipped_parts_are_the_union_over_workers_in_first_appearance_order() {
-    let f = SkipFactory(vec![vec!["ray", "raster"], vec!["raster", "extra"], vec![]], Default::default());
+    let f = SkipFactory(vec![vec!["ray", "raster"], vec!["raster", "extra"], vec![]]);
     let mut s = RunSpec::new("test.skips", Mode::Bench);
     s.threads = 3;
     s.repeats = 2;
@@ -1842,11 +1843,9 @@ fn skipped_parts_are_the_union_over_workers_in_first_appearance_order() {
     assert_eq!(sum.status, RunStatus::Completed);
     assert_eq!(sum.repeats.len(), 2);
     for r in &sum.repeats {
-        // Worker creation order is per repeat, so the order of the first two names is fixed by the first worker that
-        // reports them; every name appears once.
-        let mut names = r.skipped_parts.clone();
-        names.sort();
-        assert_eq!(names, ["extra", "raster", "ray"]);
+        // The engine merges the workers in worker order: worker 0 gives "ray" and "raster", worker 1 adds "extra" (its
+        // "raster" is already there), worker 2 has none. Every name appears once, in first-appearance order.
+        assert_eq!(r.skipped_parts, ["ray", "raster", "extra"]);
     }
     // Serialized with the key when set, round-trips, and an old summary without it reads as empty.
     let v = serde_json::to_value(&sum.repeats[0]).unwrap();

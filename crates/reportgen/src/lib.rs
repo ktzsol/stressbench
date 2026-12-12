@@ -511,6 +511,11 @@ mod tests {
             assert!(!plain.contains("Headline scores"), "{plain}");
             // `regress` refuses a benchmark, so its section is left out.
             assert!(plain.contains("Peak before regression") && !out.contains("Peak before regression"), "{out}");
+            // The summed throughput of different units is not charted for a benchmark.
+            // (The Markdown page has no chart, so only the HTML page is checked.)
+            if fmt == Format::Html {
+                assert!(plain.contains("Mean throughput") && !out.contains("Mean throughput"), "{out}");
+            }
         }
     }
 
@@ -647,6 +652,113 @@ mod tests {
         let html = render_run(&r, Format::Html, &meta());
         assert!(html.contains("Test CPU &lt;9000&gt;") && !html.contains("<9000>"));
         assert!(gather_run(&store, 99).is_err());
+    }
+
+    /// A finished bench.memory run whose repeats list every part at the reference throughput except `skip`, which the
+    /// hardware could not run (listed, not measured).
+    fn bench_store(skip: &[&str], errors: u64) -> store::Store {
+        use engine::PartSummary;
+        let def = analysis::bench::bench_def("bench.memory").unwrap();
+        let mut store = store::Store::open_in_memory().unwrap();
+        let mut d = descriptor();
+        d.id = "bench.memory".into();
+        d.version = "1.0.0".into();
+        d.ops_unit = "mixed".into();
+        d.class = WorkloadClass::Memory;
+        let mut spec = RunSpec::new("bench.memory", Mode::Bench);
+        spec.label = Some("lbl".into());
+        let mut rec = store.recorder();
+        rec.record(&RunEvent::Started {
+            run_id: uuid::Uuid::new_v4(),
+            started_at: chrono::Utc::now(),
+            spec,
+            descriptor: d,
+            resolved_params: serde_json::json!({}),
+            threads: 1,
+            channels: Vec::new(),
+            system: engine::SystemInfo::default(),
+            affinity: Vec::new(),
+            cycle: Vec::new(),
+        })
+        .unwrap();
+        let reps: Vec<RepeatSummary> = (0..3)
+            .map(|i| {
+                let parts: Vec<PartSummary> = def
+                    .parts
+                    .iter()
+                    .filter(|p| !skip.contains(&p.key))
+                    .map(|p| {
+                        let (id, version, variant) = p.reference;
+                        let ops = analysis::score::reference_variant(id, version, variant).unwrap().ops_per_sec;
+                        PartSummary { part: p.key.into(), ops: 1, busy_ns: 1, ops_per_sec: ops }
+                    })
+                    .collect();
+                let mut r = repeat(i, parts.iter().map(|p| p.ops_per_sec).sum());
+                r.errors = errors;
+                r.parts = parts;
+                r.skipped_parts = skip.iter().map(|k| k.to_string()).collect();
+                r
+            })
+            .collect();
+        rec.record(&RunEvent::Finished(RunSummary {
+            status: if errors > 0 { RunStatus::CompletedWithErrors } else { RunStatus::Completed },
+            wall_ns: 20,
+            iterations: 6,
+            errors: errors * 3,
+            repeats: reps,
+            failure: None,
+            hw_errors: 0,
+            hw_memory_errors: 0,
+            hw_sources: Vec::new(),
+            abort: None,
+            abandoned_workers: 0,
+        }))
+        .unwrap();
+        rec.finish().unwrap();
+        store
+    }
+
+    #[test]
+    fn a_benchmark_run_page_has_headlines_and_parts_but_no_summed_throughput() {
+        for fmt in [Format::Markdown, Format::Html] {
+            let r = gather_run(&bench_store(&[], 0), 1).unwrap();
+            let out = render_run(&r, fmt, &meta());
+            // The headline table, the parts table, the status and the scale note (once).
+            assert!(out.contains("Headline scores") && out.contains("Bandwidth") && out.contains("Latency"), "{out}");
+            assert!(out.contains("Parts") && out.contains("completed") && out.contains("iterations"), "{out}");
+            assert_eq!(out.matches(&store::score::reference_note()).count(), 1, "{out}");
+            // Nothing built from the summed ops/s of different units.
+            let absent = ["Throughput per repeat", "stddev", "CV", "95% CI", "mean", "ops/MHz", "clock MHz"];
+            for text in absent.into_iter().chain(["Mean throughput"]) {
+                assert!(!out.contains(text), "`{text}` in {out}");
+            }
+            assert!(!out.contains(">ops<") && !out.contains("| ops |"), "{out}");
+            assert!(!out.contains(store::score::BENCH_NOT_SUPPORTED), "{out}");
+        }
+    }
+
+    #[test]
+    fn a_benchmark_run_with_a_part_skipped_still_gets_the_scale_note_for_its_scored_headlines() {
+        // No overall score (a part is not supported), but the Bandwidth headline is a number.
+        let r = gather_run(&bench_store(&["latency"], 0), 1).unwrap();
+        let out = render_run(&r, Format::Markdown, &meta());
+        assert!(r.detail.row.score.value().is_none() && r.detail.row.headlines[0].score.value().is_some());
+        assert_eq!(out.matches(&store::score::reference_note()).count(), 1, "{out}");
+        assert!(!out.contains(store::score::BENCH_NOT_SUPPORTED), "{out}");
+    }
+
+    #[test]
+    fn a_benchmark_no_part_of_which_runs_says_so_in_one_line() {
+        let all: Vec<&str> = analysis::bench::bench_def("bench.memory").unwrap().parts.iter().map(|p| p.key).collect();
+        let r = gather_run(&bench_store(&all, 0), 1).unwrap();
+        for fmt in [Format::Markdown, Format::Html] {
+            let out = render_run(&r, fmt, &meta());
+            assert_eq!(out.matches(store::score::BENCH_NOT_SUPPORTED).count(), 1, "{out}");
+            // The parts table may stay, with every row not supported; no scores, no scale note, no bars.
+            assert!(out.contains("Parts") && out.matches("not supported").count() >= all.len(), "{out}");
+            assert!(!out.contains(&store::score::reference_note()), "{out}");
+            assert!(!out.contains("Throughput per repeat"), "{out}");
+        }
     }
 
     #[test]

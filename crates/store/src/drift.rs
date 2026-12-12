@@ -333,7 +333,18 @@ mod tests {
     const STEADY: [f64; 5] = [100.0, 100.5, 99.5, 100.0, 100.2];
 
     fn rep(i: u32, ops: f64, errors: u64) -> RepeatSummary {
-        RepeatSummary { repeat: i, wall_ns: 1, busy_ns: 1, ops: 1, bytes: 0, ops_per_sec: ops, iterations: 1, errors, parts: Vec::new(), skipped_parts: Vec::new() }
+        RepeatSummary {
+            repeat: i,
+            wall_ns: 1,
+            busy_ns: 1,
+            ops: 1,
+            bytes: 0,
+            ops_per_sec: ops,
+            iterations: 1,
+            errors,
+            parts: Vec::new(),
+            skipped_parts: Vec::new(),
+        }
     }
 
     fn summary_with(status: RunStatus, ys: &[f64]) -> RunSummary {

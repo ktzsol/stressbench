@@ -96,24 +96,29 @@ pub(crate) fn compare_blocks(
             }
         }
     }
-    let items: Vec<Bar> = c
-        .groups
-        .iter()
-        .filter_map(|g| {
-            let st = g.group.stats.as_ref()?;
-            Some(Bar {
-                label: store::label_text(&g.group.label).to_string(),
-                value: st.mean,
-                ci: (st.n >= 2).then_some((st.ci95_low, st.ci95_high)),
+    // A benchmark's summed throughput adds different units: no bars of it (its headline table above is the result).
+    if headlines.is_none() && !analysis::bench::is_benchmark(&c.workload_id) {
+        let items: Vec<Bar> = c
+            .groups
+            .iter()
+            .filter_map(|g| {
+                let st = g.group.stats.as_ref()?;
+                Some(Bar {
+                    label: store::label_text(&g.group.label).to_string(),
+                    value: st.mean,
+                    ci: (st.n >= 2).then_some((st.ci95_low, st.ci95_high)),
+                })
             })
-        })
-        .collect();
-    let (bars_title, unit) = match c.ops_unit.as_str() {
-        store::compare::MIXED_UNITS => ("Mean throughput (units differ between groups, 95% CI)".to_string(), "ops"),
-        "" | "mixed" => ("Mean throughput (ops/s, 95% CI)".to_string(), "ops"),
-        u => (format!("Mean throughput ({u}/s, 95% CI)"), u),
-    };
-    b.push(Block::Bars { title: bars_title, unit: format!("{unit}/s"), items });
+            .collect();
+        let (bars_title, unit) = match c.ops_unit.as_str() {
+            store::compare::MIXED_UNITS => {
+                ("Mean throughput (units differ between groups, 95% CI)".to_string(), "ops")
+            }
+            "" | "mixed" => ("Mean throughput (ops/s, 95% CI)".to_string(), "ops"),
+            u => (format!("Mean throughput ({u}/s, 95% CI)"), u),
+        };
+        b.push(Block::Bars { title: bars_title, unit: format!("{unit}/s"), items });
+    }
     b.push(Block::Para(CAVEAT.to_string()));
     if !c.thermal.is_empty() {
         b.push(Block::Heading("Thermal".into()));

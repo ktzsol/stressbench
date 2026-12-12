@@ -234,9 +234,10 @@ pub fn bench_def(workload_id: &str) -> Option<&'static BenchDef> {
     BENCHMARKS.iter().find(|d| d.id == workload_id)
 }
 
-/// True for the id of a benchmark (it starts with "bench.").
+/// True for the id of one of the four benchmarks (`BENCHMARKS`); a plugin id that merely starts with "bench." is not
+/// one.
 pub fn is_benchmark(workload_id: &str) -> bool {
-    workload_id.starts_with("bench.")
+    bench_def(workload_id).is_some()
 }
 
 /// The id prefix of the workload family an id belongs to, dot included: "bench.cpu" is "cpu.", "bench.memory" is
@@ -281,6 +282,8 @@ mod tests {
         }
         assert_eq!(bench_def("cpu.heat").map(|b| b.id), None);
         assert!(!is_benchmark("cpu.heat"));
+        assert!(!is_benchmark("bench.x"));
+        assert!(!is_benchmark("bench."));
     }
 
     #[test]

@@ -251,11 +251,17 @@ fn render_text(r: &CompareReport) -> String {
         s.push_str(&store::score::reference_note());
         s.push('\n');
     }
-    if r.groups.iter().any(|g| !g.score_caveats.is_empty()) {
+    let caveated: Vec<(&str, Vec<String>)> = r
+        .groups
+        .iter()
+        .map(|g| (label_str(&g.group.label), group_caveats(g)))
+        .filter(|(_, c)| !c.is_empty())
+        .collect();
+    if !caveated.is_empty() {
         s.push_str(CAVEAT_LEGEND);
         s.push('\n');
-        for g in r.groups.iter().filter(|g| !g.score_caveats.is_empty()) {
-            s.push_str(&format!("  {}: with caveats: {}\n", label_str(&g.group.label), g.score_caveats.join(", ")));
+        for (label, caveats) in &caveated {
+            s.push_str(&format!("  {label}: with caveats: {}\n", caveats.join(", ")));
         }
     }
     if let Some((header, rows)) = store::compare::headline_table(r) {
@@ -264,11 +270,6 @@ fn render_text(r: &CompareReport) -> String {
         table.extend(rows);
         s.push_str("\nheadlines:\n");
         s.push_str(&aligned(&table));
-        let marked = |g: &store::compare::GroupReport| !g.headlines.iter().all(|h| h.caveats.is_empty());
-        if r.groups.iter().any(marked) && !r.groups.iter().any(|g| !g.score_caveats.is_empty()) {
-            s.push_str(CAVEAT_LEGEND);
-            s.push('\n');
-        }
         let any_scored = r.groups.iter().any(|g| g.headlines.iter().any(|h| h.score.is_some()));
         if any_scored && !r.groups.iter().any(|g| g.score.is_some()) {
             s.push_str(&store::score::reference_note());
@@ -278,27 +279,35 @@ fn render_text(r: &CompareReport) -> String {
     if !r.thermal.is_empty() {
         let mut table: Vec<Vec<String>> = vec![THERMAL_COLUMNS.iter().map(|h| h.to_string()).collect()];
         table.extend((0..r.thermal.len()).map(|i| thermal_cells(r, i)));
-        let widths: Vec<usize> =
-            (0..THERMAL_COLUMNS.len()).map(|c| table.iter().map(|row| row[c].chars().count()).max().unwrap_or(0)).collect();
         s.push_str("\nthermal:\n");
-        for row in &table {
-            let cells: Vec<String> = row.iter().zip(&widths).map(|(c, w)| format!("{c:<w$}")).collect();
-            s.push_str(cells.join("  ").trim_end());
-            s.push('\n');
-        }
+        s.push_str(&aligned(&table));
         s.push_str(THERMAL_COMPARE_NOTE);
         s.push('\n');
     }
     s
 }
 
+/// The caveat shorts to explain for a compared group: those of its overall score, or, when it has none (a benchmark
+/// with a part the hardware cannot run), those of its headline scores, which are the caveats of the run.
+fn group_caveats(g: &store::compare::GroupReport) -> Vec<String> {
+    if !g.score_caveats.is_empty() {
+        return g.score_caveats.clone();
+    }
+    let mut out: Vec<String> = Vec::new();
+    for c in g.headlines.iter().flat_map(|h| &h.caveats) {
+        if !out.contains(c) {
+            out.push(c.clone());
+        }
+    }
+    out
+}
+
 /// Rows of cells as left-aligned columns separated by two spaces, one line per row.
 fn aligned(table: &[Vec<String>]) -> String {
     let cols = table.iter().map(Vec::len).max().unwrap_or(0);
-    let widths: Vec<usize> =
-        (0..cols)
-            .map(|c| table.iter().filter_map(|row| row.get(c)).map(|x| x.chars().count()).max().unwrap_or(0))
-            .collect();
+    let widths: Vec<usize> = (0..cols)
+        .map(|c| table.iter().filter_map(|row| row.get(c)).map(|x| x.chars().count()).max().unwrap_or(0))
+        .collect();
     let mut s = String::new();
     for row in table {
         let cells: Vec<String> = row.iter().zip(&widths).map(|(c, w)| format!("{c:<w$}")).collect();
@@ -768,7 +777,9 @@ fn track_text(r: &store::TrackReport, max_age_days: Option<f64>) -> String {
         }
         let a = &se.analysis;
         if bench {
-            s.push_str("  no ops/s trend for a benchmark: its headline scores are compared with `stressbench compare`\n");
+            s.push_str(
+                "  no ops/s trend for a benchmark: its headline scores are compared with `stressbench compare`\n",
+            );
         } else {
             s.push_str(&metric_line("ops/s", &a.ops, "%", false));
             s.push_str(&metric_line("clock MHz", &a.clock, "%", false));
@@ -786,7 +797,8 @@ fn track_text(r: &store::TrackReport, max_age_days: Option<f64>) -> String {
                 s.push_str(&format!("  => {}: {}\n", t.subject, analysis::longitudinal::long_verdict_text(v)));
             }
         }
-        if let Some(n) = &se.clock_note {
+        // The clock note qualifies the ops-per-MHz trend, which a benchmark does not have.
+        if let Some(n) = se.clock_note.as_ref().filter(|_| !bench) {
             s.push_str(&format!("  note: {n}\n"));
         }
         if let Some(n) = &se.link_note {
@@ -1366,6 +1378,8 @@ mod tests {
             headline_report("ray", "Ray tracing", None, &[]),
         ];
         r.groups[1].headlines[0].caveats = vec!["errors".into()];
+        // A part is not supported, so no group has an overall score.
+        r.groups.iter_mut().for_each(|g| g.score = None);
         let text = render_text(&r);
         let table = text.split("headlines:\n").nth(1).unwrap_or_else(|| panic!("no headline table: {text}"));
         let lines: Vec<&str> = table.lines().collect();
@@ -1375,6 +1389,11 @@ mod tests {
         assert!(lines[2].starts_with("Ray tracing") && lines[2].matches("not supported").count() == 2, "{text}");
         assert!(lines[2].trim_end().ends_with('—'), "{text}");
         assert_eq!(text.matches(store::score::CAVEAT_LEGEND).count(), 1, "{text}");
+        // The hardware cannot run a part, so there is no overall score: the " *" of the headline table is explained
+        // by the caveats of the headlines.
+        assert!(r.groups.iter().all(|g| g.score.is_none() && g.score_caveats.is_empty()));
+        assert!(text.contains("  y: with caveats: errors\n"), "{text}");
+        assert!(!text.contains("  x: with caveats"), "{text}");
         let j = render_json(&r);
         assert_eq!(j["groups"][1]["headlines"][0]["name"], json!("Compute"));
         assert_eq!(j["groups"][1]["headlines"][0]["score"], json!(11_000.0));
@@ -2071,7 +2090,10 @@ mod tests {
             store::SeriesHeadline { key: "c".into(), name: "Compute".into(), score: Some(10_120.0), caveats: vec!["errors".into()], not_supported: false },
             store::SeriesHeadline { key: "r".into(), name: "Ray tracing".into(), score: None, caveats: Vec::new(), not_supported: true },
         ];
+        // Nothing derived from the summed ops/s is printed, not even a note about the clock behind ops per MHz.
+        se.clock_note = Some("clock unknown".into());
         let t = track_text(&track_report(vec![se]), None);
+        assert!(!t.contains("clock unknown") && !t.contains("note:"), "{t}");
         assert!(t.contains(" days) · latest Compute 10,120 * · Ray tracing n/s\n"), "{t}");
         assert!(t.contains("no ops/s trend for a benchmark"), "{t}");
         assert!(!t.contains("ops/s  ") && !t.contains("clock MHz") && !t.contains("ops/MHz"), "{t}");

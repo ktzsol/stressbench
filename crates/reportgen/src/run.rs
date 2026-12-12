@@ -305,7 +305,10 @@ pub(crate) fn run_body(r: &RunReport, system: bool) -> Vec<Block> {
     b.push(Block::KeyValues(flatten(&r.detail.resolved_params_json)));
 
     b.extend(bench_blocks(row, r.detail.summary_json.as_deref()));
-    b.push(Block::Heading("Throughput".into()));
+    // A benchmark's summed throughput adds different units and is no result: its page keeps the score, the repeat count
+    // and per repeat the iterations, errors and wall time (its parts are listed by `bench_blocks`).
+    let bench = analysis::bench::is_benchmark(&row.workload_id);
+    b.push(Block::Heading(if bench { "Run result" } else { "Throughput" }.into()));
     let resolved = serde_json::from_str::<Value>(&r.detail.resolved_params_json).ok();
     match &r.summary {
         None => b.push(Block::Para("Run did not finish; no per-repeat data.".into())),
@@ -319,15 +322,14 @@ pub(crate) fn run_body(r: &RunReport, system: bool) -> Vec<Block> {
             };
             if let Some(st) = analysis::sample_stats(&row.repeat_ops_per_sec) {
                 let unit = row.unit();
-                let mut kv = vec![
-                    ("Score".to_string(), score),
-                    ("n".to_string(), st.n.to_string()),
-                    ("mean".into(), fmt_rate(st.mean, unit)),
-                ];
-                if let Some(fps) = derived_fps(&row.workload_id, resolved.as_ref(), st.mean) {
+                let mut kv = vec![("Score".to_string(), score), ("n".to_string(), st.n.to_string())];
+                if !bench {
+                    kv.push(("mean".into(), fmt_rate(st.mean, unit)));
+                }
+                if let Some(fps) = derived_fps(&row.workload_id, resolved.as_ref(), st.mean).filter(|_| !bench) {
                     kv.push(("mean FPS".into(), fmt_fps(fps)));
                 }
-                if st.n >= 2 {
+                if st.n >= 2 && !bench {
                     kv.push(("stddev".into(), fmt_rate(st.stddev, unit)));
                     kv.push(("CV".into(), format!("{:.2}%", st.cv_pct)));
                     kv.push((
@@ -339,7 +341,8 @@ pub(crate) fn run_body(r: &RunReport, system: bool) -> Vec<Block> {
             } else {
                 b.push(Block::KeyValues(vec![("Score".to_string(), score)]));
             }
-            if matches!(row.score, RunScore::Scored { .. }) {
+            // The scale note once, when the overall score or any headline score is a number.
+            if matches!(row.score, RunScore::Scored { .. }) || row.headlines.iter().any(|h| h.score.value().is_some()) {
                 b.push(Block::Para(store::score::reference_note()));
             }
             if let (RunScore::Scored { .. }, Some(detail)) = (&row.score, row.score.note_detail()) {
@@ -347,11 +350,14 @@ pub(crate) fn run_body(r: &RunReport, system: bool) -> Vec<Block> {
             }
             // A composite run has no reference clock: its clock columns are omitted.
             let mixed = r.detail.row.workload_id.starts_with("sys.") || analysis::bench::is_benchmark(&row.workload_id);
-            let mut head: Vec<String> =
+            let mut head: Vec<String> = if bench {
+                ["repeat", "iterations", "errors", "wall s"].iter().map(|h| (*h).to_string()).collect()
+            } else {
                 ["repeat", "throughput", "score", "ops", "iterations", "errors", "wall s"]
                     .iter()
                     .map(|h| (*h).to_string())
-                    .collect();
+                    .collect()
+            };
             if !mixed {
                 head.extend(["clock MHz", "ops/MHz"].iter().map(|h| (*h).to_string()));
             }
@@ -378,18 +384,18 @@ pub(crate) fn run_body(r: &RunReport, system: bool) -> Vec<Block> {
                     ),
                     RunScore::NotScored(_) => None,
                 };
-                let mut cells = vec![
-                    (rep.repeat + 1).to_string(),
-                    with_fps(
+                let mut cells = vec![(rep.repeat + 1).to_string()];
+                if !bench {
+                    cells.push(with_fps(
                         fmt_rate(rep.ops_per_sec, row.unit()),
                         derived_fps(&row.workload_id, resolved.as_ref(), rep.ops_per_sec),
-                    ),
-                    rep_score.map_or_else(String::new, fmt_score),
-                    rep.ops.to_string(),
-                    rep.iterations.to_string(),
-                    rep.errors.to_string(),
-                    format!("{:.2}", rep.wall_ns as f64 / 1e9),
-                ];
+                    ));
+                    cells.push(rep_score.map_or_else(String::new, fmt_score));
+                    cells.push(rep.ops.to_string());
+                }
+                cells.push(rep.iterations.to_string());
+                cells.push(rep.errors.to_string());
+                cells.push(format!("{:.2}", rep.wall_ns as f64 / 1e9));
                 if !mixed {
                     cells.push(clock);
                     cells.push(per_mhz);
@@ -405,11 +411,13 @@ pub(crate) fn run_body(r: &RunReport, system: bool) -> Vec<Block> {
                     "" | "mixed" => "ops",
                     u => u,
                 };
-                b.push(Block::Bars {
-                    title: format!("Throughput per repeat ({unit}/s)"),
-                    unit: format!("{unit}/s"),
-                    items: bars,
-                });
+                if !bench {
+                    b.push(Block::Bars {
+                        title: format!("Throughput per repeat ({unit}/s)"),
+                        unit: format!("{unit}/s"),
+                        items: bars,
+                    });
+                }
             }
             if let Some(roles) = r.roles.as_ref().filter(|rs| !rs.is_empty()) {
                 let (head, rows) = crate::role_table(roles);
@@ -424,10 +432,11 @@ pub(crate) fn run_body(r: &RunReport, system: bool) -> Vec<Block> {
                 r.points.as_ref(),
                 &analysis::drift::DriftParams::default(),
             );
-            if let Some(w) = store::drift::drift_warning(&drift) {
+            // The drift of the summed ops/s means nothing for a benchmark.
+            if let Some(w) = store::drift::drift_warning(&drift).filter(|_| !bench) {
                 b.push(Block::Warn(w));
             }
-            if let Some(line) = store::drift::drift_summary(&drift, s.repeats.len()) {
+            if let Some(line) = store::drift::drift_summary(&drift, s.repeats.len()).filter(|_| !bench) {
                 b.push(Block::Para(line));
             }
             if let Some(roles) = r.roles.as_ref().filter(|rs| !rs.is_empty()) {
@@ -497,8 +506,13 @@ fn bench_blocks(row: &store::RunRow, summary_json: Option<&str>) -> Vec<Block> {
         RunScore::Scored { .. } => sc.text(),
         RunScore::NotScored(n) => n.short(),
     };
-    let heads = row.headlines.iter().map(|h| (h.name.clone(), text(&h.score))).collect();
-    let mut b = vec![Block::Heading("Headline scores".into()), Block::KeyValues(heads)];
+    let mut b = vec![Block::Heading("Headline scores".into())];
+    if store::score::all_not_supported(&row.headlines) {
+        // No part runs on this hardware: one line in place of the headline table.
+        b.push(Block::Para(store::score::BENCH_NOT_SUPPORTED.into()));
+    } else {
+        b.push(Block::KeyValues(row.headlines.iter().map(|h| (h.name.clone(), text(&h.score))).collect()));
+    }
     if let Some(parts) = store::score::part_scores_json(&row.workload_id, &row.workload_version, summary_json) {
         let head = ["part", "throughput", "score"].map(String::from).to_vec();
         let rows: Vec<Vec<String>> = parts

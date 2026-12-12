@@ -141,7 +141,7 @@ fn fakes(b: [Behavior; 3], log: &Arc<Log>) -> Candidates {
 
 fn factory(b: [Behavior; 3]) -> (BenchFactory, Arc<Log>) {
     let log = Arc::new(Log::default());
-    (BenchFactory::new(&DEF, fakes(b, &log), WINDOW), log)
+    (BenchFactory::with_first_gpu(&DEF, fakes(b, &log), WINDOW, || None), log)
 }
 
 // ---- driver (what the engine does around one worker) --------------------------------------------------------------
@@ -448,6 +448,36 @@ fn only_the_forwarded_param_is_accepted_and_it_reaches_every_part() {
 }
 
 #[test]
+fn forward_device_keeps_an_explicit_device_and_pins_the_first_gpu() {
+    assert_eq!(forward_device(-1, Some(0)), 0);
+    assert_eq!(forward_device(-1, None), -1);
+    assert_eq!(forward_device(1, Some(0)), 1);
+    assert_eq!(forward_device(1, None), 1);
+    assert_eq!(forward_device(0, Some(2)), 0);
+}
+
+#[test]
+fn every_part_runs_on_one_gpu() {
+    let c = CancelToken::new();
+    let devices = |first: fn() -> Option<i64>, params: Value| -> Vec<Value> {
+        let log = Arc::new(Log::default());
+        let f = BenchFactory::with_first_gpu(&DEF, fakes([Behavior::default(); 3], &log), WINDOW, first);
+        let mut w = f.create();
+        w.prepare(&ctx(0, 1, &c), &params).unwrap();
+        let d = w.describe().unwrap();
+        d["parts"].as_array().unwrap().iter().map(|p| p["params"]["device"].clone()).collect()
+    };
+    // -1 with a first GPU at index 0: every part carries 0, not the part's own "first usable" -1.
+    assert_eq!(devices(|| Some(0), json!({})), [json!(0), json!(0), json!(0)]);
+    assert_eq!(devices(|| Some(0), json!({"device": -1})), [json!(0), json!(0), json!(0)]);
+    // No hardware adapter: -1 stays, the parts report Unsupported themselves.
+    assert_eq!(devices(|| None, json!({"device": -1})), [json!(-1), json!(-1), json!(-1)]);
+    // An explicit device is forwarded unchanged.
+    assert_eq!(devices(|| Some(0), json!({"device": 1})), [json!(1), json!(1), json!(1)]);
+    assert_eq!(devices(|| None, json!({"device": 1})), [json!(1), json!(1), json!(1)]);
+}
+
+#[test]
 fn repeats_get_fresh_shared_state() {
     let (f, _) = factory([Behavior::default(); 3]);
     for _ in 0..2 {
@@ -614,7 +644,18 @@ fn bench_gpu_describes_the_device_a_gpu_workload_reports() {
     let mut w = f.create();
     w.prepare(&ctx(0, 1, &CancelToken::new()), &json!({"device": -1})).unwrap();
     let d = w.describe().unwrap();
-    assert_eq!(d["info"], workloads_gpu::device_info(-1).unwrap_or(Value::Null));
+    let names = workloads_gpu::gpu_names();
+    let devices: Vec<&Value> = d["parts"].as_array().unwrap().iter().map(|p| &p["params"]["device"]).collect();
+    if let Some(first) = names.first() {
+        // The info is the first listed GPU, and it is the one every part was told to run on.
+        assert_eq!(d["info"]["kind"], "gpu");
+        assert_eq!(d["info"]["name"].as_str(), Some(first.as_str()));
+        assert_eq!(d["info"]["d3d12_index"], 0);
+        assert!(devices.iter().all(|v| **v == json!(0)), "{devices:?}");
+    } else {
+        assert!(d["info"].is_null());
+        assert!(devices.iter().all(|v| **v == json!(-1)), "{devices:?}");
+    }
     let mut w = f.create();
     w.prepare(&ctx(0, 1, &CancelToken::new()), &json!({"device": 1000})).unwrap();
     assert!(w.describe().unwrap()["info"].is_null());

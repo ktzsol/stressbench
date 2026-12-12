@@ -678,6 +678,24 @@ pub fn headline_compact(name: &str, score: Option<f64>, caveats: &[String], not_
     format!("{name} {value}")
 }
 
+/// The one line shown in place of scores when the hardware can run no part of a benchmark.
+pub const BENCH_NOT_SUPPORTED: &str = "This benchmark is not supported on this hardware";
+
+/// True when `headlines` is not empty and every one is `NotScored::NotSupported`.
+pub fn all_not_supported(headlines: &[Headline]) -> bool {
+    let not_supported = |h: &Headline| matches!(h.score, RunScore::NotScored(NotScored::NotSupported { .. }));
+    !headlines.is_empty() && headlines.iter().all(not_supported)
+}
+
+/// The headline scores as one table cell: the compact forms joined with " · " ("Compute 10,120 · Raster 9,980 * ·
+/// Ray tracing n/s"); "not supported" when `all_not_supported`; "" for an empty slice.
+pub fn headlines_cell(headlines: &[Headline]) -> String {
+    if all_not_supported(headlines) {
+        return "not supported".to_string();
+    }
+    headlines.iter().map(Headline::compact).collect::<Vec<_>>().join(" · ")
+}
+
 /// The headline scores of a benchmark run, in group order; empty for any other workload. Each is the geometric mean of
 /// its group's part scores per repeat, the mean over the repeats that hold every part of the group. A group with a part
 /// the hardware cannot run is `NotScored::NotSupported`; the other groups are scored as usual and carry the run's
@@ -802,7 +820,11 @@ pub fn part_scores(workload_id: &str, workload_version: &str, summary: Option<&R
 }
 
 /// `part_scores` over the JSON column as stored; an unparsable summary gives Some(empty).
-pub fn part_scores_json(workload_id: &str, workload_version: &str, summary_json: Option<&str>) -> Option<Vec<PartScore>> {
+pub fn part_scores_json(
+    workload_id: &str,
+    workload_version: &str,
+    summary_json: Option<&str>,
+) -> Option<Vec<PartScore>> {
     let def = analysis::bench::bench_def(workload_id)?;
     let summary = summary_json.and_then(|s| serde_json::from_str::<RunSummary>(s).ok());
     part_scores_in(REFERENCES, def, workload_version, summary.as_ref())
@@ -920,7 +942,18 @@ mod tests {
     }
 
     fn repeat(i: u32, ops_per_sec: f64) -> RepeatSummary {
-        RepeatSummary { repeat: i, wall_ns: 1, busy_ns: 1, ops: 1, bytes: 0, ops_per_sec, iterations: 1, errors: 0, parts: Vec::new(), skipped_parts: Vec::new() }
+        RepeatSummary {
+            repeat: i,
+            wall_ns: 1,
+            busy_ns: 1,
+            ops: 1,
+            bytes: 0,
+            ops_per_sec,
+            iterations: 1,
+            errors: 0,
+            parts: Vec::new(),
+            skipped_parts: Vec::new(),
+        }
     }
 
     fn summary(status: RunStatus, errors: u64, ops: &[f64]) -> RunSummary {
@@ -2233,6 +2266,34 @@ mod bench_tests {
         assert_eq!(repeat_score_for("bench.cpu", "1.0.0", None, 12345.0), None);
         assert_eq!(repeat_score("bench.cpu", "1.0.0", 12345.0), None);
         assert_eq!(repeat_score_for("bench.storage", "1.0.0", Some(&json!({})), 12345.0), None);
+    }
+
+    #[test]
+    fn headlines_cell_and_all_not_supported() {
+        let head = |name: &str, score: RunScore| Headline { key: name.to_lowercase(), name: name.to_string(), score };
+        let scored = |v: f64, caveats: Vec<Caveat>| {
+            RunScore::Scored { score: v, repeat_scores: vec![v], ci95_half: None, caveats }
+        };
+        let ns = |p: &str| RunScore::NotScored(NotScored::NotSupported { parts: vec![p.to_string()] });
+        // Empty slice: no cell, not "all not supported".
+        assert_eq!(headlines_cell(&[]), "");
+        assert!(!all_not_supported(&[]));
+        // All scored.
+        let all = [head("Compute", scored(10_120.0, vec![])), head("Raster", scored(9_980.0, vec![]))];
+        assert_eq!(headlines_cell(&all), "Compute 10,120 · Raster 9,980");
+        assert!(!all_not_supported(&all));
+        // One not supported among scored ones.
+        let one = [head("Compute", scored(10_120.0, vec![])), head("Ray tracing", ns("Ray tracing"))];
+        assert_eq!(headlines_cell(&one), "Compute 10,120 · Ray tracing n/s");
+        assert!(!all_not_supported(&one));
+        // Every headline not supported.
+        let none = [head("Compute", ns("Compute")), head("Ray tracing", ns("Ray tracing"))];
+        assert!(all_not_supported(&none));
+        assert_eq!(headlines_cell(&none), "not supported");
+        // A headline without data among not-supported ones is not "all not supported".
+        let mixed = [head("Compute", ns("Compute")), head("Raster", RunScore::NotScored(NotScored::NoData))];
+        assert!(!all_not_supported(&mixed));
+        assert_eq!(headlines_cell(&mixed), "Compute n/s · Raster —");
     }
 
     #[test]

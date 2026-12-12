@@ -25,7 +25,20 @@ fn descriptor(id: &str, version: &str) -> Descriptor {
     }
 }
 
-/// One repeat of bench.memory: every part at `factor` times its reference throughput, `skip` not measured but listed.
+/// How far above or below `factor` each part of bench.memory runs: a different one per part, so that the headlines
+/// (Bandwidth 2 x, Latency 0.5 x the factor) and the overall score (1 x) differ and a wrong formula shows.
+fn part_mult(key: &str) -> f64 {
+    match key {
+        "read" => 1.0,
+        "write" => 2.0,
+        "copy" => 4.0,
+        "latency" => 0.5,
+        other => panic!("unexpected part {other}"),
+    }
+}
+
+/// One repeat of bench.memory: every part at `factor` times its own multiplier (`part_mult`) times its reference
+/// throughput, `skip` not measured but listed.
 fn repeat(i: u32, factor: f64, skip: &[&str]) -> RepeatSummary {
     let def = analysis::bench::bench_def("bench.memory").unwrap();
     let parts: Vec<PartSummary> = def
@@ -35,7 +48,8 @@ fn repeat(i: u32, factor: f64, skip: &[&str]) -> RepeatSummary {
         .map(|p| {
             let (id, version, variant) = p.reference;
             let row = analysis::score::reference_variant(id, version, variant).expect("a reference row");
-            PartSummary { part: p.key.into(), ops: 1, busy_ns: 1, ops_per_sec: row.ops_per_sec * factor }
+            let ops_per_sec = row.ops_per_sec * factor * part_mult(p.key);
+            PartSummary { part: p.key.into(), ops: 1, busy_ns: 1, ops_per_sec }
         })
         .collect();
     let sum: f64 = parts.iter().map(|p| p.ops_per_sec).sum();
@@ -103,16 +117,22 @@ fn a_run_row_carries_the_headlines_and_a_skipped_part_blocks_only_its_own_headli
     let id = record(&mut store, "a", 0, 1.0, &[]);
     let full = row(&store, id);
     assert_eq!(full.headlines.iter().map(|h| h.name.as_str()).collect::<Vec<_>>(), ["Bandwidth", "Latency"]);
-    assert!(full.headlines.iter().all(|h| (h.score.value().unwrap() - 10_010.0).abs() < 1.0), "{:?}", full.headlines);
-    assert!(full.score.value().is_some());
+    // Repeats run at 1.000, 1.001 and 1.002 x: the mean factor is 1.001. Per repeat Bandwidth is the geometric mean of
+    // 1 x, 2 x and 4 x (2 x), Latency is 0.5 x, and the overall score is the geometric mean of those two (1 x). A
+    // geometric mean over the four parts (1.414 x) or an arithmetic mean of the headlines (1.25 x) would not match.
+    let near = |v: f64, want: f64| (v - want).abs() < 1.0;
+    let (bandwidth, latency) = (full.headlines[0].score.value().unwrap(), full.headlines[1].score.value().unwrap());
+    assert!(near(bandwidth, 20_020.0) && near(latency, 5_005.0), "{:?}", full.headlines);
+    assert!(near(full.score.value().unwrap(), 10_010.0), "{:?}", full.score);
     let id = record(&mut store, "b", 1, 1.0, &["latency"]);
     let skipped = row(&store, id);
     assert!(skipped.headlines[0].score.value().is_some() && skipped.headlines[0].score.caveats().is_empty());
     assert_eq!(skipped.headlines[1].score, RunScore::NotScored(NotScored::NotSupported { parts: vec!["Latency".into()] }));
     assert_eq!(skipped.score, RunScore::NotScored(NotScored::NotSupported { parts: vec!["Latency".into()] }));
     assert_eq!(skipped.headlines[1].compact(), "Latency n/s");
-    // A workload that is not a benchmark has none.
-    assert!(store.list_runs(0).unwrap().iter().all(|r| r.workload_id == "bench.memory"));
+    // Every run recorded here is a bench.memory run and carries its two headlines.
+    let all = store.list_runs(0).unwrap();
+    assert!(all.iter().all(|r| r.workload_id == "bench.memory" && r.headlines.len() == 2));
 }
 
 #[test]
@@ -186,6 +206,11 @@ fn track_carries_headlines_and_draws_no_ops_trend_from_summed_throughput() {
     assert!(s.analysis.ops.trend.is_none() && s.analysis.ops.n == 0);
     let last = s.runs.last().unwrap();
     assert_eq!(last.headlines.iter().map(|h| h.name.as_str()).collect::<Vec<_>>(), ["Bandwidth", "Latency"]);
-    assert!(last.headlines.iter().all(|h| h.score.is_some_and(|v| v < 6_000.0)));
-    assert!(last.headlines[0].compact().starts_with("Bandwidth 5,0"), "{}", last.headlines[0].compact());
+    // The last run is at 0.5 x the reference: Bandwidth 2 x that, Latency 0.5 x that.
+    let scores: Vec<f64> = last.headlines.iter().map(|h| h.score.unwrap()).collect();
+    assert!((scores[0] - 10_020.0).abs() < 1.0 && (scores[1] - 2_505.0).abs() < 1.0, "{scores:?}");
+    assert!(last.headlines[0].compact().starts_with("Bandwidth 10,0"), "{}", last.headlines[0].compact());
+    // Nothing derived from the summed ops/s is reported: no clock note, no ops-per-MHz.
+    assert_eq!(s.clock_note, None);
+    assert!(s.runs.iter().all(|r| r.point.ops_per_mhz.is_none()));
 }

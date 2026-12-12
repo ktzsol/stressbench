@@ -54,6 +54,8 @@ struct Inner {
     candidates: Candidates,
     /// Measured window of one part.
     window: Duration,
+    /// Lookup of the first GPU's Direct3D 12 index (`first_gpu_index`; a stub in tests).
+    first_gpu: fn() -> Option<i64>,
     /// The synchronisation state of the repeat being prepared.
     current: Mutex<Option<Arc<Shared>>>,
 }
@@ -62,8 +64,19 @@ impl BenchFactory {
     /// A benchmark over `candidates` (the sub-workload factories it may pick from) with a measured window of `window`
     /// per part (`PART_SECS` for the built-in benchmarks, shorter in tests).
     pub fn new(def: &'static BenchDef, candidates: Candidates, window: Duration) -> Self {
+        Self::with_first_gpu(def, candidates, window, first_gpu_index)
+    }
+
+    /// `new` with the lookup of the first GPU's Direct3D 12 index replaced (a benchmark that forwards "device" runs
+    /// every part on that GPU when the device is -1), so tests need no GPU.
+    fn with_first_gpu(
+        def: &'static BenchDef,
+        candidates: Candidates,
+        window: Duration,
+        first_gpu: fn() -> Option<i64>,
+    ) -> Self {
         let descriptor = build_descriptor(def, &candidates);
-        Self { inner: Arc::new(Inner { def, candidates, window, current: Mutex::new(None) }), descriptor }
+        Self { inner: Arc::new(Inner { def, candidates, window, first_gpu, current: Mutex::new(None) }), descriptor }
     }
 }
 
@@ -171,7 +184,24 @@ struct PartPlan {
     tag: String,
 }
 
-fn resolve(def: &'static BenchDef, candidates: &[Arc<dyn WorkloadFactory>], params: &Value) -> Result<Vec<PartPlan>, WlError> {
+/// The `device` every part of a benchmark runs on: an explicit device is kept, -1 (the first GPU) becomes the
+/// Direct3D 12 index of that GPU (`first`; None when there is no hardware adapter, which keeps -1 so the parts report
+/// Unsupported). One GPU for the whole benchmark: no part can pick another adapter by its own "first usable" rule.
+fn forward_device(requested: i64, first: Option<i64>) -> i64 {
+    if requested == -1 { first.unwrap_or(-1) } else { requested }
+}
+
+/// The Direct3D 12 index of the first GPU in Windows high-performance order, if the machine has a hardware adapter.
+fn first_gpu_index() -> Option<i64> {
+    workloads_gpu::device_info(-1)?.get("d3d12_index")?.as_i64()
+}
+
+fn resolve(
+    def: &'static BenchDef,
+    candidates: &[Arc<dyn WorkloadFactory>],
+    params: &Value,
+    first_gpu: &dyn Fn() -> Option<i64>,
+) -> Result<Vec<PartPlan>, WlError> {
     let Some(user) = params.as_object() else { return Err(config_err("parameters must be an object")) };
     for k in user.keys() {
         if def.forward_param != Some(k.as_str()) {
@@ -200,6 +230,15 @@ fn resolve(def: &'static BenchDef, candidates: &[Arc<dyn WorkloadFactory>], para
         }
         plan.push(PartPlan { part: p, factory: Arc::clone(factory), version: d.version, params: merged, tag });
     }
+    if def.forward_param == Some("device") {
+        let requested = plan.first().and_then(|p| p.params.get("device")).and_then(Value::as_i64);
+        if let Some(requested) = requested {
+            let device = forward_device(requested, if requested == -1 { first_gpu() } else { None });
+            for p in &mut plan {
+                p.params["device"] = json!(device);
+            }
+        }
+    }
     Ok(plan)
 }
 
@@ -226,7 +265,11 @@ impl Shared {
             workers,
             claimed: Mutex::new(vec![false; workers as usize]),
             parts: (0..parts)
-                .map(|_| PartSync { ready: AtomicU32::new(0), unsupported: AtomicBool::new(false), start: OnceLock::new() })
+                .map(|_| PartSync {
+                    ready: AtomicU32::new(0),
+                    unsupported: AtomicBool::new(false),
+                    start: OnceLock::new(),
+                })
                 .collect(),
             failed: Mutex::new(None),
         }
@@ -486,8 +529,9 @@ impl Workload for Bench {
             }
         };
         self.shared = Some(shared);
-        self.plan = resolve(def, &self.inner.candidates, params)?;
+        self.plan = resolve(def, &self.inner.candidates, params, &self.inner.first_gpu)?;
         if ctx.worker_index == 0 && def.parts.iter().any(|p| p.workload_id.starts_with("gpu.")) {
+            // The plan carries the one GPU every part runs on: the recorded identity is the GPU that ran.
             let device = self.plan.iter().find_map(|p| p.params.get("device").and_then(Value::as_i64)).unwrap_or(-1);
             self.info = workloads_gpu::device_info(device);
         }

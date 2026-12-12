@@ -15,12 +15,14 @@ Global options:
 | `-h`, `--help` | | | Print help. |
 | `-V`, `--version` | | | Print the version. |
 
-Commands: `list`, `describe`, `run`, `history`, `compare`, `regress`, `track`, `export`, `report`, `bundle`, `sysinfo`, `show`, `cores`,
-`sensors`, `hw-errors`, `spd`, `nvme`, `pcie`. The `stressbench-gui` arguments are at the end.
+Commands: `list`, `describe`, `run`, `bench`, `history`, `compare`, `regress`, `track`, `export`, `report`, `bundle`,
+`sysinfo`, `show`, `cores`, `sensors`, `hw-errors`, `spd`, `nvme`, `pcie`. The `stressbench-gui` arguments are at the
+end.
 
 ## Exit codes
 
-`stressbench run` exits with a code that reflects the run status. A command that fails with an error exits with 1.
+`stressbench run` and `stressbench bench` exit with a code that reflects the run status. A command that fails with an
+error exits with 1.
 
 | Code | Meaning |
 |---|---|
@@ -47,7 +49,10 @@ stressbench list
 ## describe
 
 Print one workload descriptor as JSON: name, version, class, description, `ops_unit`, `default_params` and
-`params_schema`. See [workloads.md](workloads.md).
+`params_schema`. See [workloads.md](workloads.md). The descriptor of a benchmark (`bench.*`) adds three keys: `run`
+(`repeats`, `part_seconds` and `repeat_cap_seconds`, the most one repeat may take: 60 s per part), `parts` (key, name,
+workload, version, params, threads, unit and reason of each part, in run order) and `headlines` (key, name and the
+keys of the `parts` of each headline score, in group order).
 
 | Flag | Value | Default | Meaning |
 |---|---|---|---|
@@ -157,8 +162,14 @@ stressbench run mem.bandwidth -p kernel=copy -p size_mib=512 --threads 4 --pin p
 
 Run one of the four fixed benchmarks: a fixed mix of workloads in one run. The run ends with one line per headline
 score, the overall score when every part ran, and a per-part table; a part the hardware cannot run reads "not
-supported". See [benchmarks.md](benchmarks.md). The mix, the duration and the three repeats are fixed. The result is
+supported", and a machine that can run no part prints one line, "This benchmark is not supported on this hardware",
+instead. See [benchmarks.md](benchmarks.md). The mix, the duration and the three repeats are fixed. The result is
 stored in the database unless `--no-store` is given.
+
+`stressbench run bench.<x>` is refused ("`bench.<x>` is a benchmark with fixed settings: use `stressbench bench <x>`"):
+a benchmark has no options to tune, so it runs only through `bench`. The exit code is the one of `run`: a part whose
+verification fails ends the run as "Completed with errors" (exit 2) with the scores marked `*`, while any other error
+of a part fails the run (exit 3).
 
 ```
 stressbench bench <cpu|memory|gpu|storage> [options]
@@ -166,7 +177,7 @@ stressbench bench <cpu|memory|gpu|storage> [options]
 
 | Flag | Value | Default | Meaning |
 |---|---|---|---|
-| `--label` | text | | Label for this run. `compare` and `regress` group runs by label. |
+| `--label` | text | | Label for this run. `compare` and `track` group runs by label (`regress` does not take benchmarks). |
 | `--no-store` | | | Do not store the run. |
 | `--telemetry` | `auto`, `pawnio`, `nvml`, `synthetic`, `none` | `auto` | Sensor source, as for `run`. |
 | `--no-telemetry` | | | Same as `--telemetry none`. |
@@ -198,7 +209,8 @@ stressbench history --workload cpu.heat --limit 10
 ```
 
 A benchmark run shows its headline scores instead of a summed rate (`Compute 10,120 · Raster 9,980 · Ray tracing n/s`;
-`n/s` is not supported). `--json` adds a `headlines` array (key, name, score, ci, note, caveats, not_supported).
+`n/s` is not supported; "not supported" when no part runs on the hardware, "—" when there is no usable headline).
+`--json` adds a `headlines` array (key, name, score, ci, note, caveats, not_supported).
 
 ## compare
 

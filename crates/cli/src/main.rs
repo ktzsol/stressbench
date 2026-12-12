@@ -54,7 +54,7 @@ enum Cmd {
     },
     /// Run a workload.
     Run(RunArgs),
-    /// Run a fixed benchmark: a defined mix of workloads, one score.
+    /// Run a fixed benchmark: a defined mix of workloads, headline scores and an overall score.
     #[command(subcommand)]
     Bench(BenchCmd),
     /// Show recent runs.
@@ -483,7 +483,7 @@ fn main() -> ExitCode {
     let res = match cli.cmd {
         Cmd::List { plugins } => cmd_list(&plugins),
         Cmd::Describe { id, plugins } => cmd_describe(&id, &plugins),
-        Cmd::Run(a) => cmd_run(a, &db),
+        Cmd::Run(a) => run_refusal(&a.id).map_or_else(|| cmd_run(a, &db), Err),
         Cmd::Bench(b) => cmd_bench(b, &db),
         Cmd::History { limit, label, workload, mode, json } => cmd_history(&db, limit, label, workload, mode, json),
         Cmd::Compare(a) => cmd_compare(&db, &a),
@@ -555,6 +555,7 @@ fn describe_json(d: &workload_api::Descriptor, prov: Option<&plugin_host::Plugin
     if let (Some(def), Some(obj)) = (analysis::bench::bench_def(&d.id), v.as_object_mut()) {
         obj.insert("run".into(), bench_run_json(def));
         obj.insert("parts".into(), bench_parts_json(def));
+        obj.insert("headlines".into(), bench_headlines_json(def));
     }
     if let (Some(p), Some(obj)) = (prov, v.as_object_mut()) {
         obj.insert(
@@ -570,13 +571,23 @@ fn describe_json(d: &workload_api::Descriptor, prov: Option<&plugin_host::Plugin
     Ok(v)
 }
 
-/// What a benchmark run does: repeats, the measured window of each part and the run duration cap.
+/// What a benchmark run does: repeats, the measured window of each part and the cap on the time of one repeat.
 fn bench_run_json(def: &analysis::bench::BenchDef) -> Value {
     serde_json::json!({
         "repeats": analysis::bench::BENCH_REPEATS,
         "part_seconds": analysis::bench::PART_SECS,
-        "duration_seconds": analysis::bench::run_duration_secs(def),
+        "repeat_cap_seconds": analysis::bench::run_duration_secs(def),
     })
+}
+
+/// The headline scores of a benchmark in group order, each with the keys of the parts it is made of, for `describe`.
+fn bench_headlines_json(def: &analysis::bench::BenchDef) -> Value {
+    Value::Array(
+        def.groups
+            .iter()
+            .map(|g| serde_json::json!({"key": g.key, "name": g.name, "parts": g.parts}))
+            .collect(),
+    )
 }
 
 /// The parts of a benchmark in run order, for `describe`.
@@ -658,9 +669,10 @@ fn bench_headlines_shown(r: &store::RunRow) -> bool {
         .any(|h| h.score.value().is_some() || matches!(h.score, RunScore::NotScored(NotScored::NotSupported { .. })))
 }
 
-/// One text line of the `history` list; scene runs (GPU Raster, GPU Ray) append " · <n> FPS" after the rate. A benchmark
-/// run has no meaningful summed rate: its score cell lists the headline scores ("Compute 10,120 · Raster 9,980 · Ray
-/// tracing n/s", a mark after a score with caveats, "n/s" for not supported) and the rate and interval are left out.
+/// One text line of the `history` list; scene runs (GPU Raster, GPU Ray) append " · <n> FPS" after the rate.
+/// A benchmark run has no meaningful summed rate: its score cell lists the headline scores ("Compute 10,120 · Raster
+/// 9,980 · Ray tracing n/s", a mark after a score with caveats, "n/s" for not supported, "not supported" when every
+/// part is) or "—" when there is no usable headline, and the rate and interval are left out.
 fn history_line(r: &store::RunRow) -> String {
     let head = format!(
         "{:>4}  {}  {}  {}  {}",
@@ -672,12 +684,16 @@ fn history_line(r: &store::RunRow) -> String {
     );
     let errors = r.errors.map_or("-".to_string(), |v| v.to_string());
     let label = r.label.as_deref().unwrap_or("");
-    if bench_headlines_shown(r) {
-        let cells: Vec<String> = r.headlines.iter().map(store::score::Headline::compact).collect();
-        return format!("{head}  {}  errors {errors}  {label}", cells.join(" · "));
+    if analysis::bench::is_benchmark(&r.workload_id) {
+        // Never the summed rate: it adds different units.
+        let usable = bench_headlines_shown(r);
+        let cell = if usable { store::score::headlines_cell(&r.headlines) } else { "—".to_string() };
+        return format!("{head}  {cell}  errors {errors}  {label}");
     }
     let ci = match (r.ops_per_sec_mean, analysis::sample_stats(&r.repeat_ops_per_sec)) {
-        (Some(m), Some(st)) if r.repeat_ops_per_sec.len() >= 2 && m > 0.0 => format!(" ±{:.1}%", st.ci95_half / m * 100.0),
+        (Some(m), Some(st)) if r.repeat_ops_per_sec.len() >= 2 && m > 0.0 => {
+            format!(" ±{:.1}%", st.ci95_half / m * 100.0)
+        }
         _ => String::new(),
     };
     let fps = r
@@ -738,8 +754,7 @@ fn cmd_show(db: &std::path::Path, id: i64) -> Result<u8, String> {
     let counts = store.run_counts(id).map_err(|e| e.to_string())?;
     if !d.row.headlines.is_empty() {
         // The JSON keys are sorted, so a benchmark's headlines lead on stderr; stdout stays valid JSON.
-        let cells: Vec<String> = d.row.headlines.iter().map(store::score::Headline::compact).collect();
-        eprintln!("headlines: {}", cells.join(" · "));
+        eprintln!("headlines: {}", store::score::headlines_cell(&d.row.headlines));
     }
     println!("{}", pretty(&report::run_json(&d, counts)));
     if let Some(c) = &d.crash {
@@ -1475,6 +1490,14 @@ fn pinning_of(pin: PinArg) -> Pinning {
     }
 }
 
+/// Why `stressbench run <id>` refuses the id, when it does: a benchmark has fixed settings and runs through
+/// `stressbench bench <x>` (which builds the `run` arguments itself and calls `cmd_run`, so the refusal sits in the
+/// `run` dispatch, not in `cmd_run`).
+fn run_refusal(id: &str) -> Option<String> {
+    let short = id.strip_prefix("bench.").filter(|_| analysis::bench::is_benchmark(id))?;
+    Some(format!("{id} is a benchmark with fixed settings: use `stressbench bench {short}`"))
+}
+
 fn cmd_run(a: RunArgs, db: &std::path::Path) -> Result<u8, String> {
     let engine = Engine::new(registry(&a.plugins)?.0);
     let mode = match a.mode {
@@ -1586,7 +1609,9 @@ struct StorageBench {
 /// and the forwarded param when given.
 fn bench_run_args(id: &str, forward: Option<(&str, Value)>, c: BenchCommon) -> Result<RunArgs, String> {
     let def = analysis::bench::bench_def(id).ok_or_else(|| format!("unknown benchmark {id}"))?;
-    let m = RunArgs::augment_args(clap::Command::new("run")).try_get_matches_from(["run", id]).map_err(|e| e.to_string())?;
+    let m = RunArgs::augment_args(clap::Command::new("run"))
+        .try_get_matches_from(["run", id])
+        .map_err(|e| e.to_string())?;
     let mut a = RunArgs::from_arg_matches(&m).map_err(|e| e.to_string())?;
     a.mode = ModeArg::Bench;
     a.duration = Duration::from_secs(analysis::bench::run_duration_secs(def));
@@ -1608,7 +1633,10 @@ fn cmd_bench(b: BenchCmd, db: &std::path::Path) -> Result<u8, String> {
         }
         BenchCmd::Storage(s) => {
             let dir = match s.dir {
-                Some(p) => Some(("dir", Value::String(p.into_os_string().into_string().map_err(|_| "--dir is not valid UTF-8")?))),
+                Some(p) => {
+                    let p = p.into_os_string().into_string().map_err(|_| "--dir is not valid UTF-8")?;
+                    Some(("dir", Value::String(p)))
+                }
                 None => None,
             };
             bench_run_args("bench.storage", dir, s.common)?
@@ -1804,6 +1832,8 @@ struct Live {
     /// Print the reference note on the `score:` line (the suite sets false: its `suite score:` line carries it).
     score_note: bool,
     unit: String,
+    /// The run is one of the fixed benchmarks: its summed ops/s adds different units, so no rate is shown.
+    bench: bool,
     repeats_total: u32,
     repeat: u32,
     iterations: u64,
@@ -1883,6 +1913,7 @@ impl Live {
                 // Mixed units (a composite run) are summed, so show plain ops.
                 let unit = descriptor.ops_unit_for(resolved_params);
                 self.unit = if unit == "mixed" { "ops".to_string() } else { unit };
+                self.bench = analysis::bench::is_benchmark(&descriptor.id);
                 self.repeats_total = spec.repeats;
                 self.score_ctx =
                     Some((descriptor.id.clone(), descriptor.version.clone(), spec.clone(), resolved_params.clone()));
@@ -2035,15 +2066,24 @@ impl Live {
         }
         let sum: u64 = self.window.iter().map(|(_, o)| *o).sum();
         self.last_print = Some(now);
-        eprintln!(
-            "[t={:.1}s rep {}/{}] {}  iters {}  errors {}",
-            now.duration_since(start).as_secs_f64(),
+        eprintln!("{}", self.progress_line(now.duration_since(start).as_secs_f64(), sum));
+    }
+
+    /// The live progress line at `t` seconds; `sum` is the ops over the last second. A benchmark run shows no rate:
+    /// the sum adds different units.
+    fn progress_line(&self, t: f64, sum: u64) -> String {
+        let rate = if self.bench {
+            String::new()
+        } else {
+            format!("{}  ", analysis::units::fmt_rate(sum as f64, &self.unit))
+        };
+        format!(
+            "[t={t:.1}s rep {}/{}] {rate}iters {}  errors {}",
             self.repeat + 1,
             self.repeats_total,
-            analysis::units::fmt_rate(sum as f64, &self.unit),
             self.iterations,
             self.errors
-        );
+        )
     }
 
     fn print_telemetry(&self) {
@@ -2236,7 +2276,8 @@ impl Live {
         }
     }
 
-    /// The `score:` line with its caveats; the reference note is on it once (not in a suite, whose composite carries it).
+    /// The `score:` line with its caveats; the reference note is on it once (not in a suite, whose composite carries
+    /// it).
     fn print_score(&self, score: Option<&store::score::RunScore>) {
         match score {
             Some(store::score::RunScore::NotScored(n)) => println!("score: — ({})", n.detail()),
@@ -2258,6 +2299,7 @@ impl Live {
 
 /// The end of a benchmark run: one line per headline score, the overall score when there is one, the caveats shared by
 /// the scores, the per-part table, then (when `note`) the scale note once and the caveat legend if a mark was printed.
+/// When the hardware can run no part, that is the one line (`BENCH_NOT_SUPPORTED`): no scores, parts table or note.
 fn bench_end_lines(
     headlines: &[store::score::Headline],
     overall: Option<&store::score::RunScore>,
@@ -2265,6 +2307,9 @@ fn bench_end_lines(
     note: bool,
 ) -> Vec<String> {
     use store::score::{Caveat, NotScored, RunScore};
+    if store::score::all_not_supported(headlines) {
+        return vec![store::score::BENCH_NOT_SUPPORTED.to_string()];
+    }
     let mut lines = Vec::new();
     let mut marked = false;
     let mut caveats: Vec<String> = Vec::new();
@@ -2398,10 +2443,53 @@ mod tests {
             line,
             "   7  2026-01-01T00:00:00+00:00  bench.gpu  bench  completed  Compute 10,120 · Raster 9,980 * · Ray tracing n/s  errors 0  lbl"
         );
-        // Without a score or a "not supported" headline the line falls back to the overall score cell.
+        // Without a score or a "not supported" headline the score place shows a dash, never the summed rate.
         r.headlines = vec![headline("compute", "Compute", RunScore::NotScored(NotScored::NoData))];
         let line = history_line(&r);
-        assert!(line.contains("score —  ") && !line.contains("Compute"), "{line}");
+        assert_eq!(line, "   7  2026-01-01T00:00:00+00:00  bench.gpu  bench  completed  —  errors 0  lbl");
+        assert!(!line.contains("Compute") && !line.contains("ops"), "{line}");
+        r.headlines = Vec::new();
+        assert_eq!(history_line(&r), line);
+        // Every part not supported: the one phrase.
+        let ns = |p: &str| RunScore::NotScored(NotScored::NotSupported { parts: vec![p.into()] });
+        r.headlines = vec![headline("compute", "Compute", ns("Compute")), headline("ray", "Ray tracing", ns("Ray"))];
+        assert_eq!(
+            history_line(&r),
+            "   7  2026-01-01T00:00:00+00:00  bench.gpu  bench  completed  not supported  errors 0  lbl"
+        );
+    }
+
+    #[test]
+    fn the_live_progress_line_of_a_benchmark_shows_no_rate() {
+        let mut ui = super::Live { repeats_total: 3, unit: "ops".into(), iterations: 12, ..Default::default() };
+        let plain = ui.progress_line(2.0, 5_000_000);
+        assert!(plain.starts_with("[t=2.0s rep 1/3] ") && plain.ends_with("iters 12  errors 0"), "{plain}");
+        assert!(plain.contains(&analysis::units::fmt_rate(5_000_000.0, "ops")), "{plain}");
+        ui.bench = true;
+        assert_eq!(ui.progress_line(2.0, 5_000_000), "[t=2.0s rep 1/3] iters 12  errors 0");
+    }
+
+    #[test]
+    fn run_refuses_a_benchmark_id_and_bench_does_not() {
+        use super::run_refusal;
+        assert_eq!(
+            run_refusal("bench.cpu").as_deref(),
+            Some("bench.cpu is a benchmark with fixed settings: use `stressbench bench cpu`")
+        );
+        for def in analysis::bench::BENCHMARKS {
+            assert!(run_refusal(def.id).is_some(), "{}", def.id);
+        }
+        // Only the four ids; any other workload (a plugin "bench.x" among them) runs as before.
+        assert_eq!(run_refusal("cpu.heat"), None);
+        assert_eq!(run_refusal("bench.x"), None);
+        // Through `run <id>` the refusal applies; `bench cpu` builds the same run itself and `cmd_run` does not refuse.
+        let Cmd::Run(r) = Cli::try_parse_from(["stressbench", "run", "bench.cpu"]).unwrap().cmd else { panic!() };
+        assert_eq!(
+            run_refusal(&r.id).as_deref(),
+            Some("bench.cpu is a benchmark with fixed settings: use `stressbench bench cpu`")
+        );
+        let Ok(Cmd::Bench(super::BenchCmd::Cpu(c))) = bench_parsed(&["cpu"]) else { panic!("not bench cpu") };
+        assert_eq!(super::bench_run_args("bench.cpu", None, c).unwrap().id, "bench.cpu");
     }
 
     #[test]
@@ -2442,6 +2530,12 @@ mod tests {
         let heads = vec![headline("a", "Compute", RunScore::NotScored(NotScored::NoData))];
         let lines = bench_end_lines(&heads, None, &[], true);
         assert_eq!(lines, ["Compute: — (no data)"]);
+        // No part runs on this hardware: the one phrase, no scores, caveats, parts table or scale note.
+        let ns = |p: &str| RunScore::NotScored(NotScored::NotSupported { parts: vec![p.into()] });
+        let heads = vec![headline("a", "Compute", ns("Cmp")), headline("b", "Ray tracing", ns("Ray"))];
+        let parts = vec![part("Cmp", 0.0, None, true), part("Ray", 0.0, None, true)];
+        let lines = bench_end_lines(&heads, Some(&ns("Cmp")), &parts, true);
+        assert_eq!(lines, [store::score::BENCH_NOT_SUPPORTED]);
     }
 
     #[test]
@@ -2595,6 +2689,43 @@ mod tests {
                 last = at;
             }
             assert!(section.contains(&format!("stressbench bench {}", def.id.trim_start_matches("bench."))), "{}", def.id);
+            // Each headline row names its parts, in group order, and the duration line matches the table.
+            let mut last = 0;
+            for g in def.groups {
+                let keys: Vec<String> = g.parts.iter().map(|k| format!("`{k}`")).collect();
+                let row = format!("| {} | {} |", g.name, keys.join(", "));
+                let at = section.find(&row).unwrap_or_else(|| panic!("`{}` has no headline row `{row}`", def.id));
+                assert!(at > last, "`{}`: headline `{}` is out of order", def.id, g.name);
+                last = at;
+            }
+            let expected = format!(
+                "{} parts x {} s x {} repeats",
+                def.parts.len(),
+                analysis::bench::PART_SECS,
+                analysis::bench::BENCH_REPEATS
+            );
+            assert!(section.contains(&expected), "`{}` lacks `{expected}`", def.id);
+        }
+        // The general section states the window of a part and the repeat count.
+        assert_eq!(analysis::bench::BENCH_REPEATS, 3);
+        assert!(doc.contains(&format!("runs for {} seconds", analysis::bench::PART_SECS)));
+        assert!(doc.contains("three repeats"));
+    }
+
+    #[test]
+    fn bench_options_that_a_fixed_benchmark_does_not_take_are_rejected() {
+        for bad in [
+            &["cpu", "--mode", "stress"][..],
+            &["cpu", "--duration", "10s"],
+            &["cpu", "--threads", "4"],
+            &["cpu", "--repeats", "5"],
+            &["cpu", "-p", "kernel=read"],
+            &["cpu", "--pin", "cores"],
+            &["cpu", "--iterations", "3"],
+            &["cpu", "--device", "0"],
+            &["cpu", "--dir", "x"],
+        ] {
+            assert!(bench_parsed(bad).is_err(), "bench {bad:?} must be rejected");
         }
     }
 
@@ -2613,12 +2744,23 @@ mod tests {
             assert_eq!(benches.len(), 4);
         }
         assert!(workloads.iter().any(|d| d.id == "sys.power"));
+        // The registered "bench." ids are exactly the benchmarks of the table (all four on Windows).
+        let mut like: Vec<&str> = all.iter().map(|d| d.id.as_str()).filter(|id| id.starts_with("bench.")).collect();
+        like.sort_unstable();
+        let mut found: Vec<&str> = benches.iter().map(|d| d.id.as_str()).collect();
+        found.sort_unstable();
+        assert_eq!(like, found);
+        assert!(found.iter().all(|id| ids.contains(id)));
+        if cfg!(windows) {
+            let mut want = ids.clone();
+            want.sort_unstable();
+            assert_eq!(found, want);
+        }
         for def in analysis::bench::BENCHMARKS {
             if !all.iter().any(|d| d.id == def.id) {
                 assert!(!cfg!(windows), "{} is not registered", def.id);
                 continue;
             }
-            assert_ne!(def.id, "sys.power");
             for p in def.parts {
                 assert_ne!(p.workload_id, "sys.power", "{}: a benchmark must not contain sys.power", def.id);
                 assert!(!analysis::bench::is_benchmark(p.workload_id), "{} part {} is a benchmark", def.id, p.key);
@@ -2704,7 +2846,7 @@ mod tests {
         let a = super::bench_run_args("bench.cpu", None, c).unwrap();
         assert_eq!(a.duration, std::time::Duration::from_secs(240));
         assert!(a.params.is_empty() && !a.no_store && a.label.is_none());
-        // `run bench.*` keeps every `run` option.
+        // `run bench.*` still parses with every `run` option: the dispatch of `run` refuses the id (`run_refusal`).
         assert!(Cli::try_parse_from(["stressbench", "run", "bench.cpu", "--mode", "bench", "--duration", "30s", "--threads", "4"]).is_ok());
     }
 
@@ -2737,7 +2879,14 @@ mod tests {
         assert_eq!(parts[0]["threads"], "single");
         assert_eq!(parts[2]["workload"], "cpu.heat");
         assert!(parts.iter().all(|p| !p["reason"].as_str().unwrap().is_empty()));
-        assert_eq!(j["run"], serde_json::json!({"repeats": 3, "part_seconds": 20, "duration_seconds": 240}));
+        assert_eq!(j["run"], serde_json::json!({"repeats": 3, "part_seconds": 20, "repeat_cap_seconds": 240}));
+        assert_eq!(
+            j["headlines"],
+            serde_json::json!([
+                {"key": "single", "name": "Single-thread", "parts": ["single"]},
+                {"key": "multi", "name": "Multi-thread", "parts": ["integer", "vector", "memory"]},
+            ])
+        );
         let w = describe_json(&workloads_cpu::factories().remove(0).descriptor(), None).unwrap();
         assert!(w.get("parts").is_none() && w.get("run").is_none());
     }

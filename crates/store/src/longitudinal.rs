@@ -366,11 +366,20 @@ impl Store {
     }
 
     /// Loads clock and stretch of the (already trimmed) runs of one series and analyses it.
-    fn build_series(&self, workload_id: &str, items: &[Item], req: &TrackRequest, p: &LongParams) -> (Series, DateTime<Utc>) {
+    fn build_series(
+        &self,
+        workload_id: &str,
+        items: &[Item],
+        req: &TrackRequest,
+        p: &LongParams,
+    ) -> (Series, DateTime<Utc>) {
         let first = items[0].at;
         let last = items[items.len() - 1].at;
         let role = items[0].role.clone();
         let cpu = crate::devices::in_family(workload_id, "cpu.");
+        // A benchmark's summed ops/s adds different units: nothing derived from it (ops per MHz, the clock note that
+        // only qualifies it) is reported.
+        let bench = analysis::bench::is_benchmark(workload_id);
         let role_clock = role.as_ref().is_some_and(|r| crate::roles::clock_applicable(&r.workload));
         let mut runs = Vec::with_capacity(items.len());
         let mut first_reason = None;
@@ -390,7 +399,7 @@ impl Store {
             if let Some(repeats) = repeats {
                 let (c, e, reason) = clock_of(&repeats);
                 clock_mhz = c;
-                ops_per_mhz = e;
+                ops_per_mhz = e.filter(|_| !bench);
                 if first_reason.is_none() {
                     first_reason = reason;
                 }
@@ -440,7 +449,9 @@ impl Store {
             });
         }
         let points: Vec<Point> = runs.iter().map(|r| r.point.clone()).collect();
-        let clock_note = if let Some(r) = role.as_ref().filter(|_| !role_clock) {
+        let clock_note = if bench {
+            None
+        } else if let Some(r) = role.as_ref().filter(|_| !role_clock) {
             Some(format!("clock not applicable to the {} role", r.role))
         } else if with_clock == 0 {
             Some(match first_reason {
@@ -468,9 +479,8 @@ impl Store {
                 runs,
             })
             .collect();
-        // A benchmark's summed ops/s adds different units: no trend or drift verdict from it (nor from the ops/MHz
-        // derived from it); the series carries the headline scores of its runs instead.
-        let analysis = if analysis::bench::is_benchmark(workload_id) {
+        // No trend or drift verdict from it either; the series carries the headline scores of its runs instead.
+        let analysis = if bench {
             SeriesAnalysis { verdicts: Vec::new(), ..analyze(&[], p) }
         } else {
             analyze(&points, p)
