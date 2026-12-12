@@ -569,6 +569,11 @@ pub fn missing_clock_line(run: &RunPoints) -> Option<String> {
     ))
 }
 
+/// The error of a regression analysis over benchmark runs: their summed ops/s adds different units, so no verdict is
+/// drawn from it; their headline scores are compared instead.
+pub const NOT_FOR_BENCHMARKS: &str =
+    "not available for benchmarks: compare their headline scores with `stressbench compare`";
+
 /// Text used in place of a cross-config comparison when the configs' throughput units differ.
 pub const UNITS_DIFFER: &str = "units differ";
 
@@ -890,7 +895,14 @@ impl Store {
 
     /// Selects runs like [`Store::compare`] (`req.baseline` is ignored) and loads their per-repeat points.
     pub fn regression_input(&self, req: &CompareRequest) -> Result<RegressionInput, CompareError> {
+        let refuse = || CompareError::from(StoreError::Compare(NOT_FOR_BENCHMARKS.to_string()));
+        if req.workload_id.as_deref().is_some_and(analysis::bench::is_benchmark) {
+            return Err(refuse());
+        }
         let Loaded { rows, mut notes, workload_id, mixed } = self.load_rows(req)?;
+        if analysis::bench::is_benchmark(&workload_id) {
+            return Err(CompareError { error: refuse().error, notes });
+        }
         let ops_unit = common_ops_unit(&rows);
         let run_units: Vec<(RunId, Option<String>)> = rows.iter().map(|r| (r.id, r.ops_unit.clone())).collect();
         let run_scores: Vec<(RunId, RunScore)> = rows.iter().map(|r| (r.id, r.score.clone())).collect();

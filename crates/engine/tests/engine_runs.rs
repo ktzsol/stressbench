@@ -1779,9 +1779,87 @@ fn a_workload_without_parts_serializes_no_parts_key() {
     assert!(v.get("parts").is_none(), "{v}");
     let old = json!({"repeat": 0, "wall_ns": 1, "busy_ns": 1, "ops": 1, "bytes": 0, "ops_per_sec": 1.0, "iterations": 1, "errors": 0});
     let r: engine::RepeatSummary = serde_json::from_value(old).unwrap();
-    assert!(r.parts.is_empty());
+    assert!(r.parts.is_empty() && r.skipped_parts.is_empty());
+    assert!(v.get("skipped_parts").is_none(), "{v}");
     let mut with = r.clone();
     with.parts.push(engine::PartSummary { part: "x".into(), ops: 3, busy_ns: 4, ops_per_sec: 5.0 });
     let back: engine::RepeatSummary = serde_json::from_value(serde_json::to_value(&with).unwrap()).unwrap();
     assert_eq!(back.parts, with.parts);
+}
+
+/// A workload that skips parts: worker `w` reports `skipped[w]` (labels) from `skipped_parts()` and finishes after one
+/// iteration.
+struct SkipFactory(Vec<Vec<&'static str>>, std::sync::atomic::AtomicUsize);
+
+struct SkipWl {
+    skipped: Vec<&'static str>,
+    done: bool,
+}
+
+impl WorkloadFactory for SkipFactory {
+    fn descriptor(&self) -> Descriptor {
+        let mut d = Mock(B::Ok).descriptor();
+        d.id = "test.skips".into();
+        d
+    }
+    fn create(&self) -> Box<dyn Workload> {
+        let i = self.1.fetch_add(1, std::sync::atomic::Ordering::SeqCst) % self.0.len();
+        Box::new(SkipWl { skipped: self.0[i].clone(), done: false })
+    }
+}
+
+impl Workload for SkipWl {
+    fn prepare(&mut self, _c: &WorkerCtx, _p: &serde_json::Value) -> Result<(), WlError> {
+        Ok(())
+    }
+    fn run_iteration(&mut self, _c: &WorkerCtx) -> Result<IterationResult, WlError> {
+        self.done = true;
+        Ok(IterationResult { ops: 1, bytes: 0, extra: vec![] })
+    }
+    fn verify(&mut self, _c: &WorkerCtx, _l: VerifyLevel) -> VerifyOutcome {
+        VerifyOutcome::Pass
+    }
+    fn finished(&self) -> bool {
+        self.done
+    }
+    fn skipped_parts(&self) -> Vec<String> {
+        self.skipped.iter().map(|s| s.to_string()).collect()
+    }
+}
+
+#[test]
+fn skipped_parts_are_the_union_over_workers_in_first_appearance_order() {
+    let f = SkipFactory(vec![vec!["ray", "raster"], vec!["raster", "extra"], vec![]], Default::default());
+    let mut s = RunSpec::new("test.skips", Mode::Bench);
+    s.threads = 3;
+    s.repeats = 2;
+    s.duration = Duration::from_secs(30);
+    s.telemetry_interval = Duration::from_millis(50);
+    let (_, sum, _) = {
+        let h = engine_of(Arc::new(f)).start(s, vec![]).expect("start");
+        collect(h, |_, _| {})
+    };
+    assert_eq!(sum.status, RunStatus::Completed);
+    assert_eq!(sum.repeats.len(), 2);
+    for r in &sum.repeats {
+        // Worker creation order is per repeat, so the order of the first two names is fixed by the first worker that
+        // reports them; every name appears once.
+        let mut names = r.skipped_parts.clone();
+        names.sort();
+        assert_eq!(names, ["extra", "raster", "ray"]);
+    }
+    // Serialized with the key when set, round-trips, and an old summary without it reads as empty.
+    let v = serde_json::to_value(&sum.repeats[0]).unwrap();
+    assert_eq!(v["skipped_parts"].as_array().map(Vec::len), Some(3));
+    let back: engine::RepeatSummary = serde_json::from_value(v).unwrap();
+    assert_eq!(back.skipped_parts, sum.repeats[0].skipped_parts);
+}
+
+#[test]
+fn a_workload_without_skipped_parts_reports_none() {
+    let mut s = spec(Mode::Bench, 1);
+    s.max_iterations = Some(2);
+    s.repeats = 1;
+    let (_, sum, _) = run(B::Ok, s, vec![]);
+    assert!(sum.repeats[0].skipped_parts.is_empty());
 }

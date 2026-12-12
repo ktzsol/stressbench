@@ -659,6 +659,7 @@ mod tests {
                 score: None,
                 score_caveats: Vec::new(),
                 ops_unit: "ops".into(),
+                headlines: Vec::new(),
             }],
             notes: Vec::new(),
             mixed: None,

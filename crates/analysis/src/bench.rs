@@ -42,6 +42,17 @@ pub struct BenchPart {
     pub reason: &'static str,
 }
 
+/// A headline score of a benchmark: the geometric mean of the scores of a group of its parts.
+#[derive(Debug, Clone, Copy)]
+pub struct BenchGroup {
+    /// Stable id of the group.
+    pub key: &'static str,
+    /// Display name.
+    pub name: &'static str,
+    /// Keys of the parts in the group.
+    pub parts: &'static [&'static str],
+}
+
 /// A benchmark.
 #[derive(Debug, Clone, Copy)]
 pub struct BenchDef {
@@ -55,6 +66,8 @@ pub struct BenchDef {
     pub description: &'static str,
     /// The parts, in run order.
     pub parts: &'static [BenchPart],
+    /// The headline scores, in display order; every part is in exactly one group.
+    pub groups: &'static [BenchGroup],
     /// The one run param the benchmark takes and hands to every sub-workload: "device" (gpu) or "dir" (storage).
     pub forward_param: Option<&'static str>,
 }
@@ -158,6 +171,24 @@ const STORAGE_PARTS: &[BenchPart] = &[
     ),
 ];
 
+const fn group(key: &'static str, name: &'static str, parts: &'static [&'static str]) -> BenchGroup {
+    BenchGroup { key, name, parts }
+}
+
+const CPU_GROUPS: &[BenchGroup] =
+    &[group("single", "Single-thread", &["single"]), group("multi", "Multi-thread", &["integer", "vector", "memory"])];
+const MEMORY_GROUPS: &[BenchGroup] =
+    &[group("bandwidth", "Bandwidth", &["read", "write", "copy"]), group("latency", "Latency", &["latency"])];
+const GPU_GROUPS: &[BenchGroup] = &[
+    group("compute", "Compute", &["compute"]),
+    group("raster", "Raster", &["raster"]),
+    group("ray", "Ray tracing", &["ray"]),
+];
+const STORAGE_GROUPS: &[BenchGroup] = &[
+    group("sequential", "Sequential", &["seq_read", "seq_write"]),
+    group("random", "Random", &["rand_read", "rand_write"]),
+];
+
 /// The four benchmarks, in the order cpu, memory, gpu, storage.
 pub static BENCHMARKS: &[BenchDef] = &[
     BenchDef {
@@ -166,6 +197,7 @@ pub static BENCHMARKS: &[BenchDef] = &[
         version: "1.0.0",
         description: "Single-thread, integer, vector and memory loads in turn to rate the whole CPU.",
         parts: CPU_PARTS,
+        groups: CPU_GROUPS,
         forward_param: None,
     },
     BenchDef {
@@ -174,6 +206,7 @@ pub static BENCHMARKS: &[BenchDef] = &[
         version: "1.0.0",
         description: "Read, write, copy and random-access loads in turn to rate memory speed.",
         parts: MEMORY_PARTS,
+        groups: MEMORY_GROUPS,
         forward_param: None,
     },
     BenchDef {
@@ -182,6 +215,7 @@ pub static BENCHMARKS: &[BenchDef] = &[
         version: "1.0.0",
         description: "Compute, raster and ray-tracing loads in turn to rate the whole GPU.",
         parts: GPU_PARTS,
+        groups: GPU_GROUPS,
         forward_param: Some("device"),
     },
     BenchDef {
@@ -190,6 +224,7 @@ pub static BENCHMARKS: &[BenchDef] = &[
         version: "1.0.0",
         description: "Sequential and random reads and writes in turn to rate the whole drive.",
         parts: STORAGE_PARTS,
+        groups: STORAGE_GROUPS,
         forward_param: Some("dir"),
     },
 ];
@@ -246,6 +281,42 @@ mod tests {
         }
         assert_eq!(bench_def("cpu.heat").map(|b| b.id), None);
         assert!(!is_benchmark("cpu.heat"));
+    }
+
+    #[test]
+    fn groups_cover_every_part_exactly_once() {
+        let flat: Vec<String> = BENCHMARKS
+            .iter()
+            .flat_map(|d| d.groups.iter().map(move |g| format!("{}/{}/{}: {}", d.id, g.key, g.name, g.parts.join(","))))
+            .collect();
+        assert_eq!(
+            flat,
+            [
+                "bench.cpu/single/Single-thread: single",
+                "bench.cpu/multi/Multi-thread: integer,vector,memory",
+                "bench.memory/bandwidth/Bandwidth: read,write,copy",
+                "bench.memory/latency/Latency: latency",
+                "bench.gpu/compute/Compute: compute",
+                "bench.gpu/raster/Raster: raster",
+                "bench.gpu/ray/Ray tracing: ray",
+                "bench.storage/sequential/Sequential: seq_read,seq_write",
+                "bench.storage/random/Random: rand_read,rand_write",
+            ]
+        );
+        for d in BENCHMARKS {
+            let mut grouped: Vec<&str> = d.groups.iter().flat_map(|g| g.parts.iter().copied()).collect();
+            let n = grouped.len();
+            grouped.sort_unstable();
+            grouped.dedup();
+            assert_eq!(grouped.len(), n, "{}: a part is in two groups", d.id);
+            let mut parts: Vec<&str> = d.parts.iter().map(|p| p.key).collect();
+            parts.sort_unstable();
+            assert_eq!(grouped, parts, "{}: groups must cover exactly the parts", d.id);
+            let mut keys: Vec<&str> = d.groups.iter().map(|g| g.key).collect();
+            keys.sort_unstable();
+            keys.dedup();
+            assert_eq!(keys.len(), d.groups.len(), "{}: duplicate group key", d.id);
+        }
     }
 
     #[test]

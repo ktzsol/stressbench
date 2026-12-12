@@ -3,6 +3,7 @@
 //! across days.
 
 use crate::compare::{CompareNote, ConfigKey, config_summary, drop_unusable, fill_wildcards};
+use crate::score::{NotScored, RunScore};
 use crate::{NoClockReason, RepeatPoint, RunFilter, RunId, RunRow, Store, StoreError};
 use analysis::longitudinal::{LongParams, Point, SeriesAnalysis, ThermalAnalysis, ThermalPoint, analyze, analyze_thermal};
 use chrono::{DateTime, Utc};
@@ -45,6 +46,28 @@ pub struct HardwareKey {
     pub memory: Option<String>,
 }
 
+/// A headline score of a benchmark run (see `score::headlines`).
+#[derive(Debug, Clone, Serialize)]
+pub struct SeriesHeadline {
+    /// Headline key.
+    pub key: String,
+    /// Display name.
+    pub name: String,
+    /// The score when Scored.
+    pub score: Option<f64>,
+    /// Caveat shorts of the score; empty when unscored or no caveats.
+    pub caveats: Vec<String>,
+    /// The hardware cannot run a part of the headline.
+    pub not_supported: bool,
+}
+
+impl SeriesHeadline {
+    /// The compact cell form, see `score::Headline::compact`.
+    pub fn compact(&self) -> String {
+        crate::score::headline_compact(&self.name, self.score, &self.caveats, self.not_supported)
+    }
+}
+
 /// One run of a series.
 #[derive(Debug, Clone, Serialize)]
 pub struct SeriesRun {
@@ -60,6 +83,9 @@ pub struct SeriesRun {
     /// Caveat shorts of the run's score; empty when unscored or no caveats.
     #[serde(default)]
     pub score_caveats: Vec<String>,
+    /// The headline scores of a benchmark run, in group order; empty for any other run.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub headlines: Vec<SeriesHeadline>,
 }
 
 /// °C/W series of one thermal subject ("CPU package", "GPU <name>") within a [`Series`].
@@ -178,6 +204,7 @@ struct Item {
     ops: f64,
     score: Option<f64>,
     score_caveats: Vec<String>,
+    headlines: Vec<SeriesHeadline>,
     key: ConfigKey,
     hw: HardwareKey,
     role: Option<SeriesRole>,
@@ -233,6 +260,17 @@ impl Store {
                 ops,
                 score: r.score.value(),
                 score_caveats: r.score.caveats().iter().map(crate::score::Caveat::short).collect(),
+                headlines: r
+                    .headlines
+                    .iter()
+                    .map(|h| SeriesHeadline {
+                        key: h.key.clone(),
+                        name: h.name.clone(),
+                        score: h.score.value(),
+                        caveats: h.score.caveats().iter().map(crate::score::Caveat::short).collect(),
+                        not_supported: matches!(h.score, RunScore::NotScored(NotScored::NotSupported { .. })),
+                    })
+                    .collect(),
                 key,
                 hw,
                 role: None,
@@ -280,7 +318,14 @@ impl Store {
                             };
                             let role =
                                 SeriesRole { role: t.role.clone(), workload: t.workload.clone(), ops_unit: t.ops_unit.clone() };
-                            let item = Item { ops, score: None, score_caveats: Vec::new(), role: Some(role), ..it.clone() };
+                            let item = Item {
+                                ops,
+                                score: None,
+                                score_caveats: Vec::new(),
+                                headlines: Vec::new(),
+                                role: Some(role),
+                                ..it.clone()
+                            };
                             match groups.iter_mut().find(|(r, _)| *r == t.role) {
                                 Some((_, g)) => g.push(item),
                                 None => groups.push((t.role.clone(), vec![item])),
@@ -391,6 +436,7 @@ impl Store {
                 point: Point { run_id: it.id, days, ops_per_sec: it.ops, clock_mhz, ops_per_mhz, stretch_pct },
                 score: it.score,
                 score_caveats: it.score_caveats.clone(),
+                headlines: it.headlines.clone(),
             });
         }
         let points: Vec<Point> = runs.iter().map(|r| r.point.clone()).collect();
@@ -422,11 +468,18 @@ impl Store {
                 runs,
             })
             .collect();
+        // A benchmark's summed ops/s adds different units: no trend or drift verdict from it (nor from the ops/MHz
+        // derived from it); the series carries the headline scores of its runs instead.
+        let analysis = if analysis::bench::is_benchmark(workload_id) {
+            SeriesAnalysis { verdicts: Vec::new(), ..analyze(&[], p) }
+        } else {
+            analyze(&points, p)
+        };
         let series = Series {
             workload_id: workload_id.to_string(),
             config: config_summary(&items[0].key),
             hardware: items[0].hw.clone(),
-            analysis: analyze(&points, p),
+            analysis,
             runs,
             last_run_age_days: age,
             overdue: false,

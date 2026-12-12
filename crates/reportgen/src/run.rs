@@ -304,6 +304,7 @@ pub(crate) fn run_body(r: &RunReport, system: bool) -> Vec<Block> {
     b.push(Block::Heading("Parameters".into()));
     b.push(Block::KeyValues(flatten(&r.detail.resolved_params_json)));
 
+    b.extend(bench_blocks(row, r.detail.summary_json.as_deref()));
     b.push(Block::Heading("Throughput".into()));
     let resolved = serde_json::from_str::<Value>(&r.detail.resolved_params_json).ok();
     match &r.summary {
@@ -345,7 +346,7 @@ pub(crate) fn run_body(r: &RunReport, system: bool) -> Vec<Block> {
                 b.push(Block::Para(detail));
             }
             // A composite run has no reference clock: its clock columns are omitted.
-            let mixed = r.detail.row.workload_id.starts_with("sys.");
+            let mixed = r.detail.row.workload_id.starts_with("sys.") || analysis::bench::is_benchmark(&row.workload_id);
             let mut head: Vec<String> =
                 ["repeat", "throughput", "score", "ops", "iterations", "errors", "wall s"]
                     .iter()
@@ -479,6 +480,41 @@ pub(crate) fn run_body(r: &RunReport, system: bool) -> Vec<Block> {
             ));
         }
         b.extend(core_quality_blocks(m, row.unit()));
+    }
+    b
+}
+
+/// A benchmark run leads with its headline scores and lists its parts, each in its own unit (the run's summed
+/// throughput adds different units and is not shown as a result); empty for any other run.
+fn bench_blocks(row: &store::RunRow, summary_json: Option<&str>) -> Vec<Block> {
+    if row.headlines.is_empty() {
+        return Vec::new();
+    }
+    let text = |sc: &RunScore| match sc {
+        RunScore::Scored { caveats, .. } if !caveats.is_empty() => {
+            format!("{} ({})", sc.text(), sc.note().unwrap_or_default())
+        }
+        RunScore::Scored { .. } => sc.text(),
+        RunScore::NotScored(n) => n.short(),
+    };
+    let heads = row.headlines.iter().map(|h| (h.name.clone(), text(&h.score))).collect();
+    let mut b = vec![Block::Heading("Headline scores".into()), Block::KeyValues(heads)];
+    if let Some(parts) = store::score::part_scores_json(&row.workload_id, &row.workload_version, summary_json) {
+        let head = ["part", "throughput", "score"].map(String::from).to_vec();
+        let rows: Vec<Vec<String>> = parts
+            .iter()
+            .map(|p| match (p.not_supported, p.score) {
+                (true, _) => vec![p.name.clone(), "—".into(), "not supported".into()],
+                (false, score) => {
+                    let score = score.map_or("no reference".into(), fmt_score);
+                    vec![p.name.clone(), fmt_rate(p.ops_per_sec, &p.unit), score]
+                }
+            })
+            .collect();
+        if !rows.is_empty() {
+            b.push(Block::Heading("Parts".into()));
+            b.push(Block::Table { head, rows, numeric_from: 1 });
+        }
     }
     b
 }
@@ -679,6 +715,7 @@ mod tests {
             score: store::score::RunScore::NotScored(store::score::NotScored::NoData),
             ops_unit: None,
             ops_per_frame: None,
+            headlines: Vec::new(),
         };
         let detail = store::RunDetail {
             row,
@@ -732,6 +769,7 @@ mod tests {
             score: store::score::RunScore::NotScored(nd.clone()),
             ops_unit: None,
             ops_per_frame: None,
+            headlines: Vec::new(),
         };
         let detail = store::RunDetail {
             row,
@@ -808,6 +846,7 @@ mod tests {
             score: store::score::RunScore::NotScored(store::score::NotScored::NoData),
             ops_unit: None,
             ops_per_frame: None,
+            headlines: Vec::new(),
         };
         let detail = store::RunDetail {
             row,
@@ -900,6 +939,7 @@ mod tests {
             score: store::score::RunScore::NotScored(store::score::NotScored::NoData),
             ops_unit: None,
             ops_per_frame: None,
+            headlines: Vec::new(),
         };
         let detail = store::RunDetail {
             row,
@@ -926,6 +966,7 @@ mod tests {
                 iterations: 2,
                 errors: 0,
                 parts: Vec::new(),
+                skipped_parts: Vec::new(),
             })
             .collect();
         let summary = engine::RunSummary {
@@ -963,6 +1004,37 @@ mod tests {
         assert!(md.contains("2000 FPS (wall clock)"), "{md}");
         assert!(md.contains("1000 FPS (wall clock)"), "{md}");
         assert!(md.contains("3000 FPS (wall clock)"), "{md}");
+    }
+
+    #[test]
+    fn a_benchmark_run_leads_with_headlines_lists_its_parts_and_hides_the_clock_columns() {
+        use store::score::NotScored;
+        let mut r = rated_run("bench.gpu", "{}", &[1.0, 2.0]);
+        let part = |part: &str, ops_per_sec: f64| engine::PartSummary { part: part.into(), ops: 1, busy_ns: 1, ops_per_sec };
+        let summary = r.summary.as_mut().unwrap();
+        for rep in &mut summary.repeats {
+            rep.parts = vec![part("compute", 5.0e12), part("raster", 2.0e9)];
+            rep.skipped_parts = vec!["ray".into()];
+        }
+        r.detail.summary_json = Some(serde_json::to_string(summary).unwrap());
+        r.detail.row.headlines = store::score::headlines_json(
+            "bench.gpu",
+            "1.0.0",
+            None,
+            None,
+            r.detail.summary_json.as_deref(),
+        );
+        assert_eq!(r.detail.row.headlines.len(), 3);
+        assert!(matches!(r.detail.row.headlines[2].score, RunScore::NotScored(NotScored::NotSupported { .. })));
+        let md = crate::render_run(&r, crate::Format::Markdown, &crate::Meta::now());
+        let at = |needle: &str| md.find(needle).unwrap_or_else(|| panic!("no `{needle}` in {md}"));
+        assert!(at("Headline scores") < at("Parts") && at("Parts") < at("| repeat |"), "{md}");
+        assert!(md.contains("Ray tracing") && md.contains("not supported"), "{md}");
+        assert!(!md.contains("clock MHz") && !md.contains("ops/MHz"), "{md}");
+        // A run that is not a benchmark has no such section.
+        let plain = rated_run("cpu.mock", "{}", &[1.0, 2.0]);
+        let md = crate::render_run(&plain, crate::Format::Markdown, &crate::Meta::now());
+        assert!(!md.contains("Headline scores"), "{md}");
     }
 
     #[test]

@@ -91,6 +91,9 @@ repeats `n`, verification errors, the mean throughput, the 95% confidence interv
 - Failed and cancelled runs are left out unless you pass `--include-failed`. Unfinished and interrupted runs are never
   used. The CLI prints a note for every run it drops.
 - `--json` prints JSON instead of a table.
+- For a benchmark (`bench.*`) the summed throughput is masked ("mixed units") and a second table lists the headline
+  scores: one row per headline, one column per group, and the change of each headline against the baseline. A headline
+  with a part the hardware cannot run reads "not supported". `--json` adds `headlines` to each group.
 
 ### What counts as the same configuration
 
@@ -408,6 +411,9 @@ Intel CPUs (Sandy Bridge or later) expose `intel.core<N>_eff_clock`, `intel.core
 only if the CPU exposes it. This is tested against fixtures only and is not yet verified on Intel hardware.
 
 ## Longitudinal tracking
+
+For a benchmark (`bench.*`) a series shows the headline scores of its latest run instead of a score, and no ops/s,
+clock or verdict lines: the summed throughput of a benchmark adds different units. Compare headlines with `compare`.
 
 `stressbench track` follows a baseline across days. Record a baseline run regularly with `--label baseline` (or pass
 another label to `track --label`); only finished runs with that label are used.

@@ -2021,6 +2021,7 @@ mod tests {
                         iterations: 400,
                         errors: 0,
                         parts: Vec::new(),
+                        skipped_parts: Vec::new(),
                     })
                     .collect(),
                 failure: None,
@@ -2337,6 +2338,7 @@ mod tests {
                 iterations: 1234,
                 errors: 0,
                 parts: Vec::new(),
+                skipped_parts: Vec::new(),
             }],
             failure: None,
             hw_errors: 0,
@@ -2608,6 +2610,7 @@ mod tests {
                 iterations: 400,
                 errors: 0,
                 parts: Vec::new(),
+                skipped_parts: Vec::new(),
             })
             .collect()
     }

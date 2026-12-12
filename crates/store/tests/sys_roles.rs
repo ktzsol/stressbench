@@ -64,6 +64,7 @@ fn finished(ops_per_sec: &[f64]) -> RunEvent {
             iterations: 1,
             errors: 0,
             parts: Vec::new(),
+            skipped_parts: Vec::new(),
         })
         .collect();
     RunEvent::Finished(RunSummary {

@@ -60,7 +60,7 @@ fn finished() -> RunEvent {
         wall_ns: 1,
         iterations: 1,
         errors: 0,
-        repeats: vec![RepeatSummary { repeat: 0, wall_ns: 1, busy_ns: 1, ops: 1, bytes: 0, ops_per_sec: 1.0, iterations: 1, errors: 0, parts: Vec::new() }],
+        repeats: vec![RepeatSummary { repeat: 0, wall_ns: 1, busy_ns: 1, ops: 1, bytes: 0, ops_per_sec: 1.0, iterations: 1, errors: 0, parts: Vec::new(), skipped_parts: Vec::new() }],
         failure: None,
         hw_errors: 0,
         hw_memory_errors: 0,

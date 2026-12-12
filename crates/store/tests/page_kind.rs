@@ -78,6 +78,7 @@ fn record(store: &mut Store, label: &str, resolved_params: Value, events: Vec<Ru
         iterations: 1,
         errors: 0,
         parts: Vec::new(),
+        skipped_parts: Vec::new(),
     }];
     rec.record(&RunEvent::Finished(RunSummary {
         status: RunStatus::Completed,

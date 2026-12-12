@@ -633,7 +633,10 @@ fn cmd_history(
     if runs.is_empty() {
         println!("no runs");
     }
-    let marked = runs.iter().any(|r| !r.score.caveats().is_empty());
+    let marked = runs.iter().any(|r| {
+        let marked_headline = bench_headlines_shown(r) && r.headlines.iter().any(|h| !h.score.caveats().is_empty());
+        !r.score.caveats().is_empty() || marked_headline
+    });
     let fps_shown = runs.iter().any(|r| r.ops_per_sec_mean.and_then(|m| r.fps(m)).is_some());
     for r in &runs {
         println!("{}", history_line(r));
@@ -647,8 +650,32 @@ fn cmd_history(
     Ok(0)
 }
 
-/// One text line of the `history` list; scene runs (GPU Raster, GPU Ray) append " · <n> FPS" after the rate.
+/// Whether `history` shows a benchmark run by its headline scores: at least one is a score or "not supported".
+fn bench_headlines_shown(r: &store::RunRow) -> bool {
+    use store::score::{NotScored, RunScore};
+    r.headlines
+        .iter()
+        .any(|h| h.score.value().is_some() || matches!(h.score, RunScore::NotScored(NotScored::NotSupported { .. })))
+}
+
+/// One text line of the `history` list; scene runs (GPU Raster, GPU Ray) append " · <n> FPS" after the rate. A benchmark
+/// run has no meaningful summed rate: its score cell lists the headline scores ("Compute 10,120 · Raster 9,980 · Ray
+/// tracing n/s", a mark after a score with caveats, "n/s" for not supported) and the rate and interval are left out.
 fn history_line(r: &store::RunRow) -> String {
+    let head = format!(
+        "{:>4}  {}  {}  {}  {}",
+        r.id,
+        r.started_at,
+        r.workload_id,
+        r.mode,
+        r.status.as_deref().unwrap_or("unfinished"),
+    );
+    let errors = r.errors.map_or("-".to_string(), |v| v.to_string());
+    let label = r.label.as_deref().unwrap_or("");
+    if bench_headlines_shown(r) {
+        let cells: Vec<String> = r.headlines.iter().map(store::score::Headline::compact).collect();
+        return format!("{head}  {}  errors {errors}  {label}", cells.join(" · "));
+    }
     let ci = match (r.ops_per_sec_mean, analysis::sample_stats(&r.repeat_ops_per_sec)) {
         (Some(m), Some(st)) if r.repeat_ops_per_sec.len() >= 2 && m > 0.0 => format!(" ±{:.1}%", st.ci95_half / m * 100.0),
         _ => String::new(),
@@ -658,18 +685,9 @@ fn history_line(r: &store::RunRow) -> String {
         .and_then(|m| r.fps(m))
         .map_or(String::new(), |f| format!(" · {}", analysis::fps::fmt_fps_compact(f)));
     format!(
-        "{:>4}  {}  {}  {}  {}  score {}  {}{}{}  errors {}  {}",
-        r.id,
-        r.started_at,
-        r.workload_id,
-        r.mode,
-        r.status.as_deref().unwrap_or("unfinished"),
+        "{head}  score {}  {}{ci}{fps}  errors {errors}  {label}",
         r.score.cell(),
         r.ops_per_sec_mean.map_or("-".to_string(), |v| analysis::units::fmt_rate(v, r.unit())),
-        ci,
-        fps,
-        r.errors.map_or("-".to_string(), |v| v.to_string()),
-        r.label.as_deref().unwrap_or(""),
     )
 }
 
@@ -718,6 +736,11 @@ fn cmd_show(db: &std::path::Path, id: i64) -> Result<u8, String> {
     let store = open_store(db).map_err(|e| e.to_string())?;
     let d = store.get_run(id).map_err(|e| e.to_string())?;
     let counts = store.run_counts(id).map_err(|e| e.to_string())?;
+    if !d.row.headlines.is_empty() {
+        // The JSON keys are sorted, so a benchmark's headlines lead on stderr; stdout stays valid JSON.
+        let cells: Vec<String> = d.row.headlines.iter().map(store::score::Headline::compact).collect();
+        eprintln!("headlines: {}", cells.join(" · "));
+    }
     println!("{}", pretty(&report::run_json(&d, counts)));
     if let Some(c) = &d.crash {
         // stderr keeps stdout valid JSON.
@@ -2115,7 +2138,7 @@ impl Live {
     ) {
         println!("status: {:?}", s.status);
         let score = self.score(s);
-        // A benchmark prints its score after its parts, at the end.
+        // A benchmark prints its headline scores after the run's other lines, at the end.
         let bench = analysis::bench::bench_def(workload_id);
         if bench.is_none() {
             self.print_score(score.as_ref());
@@ -2123,9 +2146,8 @@ impl Live {
         println!("wall: {:.2}s  iterations: {}  errors: {}", s.wall_ns as f64 / 1e9, s.iterations, s.errors);
         let scored = matches!(score, Some(store::score::RunScore::Scored { .. }));
         for r in &s.repeats {
-            if let Some(def) = bench {
-                // The summed ops of different units mean nothing: the repeat is its parts, in ops/s as measured.
-                println!("{}", bench_repeat_line(def, r));
+            if bench.is_some() {
+                // The summed ops of different units mean nothing: a benchmark reports its parts and headlines instead.
                 continue;
             }
             let part = match (&self.score_ctx, scored) {
@@ -2205,12 +2227,12 @@ impl Live {
             Some(id) => println!("stored run id: {id}"),
             None => println!("run not stored"),
         }
-        if let Some((_, version, _, _)) = self.score_ctx.as_ref().filter(|_| bench.is_some()) {
+        if let Some((id, version, spec, resolved)) = self.score_ctx.as_ref().filter(|_| bench.is_some()) {
+            let headlines = store::score::headlines(id, version, Some(spec), Some(resolved), Some(s));
             let parts = store::score::part_scores(workload_id, version, Some(s)).unwrap_or_default();
-            for line in part_table_lines(&parts) {
+            for line in bench_end_lines(&headlines, score.as_ref(), &parts, self.score_note) {
                 println!("{line}");
             }
-            self.print_score(score.as_ref());
         }
     }
 
@@ -2234,18 +2256,53 @@ impl Live {
     }
 }
 
-/// One repeat of a benchmark run: the throughput of each part in raw ops/s (4 significant digits), as the engine
-/// measured it, and the repeat's iteration and error counts.
-fn bench_repeat_line(def: &analysis::bench::BenchDef, r: &engine::RepeatSummary) -> String {
-    let parts: Vec<String> = def
-        .parts
-        .iter()
-        .map(|p| match r.parts.iter().find(|x| x.part == p.key) {
-            Some(x) => format!("{} {:.3e}", p.key, x.ops_per_sec),
-            None => format!("{} —", p.key),
-        })
-        .collect();
-    format!("  repeat {}: {} ops/s  ({} iterations, {} errors)", r.repeat + 1, parts.join("  "), r.iterations, r.errors)
+/// The end of a benchmark run: one line per headline score, the overall score when there is one, the caveats shared by
+/// the scores, the per-part table, then (when `note`) the scale note once and the caveat legend if a mark was printed.
+fn bench_end_lines(
+    headlines: &[store::score::Headline],
+    overall: Option<&store::score::RunScore>,
+    parts: &[store::score::PartScore],
+    note: bool,
+) -> Vec<String> {
+    use store::score::{Caveat, NotScored, RunScore};
+    let mut lines = Vec::new();
+    let mut marked = false;
+    let mut caveats: Vec<String> = Vec::new();
+    let mut add_caveats = |sc: &RunScore| {
+        for c in sc.caveats().iter().map(Caveat::detail) {
+            if !caveats.contains(&c) {
+                caveats.push(c);
+            }
+        }
+    };
+    let text = |sc: &RunScore| match sc {
+        RunScore::Scored { caveats, .. } if !caveats.is_empty() => format!("{} *", sc.text()),
+        RunScore::NotScored(NotScored::NotSupported { .. }) => "not supported".to_string(),
+        RunScore::NotScored(n) => format!("— ({})", n.short()),
+        scored => scored.text(),
+    };
+    for h in headlines {
+        marked |= !h.score.caveats().is_empty();
+        add_caveats(&h.score);
+        lines.push(format!("{}: {}", h.name, text(&h.score)));
+    }
+    if let Some(sc @ RunScore::Scored { .. }) = overall {
+        marked |= !sc.caveats().is_empty();
+        add_caveats(sc);
+        lines.push(format!("Overall: {}", text(sc)));
+    }
+    if !caveats.is_empty() {
+        lines.push(format!("  caveats: {}", caveats.join("; ")));
+    }
+    lines.extend(part_table_lines(parts));
+    let scored = headlines.iter().any(|h| h.score.value().is_some()) || overall.is_some_and(|o| o.value().is_some());
+    if note && scored {
+        lines.push(format!("scores: {}", store::score::reference_note()));
+    }
+    if marked {
+        lines.push(store::score::CAVEAT_LEGEND.to_string());
+    }
+    lines
 }
 
 /// The per-part results of a benchmark run: name, mean throughput in the part's unit, score or "no reference".
@@ -2254,11 +2311,15 @@ fn part_table_lines(parts: &[store::score::PartScore]) -> Vec<String> {
         return Vec::new();
     }
     let width = parts.iter().map(|p| p.name.chars().count()).max().unwrap_or(0);
-    let rates: Vec<String> = parts.iter().map(|p| analysis::units::fmt_rate(p.ops_per_sec, &p.unit)).collect();
+    let rates: Vec<String> = parts
+        .iter()
+        .map(|p| if p.not_supported { "—".to_string() } else { analysis::units::fmt_rate(p.ops_per_sec, &p.unit) })
+        .collect();
     let rate_width = rates.iter().map(|r| r.chars().count()).max().unwrap_or(0);
     let mut lines = vec!["parts:".to_string()];
     for (p, rate) in parts.iter().zip(&rates) {
         let score = match p.score {
+            _ if p.not_supported => "not supported".to_string(),
             Some(v) => format!("score {}", analysis::units::fmt_score(v)),
             None => "no reference".to_string(),
         };
@@ -2294,6 +2355,7 @@ mod tests {
             score: store::score::RunScore::NotScored(store::score::NotScored::NoData),
             ops_unit: None,
             ops_per_frame,
+            headlines: Vec::new(),
         }
     }
 
@@ -2311,6 +2373,75 @@ mod tests {
             store::score::RunScore::NotScored(store::score::NotScored::NoData).cell(),
         );
         assert_eq!(cpu, expected);
+    }
+
+    fn scored(score: f64, caveats: Vec<store::score::Caveat>) -> store::score::RunScore {
+        store::score::RunScore::Scored { score, repeat_scores: vec![score], ci95_half: None, caveats }
+    }
+
+    fn headline(key: &str, name: &str, score: store::score::RunScore) -> store::score::Headline {
+        store::score::Headline { key: key.into(), name: name.into(), score }
+    }
+
+    #[test]
+    fn history_line_of_a_benchmark_lists_its_headlines_without_the_summed_rate() {
+        use super::history_line;
+        use store::score::{Caveat, NotScored, RunScore};
+        let mut r = history_row("bench.gpu", None);
+        r.headlines = vec![
+            headline("compute", "Compute", scored(10_120.0, Vec::new())),
+            headline("raster", "Raster", scored(9_980.0, vec![Caveat::Errors])),
+            headline("ray", "Ray tracing", RunScore::NotScored(NotScored::NotSupported { parts: vec!["Ray".into()] })),
+        ];
+        let line = history_line(&r);
+        assert_eq!(
+            line,
+            "   7  2026-01-01T00:00:00+00:00  bench.gpu  bench  completed  Compute 10,120 · Raster 9,980 * · Ray tracing n/s  errors 0  lbl"
+        );
+        // Without a score or a "not supported" headline the line falls back to the overall score cell.
+        r.headlines = vec![headline("compute", "Compute", RunScore::NotScored(NotScored::NoData))];
+        let line = history_line(&r);
+        assert!(line.contains("score —  ") && !line.contains("Compute"), "{line}");
+    }
+
+    #[test]
+    fn a_benchmark_run_ends_with_headlines_overall_parts_and_one_scale_note() {
+        use super::bench_end_lines;
+        use store::score::{Caveat, NotScored, PartScore, RunScore};
+        let part = |key: &str, ops: f64, score: Option<f64>, not_supported: bool| PartScore {
+            key: key.into(),
+            name: key.into(),
+            unit: "ops".into(),
+            ops_per_sec: ops,
+            score,
+            not_supported,
+        };
+        let heads = vec![
+            headline("a", "Compute", scored(10_120.0, vec![Caveat::Errors])),
+            headline("b", "Ray tracing", RunScore::NotScored(NotScored::NotSupported { parts: vec!["Ray".into()] })),
+        ];
+        let parts = vec![part("Cmp", 5.0e6, Some(10_120.0), false), part("Ray", 0.0, None, true)];
+        let overall = RunScore::NotScored(NotScored::NotSupported { parts: vec!["Ray".into()] });
+        let lines = bench_end_lines(&heads, Some(&overall), &parts, true);
+        assert_eq!(lines[0], "Compute: 10,120 *");
+        assert_eq!(lines[1], "Ray tracing: not supported");
+        assert_eq!(lines[2], "  caveats: the run had errors");
+        assert_eq!(lines[3], "parts:");
+        assert!(lines[5].starts_with("  Ray  ") && lines[5].ends_with("—  not supported"), "{}", lines[5]);
+        assert!(lines[6].starts_with("scores: 10,000 = "), "{}", lines[6]);
+        assert_eq!(lines[7], store::score::CAVEAT_LEGEND);
+        assert_eq!(lines.len(), 8, "{lines:?}");
+        assert!(!lines.iter().any(|l| l.starts_with("Overall")));
+
+        // Every part ran: the overall line follows the headlines; no mark, no legend; a suite step prints no scale note.
+        let heads = vec![headline("a", "Compute", scored(10_000.0, Vec::new()))];
+        let overall = scored(10_000.0, Vec::new());
+        let lines = bench_end_lines(&heads, Some(&overall), &[], false);
+        assert_eq!(lines, ["Compute: 10,000", "Overall: 10,000"]);
+        // Nothing scored: reasons instead of numbers and no scale note.
+        let heads = vec![headline("a", "Compute", RunScore::NotScored(NotScored::NoData))];
+        let lines = bench_end_lines(&heads, None, &[], true);
+        assert_eq!(lines, ["Compute: — (no data)"]);
     }
 
     #[test]
@@ -2620,6 +2751,7 @@ mod tests {
             unit: unit.into(),
             ops_per_sec: ops,
             score,
+            not_supported: false,
         };
         let lines = super::part_table_lines(&[
             p("Single thread", "hash-words", 3.30e10, Some(10_000.0)),
@@ -2632,26 +2764,9 @@ mod tests {
         assert!(lines[2].contains("78.1 GiB/s") && lines[2].ends_with("score 10,204"), "{}", lines[2]);
         assert!(lines[3].starts_with("  Ray  ") && lines[3].ends_with("no reference"), "{}", lines[3]);
         assert!(super::part_table_lines(&[]).is_empty());
-    }
-
-    #[test]
-    fn bench_repeat_line_lists_parts_in_table_order_with_raw_rates() {
-        let r = engine::RepeatSummary {
-            repeat: 1,
-            wall_ns: 1,
-            busy_ns: 1,
-            ops: 1,
-            bytes: 0,
-            ops_per_sec: 1.0,
-            iterations: 40,
-            errors: 0,
-            parts: vec![
-                engine::PartSummary { part: "integer".into(), ops: 1, busy_ns: 1, ops_per_sec: 3.2995e10 },
-                engine::PartSummary { part: "single".into(), ops: 1, busy_ns: 1, ops_per_sec: 1.2e9 },
-            ],
-        };
-        let line = super::bench_repeat_line(&analysis::bench::BENCHMARKS[0], &r);
-        assert_eq!(line, "  repeat 2: single 1.200e9  integer 3.300e10  vector —  memory — ops/s  (40 iterations, 0 errors)");
+        let skipped = PartScore { not_supported: true, ops_per_sec: 0.0, score: None, ..p("Ray", "ray", 0.0, None) };
+        let lines = super::part_table_lines(&[skipped]);
+        assert!(lines[1].starts_with("  Ray  ") && lines[1].ends_with("—  not supported"), "{}", lines[1]);
     }
 
     fn builtin_x_order(d: &workload_api::Descriptor) -> Vec<String> {
@@ -3329,6 +3444,7 @@ mod tests {
                 iterations: 1,
                 errors: 0,
                 parts: Vec::new(),
+                skipped_parts: Vec::new(),
             }],
             failure: None,
             hw_errors: 0,

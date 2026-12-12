@@ -142,6 +142,7 @@ fn record(store: &mut Store, soak: bool) -> i64 {
             iterations: 1,
             errors: 0,
             parts: Vec::new(),
+            skipped_parts: Vec::new(),
         })
         .collect();
     rec.record(&RunEvent::Finished(RunSummary {

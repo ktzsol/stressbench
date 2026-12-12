@@ -1,7 +1,7 @@
 # Fixed benchmarks
 
 Stressbench ships four fixed benchmarks: `bench.cpu`, `bench.memory`, `bench.gpu` and `bench.storage`. Each runs a
-fixed mix of the built-in workloads in one run, one part after the other, and gives one score. They have no options
+fixed mix of the built-in workloads in one run, one part after the other, and gives several headline scores. They have no options
 to tune: the mix, the settings and the order are part of the benchmark, so two runs of the same benchmark version
 measure the same thing. Use a workload from [workloads.md](workloads.md) when you want to choose the load yourself.
 
@@ -12,17 +12,36 @@ List them with `stressbench list` (they are a group of their own below the workl
 
 Each part runs for 20 seconds, and the whole sequence runs three times (three repeats). A part's score is its mean
 throughput over the repeats divided by a frozen reference throughput, times 10,000, so a part that matches the
-reference scores 10,000. The score of a repeat is the geometric mean of its part scores, and the score of the run is
-the mean over the three repeats. The geometric mean means a part that is twice as fast raises the score by the same
-factor wherever it sits in the mix, and no single part dominates because of its unit.
+reference scores 10,000.
 
-The same caveats as for any score apply: a run with verification errors, a run on custom settings and a run whose
-parts have no reference are marked as such, and `show` and `report run` print the per-part throughput and score next
-to the benchmark's score. The scores compare runs of the same benchmark version on one machine over time. They are not
-comparable with the numbers of other benchmark programs.
+A benchmark leads with its **headline scores**. Each headline covers a group of parts that belong together (the groups
+are listed with each benchmark below). The headline of a repeat is the geometric mean of the scores of its parts, and
+the headline of the run is the mean over the three repeats. The geometric mean means a part that is twice as fast
+raises the headline by the same factor wherever it sits in the group, and no single part dominates because of its
+unit.
 
-A benchmark fails as a whole if one of its parts cannot start (for example no DirectX 12 GPU), and the error names
-the part. Every part checks its own output as the workloads do.
+The **overall score** comes second. It is the geometric mean of the headline scores of a repeat, averaged over the
+repeats, and it exists only when every part ran. It is shown after the headlines (`Overall:`) and is the `score` of the
+run in the JSON output and in the CSV export. A benchmark whose groups are single parts has an overall score equal to the
+geometric mean of its part scores.
+
+A run ends with one line per headline (`<Name>: <score> ±<interval>%`), the overall score when there is one, and the
+table of parts with their throughput in each part's own unit and their score. The same caveats as for any score
+apply: a run with verification errors, an incomplete run and a run on custom settings are marked with a `*` and a
+caveats line, and a part without a reference is listed as such. The scores compare runs of the same benchmark version
+on one machine over time. They are not comparable with the numbers of other benchmark programs.
+
+**Not supported.** A part that the hardware cannot run (for example ray tracing on a GPU without DirectX Raytracing
+tier 1.1) is skipped and reads "not supported" in the part table. The headline that contains it reads "not supported"
+too, the other headlines are scored as usual, and the run has no overall score. Any other reason a part cannot start
+(for example a missing folder or no space on the drive) still fails the run, and the error names the part. Every part checks its
+own output as the workloads do.
+
+**Comparing benchmark runs.** The summed throughput of a benchmark adds different units and means nothing, so
+`stressbench compare` masks it ("mixed units") and compares each headline score on its own: one row per headline, one
+column per label, and the change against the baseline with the usual significance mark. `regress` does not accept a
+benchmark; compare its headlines instead. `track` follows the headline scores of the latest run and draws no ops/s
+trend for a benchmark.
 
 ## CPU
 
@@ -36,6 +55,11 @@ Single-thread, integer, vector and memory loads in turn to rate the whole CPU.
 | `integer` | `cpu.clock`, default settings | all cores | Every core on hashing, sorting and pointer chasing: multi-core integer and branch-heavy throughput. |
 | `vector` | `cpu.heat`, default settings | all cores | Every core on wide floating-point SIMD math: peak vector throughput and how the clocks hold under power limits. |
 | `memory` | `cpu.memory`, default settings | all cores | Every core working through a large in-memory dataset: how the caches and RAM feed the cores under CPU load. |
+
+| Headline | Parts |
+|---|---|
+| Single-thread | `single` |
+| Multi-thread | `integer`, `vector`, `memory` |
 
 The parts run in this order. Expected duration: 4 parts x 20 s x 3 repeats = 4 minutes plus preparation, about
 4 min 10 s in total. Run it with:
@@ -57,6 +81,11 @@ Read, write, copy and random-access loads in turn to rate memory speed.
 | `copy` | `mem.bandwidth`, `kernel=copy` | all cores | Reads and writes at once: the mixed traffic of moving blocks of data around in RAM. |
 | `latency` | `mem.latency`, default settings | all cores | Dependent random reads: how long the cores wait for a single value from RAM. |
 
+| Headline | Parts |
+|---|---|
+| Bandwidth | `read`, `write`, `copy` |
+| Latency | `latency` |
+
 The parts run in this order. Expected duration: 4 parts x 20 s x 3 repeats = 4 minutes plus preparation, about
 4 min 25 s in total. Run it with:
 
@@ -76,12 +105,21 @@ Compute, raster and ray-tracing loads in turn to rate the whole GPU.
 | `raster` | `gpu.raster`, `api=d3d12` | one | A game-like DirectX 12 scene drawn with the 3D pipeline: how fast the GPU renders conventional graphics. |
 | `ray` | `gpu.ray`, `api=d3d12` | one | A DirectX 12 ray-traced scene: how fast the ray-tracing units and VRAM trace rays. |
 
+| Headline | Parts |
+|---|---|
+| Compute | `compute` |
+| Raster | `raster` |
+| Ray tracing | `ray` |
+
 The parts run in this order. Expected duration: 3 parts x 20 s x 3 repeats = 3 minutes plus preparation, about
 3 min 5 s in total.
 
-Requirements: a GPU with DirectX 12 and ray-tracing support. Without it the run fails and the error names the part
-that could not start. `--device <n>` picks the GPU (0 to 15; the default is the first adapter) and applies to every
-part.
+Requirements: a DirectX 12 GPU for a complete score. A GPU without ray-tracing support (DirectX Raytracing tier 1.1)
+still runs the benchmark: the ray part is skipped and reads "not supported", so does the Ray tracing headline, and
+there is no overall score. A machine without a DirectX 12 GPU skips every part: all three headlines read "not
+supported" and the run is not scored. `--device <n>` picks the GPU (0 to 15; the default is the first adapter) and
+applies to every part. The run records the GPU's name and PCI id like a GPU workload does, so a comparison with a
+`gpu.*` run on the same GPU sees the same device.
 
 ```
 stressbench bench gpu
@@ -99,6 +137,11 @@ Sequential and random reads and writes in turn to rate the whole drive.
 | `rand_read` | `storage.responsiveness`, default settings | one | Small random reads at a deep queue: the I/O rate behind loading programs and games. |
 | `seq_write` | `storage.throughput`, `kernel=write` | one | Large sequential writes: the speed of saving big files to the drive. |
 | `rand_write` | `storage.responsiveness`, `kernel=write` | one | Small random writes at a deep queue: the I/O rate of databases, logs and installers. |
+
+| Headline | Parts |
+|---|---|
+| Sequential | `seq_read`, `seq_write` |
+| Random | `rand_read`, `rand_write` |
 
 The parts run in this order. Expected duration: 4 parts x 20 s x 3 repeats = 4 minutes plus preparation, about
 4 min 10 s in total.

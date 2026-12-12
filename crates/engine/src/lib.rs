@@ -336,6 +336,10 @@ pub struct RepeatSummary {
     /// first appearance; empty (and not serialized) for every other workload.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub parts: Vec<PartSummary>,
+    /// Labels of the parts a composite workload skipped because the hardware does not support them (see
+    /// `Workload::skipped_parts`), union over workers in order of first appearance; empty (and not serialized) otherwise.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub skipped_parts: Vec<String>,
 }
 
 /// One part of a repeat of a composite workload (`Workload::part`).

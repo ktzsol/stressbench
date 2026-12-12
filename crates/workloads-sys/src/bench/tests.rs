@@ -21,8 +21,10 @@ impl Log {
 
 #[derive(Clone, Copy, Default)]
 struct Behavior {
-    /// `prepare` fails on every worker.
+    /// `prepare` fails on every worker (kind Resource).
     fail_prepare: bool,
+    /// `prepare` fails with `ErrorKind::Unsupported` on every worker, or only on this one.
+    unsupported: Option<Option<u32>>,
     /// `verify` always fails.
     fail_verify: bool,
 }
@@ -72,6 +74,11 @@ impl Workload for Fake {
         if self.behavior.fail_prepare {
             return Err(WlError::new(ErrorKind::Resource, "no resources"));
         }
+        if let Some(only) = self.behavior.unsupported
+            && only.is_none_or(|w| w == ctx.worker_index)
+        {
+            return Err(WlError::new(ErrorKind::Unsupported, "no ray tracing"));
+        }
         self.prepared = true;
         Ok(())
     }
@@ -118,6 +125,7 @@ static DEF: BenchDef = BenchDef {
     version: "1.0.0",
     description: "Test.",
     parts: &PARTS,
+    groups: &[],
     forward_param: Some("device"),
 };
 
@@ -144,6 +152,7 @@ struct Out {
     parts: Vec<(String, Instant)>,
     errors: Vec<WlError>,
     verify_fails: Vec<(u64, String)>,
+    skipped: Vec<String>,
     iterations: u32,
     finished: bool,
     ended: Option<Duration>,
@@ -199,6 +208,7 @@ fn drive(f: &BenchFactory, n: u32, params: &Value, cancel: &CancelToken, verify_
                     }
                 }
                 out.finished = w.finished();
+                out.skipped = w.skipped_parts();
                 let v = w.verify(&c, VerifyLevel::Full);
                 note(&mut out, v);
                 w.teardown();
@@ -392,7 +402,7 @@ fn a_failure_of_one_worker_releases_the_others_waiting_for_it() {
 fn bad_tables_are_reported_by_prepare() {
     static MISSING: [BenchPart; 1] = [part("x", "test.missing", PartThreads::All)];
     static DEF_MISSING: BenchDef =
-        BenchDef { id: "bench.cpu", name: "T", version: "1.0.0", description: "T.", parts: &MISSING, forward_param: None };
+        BenchDef { id: "bench.cpu", name: "T", version: "1.0.0", description: "T.", parts: &MISSING, groups: &[], forward_param: None };
     let log = Arc::new(Log::default());
     let f = BenchFactory::new(&DEF_MISSING, fakes([Behavior::default(); 3], &log), WINDOW);
     let e = f.create().prepare(&ctx(0, 1, &CancelToken::new()), &json!({})).unwrap_err();
@@ -448,6 +458,105 @@ fn repeats_get_fresh_shared_state() {
     }
 }
 
+#[test]
+fn an_unsupported_part_is_skipped_by_every_worker_and_the_others_are_measured() {
+    let no_c = Behavior { unsupported: Some(None), ..Behavior::default() };
+    let (f, log) = factory([Behavior::default(), Behavior::default(), no_c]);
+    let outs = drive(&f, 3, &json!({}), &CancelToken::new(), true);
+    for (i, o) in outs.iter().enumerate() {
+        assert!(o.errors.is_empty(), "worker {i}: {:?}", o.errors);
+        assert!(o.finished, "worker {i}");
+        assert_eq!(o.skipped, ["c"], "worker {i}");
+        assert!(o.parts.iter().all(|(p, _)| p != "c"), "worker {i} measured the skipped part");
+        assert!(o.verify_fails.is_empty());
+    }
+    assert_eq!(labels(&outs[0]), ["a", "b"]);
+    assert_eq!(labels(&outs[1]), ["a"]);
+    // No window opened for the skipped part, and its sub-workloads were torn down like any other.
+    assert!(f.inner.current.lock().unwrap().as_ref().unwrap().parts[2].start.get().is_none());
+    assert_eq!(log.count("prepare"), log.count("teardown"));
+    // A repeat of a different run starts with no skipped parts.
+    let (f, _) = factory([Behavior::default(); 3]);
+    let outs = drive(&f, 2, &json!({}), &CancelToken::new(), true);
+    assert!(outs.iter().all(|o| o.skipped.is_empty() && o.finished));
+}
+
+#[test]
+fn a_part_unsupported_on_one_worker_only_is_skipped_by_all() {
+    let no_a_on_1 = Behavior { unsupported: Some(Some(1)), ..Behavior::default() };
+    let (f, log) = factory([no_a_on_1, Behavior::default(), Behavior::default()]);
+    let outs = drive(&f, 2, &json!({}), &CancelToken::new(), true);
+    for (i, o) in outs.iter().enumerate() {
+        assert!(o.errors.is_empty() && o.finished, "worker {i}: {:?}", o.errors);
+        assert_eq!(o.skipped, ["a"], "worker {i}");
+        assert!(o.parts.iter().all(|(p, _)| p != "a"), "worker {i}");
+    }
+    assert_eq!(labels(&outs[0]), ["b", "c"]);
+    assert_eq!(log.count("prepare"), log.count("teardown"));
+}
+
+#[test]
+fn a_skipped_single_part_is_skipped_by_the_idle_workers_too() {
+    let no_b = Behavior { unsupported: Some(None), ..Behavior::default() };
+    let (f, _) = factory([Behavior::default(), no_b, Behavior::default()]);
+    let outs = drive(&f, 3, &json!({}), &CancelToken::new(), true);
+    for (i, o) in outs.iter().enumerate() {
+        assert!(o.errors.is_empty() && o.finished, "worker {i}: {:?}", o.errors);
+        assert_eq!(o.skipped, ["b"], "worker {i}");
+        assert_eq!(labels(o), ["a", "c"], "worker {i}");
+    }
+}
+
+#[test]
+fn when_every_part_is_unsupported_the_pass_still_finishes() {
+    let none = Behavior { unsupported: Some(None), ..Behavior::default() };
+    let (f, _) = factory([none; 3]);
+    let t = Instant::now();
+    let outs = drive(&f, 2, &json!({}), &CancelToken::new(), true);
+    assert!(t.elapsed() < WINDOW, "no window may open: {:?}", t.elapsed());
+    for o in &outs {
+        assert!(o.errors.is_empty() && o.finished);
+        assert_eq!(o.skipped, ["a", "b", "c"]);
+        assert!(o.parts.is_empty());
+    }
+}
+
+#[test]
+fn only_the_unsupported_kind_skips_a_part() {
+    // A Resource failure (bad_c in the test above) fails the run; Config and Internal do too.
+    for kind in [ErrorKind::Config, ErrorKind::Internal, ErrorKind::HardwareFault] {
+        struct Fails(ErrorKind);
+        impl Workload for Fails {
+            fn prepare(&mut self, _: &WorkerCtx, _: &Value) -> Result<(), WlError> {
+                Err(WlError::new(self.0, "boom"))
+            }
+            fn run_iteration(&mut self, _: &WorkerCtx) -> Result<IterationResult, WlError> {
+                unreachable!()
+            }
+            fn verify(&mut self, _: &WorkerCtx, _: VerifyLevel) -> VerifyOutcome {
+                VerifyOutcome::Pass
+            }
+        }
+        struct FailsFactory(ErrorKind);
+        impl WorkloadFactory for FailsFactory {
+            fn descriptor(&self) -> Descriptor {
+                FakeFactory { id: "test.a", version: "1", behavior: Behavior::default(), log: Arc::default() }.descriptor()
+            }
+            fn create(&self) -> Box<dyn Workload> {
+                Box::new(Fails(self.0))
+            }
+        }
+        static ONE: [BenchPart; 1] = [part("a", "test.a", PartThreads::All)];
+        static DEF1: BenchDef =
+            BenchDef { id: "bench.cpu", name: "T", version: "1.0.0", description: "T.", parts: &ONE, groups: &[], forward_param: None };
+        let f = BenchFactory::new(&DEF1, vec![Arc::new(FailsFactory(kind))], WINDOW);
+        let outs = drive(&f, 1, &json!({}), &CancelToken::new(), true);
+        assert_eq!(outs[0].errors.len(), 1, "{kind:?}");
+        assert_eq!(outs[0].errors[0].kind, kind);
+        assert!(outs[0].skipped.is_empty() && !outs[0].finished, "{kind:?}");
+    }
+}
+
 // ---- the real benchmarks -----------------------------------------------------------------------------------------
 
 #[test]
@@ -500,10 +609,13 @@ fn real_descriptors_follow_the_table() {
 }
 
 #[test]
-fn gpu_info_has_the_shape_of_a_gpu_workload_description() {
-    let names = vec!["GPU A".to_string(), "GPU B".to_string()];
-    assert_eq!(gpu_info(&names, -1), Some(json!({"kind": "gpu", "api": "d3d12", "name": "GPU A", "d3d12_index": 0})));
-    assert_eq!(gpu_info(&names, 1), Some(json!({"kind": "gpu", "api": "d3d12", "name": "GPU B", "d3d12_index": 1})));
-    assert_eq!(gpu_info(&names, 2), None);
-    assert_eq!(gpu_info(&[], -1), None);
+fn bench_gpu_describes_the_device_a_gpu_workload_reports() {
+    let Some(f) = bench_factories().into_iter().find(|f| f.descriptor().id == "bench.gpu") else { return };
+    let mut w = f.create();
+    w.prepare(&ctx(0, 1, &CancelToken::new()), &json!({"device": -1})).unwrap();
+    let d = w.describe().unwrap();
+    assert_eq!(d["info"], workloads_gpu::device_info(-1).unwrap_or(Value::Null));
+    let mut w = f.create();
+    w.prepare(&ctx(0, 1, &CancelToken::new()), &json!({"device": 1000})).unwrap();
+    assert!(w.describe().unwrap()["info"].is_null());
 }

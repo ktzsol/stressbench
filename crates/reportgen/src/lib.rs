@@ -348,6 +348,7 @@ mod tests {
                 score: Some(10_000.0 + i as f64 * 500.0),
                 score_caveats: Vec::new(),
                 ops_unit: "FLOP".into(),
+                headlines: Vec::new(),
             })
             .collect();
         CompareReport {
@@ -476,6 +477,44 @@ mod tests {
     }
 
     #[test]
+    fn a_benchmark_comparison_page_has_the_headline_table_and_no_regression_section() {
+        use store::compare::HeadlineReport;
+        let mut c = compare_report(None);
+        c.workload_id = "bench.gpu".into();
+        for (i, g) in c.groups.iter_mut().enumerate() {
+            let score = 10_000.0 + i as f64 * 1_000.0;
+            g.headlines = vec![
+                HeadlineReport {
+                    key: "compute".into(),
+                    name: "Compute".into(),
+                    score: Some(score),
+                    caveats: Vec::new(),
+                    not_supported: false,
+                    vs_baseline: None,
+                },
+                HeadlineReport {
+                    key: "ray".into(),
+                    name: "Ray tracing".into(),
+                    score: None,
+                    caveats: Vec::new(),
+                    not_supported: true,
+                    vs_baseline: None,
+                },
+            ];
+        }
+        let reg = regression_report();
+        for fmt in [Format::Markdown, Format::Html] {
+            let out = render_compare(&c, Some(Ok(&reg)), fmt, &meta());
+            assert!(out.contains("Headline scores") && out.contains("Ray tracing") && out.contains("not supported"), "{out}");
+            assert!(out.contains("11,000"), "{out}");
+            let plain = render_compare(&compare_report(None), Some(Ok(&reg)), fmt, &meta());
+            assert!(!plain.contains("Headline scores"), "{plain}");
+            // `regress` refuses a benchmark, so its section is left out.
+            assert!(plain.contains("Peak before regression") && !out.contains("Peak before regression"), "{out}");
+        }
+    }
+
+    #[test]
     fn compare_thermal_section_only_with_rows() {
         use analysis::thermal::{BaselineKind, ThermalFit};
         let mut c = compare_report(None);
@@ -558,7 +597,7 @@ mod tests {
     }
 
     fn repeat(i: u32, ops_per_sec: f64) -> RepeatSummary {
-        RepeatSummary { repeat: i, wall_ns: 10, busy_ns: 9, ops: 5, bytes: 6, ops_per_sec, iterations: 2, errors: 0, parts: Vec::new() }
+        RepeatSummary { repeat: i, wall_ns: 10, busy_ns: 9, ops: 5, bytes: 6, ops_per_sec, iterations: 2, errors: 0, parts: Vec::new(), skipped_parts: Vec::new() }
     }
 
     fn seeded_store() -> store::Store {

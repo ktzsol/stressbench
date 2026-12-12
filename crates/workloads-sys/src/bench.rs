@@ -8,7 +8,7 @@
 use super::{config_err, merge, prefixed};
 use analysis::bench::{BENCHMARKS, BenchDef, BenchPart, PART_SECS, PartThreads, family_prefix};
 use serde_json::{Map, Value, json};
-use std::sync::atomic::{AtomicU32, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 use std::sync::{Arc, Mutex, OnceLock};
 use std::time::{Duration, Instant};
 use workload_api::{
@@ -85,6 +85,7 @@ impl WorkloadFactory for BenchFactory {
             start: None,
             part_key: None,
             pending: None,
+            skipped: Vec::new(),
             ctx: None,
         })
     }
@@ -213,6 +214,9 @@ struct Shared {
 
 struct PartSync {
     ready: AtomicU32,
+    /// Set by any worker whose sub-workload `prepare` failed with `ErrorKind::Unsupported`; read once every worker is
+    /// ready (the flag is stored before the worker counts itself ready).
+    unsupported: AtomicBool,
     start: OnceLock<Instant>,
 }
 
@@ -221,7 +225,9 @@ impl Shared {
         Self {
             workers,
             claimed: Mutex::new(vec![false; workers as usize]),
-            parts: (0..parts).map(|_| PartSync { ready: AtomicU32::new(0), start: OnceLock::new() }).collect(),
+            parts: (0..parts)
+                .map(|_| PartSync { ready: AtomicU32::new(0), unsupported: AtomicBool::new(false), start: OnceLock::new() })
+                .collect(),
             failed: Mutex::new(None),
         }
     }
@@ -259,7 +265,8 @@ struct Bench {
     worker_index: u32,
     shared: Option<Arc<Shared>>,
     plan: Vec<PartPlan>,
-    /// The stressed device, resolved in `prepare` (benchmarks that run on a GPU).
+    /// The stressed device as a `gpu.*` workload's `describe()` reports it, resolved in `prepare` (benchmarks that run
+    /// on a GPU).
     info: Option<Value>,
     /// Index of the current part.
     k: usize,
@@ -271,6 +278,8 @@ struct Bench {
     part_key: Option<&'static str>,
     /// A verification failure found when a part ended, waiting for the next `verify`.
     pending: Option<(u64, String)>,
+    /// Keys of the parts skipped as unsupported in this repeat.
+    skipped: Vec<String>,
     ctx: Option<WorkerCtx>,
 }
 
@@ -310,12 +319,20 @@ impl Bench {
                 PartThreads::Single => WorkerCtx { worker_index: 0, worker_count: 1, seed: ctx.seed, cancel: ctx.cancel.clone() },
             };
             let mut w = p.factory.create();
-            if let Err(e) = w.prepare(&sub_ctx, &p.params) {
-                w.teardown();
-                let e = prefixed(&p.tag, e);
-                return Err(self.fail(e));
+            match w.prepare(&sub_ctx, &p.params) {
+                Ok(()) => self.sub = Some(Sub { w, ctx: sub_ctx }),
+                // The hardware cannot run the part (no ray tracing, say): the part is skipped by every worker once all
+                // are ready, and the run goes on with the next one.
+                Err(e) if e.kind == ErrorKind::Unsupported => {
+                    w.teardown();
+                    shared.parts[k].unsupported.store(true, Ordering::SeqCst);
+                }
+                Err(e) => {
+                    w.teardown();
+                    let e = prefixed(&p.tag, e);
+                    return Err(self.fail(e));
+                }
             }
-            self.sub = Some(Sub { w, ctx: sub_ctx });
         }
         shared.parts[k].ready.fetch_add(1, Ordering::SeqCst);
         self.start = None;
@@ -337,6 +354,9 @@ impl Bench {
                 return Ok(empty());
             }
             if shared.parts[k].ready.load(Ordering::SeqCst) >= shared.workers {
+                if shared.parts[k].unsupported.load(Ordering::SeqCst) {
+                    return Ok(self.skip());
+                }
                 self.start = Some(*shared.parts[k].start.get_or_init(Instant::now));
                 self.phase = Phase::Measure;
                 return Ok(empty());
@@ -347,6 +367,21 @@ impl Bench {
             }
             std::thread::sleep(WAIT_SLICE.min(until - now));
         }
+    }
+
+    /// Skips the current part (the hardware does not support it): tears this worker's sub-workload down without
+    /// measuring, notes the part and moves on. No window opens and no time is attributed to the part.
+    fn skip(&mut self) -> IterationResult {
+        self.teardown();
+        self.skipped.push(self.plan[self.k].part.key.to_string());
+        self.advance();
+        empty()
+    }
+
+    /// Moves to the next part, or to `Done` after the last.
+    fn advance(&mut self) {
+        self.k += 1;
+        self.phase = if self.k < self.plan.len() { Phase::Enter } else { Phase::Done };
     }
 
     /// One iteration of the active sub-workload while the part's window is open; otherwise idles or ends the part.
@@ -398,8 +433,7 @@ impl Bench {
             }
             s.w.teardown();
         }
-        self.k += 1;
-        self.phase = if self.k < self.plan.len() { Phase::Enter } else { Phase::Done };
+        self.advance();
         Ok(empty())
     }
 }
@@ -415,6 +449,7 @@ impl Workload for Bench {
         self.start = None;
         self.part_key = None;
         self.pending = None;
+        self.skipped.clear();
         self.worker_index = ctx.worker_index;
         self.ctx = Some(ctx.clone());
         if ctx.worker_index >= ctx.worker_count {
@@ -454,7 +489,7 @@ impl Workload for Bench {
         self.plan = resolve(def, &self.inner.candidates, params)?;
         if ctx.worker_index == 0 && def.parts.iter().any(|p| p.workload_id.starts_with("gpu.")) {
             let device = self.plan.iter().find_map(|p| p.params.get("device").and_then(Value::as_i64)).unwrap_or(-1);
-            self.info = gpu_info(&workloads_gpu::gpu_names(), device);
+            self.info = workloads_gpu::device_info(device);
         }
         Ok(())
     }
@@ -510,15 +545,10 @@ impl Workload for Bench {
     fn finished(&self) -> bool {
         self.phase == Phase::Done
     }
-}
 
-/// What `describe()` reports about the GPU a `bench.gpu` run stresses, in the shape a `gpu.*` workload reports it,
-/// from the adapter names alone (the `gpu` crate offers nothing cheaper than preparing a part): `device` is the
-/// Windows high-performance index, -1 the first GPU. None when no GPU is listed.
-fn gpu_info(names: &[String], device: i64) -> Option<Value> {
-    let index = usize::try_from(device).unwrap_or(0);
-    let name = names.get(index)?;
-    Some(json!({"kind": "gpu", "api": "d3d12", "name": name, "d3d12_index": index}))
+    fn skipped_parts(&self) -> Vec<String> {
+        self.skipped.clone()
+    }
 }
 
 #[cfg(test)]

@@ -339,6 +339,11 @@ pub trait Workload: Send {
     fn finished(&self) -> bool {
         false
     }
+    /// Labels of the parts this worker skipped in this repeat because the hardware does not support them (a part
+    /// whose `prepare` failed with `ErrorKind::Unsupported`). The engine reads it once when the worker's loop ends.
+    fn skipped_parts(&self) -> Vec<String> {
+        Vec::new()
+    }
 }
 
 /// Creates workload instances.

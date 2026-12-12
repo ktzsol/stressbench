@@ -2,7 +2,7 @@
 //! The arithmetic and the reference table live in `analysis::score`; this module decides which runs are scorable.
 //! A run is scored at any settings: errors, an unfinished status and settings that differ from the reference run are
 //! caveats shown next to the score, never a reason to hide it.
-use analysis::bench::{BenchDef, BenchPart};
+use analysis::bench::{BenchDef, BenchGroup, BenchPart};
 use analysis::score::{NOT_BENCHMARKS, REFERENCES, RefLookup, Reference, VARIANT_SELECTORS, VariantSelector};
 use analysis::units::fmt_score;
 use engine::{Pinning, RunSpec, RunStatus, RunSummary};
@@ -46,6 +46,12 @@ pub enum NotScored {
     Incomplete,
     /// Unparsable summary, or no usable repeat.
     NoData,
+    /// The hardware cannot run these parts of a benchmark (their display names); a headline reads "not supported",
+    /// and the run has no overall score.
+    NotSupported {
+        /// Display names of the parts, in the benchmark's part order.
+        parts: Vec<String>,
+    },
 }
 
 /// Why a score is shown with a mark: the run differs from reference conditions.
@@ -159,6 +165,7 @@ impl NotScored {
             Self::NoReference { version, variant: Some(v), .. } => format!("no reference (v{version}, {v})"),
             Self::Incomplete => "incomplete".to_string(),
             Self::NoData => "no data".to_string(),
+            Self::NotSupported { .. } => "not supported".to_string(),
         }
     }
 
@@ -174,6 +181,10 @@ impl NotScored {
             }
             Self::Incomplete => "Not scored: the run did not complete".to_string(),
             Self::NoData => "Not scored: the run has no usable result data".to_string(),
+            Self::NotSupported { parts } => match parts.as_slice() {
+                [one] => format!("Not scored: {one} is not supported by this hardware"),
+                many => format!("Not scored: {} are not supported by this hardware", many.join(", ")),
+            },
         }
     }
 }
@@ -240,7 +251,8 @@ pub fn repeat_score(workload_id: &str, workload_version: &str, ops_per_sec: f64)
 }
 
 /// Score of one repeat against the reference `evaluate` uses for a run with these resolved params (None when they
-/// are unknown); None for test workloads and for runs without a reference.
+/// are unknown); None for test workloads, for runs without a reference and for every benchmark (its repeat's ops/s is
+/// a sum over parts of different units; the per-repeat scores of a benchmark are `RunScore::Scored::repeat_scores`).
 pub fn repeat_score_for(
     workload_id: &str,
     workload_version: &str,
@@ -258,6 +270,10 @@ fn repeat_score_for_in(
     resolved_params: Option<&Value>,
     ops_per_sec: f64,
 ) -> Option<f64> {
+    // A benchmark repeat's ops/s adds the throughputs of different units: never a score against one part's row.
+    if analysis::bench::is_benchmark(workload_id) {
+        return None;
+    }
     lookup_run(refs, selectors, workload_id, workload_version, resolved_params)
         .ok()
         .map(|r| analysis::score::score(ops_per_sec, r))
@@ -502,50 +518,52 @@ fn part_ops(rep: &engine::RepeatSummary, key: &str) -> Option<f64> {
     rep.parts.iter().find(|p| p.part == key).map(|p| p.ops_per_sec).filter(|v| v.is_finite() && *v > 0.0)
 }
 
-/// Score of a benchmark run: the geometric mean over the parts of each part's score is the score of a repeat, the
-/// mean over the usable repeats (those that contain every part) the score of the run. The first matching rule wins:
-/// another version, no summary, no usable repeat, a part without a reference row. The caveats are those of any run:
-/// errors, an unfinished status, custom settings (a thread count, pinning and so on; the forwarded `device` / `dir`
-/// param is not one).
-fn evaluate_bench(
+/// The parts of `def` some repeat of the run lists as skipped (the hardware cannot run them), in part order.
+fn unsupported_parts(def: &BenchDef, summary: &RunSummary) -> Vec<&'static BenchPart> {
+    let parts: &'static [BenchPart] = def.parts;
+    parts.iter().filter(|p| summary.repeats.iter().any(|r| r.skipped_parts.iter().any(|k| k == p.key))).collect()
+}
+
+fn not_supported(parts: &[&BenchPart]) -> NotScored {
+    NotScored::NotSupported { parts: parts.iter().map(|p| p.name.to_string()).collect() }
+}
+
+fn def_part<'a>(def: &'a BenchDef, key: &str) -> Option<&'a BenchPart> {
+    def.parts.iter().find(|p| p.key == key)
+}
+
+/// The first of `keys` whose part has no reference row.
+fn first_missing_row<'a>(refs: &'static [Reference], def: &BenchDef, keys: &[&'a str]) -> Option<&'a str> {
+    keys.iter().copied().find(|k| def_part(def, k).is_none_or(|p| part_row(refs, p).is_none()))
+}
+
+/// Score of the group of `keys` in one repeat: the geometric mean of its parts' scores; None when the repeat lacks a
+/// usable throughput for a part or a part has no row.
+fn repeat_group_score(
     refs: &'static [Reference],
     def: &BenchDef,
-    version: &str,
-    spec: Option<&RunSpec>,
-    resolved_params: Option<&Value>,
-    summary: Option<&RunSummary>,
-) -> RunScore {
-    if version != def.version {
-        return RunScore::NotScored(bench_no_reference(def.id, version, None));
-    }
-    let Some(summary) = summary else { return RunScore::NotScored(NotScored::Incomplete) };
-    let usable: Vec<&engine::RepeatSummary> =
-        summary.repeats.iter().filter(|rep| def.parts.iter().all(|p| part_ops(rep, p.key).is_some())).collect();
-    if usable.is_empty() {
-        return RunScore::NotScored(NotScored::NoData);
-    }
-    let mut rows = Vec::with_capacity(def.parts.len());
-    for p in def.parts {
-        match part_row(refs, p) {
-            Some(r) => rows.push(r),
-            None => return RunScore::NotScored(bench_no_reference(def.id, version, Some(p.key))),
-        }
-    }
-    let repeat_scores: Vec<f64> = usable
+    rep: &engine::RepeatSummary,
+    keys: &[&str],
+) -> Option<f64> {
+    let scores: Option<Vec<f64>> = keys
         .iter()
-        .filter_map(|rep| {
-            let scores: Vec<f64> = def
-                .parts
-                .iter()
-                .zip(&rows)
-                .filter_map(|(p, r)| part_ops(rep, p.key).map(|ops| analysis::score::score(ops, r)))
-                .collect();
-            analysis::score::geomean(&scores)
+        .map(|k| {
+            let p = def_part(def, k)?;
+            Some(analysis::score::score(part_ops(rep, k)?, part_row(refs, p)?))
         })
         .collect();
-    if repeat_scores.is_empty() {
-        return RunScore::NotScored(NotScored::NoData);
-    }
+    analysis::score::geomean(&scores?)
+}
+
+/// The caveats of a benchmark run, computed once and shared by its headlines and its overall score: errors, an
+/// unfinished status, custom settings (a thread count, pinning and so on; the forwarded `device` / `dir` param is not
+/// one). A part the hardware cannot run is no caveat.
+fn bench_caveats(
+    def: &BenchDef,
+    spec: Option<&RunSpec>,
+    resolved_params: Option<&Value>,
+    summary: &RunSummary,
+) -> Vec<Caveat> {
     let mut caveats = Vec::new();
     if summary.errors > 0 || summary.hw_errors > 0 || summary.abandoned_workers > 0 {
         caveats.push(Caveat::Errors);
@@ -576,9 +594,186 @@ fn evaluate_bench(
         }
         _ => caveats.push(Caveat::CustomSettings(vec!["settings unavailable".to_string()])),
     }
+    caveats
+}
+
+/// A score from per-repeat scores: their mean with its interval.
+fn scored_from(repeat_scores: Vec<f64>, caveats: Vec<Caveat>) -> RunScore {
     let score = repeat_scores.iter().sum::<f64>() / repeat_scores.len() as f64;
     let ci95_half = analysis::sample_stats(&repeat_scores).filter(|s| s.n >= 2).map(|s| s.ci95_half);
     RunScore::Scored { score, repeat_scores, ci95_half, caveats }
+}
+
+/// Overall score of a benchmark run: per repeat the geometric mean of that repeat's headline (group) scores, the mean
+/// over the usable repeats (those that contain every part) for the run. The first matching rule wins: another version,
+/// no summary, a part the hardware cannot run (no overall score then), no usable repeat, a part without a reference
+/// row. The caveats are those of any run (see `bench_caveats`).
+fn evaluate_bench(
+    refs: &'static [Reference],
+    def: &BenchDef,
+    version: &str,
+    spec: Option<&RunSpec>,
+    resolved_params: Option<&Value>,
+    summary: Option<&RunSummary>,
+) -> RunScore {
+    if version != def.version {
+        return RunScore::NotScored(bench_no_reference(def.id, version, None));
+    }
+    let Some(summary) = summary else { return RunScore::NotScored(NotScored::Incomplete) };
+    let unsupported = unsupported_parts(def, summary);
+    if !unsupported.is_empty() {
+        return RunScore::NotScored(not_supported(&unsupported));
+    }
+    let all: Vec<&str> = def.parts.iter().map(|p| p.key).collect();
+    let usable: Vec<&engine::RepeatSummary> =
+        summary.repeats.iter().filter(|rep| all.iter().all(|k| part_ops(rep, k).is_some())).collect();
+    if usable.is_empty() {
+        return RunScore::NotScored(NotScored::NoData);
+    }
+    if let Some(k) = first_missing_row(refs, def, &all) {
+        return RunScore::NotScored(bench_no_reference(def.id, version, Some(k)));
+    }
+    let repeat_scores: Vec<f64> = usable
+        .iter()
+        .filter_map(|rep| {
+            let groups: Option<Vec<f64>> =
+                def.groups.iter().map(|g| repeat_group_score(refs, def, rep, g.parts)).collect();
+            analysis::score::geomean(&groups?)
+        })
+        .collect();
+    if repeat_scores.is_empty() {
+        return RunScore::NotScored(NotScored::NoData);
+    }
+    scored_from(repeat_scores, bench_caveats(def, spec, resolved_params, summary))
+}
+
+/// A headline score of a benchmark run.
+#[derive(Debug, Clone, PartialEq)]
+pub struct Headline {
+    /// Group key (`BenchGroup::key`).
+    pub key: String,
+    /// Display name of the group.
+    pub name: String,
+    /// The score of the group's parts together, or why there is none.
+    pub score: RunScore,
+}
+
+impl Headline {
+    /// The compact form used in a table cell: "<name> <score>", with " *" after a score that has caveats, "n/s" for a
+    /// headline the hardware cannot run and "—" for any other missing score ("Compute 10,120 *").
+    pub fn compact(&self) -> String {
+        let caveats: Vec<String> = self.score.caveats().iter().map(Caveat::short).collect();
+        let not_supported = matches!(self.score, RunScore::NotScored(NotScored::NotSupported { .. }));
+        headline_compact(&self.name, self.score.value(), &caveats, not_supported)
+    }
+}
+
+/// `Headline::compact` from its parts.
+pub fn headline_compact(name: &str, score: Option<f64>, caveats: &[String], not_supported: bool) -> String {
+    let value = match score {
+        Some(v) => score_cell(v, caveats),
+        None if not_supported => "n/s".to_string(),
+        None => "—".to_string(),
+    };
+    format!("{name} {value}")
+}
+
+/// The headline scores of a benchmark run, in group order; empty for any other workload. Each is the geometric mean of
+/// its group's part scores per repeat, the mean over the repeats that hold every part of the group. A group with a part
+/// the hardware cannot run is `NotScored::NotSupported`; the other groups are scored as usual and carry the run's
+/// caveats (errors, unfinished, custom settings), nothing more.
+pub fn headlines(
+    workload_id: &str,
+    workload_version: &str,
+    spec: Option<&RunSpec>,
+    resolved_params: Option<&Value>,
+    summary: Option<&RunSummary>,
+) -> Vec<Headline> {
+    match analysis::bench::bench_def(workload_id) {
+        Some(def) => headlines_in(REFERENCES, def, workload_version, spec, resolved_params, summary),
+        None => Vec::new(),
+    }
+}
+
+/// `headlines` over the JSON columns as stored: an unparsable summary gives `NoData` for every headline, an unparsable
+/// spec or params column counts as missing (a "settings unavailable" caveat).
+pub fn headlines_json(
+    workload_id: &str,
+    workload_version: &str,
+    spec_json: Option<&str>,
+    resolved_params_json: Option<&str>,
+    summary_json: Option<&str>,
+) -> Vec<Headline> {
+    let Some(def) = analysis::bench::bench_def(workload_id) else { return Vec::new() };
+    if workload_version != def.version {
+        return uniform_headlines(def, RunScore::NotScored(bench_no_reference(def.id, workload_version, None)));
+    }
+    let summary = match summary_json {
+        None => None,
+        Some(s) => match serde_json::from_str::<RunSummary>(s) {
+            Ok(v) => Some(v),
+            Err(_) => return uniform_headlines(def, RunScore::NotScored(NotScored::NoData)),
+        },
+    };
+    let spec = spec_json.and_then(|s| serde_json::from_str::<RunSpec>(s).ok());
+    let resolved = resolved_params_json.and_then(|s| serde_json::from_str::<Value>(s).ok());
+    headlines_in(REFERENCES, def, workload_version, spec.as_ref(), resolved.as_ref(), summary.as_ref())
+}
+
+fn uniform_headlines(def: &BenchDef, score: RunScore) -> Vec<Headline> {
+    let headline = |g: &BenchGroup| Headline { key: g.key.to_string(), name: g.name.to_string(), score: score.clone() };
+    def.groups.iter().map(headline).collect()
+}
+
+fn headlines_in(
+    refs: &'static [Reference],
+    def: &BenchDef,
+    version: &str,
+    spec: Option<&RunSpec>,
+    resolved_params: Option<&Value>,
+    summary: Option<&RunSummary>,
+) -> Vec<Headline> {
+    if version != def.version {
+        return uniform_headlines(def, RunScore::NotScored(bench_no_reference(def.id, version, None)));
+    }
+    let Some(summary) = summary else { return uniform_headlines(def, RunScore::NotScored(NotScored::Incomplete)) };
+    let caveats = bench_caveats(def, spec, resolved_params, summary);
+    let unsupported = unsupported_parts(def, summary);
+    def.groups
+        .iter()
+        .map(|g| Headline {
+            key: g.key.to_string(),
+            name: g.name.to_string(),
+            score: headline_score(refs, def, g, &unsupported, summary, &caveats),
+        })
+        .collect()
+}
+
+fn headline_score(
+    refs: &'static [Reference],
+    def: &BenchDef,
+    g: &BenchGroup,
+    unsupported: &[&BenchPart],
+    summary: &RunSummary,
+    caveats: &[Caveat],
+) -> RunScore {
+    let mine: Vec<&BenchPart> = unsupported.iter().copied().filter(|p| g.parts.contains(&p.key)).collect();
+    if !mine.is_empty() {
+        return RunScore::NotScored(not_supported(&mine));
+    }
+    let usable: Vec<&engine::RepeatSummary> =
+        summary.repeats.iter().filter(|rep| g.parts.iter().all(|k| part_ops(rep, k).is_some())).collect();
+    if usable.is_empty() {
+        return RunScore::NotScored(NotScored::NoData);
+    }
+    if let Some(k) = first_missing_row(refs, def, g.parts) {
+        return RunScore::NotScored(bench_no_reference(def.id, def.version, Some(k)));
+    }
+    let repeat_scores: Vec<f64> = usable.iter().filter_map(|rep| repeat_group_score(refs, def, rep, g.parts)).collect();
+    if repeat_scores.is_empty() {
+        return RunScore::NotScored(NotScored::NoData);
+    }
+    scored_from(repeat_scores, caveats.to_vec())
 }
 
 /// The result of one part of a benchmark run.
@@ -594,11 +789,14 @@ pub struct PartScore {
     pub ops_per_sec: f64,
     /// `ops_per_sec` / reference x 10,000; None while the part's reference row is missing.
     pub score: Option<f64>,
+    /// The hardware cannot run the part: it was skipped (`ops_per_sec` 0, no score).
+    pub not_supported: bool,
 }
 
-/// Per-part results of a benchmark run, in the benchmark's part order: only parts with a usable throughput in at
-/// least one repeat, so an unfinished run lists what it got through. None for an id that is not a benchmark;
-/// Some(empty) without a summary, for another version, or without usable data.
+/// Per-part results of a benchmark run, in the benchmark's part order: parts with a usable throughput in at least one
+/// repeat, so an unfinished run lists what it got through, and the parts the hardware cannot run (`not_supported`, ops
+/// 0, no score). None for an id that is not a benchmark; Some(empty) without a summary, for another version, or without
+/// usable data.
 pub fn part_scores(workload_id: &str, workload_version: &str, summary: Option<&RunSummary>) -> Option<Vec<PartScore>> {
     part_scores_in(REFERENCES, analysis::bench::bench_def(workload_id)?, workload_version, summary)
 }
@@ -618,14 +816,20 @@ fn part_scores_in(
 ) -> Option<Vec<PartScore>> {
     let mut out = Vec::new();
     let Some(summary) = summary.filter(|_| version == def.version) else { return Some(out) };
+    let unsupported = unsupported_parts(def, summary);
     for p in def.parts {
+        let (key, name, unit) = (p.key.to_string(), p.name.to_string(), p.unit.to_string());
+        if unsupported.iter().any(|u| u.key == p.key) {
+            out.push(PartScore { key, name, unit, ops_per_sec: 0.0, score: None, not_supported: true });
+            continue;
+        }
         let rates: Vec<f64> = summary.repeats.iter().filter_map(|rep| part_ops(rep, p.key)).collect();
         if rates.is_empty() {
             continue;
         }
         let ops_per_sec = rates.iter().sum::<f64>() / rates.len() as f64;
         let score = part_row(refs, p).map(|r| analysis::score::score(ops_per_sec, r));
-        out.push(PartScore { key: p.key.to_string(), name: p.name.to_string(), unit: p.unit.to_string(), ops_per_sec, score });
+        out.push(PartScore { key, name, unit, ops_per_sec, score, not_supported: false });
     }
     Some(out)
 }
@@ -716,7 +920,7 @@ mod tests {
     }
 
     fn repeat(i: u32, ops_per_sec: f64) -> RepeatSummary {
-        RepeatSummary { repeat: i, wall_ns: 1, busy_ns: 1, ops: 1, bytes: 0, ops_per_sec, iterations: 1, errors: 0, parts: Vec::new() }
+        RepeatSummary { repeat: i, wall_ns: 1, busy_ns: 1, ops: 1, bytes: 0, ops_per_sec, iterations: 1, errors: 0, parts: Vec::new(), skipped_parts: Vec::new() }
     }
 
     fn summary(status: RunStatus, errors: u64, ops: &[f64]) -> RunSummary {
@@ -1603,14 +1807,42 @@ mod bench_tests {
         part("two", ("x.nope", "1.0.0", "")),
         part("three", ("bench.t", "1.0.0", "three")),
     ];
-    static DEF: BenchDef =
-        BenchDef { id: "bench.t", name: "T", version: "1.0.0", description: "T.", parts: &PARTS, forward_param: Some("device") };
+    /// One part per group: the overall score equals phase A's flat geomean of the parts.
+    static SINGLES: [BenchGroup; 3] = [
+        BenchGroup { key: "g1", name: "One", parts: &["one"] },
+        BenchGroup { key: "g2", name: "Two", parts: &["two"] },
+        BenchGroup { key: "g3", name: "Three", parts: &["three"] },
+    ];
+    /// Two groups: (one, two) and (three).
+    static PAIRED: [BenchGroup; 2] = [
+        BenchGroup { key: "ab", name: "A and B", parts: &["one", "two"] },
+        BenchGroup { key: "c", name: "C", parts: &["three"] },
+    ];
+    static DEF: BenchDef = BenchDef {
+        id: "bench.t",
+        name: "T",
+        version: "1.0.0",
+        description: "T.",
+        parts: &PARTS,
+        groups: &SINGLES,
+        forward_param: Some("device"),
+    };
+    static DEF_PAIRED: BenchDef = BenchDef {
+        id: "bench.t",
+        name: "T",
+        version: "1.0.0",
+        description: "T.",
+        parts: &PARTS,
+        groups: &PAIRED,
+        forward_param: Some("device"),
+    };
     static DEF_MISSING: BenchDef = BenchDef {
         id: "bench.t",
         name: "T",
         version: "1.0.0",
         description: "T.",
         parts: &PARTS_MISSING,
+        groups: &SINGLES,
         forward_param: Some("device"),
     };
 
@@ -1628,6 +1860,7 @@ mod bench_tests {
                 .iter()
                 .map(|(k, v)| PartSummary { part: (*k).to_string(), ops: 1, busy_ns: 1, ops_per_sec: *v })
                 .collect(),
+            skipped_parts: Vec::new(),
         }
     }
 
@@ -1852,5 +2085,161 @@ mod bench_tests {
         let s = eval(&DEF, "1.0.0", Some(&spec()), Some(&two_repeats()));
         let step = SuiteStep { name: "cpu", workload_id: "bench.cpu", skipped: false, score: Some(&s) };
         assert!(matches!(suite_composite(&[step]), SuiteScore::Scored { steps: 1, .. }));
+    }
+
+    // ---- headlines ----------------------------------------------------------------------------------------------
+
+    fn heads(def: &BenchDef, sp: Option<&RunSpec>, sum: Option<&RunSummary>) -> Vec<Headline> {
+        headlines_in(T_REFS, def, "1.0.0", sp, Some(&json!({"device": -1})), sum)
+    }
+
+    fn skipping(mut sum: RunSummary, keys: &[&str]) -> RunSummary {
+        for r in &mut sum.repeats {
+            // The skipped part is not measured.
+            r.parts.retain(|p| !keys.contains(&p.part.as_str()));
+            r.skipped_parts = keys.iter().map(|k| k.to_string()).collect();
+        }
+        sum
+    }
+
+    #[test]
+    fn a_headline_is_the_geomean_of_its_parts_and_the_overall_the_geomean_of_the_headlines() {
+        // Repeat 0 part scores: one 20000, two 5000, three 40000; repeat 1: 40000, 20000, 10000.
+        let sum = two_repeats();
+        let h = heads(&DEF_PAIRED, Some(&spec()), Some(&sum));
+        assert_eq!(h.iter().map(|h| (h.key.as_str(), h.name.as_str())).collect::<Vec<_>>(), [("ab", "A and B"), ("c", "C")]);
+        let (ab0, ab1) = ((2.0e4_f64 * 5.0e3).sqrt(), (4.0e4_f64 * 2.0e4).sqrt());
+        let (ab, ab_reps, _) = scored(&h[0].score);
+        assert!((ab_reps[0] - ab0).abs() < 1e-6 && (ab_reps[1] - ab1).abs() < 1e-6, "{ab_reps:?}");
+        assert!((ab - (ab0 + ab1) / 2.0).abs() < 1e-6);
+        let (c, c_reps, _) = scored(&h[1].score);
+        assert!((c_reps[0] - 4.0e4).abs() < 1e-6 && (c_reps[1] - 1.0e4).abs() < 1e-6 && (c - 2.5e4).abs() < 1e-6);
+        // Overall: per repeat the geomean of that repeat's headline scores, then the mean.
+        let (o0, o1) = ((ab0 * 4.0e4).sqrt(), (ab1 * 1.0e4).sqrt());
+        let (overall, reps, _) = scored(&evaluate_bench(T_REFS, &DEF_PAIRED, "1.0.0", Some(&spec()), Some(&json!({"device": -1})), Some(&sum)));
+        assert!((reps[0] - o0).abs() < 1e-6 && (reps[1] - o1).abs() < 1e-6, "{reps:?}");
+        assert!((overall - (o0 + o1) / 2.0).abs() < 1e-6);
+        // With one part per group the overall is phase A's flat geomean of the parts.
+        let flat = scored(&eval(&DEF, "1.0.0", Some(&spec()), Some(&sum)));
+        let (r0, r1) = ((2.0e4_f64 * 5.0e3 * 4.0e4).cbrt(), (4.0e4_f64 * 2.0e4 * 1.0e4).cbrt());
+        assert!((flat.1[0] - r0).abs() < 1e-6 && (flat.1[1] - r1).abs() < 1e-6, "{:?}", flat.1);
+        // ... and a one-part group's headline is that part's score.
+        let singles = heads(&DEF, Some(&spec()), Some(&sum));
+        assert_eq!(singles.len(), 3);
+        assert!((scored(&singles[0].score).0 - 3.0e4).abs() < 1e-6);
+        assert!(singles.iter().all(|h| h.score.caveats().is_empty()));
+    }
+
+    #[test]
+    fn a_skipped_part_makes_its_headline_not_supported_and_leaves_the_others_clean() {
+        let sum = skipping(two_repeats(), &["two"]);
+        let h = heads(&DEF_PAIRED, Some(&spec()), Some(&sum));
+        assert_eq!(h[0].score, RunScore::NotScored(NotScored::NotSupported { parts: vec!["two".to_string()] }));
+        assert_eq!(h[0].score.note().as_deref(), Some("not supported"));
+        assert_eq!(h[0].score.note_detail().as_deref(), Some("Not scored: two is not supported by this hardware"));
+        assert_eq!(h[0].compact(), "A and B n/s");
+        // The other headline is scored, with no caveat for the skipped part.
+        let (c, _, _) = scored(&h[1].score);
+        assert!((c - 2.5e4).abs() < 1e-6);
+        assert!(h[1].score.caveats().is_empty(), "{:?}", h[1].score.caveats());
+        assert_eq!(h[1].compact(), "C 25,000");
+        // Single-part groups: only the group of the skipped part reads not supported.
+        let h = heads(&DEF, Some(&spec()), Some(&sum));
+        assert!(matches!(h[1].score, RunScore::NotScored(NotScored::NotSupported { .. })));
+        assert!(h[0].score.value().is_some() && h[2].score.value().is_some());
+        // The overall score does not exist, and `part_scores` flags the part.
+        let overall = eval(&DEF, "1.0.0", Some(&spec()), Some(&sum));
+        assert_eq!(overall, RunScore::NotScored(NotScored::NotSupported { parts: vec!["two".to_string()] }));
+        let parts = part_scores_in(T_REFS, &DEF, "1.0.0", Some(&sum)).unwrap();
+        let flags: Vec<(&str, bool, f64, Option<f64>)> =
+            parts.iter().map(|p| (p.key.as_str(), p.not_supported, p.ops_per_sec, p.score)).collect();
+        assert_eq!(flags, [("one", false, 300.0, Some(30_000.0)), ("two", true, 0.0, None), ("three", false, 25.0, Some(25_000.0))]);
+        // Two skipped parts are named in part order.
+        let sum = skipping(two_repeats(), &["three", "one"]);
+        let RunScore::NotScored(n) = eval(&DEF, "1.0.0", Some(&spec()), Some(&sum)) else { panic!() };
+        assert_eq!(n.detail(), "Not scored: one, three are not supported by this hardware");
+        // A part skipped in only one repeat still counts as not supported for the run.
+        let mut sum = two_repeats();
+        sum.repeats[1].skipped_parts = vec!["three".to_string()];
+        assert!(matches!(heads(&DEF, Some(&spec()), Some(&sum))[2].score, RunScore::NotScored(NotScored::NotSupported { .. })));
+    }
+
+    #[test]
+    fn headlines_share_the_run_caveats_and_the_rules_of_the_overall_score() {
+        let mut sum = two_repeats();
+        sum.errors = 1;
+        let h = heads(&DEF_PAIRED, Some(&spec()), Some(&sum));
+        assert!(h.iter().all(|h| h.score.caveats() == [Caveat::Errors]));
+        assert_eq!(h[1].compact(), "C 25,000 *");
+        // Settings unavailable.
+        let h = headlines_in(T_REFS, &DEF_PAIRED, "1.0.0", None, None, Some(&two_repeats()));
+        assert!(h.iter().all(|h| h.score.caveats() == [Caveat::CustomSettings(vec!["settings unavailable".to_string()])]));
+        // A repeat that lacks a part of one group only is unusable for that group alone.
+        let mut sum = two_repeats();
+        sum.repeats[1].parts.retain(|p| p.part != "three");
+        let h = heads(&DEF_PAIRED, Some(&spec()), Some(&sum));
+        assert_eq!(scored(&h[0].score).1.len(), 2);
+        assert_eq!(scored(&h[1].score).1.len(), 1);
+        // No usable repeat of a group is no data; a part without a row names it; no summary is incomplete.
+        let sum = run(RunStatus::Cancelled, 0, vec![rep(0, &[("one", 100.0), ("two", 50.0)])]);
+        let h = heads(&DEF_PAIRED, Some(&spec()), Some(&sum));
+        assert!(h[0].score.value().is_some() && h[0].score.caveats() == [Caveat::Unfinished]);
+        assert_eq!(h[1].score, RunScore::NotScored(NotScored::NoData));
+        let h = heads(&DEF_MISSING, Some(&spec()), Some(&two_repeats()));
+        assert_eq!(
+            h[1].score,
+            RunScore::NotScored(NotScored::NoReference {
+                workload_id: "bench.t".into(),
+                version: "1.0.0".into(),
+                variant: Some("part two".into())
+            })
+        );
+        assert!(h[0].score.value().is_some() && h[2].score.value().is_some());
+        assert!(heads(&DEF, Some(&spec()), None).iter().all(|h| h.score == RunScore::NotScored(NotScored::Incomplete)));
+        assert!(headlines_in(T_REFS, &DEF, "9.0.0", None, None, Some(&two_repeats()))
+            .iter()
+            .all(|h| matches!(h.score, RunScore::NotScored(NotScored::NoReference { variant: None, .. }))));
+    }
+
+    #[test]
+    fn headlines_json_follows_the_stored_columns() {
+        assert!(headlines_json("cpu.heat", "1.0.0", None, None, Some("{}")).is_empty());
+        let keys = |v: Vec<Headline>| v.into_iter().map(|h| h.key).collect::<Vec<_>>();
+        assert_eq!(keys(headlines_json("bench.cpu", "1.0.0", None, None, None)), ["single", "multi"]);
+        let h = headlines_json("bench.cpu", "1.0.0", None, None, Some("junk"));
+        assert!(h.iter().all(|h| h.score == RunScore::NotScored(NotScored::NoData)));
+        let h = headlines_json("bench.cpu", "0.1.0", None, None, None);
+        assert!(h.iter().all(|h| matches!(h.score, RunScore::NotScored(NotScored::NoReference { variant: None, .. }))));
+        // The real table through the JSON path: a skipped ray part gives a not-supported headline, the rest is scored.
+        let Some(def) = analysis::bench::bench_def("bench.memory") else { panic!() };
+        let reps: Vec<RepeatSummary> = (0..2)
+            .map(|i| {
+                let parts: Vec<(&str, f64)> = def.parts.iter().map(|p| (p.key, 1.0e9)).collect();
+                rep(i, &parts)
+            })
+            .collect();
+        let sum = skipping(run(RunStatus::Completed, 0, reps), &["latency"]);
+        let h = headlines_json(def.id, def.version, None, None, Some(&serde_json::to_string(&sum).unwrap()));
+        assert_eq!(h.iter().map(|h| h.name.as_str()).collect::<Vec<_>>(), ["Bandwidth", "Latency"]);
+        assert!(h[0].score.value().is_some());
+        assert_eq!(h[1].score, RunScore::NotScored(NotScored::NotSupported { parts: vec!["Latency".to_string()] }));
+    }
+
+    #[test]
+    fn the_per_repeat_score_of_a_benchmark_is_never_the_summed_ops_against_a_part_row() {
+        // bench.cpu has a row for its `single` part under the benchmark's own id; it must not score the summed ops/s.
+        assert!(analysis::score::reference_variant("bench.cpu", "1.0.0", "single").is_some());
+        assert_eq!(repeat_score_for("bench.cpu", "1.0.0", Some(&json!({})), 12345.0), None);
+        assert_eq!(repeat_score_for("bench.cpu", "1.0.0", None, 12345.0), None);
+        assert_eq!(repeat_score("bench.cpu", "1.0.0", 12345.0), None);
+        assert_eq!(repeat_score_for("bench.storage", "1.0.0", Some(&json!({})), 12345.0), None);
+    }
+
+    #[test]
+    fn not_supported_texts() {
+        let n = NotScored::NotSupported { parts: vec!["Ray tracing".to_string()] };
+        assert_eq!(n.short(), "not supported");
+        assert_eq!(n.detail(), "Not scored: Ray tracing is not supported by this hardware");
+        assert_eq!(RunScore::NotScored(n).cell(), "—");
     }
 }

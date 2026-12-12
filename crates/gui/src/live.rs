@@ -1294,6 +1294,7 @@ mod tests {
             iterations: 3,
             errors: 0,
             parts: Vec::new(),
+            skipped_parts: Vec::new(),
         };
         l.apply(&RunEvent::RepeatFinished(r));
         assert_eq!(l.log.back().map(String::as_str), Some("repeat 2: 1.23 M op/s"));
@@ -1311,6 +1312,7 @@ mod tests {
             iterations: 3,
             errors: 0,
             parts: Vec::new(),
+            skipped_parts: Vec::new(),
         })
     }
 

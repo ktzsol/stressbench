@@ -155,9 +155,10 @@ stressbench run mem.bandwidth -p kernel=copy -p size_mib=512 --threads 4 --pin p
 
 ## bench
 
-Run one of the four fixed benchmarks: a fixed mix of workloads in one run with one score and a per-part table. See
-[benchmarks.md](benchmarks.md). The mix, the duration and the three repeats are fixed. The result is stored in the
-database unless `--no-store` is given.
+Run one of the four fixed benchmarks: a fixed mix of workloads in one run. The run ends with one line per headline
+score, the overall score when every part ran, and a per-part table; a part the hardware cannot run reads "not
+supported". See [benchmarks.md](benchmarks.md). The mix, the duration and the three repeats are fixed. The result is
+stored in the database unless `--no-store` is given.
 
 ```
 stressbench bench <cpu|memory|gpu|storage> [options]
@@ -195,6 +196,9 @@ Show recent runs.
 ```
 stressbench history --workload cpu.heat --limit 10
 ```
+
+A benchmark run shows its headline scores instead of a summed rate (`Compute 10,120 · Raster 9,980 · Ray tracing n/s`;
+`n/s` is not supported). `--json` adds a `headlines` array (key, name, score, ci, note, caveats, not_supported).
 
 ## compare
 
@@ -243,6 +247,9 @@ flags is the progression order.
 ```
 stressbench regress --workload cpu.heat --label 4000 --label 4200 --label 4400
 ```
+
+`regress` does not accept a benchmark (`bench.*`): its summed throughput adds different units. Compare its headline
+scores with `compare`.
 
 ## track
 
@@ -411,7 +418,8 @@ stressbench sysinfo
 
 ## show
 
-Show one stored run as JSON.
+Show one stored run as JSON. For a benchmark run the JSON has a `headlines` array and a `parts` array, and the
+headline scores are also printed on one line to stderr first (the JSON keys are sorted, so they do not come first).
 
 | Flag | Value | Default | Meaning |
 |---|---|---|---|

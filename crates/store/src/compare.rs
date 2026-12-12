@@ -2,9 +2,9 @@
 //! Shared by the CLI `compare` command and the GUI Compare view.
 
 use crate::{RunFilter, RunId, RunRow, Store, StoreError};
-use crate::score::{pooled_caveats, pooled_score, score_cell};
+use crate::score::{NotScored, RunScore, pooled_caveats, pooled_score, score_cell};
 use analysis::units::fmt_rate;
-use analysis::{ConfigGroup, Welch, group_by_label, welch};
+use analysis::{ConfigGroup, Welch, group_by_label, sample_stats, welch};
 use engine::RunSpec;
 use serde_json::{Value, json};
 
@@ -43,6 +43,9 @@ pub fn group_cells(r: &CompareReport, i: usize) -> Vec<String> {
     };
     let vs = if i == r.baseline {
         "baseline".to_string()
+    } else if mixed && analysis::bench::is_benchmark(&r.workload_id) {
+        // A benchmark's summed throughput means nothing: its headline scores are compared instead.
+        "see headlines".to_string()
     } else if units_differ(&g.ops_unit, &r.groups[r.baseline].ops_unit) {
         "units differ".to_string()
     } else {
@@ -64,6 +67,43 @@ pub fn group_cells(r: &CompareReport, i: usize) -> Vec<String> {
         max,
         vs,
     ]
+}
+
+/// The headline table of a benchmark comparison: header and rows. One row per headline; a "headline" column, one column
+/// per compared group (its pooled headline score, "not supported" or "—") and one "vs baseline (<label>)" column per
+/// group other than the baseline ("+1.50% *" with the significance mark, "n<2" when a side has a single repeat, "—"
+/// when a side has no score). None for a workload that is not a benchmark.
+pub fn headline_table(r: &CompareReport) -> Option<(Vec<String>, Vec<Vec<String>>)> {
+    let first = r.groups.first().filter(|g| !g.headlines.is_empty())?;
+    let label = |i: usize| r.groups[i].group.label.as_deref().unwrap_or("(unlabelled)").to_string();
+    let others: Vec<usize> = (0..r.groups.len()).filter(|&i| i != r.baseline).collect();
+    let mut header = vec!["headline".to_string()];
+    header.extend((0..r.groups.len()).map(label));
+    header.extend(others.iter().map(|&i| format!("vs baseline ({})", label(i))));
+    let rows = (0..first.headlines.len())
+        .map(|k| {
+            let mut row = vec![first.headlines[k].name.clone()];
+            for g in &r.groups {
+                row.push(match g.headlines.get(k) {
+                    Some(h) if h.not_supported => "not supported".to_string(),
+                    Some(HeadlineReport { score: Some(v), caveats, .. }) => score_cell(*v, caveats),
+                    _ => "—".to_string(),
+                });
+            }
+            let base_scored = r.groups[r.baseline].headlines.get(k).is_some_and(|h| h.score.is_some());
+            for &i in &others {
+                row.push(match r.groups[i].headlines.get(k) {
+                    Some(h) if h.score.is_some() && base_scored => match &h.vs_baseline {
+                        Some(w) => format!("{:+.2}%{}", w.diff_pct, if w.significant_95 { " *" } else { "" }),
+                        None => "n<2".to_string(),
+                    },
+                    _ => "—".to_string(),
+                });
+            }
+            row
+        })
+        .collect();
+    Some((header, rows))
 }
 
 /// Whether two groups' throughput units cannot be compared (they differ, or either is mixed).
@@ -187,8 +227,29 @@ pub struct GroupReport {
     /// Caveat shorts of the pooled score (`pooled_caveats`); empty when score is None or no member has caveats.
     pub score_caveats: Vec<String>,
     /// Throughput unit of the group: the members' common stored unit, [`MIXED_UNITS`] when they disagree, else the
-    /// report's common unit ("ops" when that is mixed or nothing stores one).
+    /// report's common unit ("ops" when that is mixed or nothing stores one). Benchmark runs are always
+    /// [`MIXED_UNITS`]: their summed ops/s adds different units.
     pub ops_unit: String,
+    /// The group's benchmark headline scores, in the benchmark's group order; empty for any other workload.
+    pub headlines: Vec<HeadlineReport>,
+}
+
+/// One headline score of a benchmark across the runs of a group.
+#[derive(Debug, Clone)]
+pub struct HeadlineReport {
+    /// Headline key (`analysis::bench::BenchGroup::key`).
+    pub key: String,
+    /// Display name.
+    pub name: String,
+    /// `pooled_score` of the members' headline scores (None when any member has none, or it is not supported).
+    pub score: Option<f64>,
+    /// Caveat shorts of the pooled score (`pooled_caveats`); empty when score is None or no member has caveats.
+    pub caveats: Vec<String>,
+    /// Some member's headline is `NotScored::NotSupported`: the hardware cannot run a part of it.
+    pub not_supported: bool,
+    /// Welch test of the pooled per-repeat headline scores against the baseline group's (None for the baseline, when
+    /// a side has fewer than two repeats or any member has no score, or the headline is not supported).
+    pub vs_baseline: Option<Welch>,
 }
 
 /// Thermal fit of one compared run and subject.
@@ -239,9 +300,15 @@ pub(crate) fn one_unit<'a>(units: impl IntoIterator<Item = &'a str>) -> Option<S
     unit.map(str::to_string)
 }
 
+/// The stored ops unit of a run for comparison: [`MIXED_UNITS`] for a benchmark (its summed ops/s adds the throughputs
+/// of different units, whatever unit string is stored), else the stored unit.
+fn run_unit(r: &RunRow) -> Option<&str> {
+    if analysis::bench::is_benchmark(&r.workload_id) { Some(MIXED_UNITS) } else { r.ops_unit.as_deref() }
+}
+
 /// The one stored ops unit of `rows`: None when no row has one, [`MIXED_UNITS`] when known units differ.
 fn known_ops_unit<'a>(rows: impl IntoIterator<Item = &'a RunRow>) -> Option<String> {
-    one_unit(rows.into_iter().filter_map(|r| r.ops_unit.as_deref()))
+    one_unit(rows.into_iter().filter_map(run_unit))
 }
 
 /// Common ops unit of `rows`: their one stored unit, "ops" when none has one, [`MIXED_UNITS`] when they disagree.
@@ -563,11 +630,17 @@ fn build_report(rows: &[RunRow], labels: &[String], baseline: Option<&str>) -> R
         .iter()
         .map(|g| known_ops_unit(rows.iter().filter(|r| g.run_ids.contains(&r.id))).unwrap_or_else(|| fallback.clone()))
         .collect();
+    let members_of = |g: &ConfigGroup| -> Vec<&RunRow> { rows.iter().filter(|r| g.run_ids.contains(&r.id)).collect() };
+    let mut headlines: Vec<Vec<HeadlineReport>> = groups
+        .iter()
+        .enumerate()
+        .map(|(i, g)| headline_reports(&rows[0].workload_id, &members_of(g), &members_of(&groups[base]), i == base))
+        .collect();
     let groups = groups
         .into_iter()
         .enumerate()
         .map(|(i, g)| {
-            let members: Vec<&RunRow> = rows.iter().filter(|r| g.run_ids.contains(&r.id)).collect();
+            let members = members_of(&g);
             let run_means = members
                 .iter()
                 .filter(|r| !r.repeat_ops_per_sec.is_empty())
@@ -580,10 +653,54 @@ fn build_report(rows: &[RunRow], labels: &[String], baseline: Option<&str>) -> R
             };
             let score = pooled_score(members.iter().map(|r| &r.score));
             let score_caveats = if score.is_some() { pooled_caveats(members.iter().map(|r| &r.score)) } else { Vec::new() };
-            GroupReport { group: g, run_means, errors, vs_baseline, score, score_caveats, ops_unit: units[i].clone() }
+            let headlines = std::mem::take(&mut headlines[i]);
+            GroupReport { group: g, run_means, errors, vs_baseline, score, score_caveats, ops_unit: units[i].clone(), headlines }
         })
         .collect();
     Ok((rows[0].workload_id.clone(), base, groups, notes))
+}
+
+/// The headline of `key` of one run; a run that has none (another version, a malformed row) counts as no data.
+fn run_headline<'a>(r: &'a RunRow, key: &str, none: &'a RunScore) -> &'a RunScore {
+    r.headlines.iter().find(|h| h.key == key).map_or(none, |h| &h.score)
+}
+
+/// The pooled per-repeat scores of `scores`: None unless every member is scored.
+fn pooled_repeats(scores: &[&RunScore]) -> Option<Vec<f64>> {
+    let mut out = Vec::new();
+    for s in scores {
+        let RunScore::Scored { repeat_scores, .. } = s else { return None };
+        out.extend_from_slice(repeat_scores);
+    }
+    (!out.is_empty()).then_some(out)
+}
+
+/// The headline reports of one group of runs of `workload_id` (empty unless it is a benchmark): per headline the
+/// members' headline scores pooled like the overall score, and a Welch test of the pooled per-repeat scores against the
+/// baseline group's (`base` = its members; `is_base` marks this very group).
+fn headline_reports(workload_id: &str, members: &[&RunRow], base: &[&RunRow], is_base: bool) -> Vec<HeadlineReport> {
+    let Some(def) = analysis::bench::bench_def(workload_id) else { return Vec::new() };
+    let none = RunScore::NotScored(NotScored::NoData);
+    def.groups
+        .iter()
+        .map(|g| {
+            let mine: Vec<&RunScore> = members.iter().map(|r| run_headline(r, g.key, &none)).collect();
+            let not_supported = mine.iter().any(|s| matches!(s, RunScore::NotScored(NotScored::NotSupported { .. })));
+            let score = if not_supported { None } else { pooled_score(mine.iter().copied()) };
+            let caveats = if score.is_some() { pooled_caveats(mine.iter().copied()) } else { Vec::new() };
+            let vs_baseline = if is_base || not_supported {
+                None
+            } else {
+                let theirs: Vec<&RunScore> = base.iter().map(|r| run_headline(r, g.key, &none)).collect();
+                match (pooled_repeats(&theirs), pooled_repeats(&mine)) {
+                    (Some(a), Some(b)) => sample_stats(&a).zip(sample_stats(&b)).and_then(|(a, b)| welch(&a, &b)),
+                    _ => None,
+                }
+            };
+            let (key, name) = (g.key.to_string(), g.name.to_string());
+            HeadlineReport { key, name, score, caveats, not_supported, vs_baseline }
+        })
+        .collect()
 }
 
 /// Usable rows of a request plus what was learned while selecting them.
@@ -789,6 +906,7 @@ mod tests {
             errors: Some(1),
             workload_version: "1.0.0".into(),
             score: RunScore::NotScored(NotScored::NoData),
+            headlines: Vec::new(),
             ops_unit: None,
             ops_per_frame: None,
         }
@@ -982,6 +1100,87 @@ mod tests {
         assert_eq!((a[5].as_str(), a[8].as_str(), a[9].as_str()), (MIXED_UNITS, MIXED_UNITS, MIXED_UNITS));
         assert_eq!((a[6].as_str(), a[7].as_str(), a[10].as_str()), ("-", "-", "baseline"));
         assert_eq!(group_cells(&r, 1)[10], "units differ");
+    }
+
+    /// A `bench.gpu` run whose three headlines (compute, raster, ray) have these per-repeat scores; None = the hardware
+    /// cannot run it.
+    fn bench_row(id: RunId, label: &str, heads: [Option<&[f64]>; 3]) -> RunRow {
+        use crate::score::Headline;
+        let def = analysis::bench::bench_def("bench.gpu").unwrap();
+        let mut r = row(id, Some(label), &[1.0e12, 1.1e12, 0.9e12]);
+        r.workload_id = def.id.into();
+        r.workload_version = def.version.into();
+        r.ops_unit = Some("mixed".into());
+        r.headlines = def
+            .groups
+            .iter()
+            .zip(heads)
+            .map(|(g, h)| {
+                let score = match h {
+                    Some(reps) => {
+                        let score = reps.iter().sum::<f64>() / reps.len() as f64;
+                        RunScore::Scored { score, repeat_scores: reps.to_vec(), ci95_half: None, caveats: Vec::new() }
+                    }
+                    None => RunScore::NotScored(NotScored::NotSupported { parts: vec![g.name.to_string()] }),
+                };
+                Headline { key: g.key.to_string(), name: g.name.to_string(), score }
+            })
+            .collect();
+        r
+    }
+
+    #[test]
+    fn benchmark_runs_mask_the_summed_throughput_and_compare_headlines_instead() {
+        let a: [Option<&[f64]>; 3] = [Some(&[10_000.0, 10_100.0, 9_900.0]), Some(&[8_000.0, 8_050.0, 7_950.0]), None];
+        let b: [Option<&[f64]>; 3] = [Some(&[11_000.0, 11_100.0, 10_900.0]), Some(&[8_000.0, 8_000.0, 8_000.0]), None];
+        let rows = vec![bench_row(1, "a", a), bench_row(2, "b", b)];
+        let r = report_of(&rows);
+        // The summed ops/s is masked like mixed units, in the group and the report, and its Welch test is gone.
+        assert_eq!(r.ops_unit, MIXED_UNITS);
+        assert!(r.groups.iter().all(|g| g.ops_unit == MIXED_UNITS && g.vs_baseline.is_none()));
+        let (c0, c1) = (group_cells(&r, 0), group_cells(&r, 1));
+        assert_eq!((c0[5].as_str(), c0[6].as_str(), c0[10].as_str()), (MIXED_UNITS, "-", "baseline"));
+        assert_eq!((c1[5].as_str(), c1[10].as_str()), (MIXED_UNITS, "see headlines"));
+        // Overall score column: none, as no run has one.
+        assert_eq!((c0[4].as_str(), c1[4].as_str()), ("—", "—"));
+        // Headlines: one per group in table order, baseline without a test, the other tested against it.
+        let keys: Vec<&str> = r.groups[0].headlines.iter().map(|h| h.key.as_str()).collect();
+        assert_eq!(keys, ["compute", "raster", "ray"]);
+        let (h0, h1) = (&r.groups[0].headlines, &r.groups[1].headlines);
+        assert!((h0[0].score.unwrap() - 10_000.0).abs() < 1e-9 && h0[0].vs_baseline.is_none());
+        assert!((h1[0].score.unwrap() - 11_000.0).abs() < 1e-9);
+        let w = h1[0].vs_baseline.expect("n=3 on both sides");
+        assert!((w.diff_pct - 10.0).abs() < 1e-9 && w.significant_95);
+        // Equal-ish raster: a test, not significant at +0 %.
+        assert!(h1[1].vs_baseline.is_some_and(|w| !w.significant_95 || w.diff_pct.abs() < 1.0));
+        // Not supported on every member: no score, no test.
+        assert!(h0[2].not_supported && h0[2].score.is_none() && h1[2].not_supported && h1[2].vs_baseline.is_none());
+        assert!(!h0[0].not_supported && h0[0].caveats.is_empty());
+    }
+
+    #[test]
+    fn headlines_pool_the_runs_of_a_group_and_any_unsupported_member_marks_the_group() {
+        let three: [Option<&[f64]>; 3] = [Some(&[10_000.0, 10_000.0]), Some(&[8_000.0, 8_000.0]), Some(&[6_000.0, 6_000.0])];
+        let two: [Option<&[f64]>; 3] = [Some(&[12_000.0, 12_000.0]), Some(&[8_000.0, 8_000.0]), None];
+        let mut caveated = bench_row(2, "a", three);
+        if let RunScore::Scored { caveats, .. } = &mut caveated.headlines[0].score {
+            caveats.push(crate::score::Caveat::Unfinished);
+        }
+        let rows = vec![bench_row(1, "a", three), caveated, bench_row(3, "b", two)];
+        let r = report_of(&rows);
+        let a = &r.groups[0].headlines;
+        assert_eq!(a[0].score, Some(10_000.0));
+        assert_eq!(a[0].caveats, vec!["incomplete".to_string()]);
+        assert!(a[1].caveats.is_empty() && !a[2].not_supported);
+        let b = &r.groups[1].headlines;
+        assert!(b[2].not_supported && b[2].score.is_none());
+        // The baseline has a score for ray but the other group does not support it: no test, flagged.
+        assert!(b[2].vs_baseline.is_none());
+        // Pooled repeat scores: baseline 4 samples, group b 2 -> a Welch test exists for compute.
+        assert!(b[0].vs_baseline.is_some());
+        // A non-benchmark workload has no headlines.
+        let plain = report_of(&[row(1, Some("x"), &[1.0, 2.0])]);
+        assert!(plain.groups[0].headlines.is_empty());
     }
 
     #[test]

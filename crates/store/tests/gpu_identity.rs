@@ -61,6 +61,7 @@ fn record_as(
         iterations: 1,
         errors: 0,
         parts: Vec::new(),
+        skipped_parts: Vec::new(),
     }];
     rec.record(&RunEvent::Finished(RunSummary {
         status: RunStatus::Completed,
@@ -211,4 +212,46 @@ fn bench_gpu_records_its_gpu_and_strips_the_device_selector_like_a_gpu_workload(
     let req = CompareRequest { labels: vec!["a".into(), "c".into()], ..CompareRequest::default() };
     let d = mixed_desc(store.compare(&req).expect_err("mixed"));
     assert!(d.contains("stressed GPU"), "{d}");
+}
+
+/// What `workloads_gpu::device_info` returns and a D3D12 `gpu.*` workload's `describe()` reports for the same device.
+fn d3d12_describe(index: u32, pci: &str) -> Value {
+    json!({
+        "kind": "gpu", "api": "d3d12", "name": "RTX 5080", "vendor_id": 4318, "device_id": 11_267,
+        "umd_version": "32.0.15.7270", "d3d12_index": index, "pci_bus_id": pci, "luid": "8d3c010000000000",
+    })
+}
+
+fn identity_events(info: Value) -> Vec<RunEvent> {
+    vec![RunEvent::WorkloadInfo { repeat: 0, worker: 0, t_ns: 1, info }]
+}
+
+#[test]
+fn bench_gpu_and_a_raster_run_on_the_same_device_have_the_same_gpu_identity() {
+    let mut store = Store::open_in_memory().unwrap();
+    let device = d3d12_describe(1, "00000000:0A:00.0");
+    // gpu.raster reports the description itself; bench.gpu wraps the same description as {"parts", "info"}.
+    let raster = record_as(&mut store, "gpu.raster", "r", json!({"device": 1}), identity_events(device.clone()));
+    let bench = record_as(
+        &mut store,
+        "bench.gpu",
+        "b",
+        json!({"device": 1}),
+        identity_events(json!({"parts": [{"key": "raster", "workload": "gpu.raster", "version": "0.2.0", "params": {}}], "info": device})),
+    );
+    let gpu_of = |id| store::stressed_gpu_json(store.get_run(id).unwrap().devices_json.as_deref()).expect("a stressed GPU");
+    let (r, b) = (gpu_of(raster), gpu_of(bench));
+    assert_eq!(r, b, "the stressed GPU of both runs");
+    assert_eq!((b.name.as_str(), b.api.as_deref(), b.d3d12_index), ("RTX 5080", Some("d3d12"), Some(1)));
+    assert_eq!(b.pci_bus_id.as_deref(), Some("00000000:0A:00.0"));
+    // Same identity in the compare ConfigKey: a gpu.raster run on that GPU is not "mixed" with another run of the same
+    // GPU under another selector, and another GPU is.
+    record_as(&mut store, "gpu.raster", "r2", json!({"device": -1}), identity_events(device));
+    let req = CompareRequest { labels: vec!["r".into(), "r2".into()], ..CompareRequest::default() };
+    assert!(store.compare(&req).expect("same GPU").mixed.is_none());
+    let other = d3d12_describe(0, "00000000:01:00.0");
+    record_as(&mut store, "bench.gpu", "b2", json!({"device": 0}), identity_events(json!({"parts": [], "info": other})));
+    let req = CompareRequest { labels: vec!["b".into(), "b2".into()], ..CompareRequest::default() };
+    let d = mixed_desc(store.compare(&req).expect_err("another GPU"));
+    assert!(d.contains("stressed GPU") && d.contains("RTX 5080 @ 0000:0a:00.0"), "{d}");
 }

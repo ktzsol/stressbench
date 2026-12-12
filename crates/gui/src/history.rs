@@ -1274,6 +1274,7 @@ mod tests {
             score: store::score::RunScore::NotScored(store::score::NotScored::NoData),
             ops_unit: None,
             ops_per_frame: None,
+            headlines: Vec::new(),
         }
     }
 

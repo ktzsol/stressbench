@@ -65,6 +65,22 @@ pub fn gpu_names() -> Vec<String> {
     }
 }
 
+/// The device-info JSON a `gpu.raster` / `gpu.ray` (Direct3D 12) run on GPU `device` reports from its `describe()`
+/// (kind, api, name, vendor/device id, driver version, `d3d12_index`, PCI address, LUID), without preparing a workload:
+/// DXGI is queried and no device is created. `device` is the `device` param; -1 is the first GPU. None off Windows, with
+/// no GPU, or for an index with no GPU.
+pub fn device_info(device: i64) -> Option<serde_json::Value> {
+    #[cfg(windows)]
+    {
+        d3d12::device_info(device)
+    }
+    #[cfg(not(windows))]
+    {
+        let _ = device;
+        None
+    }
+}
+
 /// The embedded FP32 kernel (SPIR-V), for sanity tests.
 #[doc(hidden)]
 pub fn fp32_spirv() -> &'static [u8] {
@@ -148,5 +164,24 @@ mod tests {
     fn gpu_names_does_not_panic() {
         // Content is hardware-dependent; only the call itself is checked.
         let _ = super::gpu_names();
+    }
+
+    #[test]
+    fn device_info_has_the_shape_of_a_d3d12_description_and_names_the_listed_gpu() {
+        let names = super::gpu_names();
+        assert!(super::device_info(1_000_000).is_none());
+        let Some(first) = names.first() else {
+            assert!(super::device_info(-1).is_none());
+            return;
+        };
+        let v = super::device_info(-1).expect("a GPU is listed");
+        assert_eq!(v, super::device_info(0).expect("index 0"));
+        assert_eq!(v["kind"], "gpu");
+        assert_eq!(v["api"], "d3d12");
+        assert_eq!(v["name"].as_str(), Some(first.as_str()));
+        assert_eq!(v["d3d12_index"], 0);
+        for key in ["vendor_id", "device_id", "umd_version", "pci_bus_id", "luid"] {
+            assert!(v.get(key).is_some(), "{key} missing");
+        }
     }
 }

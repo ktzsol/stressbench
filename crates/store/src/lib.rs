@@ -36,7 +36,8 @@ pub use link_health::{LinkCaps, LinkHealth, LinkSubject, LinkThroughput, LinkVer
 pub use devices::{RoleInfo, StressedGpu, is_gpu_workload, roles_of, roles_of_json, stressed_gpu, stressed_gpu_json};
 pub use roles::{RolePoints, RoleRepeat, RoleThroughput};
 pub use longitudinal::{
-    DEFAULT_TRACK_LABEL, HardwareKey, Series, SeriesRole, SeriesRun, ThermalSeries, TrackReport, TrackRequest,
+    DEFAULT_TRACK_LABEL, HardwareKey, Series, SeriesHeadline, SeriesRole, SeriesRun, ThermalSeries, TrackReport,
+    TrackRequest,
 };
 pub use regression::*;
 mod schema;
@@ -560,6 +561,13 @@ fn row_to_run(r: &rusqlite::Row<'_>) -> rusqlite::Result<RunRow> {
         resolved_params_json.as_deref(),
         summary.as_deref(),
     );
+    let headlines = score::headlines_json(
+        &workload_id,
+        &workload_version,
+        spec_json.as_deref(),
+        resolved_params_json.as_deref(),
+        summary.as_deref(),
+    );
     let ops_per_frame = ops_per_frame_of(&workload_id, resolved_params_json.as_deref());
     Ok(RunRow {
         id: r.get(0)?,
@@ -574,6 +582,7 @@ fn row_to_run(r: &rusqlite::Row<'_>) -> rusqlite::Result<RunRow> {
         repeat_ops_per_sec,
         errors,
         score,
+        headlines,
         ops_unit: r.get(11)?,
         ops_per_frame,
     })
@@ -675,6 +684,8 @@ pub struct RunRow {
     pub errors: Option<i64>,
     /// Score against the reference system, computed on read (see [`score`]).
     pub score: score::RunScore,
+    /// Headline scores of a benchmark run in group order (see [`score::headlines`]); empty for any other workload.
+    pub headlines: Vec<score::Headline>,
     /// `Descriptor.ops_unit`, resolved per variant at insert (`Descriptor::ops_unit_for`); None for runs recorded
     /// before schema v10.
     pub ops_unit: Option<String>,
@@ -1444,6 +1455,7 @@ mod tests {
             iterations: 1,
             errors: 0,
             parts: Vec::new(),
+            skipped_parts: Vec::new(),
         }))
         .unwrap(); // forces a flush
         // A second connection sees the still-running run.

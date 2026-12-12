@@ -58,12 +58,23 @@ pub(crate) fn compare_blocks(
         rows: (0..c.groups.len()).map(|i| group_cells(c, i)).collect(),
         numeric_from: 1,
     });
+    // A benchmark is compared by its headline scores (its summed throughput is masked), and `regress` refuses it.
+    let headlines = store::compare::headline_table(c);
+    if let Some((head, rows)) = headlines.clone() {
+        b.push(Block::Heading("Headline scores".into()));
+        b.push(Block::Table { head, rows, numeric_from: 1 });
+    }
+    let reg = reg.filter(|_| headlines.is_none());
+    let head_scored = c.groups.iter().any(|g| g.headlines.iter().any(|h| h.score.is_some()));
+    let head_marked = c.groups.iter().any(|g| g.headlines.iter().any(|h| !h.caveats.is_empty()));
     let scored = c.groups.iter().any(|g| g.score.is_some())
+        || head_scored
         || matches!(reg, Some(Ok(r)) if r.config_scores.iter().any(Option::is_some));
     if scored {
         b.push(Block::Para(store::score::reference_note()));
     }
     let marked = c.groups.iter().any(|g| !g.score_caveats.is_empty())
+        || head_marked
         || matches!(reg, Some(Ok(r)) if r.config_score_caveats.iter().any(|v| !v.is_empty()));
     if marked {
         b.push(Block::Para(store::score::CAVEAT_LEGEND.to_string()));

@@ -178,6 +178,52 @@ struct Ident {
     pci: Option<(u32, u32, u32, u32)>,
 }
 
+impl Ident {
+    /// The identity of hardware adapter `index` (`hw_adapters` order).
+    fn of(index: u32, adapter: &IDXGIAdapter1, desc: &DXGI_ADAPTER_DESC1) -> Ident {
+        // SAFETY: valid adapter; the GUID pointer lives across the call.
+        let umd_version = unsafe { adapter.CheckInterfaceSupport(&IDXGIDevice::IID) }.ok().map(|v| {
+            let v = v as u64;
+            format!("{}.{}.{}.{}", v >> 48, (v >> 32) & 0xffff, (v >> 16) & 0xffff, v & 0xffff)
+        });
+        Ident {
+            index,
+            name: adapter_name(desc),
+            vendor_id: desc.VendorId,
+            device_id: desc.DeviceId,
+            luid: luid_bytes(desc.AdapterLuid),
+            umd_version,
+            pci: pci_address(desc.AdapterLuid),
+        }
+    }
+
+    /// The JSON `Workload::describe` reports for a D3D12 device on this adapter.
+    fn describe(&self) -> serde_json::Value {
+        let pci = self.pci.map(|(d, b, dev, f)| format!("{d:08X}:{b:02X}:{dev:02X}.{f:X}"));
+        let luid = self.luid.iter().map(|b| format!("{b:02x}")).collect::<String>();
+        serde_json::json!({
+            "kind": "gpu",
+            "api": "d3d12",
+            "name": self.name,
+            "vendor_id": self.vendor_id,
+            "device_id": self.device_id,
+            "umd_version": self.umd_version,
+            "d3d12_index": self.index,
+            "pci_bus_id": pci,
+            "luid": luid,
+        })
+    }
+}
+
+/// What a `gpu.raster` / `gpu.ray` run on hardware adapter `device` (`-1` = the first) reports as its device info, from
+/// DXGI alone: no D3D12 device is created. None when there is no such adapter or no DXGI.
+pub(crate) fn device_info(device: i64) -> Option<serde_json::Value> {
+    let index = u32::try_from(device).unwrap_or(0);
+    let adapters = hw_adapters().ok()?;
+    let (adapter, desc) = adapters.get(index as usize)?;
+    Some(Ident::of(index, adapter, desc).describe())
+}
+
 pub(crate) struct Dx {
     device: ID3D12Device5,
     queue: ID3D12CommandQueue,
@@ -1223,21 +1269,7 @@ impl GpuBackend for Dx {
         }
         let info_queue = if debug { device5.cast::<ID3D12InfoQueue>().ok() } else { None };
 
-        let luid_b = luid_bytes(desc.AdapterLuid);
-        // SAFETY: valid adapter; the GUID pointer lives across the call.
-        let umd_version = unsafe { adapter.CheckInterfaceSupport(&IDXGIDevice::IID) }.ok().map(|v| {
-            let v = v as u64;
-            format!("{}.{}.{}.{}", v >> 48, (v >> 32) & 0xffff, (v >> 16) & 0xffff, v & 0xffff)
-        });
-        let ident = Ident {
-            index,
-            name: adapter_name(desc),
-            vendor_id: desc.VendorId,
-            device_id: desc.DeviceId,
-            luid: luid_b,
-            umd_version,
-            pci: pci_address(desc.AdapterLuid),
-        };
+        let ident = Ident::of(index, adapter, desc);
         Ok(Dx {
             device: device5,
             queue,
@@ -1273,20 +1305,7 @@ impl GpuBackend for Dx {
     }
 
     fn describe(&self) -> serde_json::Value {
-        let i = &self.ident;
-        let pci = i.pci.map(|(d, b, dev, f)| format!("{d:08X}:{b:02X}:{dev:02X}.{f:X}"));
-        let luid = i.luid.iter().map(|b| format!("{b:02x}")).collect::<String>();
-        serde_json::json!({
-            "kind": "gpu",
-            "api": "d3d12",
-            "name": i.name,
-            "vendor_id": i.vendor_id,
-            "device_id": i.device_id,
-            "umd_version": i.umd_version,
-            "d3d12_index": i.index,
-            "pci_bus_id": pci,
-            "luid": luid,
-        })
+        self.ident.describe()
     }
 
     fn buffer(&self, bytes: u64, kind: BufKind) -> Result<Buffer, WlError> {

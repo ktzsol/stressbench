@@ -472,6 +472,8 @@ struct Totals {
     busy_ns: u64,
     /// (part label, ops, busy ns) of the iterations the workload attributed to a part, in order of first appearance.
     parts: Vec<(String, u64, u64)>,
+    /// Parts the workload skipped as unsupported on this hardware (`Workload::skipped_parts`).
+    skipped: Vec<String>,
 }
 
 impl Totals {
@@ -841,6 +843,7 @@ fn worker_main(a: WorkerArgs) -> Totals {
     if since_verify > 0 && !broke {
         do_verify(&a, &ctx, &mut *w, index.saturating_sub(1), cur_lp, &mut t, idle_note);
     }
+    t.skipped = catch_unwind(AssertUnwindSafe(|| w.skipped_parts())).unwrap_or_default();
     guarded_teardown(&a, &mut *w, cur_lp);
     t
 }
@@ -1139,8 +1142,14 @@ fn run_repeats(st: &Arc<RunState>, spec: &Arc<RunSpec>, factory: &Arc<dyn Worklo
             iterations: 0,
             errors: 0,
             parts: Vec::new(),
+            skipped_parts: Vec::new(),
         };
         for t in &totals {
+            for label in &t.skipped {
+                if !rs.skipped_parts.contains(label) {
+                    rs.skipped_parts.push(label.clone());
+                }
+            }
             rs.busy_ns = rs.busy_ns.saturating_add(t.busy_ns);
             rs.ops = rs.ops.saturating_add(t.ops);
             rs.bytes = rs.bytes.saturating_add(t.bytes);
