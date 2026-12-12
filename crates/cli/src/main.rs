@@ -3381,6 +3381,17 @@ mod tests {
         assert_eq!(exit_code(engine::RunStatus::Aborted), 4);
     }
 
+    /// A run that ends Completed exits 0. That covers a benchmark with unsupported parts: skipped parts leave the
+    /// status at Completed (engine test `skipped_parts_are_the_union_over_workers_in_first_appearance_order`).
+    #[test]
+    fn a_completed_run_exits_0_and_every_other_status_has_its_own_code() {
+        assert_eq!(exit_code(engine::RunStatus::Completed), 0);
+        assert_eq!(exit_code(engine::RunStatus::CompletedWithErrors), 2);
+        assert_eq!(exit_code(engine::RunStatus::Failed), 3);
+        assert_eq!(exit_code(engine::RunStatus::Cancelled), 130);
+        assert_eq!(exit_code(engine::RunStatus::Aborted), 4);
+    }
+
     fn health() -> platform::nvme::NvmeHealth {
         platform::nvme::NvmeHealth {
             critical_warning: 0,
