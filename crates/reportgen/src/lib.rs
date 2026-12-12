@@ -477,6 +477,38 @@ mod tests {
     }
 
     #[test]
+    fn a_benchmark_group_without_an_overall_score_explains_the_caveats_of_its_headlines() {
+        use store::compare::HeadlineReport;
+        let mut c = compare_report(None);
+        c.workload_id = "bench.gpu".into();
+        // A part is not supported, so no group has an overall score; the second group's Compute score has a caveat.
+        for (i, g) in c.groups.iter_mut().enumerate() {
+            g.score = None;
+            g.headlines = vec![HeadlineReport {
+                key: "compute".into(),
+                name: "Compute".into(),
+                score: Some(10_000.0),
+                caveats: if i == 1 { vec!["errors".into()] } else { Vec::new() },
+                not_supported: false,
+                vs_baseline: None,
+            }];
+        }
+        for fmt in [Format::Markdown, Format::Html] {
+            let out = render_compare(&c, None, fmt, &meta());
+            assert!(out.contains(store::score::CAVEAT_LEGEND), "{out}");
+            assert_eq!(out.matches("scored with caveats: errors").count(), 1, "{out}");
+            assert!(out.contains("fast: scored with caveats: errors"), "{out}");
+            assert!(!out.contains("base&lt;x&gt;: scored with caveats") && !out.contains("base<x>: scored with caveats"), "{out}");
+            // A workload that is not a benchmark prints what it printed before: the overall caveats of its groups.
+            let mut plain = compare_report(None);
+            plain.groups[1].score_caveats = vec!["unfinished".into()];
+            let out = render_compare(&plain, None, fmt, &meta());
+            assert_eq!(out.matches("scored with caveats:").count(), 1, "{out}");
+            assert!(out.contains("fast: scored with caveats: unfinished"), "{out}");
+        }
+    }
+
+    #[test]
     fn a_benchmark_comparison_page_has_the_headline_table_and_no_regression_section() {
         use store::compare::HeadlineReport;
         let mut c = compare_report(None);
@@ -657,15 +689,20 @@ mod tests {
     /// A finished bench.memory run whose repeats list every part at the reference throughput except `skip`, which the
     /// hardware could not run (listed, not measured).
     fn bench_store(skip: &[&str], errors: u64) -> store::Store {
+        bench_store_of("bench.memory", skip, errors)
+    }
+
+    /// Like `bench_store` for any of the four benchmarks.
+    fn bench_store_of(id: &str, skip: &[&str], errors: u64) -> store::Store {
         use engine::PartSummary;
-        let def = analysis::bench::bench_def("bench.memory").unwrap();
+        let def = analysis::bench::bench_def(id).unwrap();
         let mut store = store::Store::open_in_memory().unwrap();
         let mut d = descriptor();
-        d.id = "bench.memory".into();
+        d.id = id.into();
         d.version = "1.0.0".into();
         d.ops_unit = "mixed".into();
         d.class = WorkloadClass::Memory;
-        let mut spec = RunSpec::new("bench.memory", Mode::Bench);
+        let mut spec = RunSpec::new(id, Mode::Bench);
         spec.label = Some("lbl".into());
         let mut rec = store.recorder();
         rec.record(&RunEvent::Started {
@@ -747,6 +784,11 @@ mod tests {
         assert!(!out.contains(store::score::BENCH_NOT_SUPPORTED), "{out}");
     }
 
+    /// The Markdown run page of `store`'s run 1.
+    fn run_page(store: &store::Store) -> String {
+        render_run(&gather_run(store, 1).unwrap(), Format::Markdown, &meta())
+    }
+
     #[test]
     fn a_benchmark_no_part_of_which_runs_says_so_in_one_line() {
         let all: Vec<&str> = analysis::bench::bench_def("bench.memory").unwrap().parts.iter().map(|p| p.key).collect();
@@ -754,11 +796,66 @@ mod tests {
         for fmt in [Format::Markdown, Format::Html] {
             let out = render_run(&r, fmt, &meta());
             assert_eq!(out.matches(store::score::BENCH_NOT_SUPPORTED).count(), 1, "{out}");
-            // The parts table may stay, with every row not supported; no scores, no scale note, no bars.
-            assert!(out.contains("Parts") && out.matches("not supported").count() >= all.len(), "{out}");
+            // The banner is the only statement: no score row, no repeat count, no scale note, no bars.
+            for text in ["Score", "Not scored", "Overall"] {
+                assert!(!out.contains(text), "`{text}` in {out}");
+            }
             assert!(!out.contains(&store::score::reference_note()), "{out}");
             assert!(!out.contains("Throughput per repeat"), "{out}");
         }
+        let out = render_run(&r, Format::Markdown, &meta());
+        assert!(!out.contains("| n |"), "{out}");
+        // The parts table stays with exactly its four rows, each not supported.
+        let rows = ["Read", "Write", "Copy", "Latency"].map(|p| format!("| {p} | — | not supported |\n")).concat();
+        assert!(out.contains(&format!("| part | throughput | score |\n|---|---:|---:|\n{rows}")), "{out}");
+        assert_eq!(out.matches("not supported").count(), 5, "{out}");
+    }
+
+    #[test]
+    fn a_benchmark_with_every_headline_unsupported_but_a_part_that_ran_shows_its_parts() {
+        // Both write parts of bench.storage are not supported: both headlines say so, the two read parts ran.
+        let r = gather_run(&bench_store_of("bench.storage", &["seq_write", "rand_write"], 0), 1).unwrap();
+        assert!(store::score::all_not_supported(&r.detail.row.headlines));
+        assert!(r.detail.row.score.value().is_none());
+        for fmt in [Format::Markdown, Format::Html] {
+            let out = render_run(&r, fmt, &meta());
+            assert!(!out.contains(store::score::BENCH_NOT_SUPPORTED), "{out}");
+            assert!(out.contains("Sequential read") && out.contains("Random read"), "{out}");
+        }
+        let out = render_run(&r, Format::Markdown, &meta());
+        assert!(out.contains("| Sequential | not supported |\n| Random | not supported |\n"), "{out}");
+        let parts = "| part | throughput | score |\n|---|---:|---:|\n\
+            | Sequential read | 6.91 GiB/s | 10,000 |\n| Random read | 201 k IOPS | 10,000 |\n\
+            | Sequential write | — | not supported |\n| Random write | — | not supported |\n";
+        assert!(out.contains(parts), "{out}");
+        assert!(out.contains("| Score | Not scored: Sequential write, Random write are not supported by this hardware |"), "{out}");
+        assert!(!out.contains("Overall"), "{out}");
+        // Every part of it unsupported: the one line.
+        let all = ["seq_read", "rand_read", "seq_write", "rand_write"];
+        let out = run_page(&bench_store_of("bench.storage", &all, 0));
+        assert_eq!(out.matches(store::score::BENCH_NOT_SUPPORTED).count(), 1, "{out}");
+        assert!(!out.contains("| Score |") && !out.contains("| n |"), "{out}");
+    }
+
+    #[test]
+    fn a_benchmark_page_with_one_unsupported_headline_and_no_caveat_has_no_marks() {
+        let out = run_page(&bench_store(&["latency"], 0));
+        assert!(out.contains("| Bandwidth | 10,000 ±0.0% |\n| Latency | not supported |\n"), "{out}");
+        // No caveat anywhere: no caveat note on a score, no caveat line, no legend, no overall score row.
+        assert!(!out.contains("(errors)") && !out.contains("caveats") && !out.contains("Overall"), "{out}");
+        assert!(!out.contains(store::score::CAVEAT_LEGEND) && !out.contains(" *"), "{out}");
+        assert!(out.contains("| Score | Not scored: Latency is not supported by this hardware |"), "{out}");
+    }
+
+    #[test]
+    fn a_benchmark_run_with_verify_errors_marks_its_headline_scores_and_says_why() {
+        let store = bench_store(&[], 2);
+        let out = run_page(&store);
+        assert!(out.contains("| Bandwidth | 10,000 ±0.0% (errors) |\n| Latency | 10,000 ±0.0% (errors) |\n"), "{out}");
+        assert!(out.contains("| Score | 10,000 ±0.0% (errors) |"), "{out}");
+        assert!(out.contains("Scored with caveats: the run had errors"), "{out}");
+        let html = render_run(&gather_run(&store, 1).unwrap(), Format::Html, &meta());
+        assert!(html.matches("(errors)").count() >= 3 && html.contains("Scored with caveats"), "{html}");
     }
 
     #[test]

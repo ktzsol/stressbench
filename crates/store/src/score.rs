@@ -165,7 +165,7 @@ impl NotScored {
             Self::NoReference { version, variant: Some(v), .. } => format!("no reference (v{version}, {v})"),
             Self::Incomplete => "incomplete".to_string(),
             Self::NoData => "no data".to_string(),
-            Self::NotSupported { .. } => "not supported".to_string(),
+            Self::NotSupported { .. } => NOT_SUPPORTED.to_string(),
         }
     }
 
@@ -678,6 +678,9 @@ pub fn headline_compact(name: &str, score: Option<f64>, caveats: &[String], not_
     format!("{name} {value}")
 }
 
+/// What a headline, a part or a whole benchmark reads when the hardware cannot run it.
+pub const NOT_SUPPORTED: &str = "not supported";
+
 /// The one line shown in place of scores when the hardware can run no part of a benchmark.
 pub const BENCH_NOT_SUPPORTED: &str = "This benchmark is not supported on this hardware";
 
@@ -687,11 +690,18 @@ pub fn all_not_supported(headlines: &[Headline]) -> bool {
     !headlines.is_empty() && headlines.iter().all(not_supported)
 }
 
+/// True when `parts` is not empty and every one is `not_supported`: the hardware can run no part of the benchmark. Only
+/// then does a run show the one line `BENCH_NOT_SUPPORTED` in place of its scores and parts table; a headline can read
+/// "not supported" while other parts ran (`all_not_supported`).
+pub fn all_parts_not_supported(parts: &[PartScore]) -> bool {
+    !parts.is_empty() && parts.iter().all(|p| p.not_supported)
+}
+
 /// The headline scores as one table cell: the compact forms joined with " · " ("Compute 10,120 · Raster 9,980 * ·
 /// Ray tracing n/s"); "not supported" when `all_not_supported`; "" for an empty slice.
 pub fn headlines_cell(headlines: &[Headline]) -> String {
     if all_not_supported(headlines) {
-        return "not supported".to_string();
+        return NOT_SUPPORTED.to_string();
     }
     headlines.iter().map(Headline::compact).collect::<Vec<_>>().join(" · ")
 }
@@ -2079,19 +2089,9 @@ mod bench_tests {
                 .collect();
             let sum = run(RunStatus::Completed, 0, reps);
             let s = evaluate(def.id, def.version, Some(&sp), Some(&params), Some(&sum));
-            // The three new rows are measured last; until then a benchmark that depends on one has none.
-            let missing = def.parts.iter().find(|p| part_row(REFERENCES, p).is_none());
-            match missing {
-                Some(p) => assert_eq!(
-                    s,
-                    RunScore::NotScored(NotScored::NoReference {
-                        workload_id: def.id.into(),
-                        version: def.version.into(),
-                        variant: Some(format!("part {}", p.key))
-                    })
-                ),
-                None => assert!(s.value().is_some() && s.caveats().is_empty(), "{}: {s:?}", def.id),
-            }
+            // Every part has its reference row: the run is scored, at reference conditions.
+            assert!(def.parts.iter().all(|p| part_row(REFERENCES, p).is_some()), "{}", def.id);
+            assert!(s.value().is_some() && s.caveats().is_empty(), "{}: {s:?}", def.id);
             // No benchmark has a whole-run reference: the single-row path stays None.
             assert_eq!(repeat_score_for(def.id, def.version, Some(&params), 1.0), None);
             assert_eq!(repeat_score(def.id, def.version, 1.0), None);
@@ -2294,6 +2294,23 @@ mod bench_tests {
         let mixed = [head("Compute", ns("Compute")), head("Raster", RunScore::NotScored(NotScored::NoData))];
         assert!(!all_not_supported(&mixed));
         assert_eq!(headlines_cell(&mixed), "Compute n/s · Raster —");
+    }
+
+    #[test]
+    fn all_parts_not_supported_needs_every_part_of_a_non_empty_list_unsupported() {
+        let part = |key: &str, not_supported: bool| PartScore {
+            key: key.into(),
+            name: key.into(),
+            unit: "MiB".into(),
+            ops_per_sec: if not_supported { 0.0 } else { 1.0 },
+            score: (!not_supported).then_some(10_000.0),
+            not_supported,
+        };
+        assert!(!all_parts_not_supported(&[]));
+        assert!(!all_parts_not_supported(&[part("a", false), part("b", true)]));
+        assert!(!all_parts_not_supported(&[part("a", false)]));
+        assert!(all_parts_not_supported(&[part("a", true)]));
+        assert!(all_parts_not_supported(&[part("a", true), part("b", true)]));
     }
 
     #[test]

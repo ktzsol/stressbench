@@ -112,7 +112,16 @@ pub fn headlines_json(headlines: &[store::score::Headline]) -> Value {
     )
 }
 
+/// Sets `keys` of a JSON object to null. A benchmark's summed throughput adds parts of different units and is no
+/// result: every value derived from it is null in the machine-readable output (the keys stay, so the shape is stable).
+fn mask_rate(m: &mut serde_json::Map<String, Value>, keys: &[&str]) {
+    for k in keys {
+        m.insert((*k).to_string(), Value::Null);
+    }
+}
+
 /// JSON object describing one stored run (shared by `show` and `export --what summary`).
+/// The summed throughput fields of a benchmark run are null; its `summary` object is the stored record as it is.
 pub fn run_json(d: &RunDetail, counts: store::RunCounts) -> Value {
     fn parse_or_string(s: &str) -> Value {
         serde_json::from_str(s).unwrap_or_else(|_| Value::String(s.to_string()))
@@ -139,6 +148,9 @@ pub fn run_json(d: &RunDetail, counts: store::RunCounts) -> Value {
         "event_count": counts.events,
     });
     if let Value::Object(m) = &mut v {
+        if analysis::bench::is_benchmark(&d.row.workload_id) {
+            mask_rate(m, &["ops_per_sec_mean", "ops_per_sec"]);
+        }
         m.extend(score_fields(&d.row));
         let repeat_scores = match &d.row.score {
             RunScore::Scored { repeat_scores, .. } => repeat_scores.clone(),
@@ -191,6 +203,9 @@ pub fn history_json(runs: &[RunRow]) -> Value {
                     "ops_per_sec": sample_stats(&r.repeat_ops_per_sec),
                 });
                 if let Value::Object(m) = &mut v {
+                    if analysis::bench::is_benchmark(&r.workload_id) {
+                        mask_rate(m, &["ops_per_sec"]);
+                    }
                     m.extend(score_fields(r));
                 }
                 v
@@ -254,7 +269,7 @@ fn render_text(r: &CompareReport) -> String {
     let caveated: Vec<(&str, Vec<String>)> = r
         .groups
         .iter()
-        .map(|g| (label_str(&g.group.label), group_caveats(g)))
+        .map(|g| (label_str(&g.group.label), store::compare::group_caveats(g)))
         .filter(|(_, c)| !c.is_empty())
         .collect();
     if !caveated.is_empty() {
@@ -287,21 +302,6 @@ fn render_text(r: &CompareReport) -> String {
     s
 }
 
-/// The caveat shorts to explain for a compared group: those of its overall score, or, when it has none (a benchmark
-/// with a part the hardware cannot run), those of its headline scores, which are the caveats of the run.
-fn group_caveats(g: &store::compare::GroupReport) -> Vec<String> {
-    if !g.score_caveats.is_empty() {
-        return g.score_caveats.clone();
-    }
-    let mut out: Vec<String> = Vec::new();
-    for c in g.headlines.iter().flat_map(|h| &h.caveats) {
-        if !out.contains(c) {
-            out.push(c.clone());
-        }
-    }
-    out
-}
-
 /// Rows of cells as left-aligned columns separated by two spaces, one line per row.
 fn aligned(table: &[Vec<String>]) -> String {
     let cols = table.iter().map(Vec::len).max().unwrap_or(0);
@@ -318,6 +318,8 @@ fn aligned(table: &[Vec<String>]) -> String {
 }
 
 fn render_json(r: &CompareReport) -> Value {
+    // The summed throughput of a benchmark adds different units: its means, samples and statistics are null.
+    let bench = analysis::bench::is_benchmark(&r.workload_id);
     let groups: Vec<Value> = r
         .groups
         .iter()
@@ -334,6 +336,12 @@ fn render_json(r: &CompareReport) -> Value {
                 "score_caveats": g.score_caveats,
                 "ops_unit": g.ops_unit,
             });
+            if bench {
+                if let Value::Object(m) = &mut v {
+                    mask_rate(m, &["samples", "stats", "vs_baseline"]);
+                }
+                v["run_means"] = g.run_means.iter().map(|(id, _)| json!({"run_id": id, "mean": Value::Null})).collect();
+            }
             if !g.headlines.is_empty() {
                 v["headlines"] = g
                     .headlines
@@ -755,8 +763,7 @@ fn track_text(r: &store::TrackReport, max_age_days: Option<f64>) -> String {
         if let (Some(first), Some(last)) = (se.runs.first(), se.runs.last()) {
             let latest = if bench && !last.headlines.is_empty() {
                 // The summed ops/s of a benchmark mean nothing: the latest run is shown by its headline scores.
-                let cells: Vec<String> = last.headlines.iter().map(store::SeriesHeadline::compact).collect();
-                format!(" · latest {}", cells.join(" · "))
+                format!(" · latest {}", store::series_headlines_cell(&last.headlines))
             } else {
                 last.score.map_or_else(String::new, |v| {
                     let note = if last.score_caveats.is_empty() {
@@ -848,6 +855,20 @@ fn track_empty_text(r: &store::TrackReport) -> String {
     format!("{head} {}\n{}", r.label, skipped_text(r, ""))
 }
 
+/// The track report to serialize for `--json`: in the series of a benchmark the per-run `ops_per_sec` and `ops_per_mhz`
+/// are null (the summed throughput adds different units); everything else is as stored (the store draws no ops/s trend
+/// for a benchmark). It stays a struct, so any other report serializes in the field order it always had.
+fn track_masked(r: &store::TrackReport) -> store::TrackReport {
+    let mut masked = r.clone();
+    let benchmarks = masked.series.iter_mut().filter(|s| analysis::bench::is_benchmark(&s.workload_id));
+    for run in benchmarks.flat_map(|s| &mut s.runs) {
+        // A non-finite number serializes as null.
+        run.point.ops_per_sec = f64::NAN;
+        run.point.ops_per_mhz = None;
+    }
+    masked
+}
+
 /// Runs `track` and prints the result to stdout. Always succeeds unless the store fails: it is a report, not a gate.
 pub fn run_track(store: &Store, a: &TrackArgs) -> Result<(), ReportError> {
     let positive = |v: f64| v.is_finite() && v > 0.0;
@@ -881,7 +902,7 @@ pub fn run_track(store: &Store, a: &TrackArgs) -> Result<(), ReportError> {
     let report = store.track(&req, &params)?;
     report.notes.iter().for_each(print_note);
     if a.json {
-        println!("{}", serde_json::to_string_pretty(&report)?);
+        println!("{}", serde_json::to_string_pretty(&track_masked(&report))?);
     } else if report.series.is_empty() {
         print!("{}", track_empty_text(&report));
     } else {
@@ -995,6 +1016,11 @@ fn with_run_id<T: serde::Serialize>(row: &T, run_id: i64) -> Result<Value, Repor
     Ok(v)
 }
 
+/// Positions of the summed-rate cells in a repeats-CSV row.
+const REPEAT_OPS_COL: usize = 5;
+const REPEAT_OPS_PER_SEC_COL: usize = 7;
+const REPEAT_OPS_PER_MHZ_COL: usize = 15;
+
 /// Writes the requested data for `rows` to `w`; iterations and telemetry are streamed.
 fn export_to(store: &Store, rows: &[RunRow], format: ExportFormat, what: ExportWhat, w: &mut dyn Write) -> Result<(), ReportError> {
     let csv = matches!(format, ExportFormat::Csv);
@@ -1005,7 +1031,9 @@ fn export_to(store: &Store, rows: &[RunRow], format: ExportFormat, what: ExportW
                 "run_id,uuid,workload_id,mode,label,started_at,status,errors,repeats,ops_per_sec_mean,ops_per_sec_stddev,ci95_low,ci95_high,cv_pct,ops_unit,score",
             )?;
             for r in rows {
-                let st: Option<SampleStats> = sample_stats(&r.repeat_ops_per_sec);
+                // A benchmark's summed throughput adds different units: its rate cells are empty.
+                let bench = analysis::bench::is_benchmark(&r.workload_id);
+                let st: Option<SampleStats> = sample_stats(&r.repeat_ops_per_sec).filter(|_| !bench);
                 csv_row(
                     w,
                     &[
@@ -1018,7 +1046,7 @@ fn export_to(store: &Store, rows: &[RunRow], format: ExportFormat, what: ExportW
                         opt_text(r.status.as_deref()),
                         opt_num(r.errors),
                         num(r.repeat_ops_per_sec.len()),
-                        opt_num(r.ops_per_sec_mean),
+                        opt_num(r.ops_per_sec_mean.filter(|_| !bench)),
                         opt_num(st.filter(|s| s.n >= 2).map(|s| s.stddev)),
                         opt_num(st.filter(|s| s.n >= 2).map(|s| s.ci95_low)),
                         opt_num(st.filter(|s| s.n >= 2).map(|s| s.ci95_high)),
@@ -1053,6 +1081,7 @@ fn export_to(store: &Store, rows: &[RunRow], format: ExportFormat, what: ExportW
                     }
                     RunScore::NotScored(_) => None,
                 };
+                let bench = analysis::bench::is_benchmark(&r.workload_id);
                 for p in &s.repeats {
                     let pt = points.as_ref().and_then(|ps| ps.repeats.iter().find(|x| x.repeat == p.repeat));
                     let mut cells: Vec<Cow<'_, str>> = vec![
@@ -1078,6 +1107,12 @@ fn export_to(store: &Store, rows: &[RunRow], format: ExportFormat, what: ExportW
                         RunScore::NotScored(_) => None,
                     };
                     cells.push(opt_num(rs));
+                    if bench {
+                        // ops, ops_per_sec and ops_per_mhz add different units: empty.
+                        for i in [REPEAT_OPS_COL, REPEAT_OPS_PER_SEC_COL, REPEAT_OPS_PER_MHZ_COL] {
+                            cells[i] = Cow::Borrowed("");
+                        }
+                    }
                     csv_row(w, &cells)?;
                 }
             }
@@ -1088,10 +1123,14 @@ fn export_to(store: &Store, rows: &[RunRow], format: ExportFormat, what: ExportW
                 let Some(s) = store.summary(r.id)? else { continue };
                 // A clock-derivation failure on one run must not fail the whole export.
                 let points = store.repeat_points(r.id).ok();
+                let bench = analysis::bench::is_benchmark(&r.workload_id);
                 for p in &s.repeats {
                     let pt = points.as_ref().and_then(|ps| ps.repeats.iter().find(|x| x.repeat == p.repeat));
                     let mut v = with_run_id(p, r.id)?;
                     add_repeat_clock_json(&mut v, pt);
+                    if let (true, Value::Object(m)) = (bench, &mut v) {
+                        mask_rate(m, &["ops", "ops_per_sec", "ops_per_mhz"]);
+                    }
                     arr.push(&v)?;
                 }
             }
@@ -1173,7 +1212,10 @@ pub fn run_export(store: &Store, a: &ExportArgs) -> Result<(), ReportError> {
     Ok(())
 }
 
-/// Plain-text per-core quality map (`stressbench cores`).
+/// Index of the throughput column of the per-core table.
+const THROUGHPUT_COL: usize = 5;
+
+/// Plain-text per-core quality map (`stressbench cores`). A benchmark's table has no throughput column.
 pub fn core_map_text(m: &store::CoreMap, ops_unit: &str) -> String {
     use std::fmt::Write as _;
     let mut out = format!("run {} · {} · pinning {}", m.run_id, m.workload_id, m.pinning.as_deref().unwrap_or("-"));
@@ -1181,10 +1223,15 @@ pub fn core_map_text(m: &store::CoreMap, ops_unit: &str) -> String {
         out.push_str(" · interrupted");
     }
     out.push('\n');
-    let head = [
+    let mut head = vec![
         "core", "L3", "verdict", "iters", "busy s", "throughput", "verify", "wl err", "hw err", "active MHz", "req MHz",
         "stretch %", "VID V", "power W", "samples",
     ];
+    // The summed throughput of a benchmark adds different units: its per-core table has no throughput column.
+    let bench = analysis::bench::is_benchmark(&m.workload_id);
+    if bench {
+        head.remove(THROUGHPUT_COL);
+    }
     let opt = |v: Option<String>| v.unwrap_or_else(|| "-".into());
     let rows: Vec<Vec<String>> = m
         .cores
@@ -1192,7 +1239,7 @@ pub fn core_map_text(m: &store::CoreMap, ops_unit: &str) -> String {
         .map(|c| {
             let tested = c.tested();
             let cnt = |n: u64| if tested || n > 0 { n.to_string() } else { "-".into() };
-            vec![
+            let mut cells = vec![
                 c.core.to_string(),
                 opt(c.l3.map(|l| l.to_string())),
                 store::core_verdict_text(c.verdict()).to_string(),
@@ -1208,7 +1255,11 @@ pub fn core_map_text(m: &store::CoreMap, ops_unit: &str) -> String {
                 opt(c.vid.as_ref().map(|s| format!("{:.3}", s.mean))),
                 opt(c.power.as_ref().map(|s| format!("{:.1}", s.mean))),
                 opt(c.active_clock.as_ref().map(|s| s.samples.to_string())),
-            ]
+            ];
+            if bench {
+                cells.remove(THROUGHPUT_COL);
+            }
+            cells
         })
         .collect();
     let widths: Vec<usize> =
@@ -2215,6 +2266,242 @@ mod tests {
         assert!(t.contains("insufficient data: 2 runs, need 3"), "{t}");
         let v: Value = serde_json::from_str(&serde_json::to_string(&r).unwrap()).unwrap();
         assert_eq!(v["series"][0]["analysis"]["verdicts"][0]["insufficient"]["n"], 2);
+    }
+
+    /// Three finished bench.memory runs (ids 1 and 2 labelled "a", id 3 "b"), one a day apart, every part at its
+    /// reference throughput.
+    fn bench_store() -> Store {
+        let def = analysis::bench::bench_def("bench.memory").unwrap();
+        let mut store = Store::open_in_memory().unwrap();
+        for (i, label) in ["a", "a", "b"].into_iter().enumerate() {
+            let mut d = descriptor();
+            d.id = "bench.memory".into();
+            d.version = "1.0.0".into();
+            d.ops_unit = "mixed".into();
+            let mut spec = RunSpec::new("bench.memory", Mode::Bench);
+            spec.label = Some(label.into());
+            let mut rec = store.recorder();
+            rec.record(&RunEvent::Started {
+                run_id: uuid::Uuid::new_v4(),
+                started_at: chrono::Utc::now() - chrono::Duration::days(3 - i as i64),
+                spec,
+                descriptor: d,
+                resolved_params: json!({}),
+                threads: 1,
+                channels: Vec::new(),
+                system: engine::SystemInfo::default(),
+                affinity: Vec::new(),
+                cycle: Vec::new(),
+            })
+            .unwrap();
+            let repeats: Vec<RepeatSummary> = (0..3)
+                .map(|n| {
+                    let parts: Vec<engine::PartSummary> = def
+                        .parts
+                        .iter()
+                        .map(|p| {
+                            let (id, version, variant) = p.reference;
+                            let row = analysis::score::reference_variant(id, version, variant).unwrap();
+                            let ops_per_sec = row.ops_per_sec;
+                            engine::PartSummary { part: p.key.into(), ops: 1, busy_ns: 1, ops_per_sec }
+                        })
+                        .collect();
+                    let mut r = repeat(n, parts.iter().map(|p| p.ops_per_sec).sum());
+                    r.parts = parts;
+                    r
+                })
+                .collect();
+            rec.record(&RunEvent::Finished(RunSummary {
+                status: RunStatus::Completed,
+                wall_ns: 20,
+                iterations: 6,
+                errors: 0,
+                repeats,
+                failure: None,
+                hw_errors: 0,
+                hw_memory_errors: 0,
+                hw_sources: Vec::new(),
+                abort: None,
+                abandoned_workers: 0,
+            }))
+            .unwrap();
+            rec.finish().unwrap();
+        }
+        store
+    }
+
+    /// The summed-rate keys of a benchmark's JSON are null (the keys stay), its scores and headlines are still there.
+    #[test]
+    fn a_benchmark_run_has_null_summed_rates_in_show_and_history_json() {
+        let store = bench_store();
+        let v = run_json(&store.get_run(1).unwrap(), store.run_counts(1).unwrap());
+        for k in ["ops_per_sec_mean", "ops_per_sec"] {
+            assert!(v.get(k).is_some_and(Value::is_null), "{k}: {v}");
+        }
+        assert!(v["score"].is_number() && v["headlines"].as_array().is_some_and(|h| h.len() == 2), "{v}");
+        assert_eq!(v["parts"].as_array().map(Vec::len), Some(4));
+        assert!(v["parts"][0]["ops_per_sec"].is_number());
+        // The stored record is not touched.
+        assert!(v["summary"]["repeats"][0]["ops_per_sec"].is_number(), "{v}");
+        let h = history_json(&store.list_runs(10).unwrap());
+        assert!(h.as_array().unwrap().iter().all(|r| r.get("ops_per_sec").is_some_and(Value::is_null)));
+        assert!(h[0]["score"].is_number() && h[0]["headlines"].is_array());
+        // Any other workload keeps its numbers.
+        let plain = populated();
+        let v = run_json(&plain.get_run(1).unwrap(), plain.run_counts(1).unwrap());
+        assert!(v["ops_per_sec_mean"].is_number() && v["ops_per_sec"]["n"] == json!(2), "{v}");
+        assert!(history_json(&plain.list_runs(10).unwrap())[1]["ops_per_sec"]["mean"].is_number());
+    }
+
+    #[test]
+    fn a_benchmark_comparison_has_null_summed_rates_in_json_and_keeps_the_headlines() {
+        let store = bench_store();
+        let req = CompareRequest { labels: vec!["a".into(), "b".into()], ..CompareRequest::default() };
+        let r = store.compare(&req).unwrap();
+        // The store computed numbers; the JSON does not carry them.
+        assert!(r.groups[0].group.stats.is_some() && !r.groups[0].run_means.is_empty());
+        let j = render_json(&r);
+        for g in j["groups"].as_array().unwrap() {
+            for k in ["samples", "stats", "vs_baseline"] {
+                assert!(g.get(k).is_some_and(Value::is_null), "{k}: {g}");
+            }
+            for m in g["run_means"].as_array().unwrap() {
+                assert!(m["run_id"].is_number() && m["mean"].is_null(), "{g}");
+            }
+            assert!(g["score"].is_number() && g["headlines"][0]["score"].is_number(), "{g}");
+        }
+        assert!(j["groups"][1]["headlines"][0]["vs_baseline"].is_object(), "{j}");
+        // Any other workload keeps its numbers.
+        let p = render_json(&report(&[(1, "x", &[1.0, 2.0]), (2, "y", &[1.0, 3.0])]));
+        let (g, m) = (&p["groups"][0], &p["groups"][0]["run_means"]);
+        assert!(g["samples"].is_array() && g["stats"]["mean"].is_number() && m.is_array());
+        assert!(p["groups"][1]["vs_baseline"].is_object());
+    }
+
+    #[test]
+    fn a_benchmark_series_has_null_summed_rates_in_track_json() {
+        let store = bench_store();
+        let req = store::TrackRequest {
+            label: "a".into(),
+            workload_id: None,
+            mode: None,
+            include_failed: false,
+            last: 0,
+            max_age_days: None,
+            now: chrono::Utc::now(),
+        };
+        let report = store.track(&req, &analysis::longitudinal::LongParams::default()).unwrap();
+        assert_eq!(report.series.len(), 1);
+        let v = serde_json::to_value(track_masked(&report)).unwrap();
+        let runs = v["series"][0]["runs"].as_array().unwrap();
+        assert_eq!(runs.len(), 2);
+        for run in runs {
+            assert!(run["point"]["ops_per_sec"].is_null() && run["point"]["ops_per_mhz"].is_null(), "{run}");
+            assert!(run["point"]["days"].is_number(), "{run}");
+            assert!(run["headlines"].as_array().is_some_and(|h| h.len() == 2), "{run}");
+        }
+        // Any other workload keeps its numbers.
+        let plain = track_report(vec![track_series(3, false)]);
+        let v = serde_json::to_value(track_masked(&plain)).unwrap();
+        assert!(v["series"][0]["runs"][0]["point"]["ops_per_sec"].is_number());
+        assert!(v["series"][0]["runs"][0]["point"]["ops_per_mhz"].is_number());
+        // The text of a report that has no benchmark is the one of the unmasked report, key order included.
+        assert_eq!(
+            serde_json::to_string_pretty(&track_masked(&plain)).unwrap(),
+            serde_json::to_string_pretty(&plain).unwrap()
+        );
+    }
+
+    #[test]
+    fn a_benchmark_export_leaves_the_summed_rate_cells_empty() {
+        let store = bench_store();
+        let csv = export_string(&store, &[1], ExportFormat::Csv, ExportWhat::Summary);
+        let head: Vec<&str> = csv.lines().next().unwrap().split(',').collect();
+        let cells: Vec<&str> = csv.lines().nth(1).unwrap().split(',').collect();
+        assert_eq!(head.len(), cells.len(), "{csv}");
+        for k in ["ops_per_sec_mean", "ops_per_sec_stddev", "ci95_low", "ci95_high", "cv_pct"] {
+            let i = head.iter().position(|h| *h == k).unwrap();
+            assert_eq!(cells[i], "", "{k}: {csv}");
+        }
+        let at = |k: &str| cells[head.iter().position(|h| *h == k).unwrap()];
+        assert_eq!((at("ops_unit"), at("repeats")), ("mixed", "3"));
+        assert!(!at("score").is_empty(), "{csv}");
+
+        let csv = export_string(&store, &[1], ExportFormat::Csv, ExportWhat::Repeats);
+        let head: Vec<&str> = csv.lines().next().unwrap().split(',').collect();
+        assert_eq!(csv.lines().count(), 4, "{csv}");
+        for line in csv.lines().skip(1) {
+            let cells: Vec<&str> = line.split(',').collect();
+            assert_eq!(head.len(), cells.len(), "{line}");
+            for k in ["ops", "ops_per_sec", "ops_per_mhz"] {
+                assert_eq!(cells[head.iter().position(|h| *h == k).unwrap()], "", "{k}: {line}");
+            }
+            // A benchmark repeat has no score of its own against one part's reference row.
+            assert_eq!(cells[head.iter().position(|h| *h == "score").unwrap()], "", "{line}");
+            for k in ["wall_ns", "busy_ns", "bytes", "iterations", "errors"] {
+                assert!(!cells[head.iter().position(|h| *h == k).unwrap()].is_empty(), "{k}: {line}");
+            }
+        }
+        let json = export_string(&store, &[1], ExportFormat::Json, ExportWhat::Repeats);
+        let v: Value = serde_json::from_str(&json).unwrap();
+        for k in ["ops", "ops_per_sec", "ops_per_mhz"] {
+            assert!(v[0].get(k).is_some_and(Value::is_null), "{k}: {}", v[0]);
+        }
+        assert!(v[0]["bytes"].is_number() && v[0]["wall_ns"].is_number());
+        let json = export_string(&store, &[1], ExportFormat::Json, ExportWhat::Summary);
+        let v: Value = serde_json::from_str(&json).unwrap();
+        assert!(v[0]["ops_per_sec_mean"].is_null() && v[0]["score"].is_number());
+
+        // Any other workload keeps its numbers.
+        let plain = populated();
+        let csv = export_string(&plain, &[1], ExportFormat::Csv, ExportWhat::Repeats);
+        let cells: Vec<&str> = csv.lines().nth(1).unwrap().split(',').collect();
+        // The label "a,b" is quoted and splits in two here: ops and ops_per_sec are one column further right.
+        assert_eq!((cells[6], cells[8]), ("5", "100"), "{csv}");
+    }
+
+    #[test]
+    fn a_benchmark_core_map_has_no_throughput_column() {
+        let mut m = core_map_fixture();
+        m.workload_id = "cpu.heat".into();
+        let plain = core_map_text(&m, "ops");
+        assert!(plain.contains("busy s  throughput  verify") && row_of(&plain, "1").contains("10.0 ops/s"), "{plain}");
+        m.workload_id = "bench.cpu".into();
+        let t = core_map_text(&m, "ops");
+        let tail = "busy s  verify  wl err  hw err  active MHz  req MHz  stretch %  VID V  power W  samples";
+        assert!(t.contains(tail), "{t}");
+        assert!(!t.contains("throughput") && !t.contains("ops/s"), "{t}");
+        // Every other column and note is the one of the other table.
+        assert_eq!(t.lines().count(), plain.lines().count());
+        let s = row_of(&t, "1");
+        assert!(s.contains("stretched") && s.contains("+4.0") && s.contains("1.350") && s.contains("11.0"), "{s}");
+        assert!(row_of(&t, "0").contains("errors") && row_of(&t, "2").contains("not tested"), "{t}");
+        assert!(t.contains("flagged at >= 1.0 %"), "{t}");
+        // A plugin id that only looks like a benchmark is not one.
+        m.workload_id = "bench.x".into();
+        assert_eq!(core_map_text(&m, "ops").lines().nth(1), plain.lines().nth(1));
+    }
+
+    #[test]
+    fn track_text_of_a_benchmark_without_any_supported_part_reads_not_supported() {
+        let mut se = track_series(5, false);
+        se.workload_id = "bench.gpu".into();
+        let hl = |name: &str, score: Option<f64>, not_supported: bool| store::SeriesHeadline {
+            key: name.to_lowercase(),
+            name: name.into(),
+            score,
+            caveats: Vec::new(),
+            not_supported,
+        };
+        se.runs.last_mut().unwrap().headlines = vec![hl("Compute", None, true), hl("Ray tracing", None, true)];
+        let t = track_text(&track_report(vec![se.clone()]), None);
+        assert!(t.contains(" days) · latest not supported\n"), "{t}");
+        assert!(!t.contains("n/s"), "{t}");
+        // One supported headline keeps the per-headline forms.
+        let (compute, ray) = (hl("Compute", Some(10_000.0), false), hl("Ray tracing", None, true));
+        se.runs.last_mut().unwrap().headlines = vec![compute, ray];
+        let t = track_text(&track_report(vec![se]), None);
+        assert!(t.contains(" · latest Compute 10,000 · Ray tracing n/s\n"), "{t}");
     }
 
     #[test]

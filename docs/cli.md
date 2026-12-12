@@ -162,8 +162,9 @@ stressbench run mem.bandwidth -p kernel=copy -p size_mib=512 --threads 4 --pin p
 
 Run one of the four fixed benchmarks: a fixed mix of workloads in one run. The run ends with one line per headline
 score, the overall score when every part ran, and a per-part table; a part the hardware cannot run reads "not
-supported", and a machine that can run no part prints one line, "This benchmark is not supported on this hardware",
-instead. See [benchmarks.md](benchmarks.md). The mix, the duration and the three repeats are fixed. The result is
+supported", and a machine on which every part is not supported prints one line, "This benchmark is not supported on
+this hardware", instead. A run with unsupported parts, some or all, still ends "Completed" (exit code 0). See
+[benchmarks.md](benchmarks.md). The mix, the duration and the three repeats are fixed. The result is
 stored in the database unless `--no-store` is given.
 
 `stressbench run bench.<x>` is refused ("`bench.<x>` is a benchmark with fixed settings: use `stressbench bench <x>`"):
@@ -209,8 +210,9 @@ stressbench history --workload cpu.heat --limit 10
 ```
 
 A benchmark run shows its headline scores instead of a summed rate (`Compute 10,120 · Raster 9,980 · Ray tracing n/s`;
-`n/s` is not supported; "not supported" when no part runs on the hardware, "—" when there is no usable headline).
-`--json` adds a `headlines` array (key, name, score, ci, note, caveats, not_supported).
+`n/s` is not supported; "not supported" when every headline is, "—" when there is no usable headline).
+`--json` adds a `headlines` array (key, name, score, ci, note, caveats, not_supported). For a benchmark run the
+`ops_per_sec` field is `null`.
 
 ## compare
 
@@ -235,6 +237,13 @@ stressbench compare --workload cpu.heat --label A --label B --baseline A
 
 `compare --json` includes a `notes` array of strings (as `regress --json` does). When the compared GPU or NVMe runs saw
 different PCIe links under load, one of the notes says so; `regress` and `track` add the same note.
+
+A benchmark is compared by its headline scores: under the table, `compare` prints a headline table (one row per
+headline, one column per label, and the change against the baseline), and the throughput cells of the main table read
+"mixed units" because the summed throughput of different units is not compared.
+
+For a benchmark, `compare --json` carries the headline scores and their `vs_baseline`; the summed-rate fields of each
+group (`run_means[].mean`, `samples`, `stats`, `vs_baseline`) are `null`.
 
 When a compared run has thermal results (a soak run), `compare` prints a thermal table under the comparison table, one row
 per run and subject with the °C/W change against the baseline group; `--json` adds a `thermal` key with the same rows.
@@ -296,6 +305,13 @@ stressbench track
 stressbench track --label baseline --workload cpu.heat --max-age-days 14
 ```
 
+For a benchmark, a series shows the headline scores of its latest run (`latest Compute 10,120 · Ray tracing n/s`, or
+`latest not supported` when every headline is) and the line "no ops/s trend for a benchmark": it has no ops/s, clock or
+ops/MHz trend and no drift verdict, so compare its headlines with `compare`.
+
+In `track --json`, the series of a benchmark has `null` for each run's `point.ops_per_sec` and `point.ops_per_mhz`; its
+runs carry the `headlines`, and the series has no ops/s trend.
+
 ## export
 
 Export stored runs as JSON or CSV.
@@ -310,6 +326,10 @@ Export stored runs as JSON or CSV.
 ```
 stressbench export 1 2 3 --format csv --out runs.csv
 ```
+
+The summed throughput of a benchmark run is left out: in the `summary` CSV its `ops_per_sec_mean`, `ops_per_sec_stddev`,
+`ci95_low`, `ci95_high` and `cv_pct` cells are empty, and in the `repeats` CSV its `ops`, `ops_per_sec` and
+`ops_per_mhz` cells are empty (`repeats` JSON: `null`). The `score` and `bytes` columns stay.
 
 ## report
 
@@ -348,7 +368,9 @@ stressbench report suite 3 --format md --out -
 ### report compare
 
 Comparison plus a clock-normalised regression report. It takes the selection and analysis options of `compare` and
-`regress`. The report includes the Thermal table when a compared run has thermal results.
+`regress`. The report includes the Thermal table when a compared run has thermal results. For a benchmark the report
+has the headline table and "mixed units" throughput cells like `compare`, and the regression section is left out
+(`regress` does not take benchmarks).
 
 | Flag | Value | Default | Meaning |
 |---|---|---|---|
@@ -432,6 +454,7 @@ stressbench sysinfo
 
 Show one stored run as JSON. For a benchmark run the JSON has a `headlines` array and a `parts` array, and the
 headline scores are also printed on one line to stderr first (the JSON keys are sorted, so they do not come first).
+For a benchmark run `ops_per_sec_mean` and `ops_per_sec` are `null`; the `summary` object is the stored record as it is.
 
 | Flag | Value | Default | Meaning |
 |---|---|---|---|
@@ -454,6 +477,8 @@ Prints a notice and exits 0 when the run has no map (unpinned or not a CPU workl
 ```
 stressbench cores 12
 ```
+
+The table of a benchmark run has no throughput column: its summed throughput adds different units.
 
 ## sensors
 

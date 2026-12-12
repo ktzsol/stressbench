@@ -34,10 +34,14 @@ on one machine over time. They are not comparable with the numbers of other benc
 
 **Not supported.** A part that the hardware cannot run (for example ray tracing on a GPU without DirectX Raytracing
 tier 1.1) is skipped and reads "not supported" in the part table. The headline that contains it reads "not supported"
-too, the other headlines are scored as usual, and the run has no overall score. When the hardware can run no part at
-all, the run shows the one line "This benchmark is not supported on this hardware" in place of the scores, and
-`history` shows "not supported". Any other reason a part cannot start (for example a missing folder or no space on
-the drive) still fails the run, and the error names the part. Every part checks its own output as the workloads do.
+too, the other headlines are scored as usual, and the run has no overall score. When every part is not supported, the
+run shows the one line "This benchmark is not supported on this hardware" in place of the scores. When every headline
+is not supported but some part ran (on `bench.storage`, both write parts are not supported while the two read parts
+ran), each headline reads "not supported", there is no overall score, and the part table is shown with the results of
+the parts that ran; there is no one-line message then. `history` and `track` show "not supported" as soon as every
+headline is. A run with unsupported parts, some or all, still ends "Completed" (exit code 0). Any other reason a part
+cannot start (for example a missing folder or no space on the drive) still fails the run, and the error names the part.
+Every part checks its own output as the workloads do.
 
 **Comparing benchmark runs.** The summed throughput of a benchmark adds different units and means nothing, so
 `stressbench compare` masks it ("mixed units") and compares each headline score on its own: one row per headline, one
@@ -116,10 +120,11 @@ Compute, raster and ray-tracing loads in turn to rate the whole GPU.
 The parts run in this order. Expected duration: 3 parts x 20 s x 3 repeats = 3 minutes plus preparation, about
 3 min 5 s in total.
 
-Requirements: a GPU that can run all three parts for a complete score. The Raster and Ray tracing parts need
-DirectX 12, and the Ray tracing part needs a GPU with ray-tracing support (DirectX Raytracing tier 1.1). A part the GPU
-cannot run is skipped and reads "not supported", and so does the headline it belongs to; the other parts still run
-and there is no overall score. When no part can run, the run shows "This benchmark is not supported on this hardware"
+Requirements: a GPU that can run all three parts for a complete score. The Compute part needs Vulkan (`gpu.compute`
+runs on Vulkan only), the Raster and Ray tracing parts need DirectX 12, and the Ray tracing part needs a GPU with
+ray-tracing support (DirectX Raytracing tier 1.1). A part the GPU cannot run is skipped and reads "not supported", and
+so does the headline it belongs to; the other parts still run, there is no overall score, and the run ends "Completed"
+(exit code 0). When every part is not supported, the run shows "This benchmark is not supported on this hardware"
 instead of scores. The default GPU is the first one in Windows high-performance order, and `--device <n>` picks
 another (0 to 15, in the same order). Every part runs on that one GPU, so the scores describe one device. The run
 records the GPU's name and PCI id like a GPU workload does, so a comparison with a `gpu.*` run on the same GPU sees

@@ -310,6 +310,9 @@ pub(crate) fn run_body(r: &RunReport, system: bool) -> Vec<Block> {
     let bench = analysis::bench::is_benchmark(&row.workload_id);
     b.push(Block::Heading(if bench { "Run result" } else { "Throughput" }.into()));
     let resolved = serde_json::from_str::<Value>(&r.detail.resolved_params_json).ok();
+    // No part runs on this hardware: the banner of `bench_blocks` is the only statement, no score and no `n` row.
+    let parts = store::score::part_scores_json(&row.workload_id, &row.workload_version, r.detail.summary_json.as_deref());
+    let banner_only = parts.as_deref().is_some_and(store::score::all_parts_not_supported);
     match &r.summary {
         None => b.push(Block::Para("Run did not finish; no per-repeat data.".into())),
         Some(s) => {
@@ -320,7 +323,9 @@ pub(crate) fn run_body(r: &RunReport, system: bool) -> Vec<Block> {
                 RunScore::Scored { .. } => row.score.text(),
                 RunScore::NotScored(n) => n.detail(),
             };
-            if let Some(st) = analysis::sample_stats(&row.repeat_ops_per_sec) {
+            if banner_only {
+                // Nothing to add to the banner.
+            } else if let Some(st) = analysis::sample_stats(&row.repeat_ops_per_sec) {
                 let unit = row.unit();
                 let mut kv = vec![("Score".to_string(), score), ("n".to_string(), st.n.to_string())];
                 if !bench {
@@ -506,19 +511,21 @@ fn bench_blocks(row: &store::RunRow, summary_json: Option<&str>) -> Vec<Block> {
         RunScore::Scored { .. } => sc.text(),
         RunScore::NotScored(n) => n.short(),
     };
+    let parts = store::score::part_scores_json(&row.workload_id, &row.workload_version, summary_json);
     let mut b = vec![Block::Heading("Headline scores".into())];
-    if store::score::all_not_supported(&row.headlines) {
-        // No part runs on this hardware: one line in place of the headline table.
+    if parts.as_deref().is_some_and(store::score::all_parts_not_supported) {
+        // No part runs on this hardware: one line in place of the headline table. (A headline whose own parts are
+        // unsupported while others ran reads "not supported" in the table.)
         b.push(Block::Para(store::score::BENCH_NOT_SUPPORTED.into()));
     } else {
         b.push(Block::KeyValues(row.headlines.iter().map(|h| (h.name.clone(), text(&h.score))).collect()));
     }
-    if let Some(parts) = store::score::part_scores_json(&row.workload_id, &row.workload_version, summary_json) {
+    if let Some(parts) = parts {
         let head = ["part", "throughput", "score"].map(String::from).to_vec();
         let rows: Vec<Vec<String>> = parts
             .iter()
             .map(|p| match (p.not_supported, p.score) {
-                (true, _) => vec![p.name.clone(), "—".into(), "not supported".into()],
+                (true, _) => vec![p.name.clone(), "—".into(), store::score::NOT_SUPPORTED.into()],
                 (false, score) => {
                     let score = score.map_or("no reference".into(), fmt_score);
                     vec![p.name.clone(), fmt_rate(p.ops_per_sec, &p.unit), score]
@@ -533,15 +540,24 @@ fn bench_blocks(row: &store::RunRow, summary_json: Option<&str>) -> Vec<Block> {
     b
 }
 
-/// "Per-core quality" section: one table row per topology core plus the notes under it.
+/// Index of the throughput column of the per-core table.
+const THROUGHPUT_COL: usize = 5;
+
+/// "Per-core quality" section: one table row per topology core plus the notes under it. A benchmark's table has no
+/// throughput column.
 fn core_quality_blocks(m: &store::CoreMap, ops_unit: &str) -> Vec<Block> {
-    let head: Vec<String> = [
+    let mut head: Vec<String> = [
         "Core", "L3", "Verdict", "Iterations", "Busy s", "Throughput", "Verify", "Workload err", "HW err", "Active MHz",
         "Req MHz", "Stretch %", "VID V", "Power W", "Samples",
     ]
     .iter()
     .map(|s| (*s).to_string())
     .collect();
+    // The summed throughput of a benchmark adds different units: its per-core table has no throughput column.
+    let bench = analysis::bench::is_benchmark(&m.workload_id);
+    if bench {
+        head.remove(THROUGHPUT_COL);
+    }
     let opt = |v: Option<String>| v.unwrap_or_else(|| "-".into());
     let rows: Vec<Vec<String>> = m
         .cores
@@ -549,7 +565,7 @@ fn core_quality_blocks(m: &store::CoreMap, ops_unit: &str) -> Vec<Block> {
         .map(|c| {
             let tested = c.tested();
             let cnt = |n: u64| if tested || n > 0 { n.to_string() } else { "-".into() };
-            vec![
+            let mut cells = vec![
                 c.core.to_string(),
                 opt(c.l3.map(|l| l.to_string())),
                 store::core_verdict_text(c.verdict()).to_string(),
@@ -565,7 +581,11 @@ fn core_quality_blocks(m: &store::CoreMap, ops_unit: &str) -> Vec<Block> {
                 opt(c.vid.as_ref().map(|s| format!("{:.3}", s.mean))),
                 opt(c.power.as_ref().map(|s| format!("{:.1}", s.mean))),
                 opt(c.active_clock.as_ref().map(|s| s.samples.to_string())),
-            ]
+            ];
+            if bench {
+                cells.remove(THROUGHPUT_COL);
+            }
+            cells
         })
         .collect();
     let mut b = vec![Block::Heading("Per-core quality".into()), Block::Table { head, rows, numeric_from: 3 }];
@@ -934,6 +954,62 @@ mod tests {
         let want = store::core_suspect_text(&[0]).unwrap();
         let blocks = core_quality_blocks(&m, "ops");
         assert!(blocks.iter().any(|b| matches!(b, Block::Warn(t) if *t == want)), "{blocks:?}");
+    }
+
+    #[test]
+    fn a_benchmark_per_core_table_has_no_throughput_column() {
+        let q = |core: u32| store::CoreQuality {
+            core,
+            l3: Some(0),
+            iterations: 5,
+            busy_ns: 5_000_000_000,
+            ops: 50,
+            ops_per_sec: Some(10.0),
+            verify_errors: 0,
+            verify_failures: 0,
+            workload_errors: 0,
+            hw_errors: 0,
+            active_clock: None,
+            req_clock: None,
+            stretch_pct: None,
+            vid: None,
+            power: None,
+            suspect: false,
+        };
+        let map = |id: &str| store::CoreMap {
+            run_id: 1,
+            workload_id: id.into(),
+            pinning: Some("core_cycle".into()),
+            interrupted: false,
+            cores: vec![q(0), q(1)],
+            unattributed: store::Unattributed::default(),
+            suspect_cores: Vec::new(),
+            has_req_clock: true,
+            skipped_events: 0,
+        };
+        let table = |blocks: &[Block]| {
+            blocks
+                .iter()
+                .find_map(|b| match b {
+                    Block::Table { head, rows, .. } => Some((head.clone(), rows.clone())),
+                    _ => None,
+                })
+                .expect("the table")
+        };
+        let (head, rows) = table(&core_quality_blocks(&map("cpu.heat"), "ops"));
+        assert_eq!(head.len(), 15);
+        assert_eq!(head[5], "Throughput");
+        assert!(rows.iter().all(|r| r.len() == 15 && r[5] == "10.0 ops/s"), "{rows:?}");
+        let (bhead, brows) = table(&core_quality_blocks(&map("bench.cpu"), "ops"));
+        let mut want = head.clone();
+        want.remove(5);
+        assert_eq!(bhead, want);
+        assert!(!bhead.iter().any(|h| h == "Throughput"));
+        for (b, p) in brows.iter().zip(&rows) {
+            let mut cells = p.clone();
+            cells.remove(5);
+            assert_eq!(b, &cells);
+        }
     }
 
     /// A finished run of `workload_id` with the resolved params `params_json` and one repeat per entry of `ops`.

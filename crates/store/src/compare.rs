@@ -85,7 +85,7 @@ pub fn headline_table(r: &CompareReport) -> Option<(Vec<String>, Vec<Vec<String>
             let mut row = vec![first.headlines[k].name.clone()];
             for g in &r.groups {
                 row.push(match g.headlines.get(k) {
-                    Some(h) if h.not_supported => "not supported".to_string(),
+                    Some(h) if h.not_supported => crate::score::NOT_SUPPORTED.to_string(),
                     Some(HeadlineReport { score: Some(v), caveats, .. }) => score_cell(*v, caveats),
                     _ => "—".to_string(),
                 });
@@ -104,6 +104,21 @@ pub fn headline_table(r: &CompareReport) -> Option<(Vec<String>, Vec<Vec<String>
         })
         .collect();
     Some((header, rows))
+}
+
+/// The caveat shorts to explain for a compared group: those of its overall score, or, when it has none (a benchmark
+/// with a part the hardware cannot run), those of its headline scores, which are the caveats of the run.
+pub fn group_caveats(g: &GroupReport) -> Vec<String> {
+    if !g.score_caveats.is_empty() {
+        return g.score_caveats.clone();
+    }
+    let mut out: Vec<String> = Vec::new();
+    for c in g.headlines.iter().flat_map(|h| &h.caveats) {
+        if !out.contains(c) {
+            out.push(c.clone());
+        }
+    }
+    out
 }
 
 /// Whether two groups' throughput units cannot be compared (they differ, or either is mixed).
@@ -922,6 +937,25 @@ mod tests {
         };
         r.ops_unit = unit.map(str::to_string);
         r
+    }
+
+    #[test]
+    fn group_caveats_prefer_the_overall_score_and_dedupe_the_headline_ones() {
+        let (_, _, mut groups, _) = build_report(&[row(1, Some("x"), &[1.0, 2.0])], &[], None).unwrap();
+        let g = &mut groups[0];
+        assert!(group_caveats(g).is_empty());
+        let headline = |caveats: &[&str]| HeadlineReport {
+            key: "k".into(),
+            name: "K".into(),
+            score: Some(1.0),
+            caveats: caveats.iter().map(|c| c.to_string()).collect(),
+            not_supported: false,
+            vs_baseline: None,
+        };
+        g.headlines = vec![headline(&["errors"]), headline(&[]), headline(&["errors", "custom settings"])];
+        assert_eq!(group_caveats(g), ["errors", "custom settings"]);
+        g.score_caveats = vec!["unfinished".into()];
+        assert_eq!(group_caveats(g), ["unfinished"]);
     }
 
     #[test]

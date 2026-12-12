@@ -61,11 +61,13 @@ fn step_row(s: &SuiteStepReport) -> Vec<String> {
         s.workload.clone(),
         s.outcome_text.clone(),
         row.map_or_else(|| DASH.to_string(), |r| format!("#{}", r.id)),
-        row.and_then(|r| {
-            r.ops_per_sec_mean
-                .map(|v| with_fps(fmt_rate(v, r.unit()), derived_fps(&r.workload_id, params.as_ref(), v)))
-        })
-        .unwrap_or_else(|| DASH.to_string()),
+        // A benchmark's summed throughput adds different units and is shown nowhere.
+        row.filter(|r| !analysis::bench::is_benchmark(&r.workload_id))
+            .and_then(|r| {
+                r.ops_per_sec_mean
+                    .map(|v| with_fps(fmt_rate(v, r.unit()), derived_fps(&r.workload_id, params.as_ref(), v)))
+            })
+            .unwrap_or_else(|| DASH.to_string()),
         match &s.score {
             Some(RunScore::NotScored(NotScored::NotABenchmark)) => String::new(),
             Some(sc) => sc.cell(),

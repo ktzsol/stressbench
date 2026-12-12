@@ -181,6 +181,29 @@ fn validate_checks() {
 }
 
 #[test]
+fn a_benchmark_cannot_be_a_suite_step() {
+    let d = parse(
+        r#"{"name": "t", "steps": [
+            {"workload": "bench.cpu"},
+            {"workload": "bench.storage", "optional": true},
+            {"workload": "bench.x", "optional": true},
+            {"workload": "bench.x"},
+            {"workload": "cpu.heat"}]}"#,
+    )
+    .expect("parse");
+    let refusal = |id: &str| format!("{id} is a benchmark with fixed settings and cannot be a suite step");
+    let e = engine();
+    for c in [d.validate(&e), d.preflight(&e, None)] {
+        assert_eq!(c[0], StepCheck::Invalid(refusal("bench.cpu")), "{c:?}");
+        assert_eq!(c[1], StepCheck::Invalid(refusal("bench.storage")), "{c:?}");
+        // A plugin workload that merely starts with "bench." is not one of the four benchmarks.
+        assert!(matches!(&c[2], StepCheck::Skipped(m) if m.contains("bench.x")), "{c:?}");
+        assert!(matches!(&c[3], StepCheck::Invalid(m) if m.contains("bench.x") && !m.contains("benchmark")), "{c:?}");
+        assert_eq!(c[4], StepCheck::Ok);
+    }
+}
+
+#[test]
 fn load_all_with_user_dir() {
     let dir = std::env::temp_dir().join(format!("sb-suite-test-{}", std::process::id()));
     let _ = std::fs::remove_dir_all(&dir);

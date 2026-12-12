@@ -2605,6 +2605,7 @@ dependencies = [
 name = "suite"
 version = "0.2.0"
 dependencies = [
+ "analysis",
  "engine",
  "humantime",
  "serde",

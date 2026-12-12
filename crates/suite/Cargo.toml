@@ -6,6 +6,7 @@ edition.workspace = true
 rust-version.workspace = true
 
 [dependencies]
+analysis.workspace = true
 engine.workspace = true
 telemetry.workspace = true
 workload-api.workspace = true

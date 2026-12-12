@@ -18,7 +18,9 @@ stressbench suite run <name> | --file <path> [--label L] [--ambient C] [--no-sto
 installed and the step's settings (parameters, durations, pinning, abort limits) must be valid. It does not check
 core ids, pinning against this machine's cores or abort channels (`suite run`'s pre-flight does, before its first
 step) or device presence (GPU, storage target; a missing device is detected when its step starts). It exits with an
-error when a step is invalid. An optional step whose workload is not installed is reported as skipped.
+error when a step is invalid. An optional step whose workload is not installed is reported as skipped. The four
+benchmarks (`bench.cpu`, `bench.memory`, `bench.gpu`, `bench.storage`) cannot be suite steps, not even optional ones:
+they have fixed settings and run from `stressbench bench <name>` or the app's Bench page.
 
 ## Where suites live
 

@@ -68,6 +68,16 @@ impl SeriesHeadline {
     }
 }
 
+/// The headline scores of a tracked run as one cell: the compact forms joined with " · "; `NOT_SUPPORTED` when the
+/// slice is not empty and every headline is `not_supported`; "" for an empty slice. Same rule as
+/// `score::headlines_cell`.
+pub fn series_headlines_cell(headlines: &[SeriesHeadline]) -> String {
+    if !headlines.is_empty() && headlines.iter().all(|h| h.not_supported) {
+        return crate::score::NOT_SUPPORTED.to_string();
+    }
+    headlines.iter().map(SeriesHeadline::compact).collect::<Vec<_>>().join(" · ")
+}
+
 /// One run of a series.
 #[derive(Debug, Clone, Serialize)]
 pub struct SeriesRun {

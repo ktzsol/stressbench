@@ -750,12 +750,21 @@ impl SuiteDef {
         spec_of: impl Fn(usize) -> engine::RunSpec,
     ) -> Vec<StepCheck> {
         (0..self.steps.len())
-            .map(|i| match check(&spec_of(i)) {
-                Ok(_) => StepCheck::Ok,
-                Err(engine::EngineError::UnknownWorkload(id)) if self.steps[i].optional => {
-                    StepCheck::Skipped(format!("workload {id} is not available"))
+            .map(|i| {
+                let id = &self.steps[i].workload;
+                // A benchmark has fixed settings: a step would give it a mode, duration, threads and pinning.
+                if analysis::bench::is_benchmark(id) {
+                    return StepCheck::Invalid(format!(
+                        "{id} is a benchmark with fixed settings and cannot be a suite step"
+                    ));
                 }
-                Err(e) => StepCheck::Invalid(e.to_string()),
+                match check(&spec_of(i)) {
+                    Ok(_) => StepCheck::Ok,
+                    Err(engine::EngineError::UnknownWorkload(id)) if self.steps[i].optional => {
+                        StepCheck::Skipped(format!("workload {id} is not available"))
+                    }
+                    Err(e) => StepCheck::Invalid(e.to_string()),
+                }
             })
             .collect()
     }

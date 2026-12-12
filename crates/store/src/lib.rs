@@ -37,7 +37,7 @@ pub use devices::{RoleInfo, StressedGpu, is_gpu_workload, roles_of, roles_of_jso
 pub use roles::{RolePoints, RoleRepeat, RoleThroughput};
 pub use longitudinal::{
     DEFAULT_TRACK_LABEL, HardwareKey, Series, SeriesHeadline, SeriesRole, SeriesRun, ThermalSeries, TrackReport,
-    TrackRequest,
+    TrackRequest, series_headlines_cell,
 };
 pub use regression::*;
 mod schema;

@@ -483,7 +483,7 @@ fn main() -> ExitCode {
     let res = match cli.cmd {
         Cmd::List { plugins } => cmd_list(&plugins),
         Cmd::Describe { id, plugins } => cmd_describe(&id, &plugins),
-        Cmd::Run(a) => run_refusal(&a.id).map_or_else(|| cmd_run(a, &db), Err),
+        Cmd::Run(a) => dispatch_run(a, &db),
         Cmd::Bench(b) => cmd_bench(b, &db),
         Cmd::History { limit, label, workload, mode, json } => cmd_history(&db, limit, label, workload, mode, json),
         Cmd::Compare(a) => cmd_compare(&db, &a),
@@ -504,13 +504,23 @@ fn main() -> ExitCode {
         Cmd::Nvme { json } => cmd_nvme(json),
         Cmd::Pcie { json } => cmd_pcie(json),
     };
+    ExitCode::from(exit_value(res))
+}
+
+/// The process exit code of a command result; an error is printed on stderr and exits 1.
+fn exit_value(res: Result<u8, String>) -> u8 {
     match res {
-        Ok(code) => ExitCode::from(code),
+        Ok(code) => code,
         Err(e) => {
             eprintln!("error: {e}");
-            ExitCode::from(1)
+            1
         }
     }
+}
+
+/// `stressbench run <id>`: refuses a benchmark id (`run_refusal`), otherwise runs it.
+fn dispatch_run(a: RunArgs, db: &std::path::Path) -> Result<u8, String> {
+    run_refusal(&a.id).map_or_else(|| cmd_run(a, db), Err)
 }
 
 fn pretty(v: &Value) -> String {
@@ -2299,7 +2309,9 @@ impl Live {
 
 /// The end of a benchmark run: one line per headline score, the overall score when there is one, the caveats shared by
 /// the scores, the per-part table, then (when `note`) the scale note once and the caveat legend if a mark was printed.
-/// When the hardware can run no part, that is the one line (`BENCH_NOT_SUPPORTED`): no scores, parts table or note.
+/// When the hardware can run no part (every entry of `parts` is not supported), that is the one line
+/// (`BENCH_NOT_SUPPORTED`): no scores, parts table or note. A headline whose parts are unsupported while others ran
+/// reads "not supported" among the other lines, and the parts table is shown.
 fn bench_end_lines(
     headlines: &[store::score::Headline],
     overall: Option<&store::score::RunScore>,
@@ -2307,7 +2319,7 @@ fn bench_end_lines(
     note: bool,
 ) -> Vec<String> {
     use store::score::{Caveat, NotScored, RunScore};
-    if store::score::all_not_supported(headlines) {
+    if store::score::all_parts_not_supported(parts) {
         return vec![store::score::BENCH_NOT_SUPPORTED.to_string()];
     }
     let mut lines = Vec::new();
@@ -2322,7 +2334,7 @@ fn bench_end_lines(
     };
     let text = |sc: &RunScore| match sc {
         RunScore::Scored { caveats, .. } if !caveats.is_empty() => format!("{} *", sc.text()),
-        RunScore::NotScored(NotScored::NotSupported { .. }) => "not supported".to_string(),
+        RunScore::NotScored(NotScored::NotSupported { .. }) => store::score::NOT_SUPPORTED.to_string(),
         RunScore::NotScored(n) => format!("— ({})", n.short()),
         scored => scored.text(),
     };
@@ -2364,7 +2376,7 @@ fn part_table_lines(parts: &[store::score::PartScore]) -> Vec<String> {
     let mut lines = vec!["parts:".to_string()];
     for (p, rate) in parts.iter().zip(&rates) {
         let score = match p.score {
-            _ if p.not_supported => "not supported".to_string(),
+            _ if p.not_supported => store::score::NOT_SUPPORTED.to_string(),
             Some(v) => format!("score {}", analysis::units::fmt_score(v)),
             None => "no reference".to_string(),
         };
@@ -2488,6 +2500,16 @@ mod tests {
             run_refusal(&r.id).as_deref(),
             Some("bench.cpu is a benchmark with fixed settings: use `stressbench bench cpu`")
         );
+        // Through the dispatch `main` uses: the refusal comes before anything is opened, and the exit code is 1.
+        let db = std::env::temp_dir().join(format!("sb-never-opened-{}.db", std::process::id()));
+        let res = super::dispatch_run(r, &db);
+        assert_eq!(
+            res.clone().err().as_deref(),
+            Some("bench.cpu is a benchmark with fixed settings: use `stressbench bench cpu`")
+        );
+        assert!(!db.exists());
+        assert_eq!(super::exit_value(res), 1);
+        assert_eq!(super::exit_value(Ok(0)), 0);
         let Ok(Cmd::Bench(super::BenchCmd::Cpu(c))) = bench_parsed(&["cpu"]) else { panic!("not bench cpu") };
         assert_eq!(super::bench_run_args("bench.cpu", None, c).unwrap().id, "bench.cpu");
     }
@@ -2536,6 +2558,59 @@ mod tests {
         let parts = vec![part("Cmp", 0.0, None, true), part("Ray", 0.0, None, true)];
         let lines = bench_end_lines(&heads, Some(&ns("Cmp")), &parts, true);
         assert_eq!(lines, [store::score::BENCH_NOT_SUPPORTED]);
+    }
+
+    fn part(key: &str, ops: f64, score: Option<f64>, not_supported: bool) -> store::score::PartScore {
+        store::score::PartScore {
+            key: key.into(),
+            name: key.into(),
+            unit: "ops".into(),
+            ops_per_sec: ops,
+            score,
+            not_supported,
+        }
+    }
+
+    #[test]
+    fn a_benchmark_block_with_one_unsupported_headline_and_no_caveat_has_no_marks() {
+        use super::bench_end_lines;
+        use store::score::{NotScored, RunScore};
+        let ns = RunScore::NotScored(NotScored::NotSupported { parts: vec!["Ray".into()] });
+        let heads = vec![headline("a", "Compute", scored(10_120.0, Vec::new())), headline("b", "Ray tracing", ns.clone())];
+        let parts = vec![part("Cmp", 5.0e6, Some(10_120.0), false), part("Ray", 0.0, None, true)];
+        let lines = bench_end_lines(&heads, Some(&ns), &parts, true);
+        assert_eq!(lines[..3], ["Compute: 10,120", "Ray tracing: not supported", "parts:"], "{lines:?}");
+        assert!(lines[3].starts_with("  Cmp  ") && lines[4].ends_with("—  not supported"), "{lines:?}");
+        assert!(lines[5].starts_with("scores: 10,000 = "), "{lines:?}");
+        assert_eq!(lines.len(), 6, "{lines:?}");
+        // No mark, no caveats line, no legend, no overall score.
+        let text = lines.join("\n");
+        assert!(!text.contains(" *") && !text.contains("caveats") && !text.contains("Overall"), "{text}");
+        assert!(!text.contains(store::score::CAVEAT_LEGEND), "{text}");
+    }
+
+    #[test]
+    fn every_headline_unsupported_but_a_part_ran_shows_the_headlines_and_the_parts_not_the_one_line() {
+        use super::bench_end_lines;
+        use store::score::{NotScored, RunScore};
+        // bench.storage with both write parts unsupported: the reads ran.
+        let ns = |p: &str| RunScore::NotScored(NotScored::NotSupported { parts: vec![p.into()] });
+        let heads = vec![headline("s", "Sequential", ns("Seq write")), headline("r", "Random", ns("Rand write"))];
+        let parts = vec![
+            part("Seq read", 7.0e9, Some(10_000.0), false),
+            part("Rand read", 2.0e5, Some(10_000.0), false),
+            part("Seq write", 0.0, None, true),
+            part("Rand write", 0.0, None, true),
+        ];
+        assert!(store::score::all_not_supported(&heads) && !store::score::all_parts_not_supported(&parts));
+        let lines = bench_end_lines(&heads, Some(&ns("Seq write")), &parts, true);
+        assert_eq!(lines[..3], ["Sequential: not supported", "Random: not supported", "parts:"], "{lines:?}");
+        assert!(lines[3].starts_with("  Seq read  ") && lines[3].ends_with("score 10,000"), "{lines:?}");
+        assert!(lines[4].starts_with("  Rand read  ") && lines[4].ends_with("score 10,000"), "{lines:?}");
+        assert!(lines[5].ends_with("—  not supported") && lines[6].ends_with("—  not supported"), "{lines:?}");
+        // No headline or overall score is a number: no scale note, no overall line, no one-line banner.
+        assert_eq!(lines.len(), 7, "{lines:?}");
+        assert!(!lines.iter().any(|l| l.contains("Overall") || l.contains(store::score::BENCH_NOT_SUPPORTED)), "{lines:?}");
     }
 
     #[test]
@@ -3656,6 +3731,26 @@ mod tests {
             cycle: Vec::new(),
         });
         live
+    }
+
+    #[test]
+    fn a_started_benchmark_sets_the_live_bench_flag_and_its_line_has_no_rate() {
+        for id in ["bench.cpu", "bench.memory", "bench.gpu", "bench.storage"] {
+            let mut live = live_started(id, "mixed", serde_json::json!({}));
+            assert!(live.bench, "{id}");
+            // The summed ops of different units are not shown as "ops": no unit text, no rate.
+            live.repeats_total = 3;
+            live.iterations = 12;
+            assert_eq!(live.progress_line(2.0, 5_000_000), "[t=2.0s rep 1/3] iters 12  errors 0", "{id}");
+        }
+        // Any other workload, a plugin "bench.x" included, keeps its rate.
+        for id in ["cpu.heat", "bench.x"] {
+            let mut live = live_started(id, "FLOP", serde_json::json!({}));
+            assert!(!live.bench, "{id}");
+            live.repeats_total = 3;
+            live.iterations = 12;
+            assert!(live.progress_line(2.0, 5_000_000).contains(&analysis::units::fmt_rate(5_000_000.0, "FLOP")), "{id}");
+        }
     }
 
     #[test]
