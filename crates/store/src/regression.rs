@@ -13,7 +13,7 @@ use crate::{
     RepeatClock, RoleClocks, RunDetail, RunId, ScanIter, Store, StoreError, TelemetryRow, is_gpu_workload, roles_of_json,
     stressed_gpu_json,
 };
-use crate::score::{RunScore, pooled_caveats, pooled_score, score_cell};
+use crate::score::{Headline, NotScored, RunScore, pooled_caveats, pooled_score, score_cell};
 use analysis::units::fmt_rate;
 use analysis::{ConfigSeries, ConfigVerdict, Progression, RegressionKind, RegressionParams, Verdict, analyze_progression};
 use serde::{Deserialize, Serialize};
@@ -223,6 +223,159 @@ impl RegressionInput {
             config_score_caveats,
         }
     }
+}
+
+/// One run of a benchmark regression: its label and its headlines (as computed by `row_to_run`).
+#[derive(Debug, Clone, PartialEq)]
+pub struct BenchRun {
+    /// The run.
+    pub run_id: RunId,
+    /// Its label.
+    pub label: Option<String>,
+    /// Its headline scores, in the benchmark's group order.
+    pub headlines: Vec<Headline>,
+}
+
+/// Selected benchmark runs, ready for a pure report (the GUI caches it like [`RegressionInput`]).
+#[derive(Debug, Clone, PartialEq)]
+pub struct BenchRegressionInput {
+    /// The one workload of all runs.
+    pub workload_id: String,
+    /// `req.labels` (progression order when non-empty).
+    pub labels: Vec<String>,
+    /// Runs in ascending id.
+    pub runs: Vec<BenchRun>,
+    /// Drop notes (and the link-change note).
+    pub notes: Vec<CompareNote>,
+    /// Some(description) only when `allow_mixed` was set and the configurations differ.
+    pub mixed: Option<String>,
+}
+
+/// One config (label) of one headline.
+#[derive(Debug, Clone, PartialEq)]
+pub struct HeadlineConfig {
+    /// A member run has this headline "not supported": the config is skipped (no samples, never peak or regression).
+    pub not_supported: bool,
+    /// `pooled_score` of the members' headline scores (None if not every member is scored, or not_supported).
+    pub score: Option<f64>,
+    /// `pooled_caveats` of the same; empty when `score` is None.
+    pub score_caveats: Vec<String>,
+}
+
+/// The progression of one headline score over the configs.
+#[derive(Debug, Clone, PartialEq)]
+pub struct HeadlineRegression {
+    /// Headline key (`analysis::bench::BenchGroup::key`).
+    pub key: String,
+    /// Display name.
+    pub name: String,
+    /// `analyze_progression` over the headline's per-repeat scores (no clock): configs in progression order.
+    pub progression: Progression,
+    /// Same order and length as `progression.configs`.
+    pub configs: Vec<HeadlineConfig>,
+}
+
+/// Progression analysis of the headline scores of the selected benchmark runs.
+#[derive(Debug, Clone, PartialEq)]
+pub struct BenchRegressionReport {
+    /// The one workload of all runs.
+    pub workload_id: String,
+    /// Parameters the progressions were computed with (`clock_tol_pct` is unused: no clock).
+    pub params: RegressionParams,
+    /// One progression per headline, in the benchmark's group order. The overall score is never part of it.
+    pub headlines: Vec<HeadlineRegression>,
+    /// Every run used, ascending run id.
+    pub runs: Vec<BenchRun>,
+    /// Dropped runs and unmatched labels.
+    pub notes: Vec<CompareNote>,
+    /// Some(description) only when `allow_mixed` was set and the configurations differ.
+    pub mixed: Option<String>,
+}
+
+/// The headline of `key` of one run; a run that has none (another version, a malformed row) counts as no data.
+fn bench_run_score<'a>(r: &'a BenchRun, key: &str, none: &'a RunScore) -> &'a RunScore {
+    r.headlines.iter().find(|h| h.key == key).map_or(none, |h| &h.score)
+}
+
+impl BenchRegressionInput {
+    /// Pure: groups by label, builds one config series per headline and runs the progression analysis on each. No I/O.
+    pub fn report(&self, params: &RegressionParams) -> BenchRegressionReport {
+        let mut configs: Vec<(Option<String>, Vec<&BenchRun>)> = Vec::new();
+        for r in &self.runs {
+            match configs.iter_mut().find(|(l, _)| *l == r.label) {
+                Some((_, members)) => members.push(r),
+                None => configs.push((r.label.clone(), vec![r])),
+            }
+        }
+        let mut notes = self.notes.clone();
+        if !self.labels.is_empty() {
+            for l in &self.labels {
+                if !configs.iter().any(|(c, _)| c.as_deref() == Some(l.as_str())) {
+                    notes.push(CompareNote::NoRunsForLabel(l.clone()));
+                }
+            }
+            configs.sort_by_key(|(l, _)| {
+                l.as_ref().and_then(|l| self.labels.iter().position(|x| x == l)).unwrap_or(usize::MAX)
+            });
+        }
+        let none = RunScore::NotScored(NotScored::NoData);
+        let groups = analysis::bench::bench_def(&self.workload_id).map_or(&[][..], |d| d.groups);
+        let headlines = groups
+            .iter()
+            .map(|g| {
+                let mut series = Vec::with_capacity(configs.len());
+                let mut cfgs = Vec::with_capacity(configs.len());
+                for (label, members) in &configs {
+                    let scores: Vec<&RunScore> = members.iter().map(|r| bench_run_score(r, g.key, &none)).collect();
+                    let unsupported = |s: &&RunScore| matches!(s, RunScore::NotScored(NotScored::NotSupported { .. }));
+                    let not_supported = scores.iter().any(unsupported);
+                    let mut samples = Vec::new();
+                    if !not_supported {
+                        for s in &scores {
+                            if let RunScore::Scored { repeat_scores, .. } = s {
+                                samples.extend_from_slice(repeat_scores);
+                            }
+                        }
+                    }
+                    let (score, score_caveats) = match pooled_score(scores.iter().copied()) {
+                        Some(v) if !not_supported => (Some(v), pooled_caveats(scores.iter().copied())),
+                        _ => (None, Vec::new()),
+                    };
+                    series.push(ConfigSeries {
+                        label: label.clone(),
+                        run_ids: members.iter().map(|r| r.run_id).collect(),
+                        ops_per_sec: samples,
+                        clock_mhz: Vec::new(),
+                        ops_per_mhz: Vec::new(),
+                    });
+                    cfgs.push(HeadlineConfig { not_supported, score, score_caveats });
+                }
+                HeadlineRegression {
+                    key: g.key.to_string(),
+                    name: g.name.to_string(),
+                    progression: analyze_progression(&series, params),
+                    configs: cfgs,
+                }
+            })
+            .collect();
+        BenchRegressionReport {
+            workload_id: self.workload_id.clone(),
+            params: *params,
+            headlines,
+            runs: self.runs.clone(),
+            notes,
+            mixed: self.mixed.clone(),
+        }
+    }
+}
+
+/// Stress or benchmark regression input, chosen by the selected runs' workload.
+#[derive(Debug, Clone, PartialEq)]
+pub enum AnyRegressionInput {
+    /// A stress workload: the clock-normalised throughput progression.
+    Stress(RegressionInput),
+    /// A benchmark: one progression per headline score.
+    Bench(BenchRegressionInput),
 }
 
 /// Core index N of an `{amd|intel}.core{N}_active_clock` channel id. Swap point (1/2) for a future
@@ -569,8 +722,8 @@ pub fn missing_clock_line(run: &RunPoints) -> Option<String> {
     ))
 }
 
-/// The error of a regression analysis over benchmark runs: their summed ops/s adds different units, so no verdict is
-/// drawn from it; their headline scores are compared instead.
+/// The error of a stress regression analysis over benchmark runs: their summed ops/s adds different units, so no
+/// verdict is drawn from it; use `any_regression_input` for benchmark runs (one verdict per headline score).
 pub const NOT_FOR_BENCHMARKS: &str =
     "not available for benchmarks: compare their headline scores with `stressbench compare`";
 
@@ -624,6 +777,9 @@ pub const COLUMNS: [&str; 9] = [
 /// Hint shown when a config has fewer than two repeats.
 pub const FEW_REPEATS_HINT: &str =
     "hint: each config needs 2+ repeats; add runs or use --repeats";
+
+/// Hint shown when a benchmark headline has fewer than two repeat scores in a label (benchmarks have fixed repeats).
+pub const BENCH_FEW_REPEATS_HINT: &str = "hint: each label needs 2+ repeat scores per headline; add benchmark runs";
 
 /// True when any config lacks the >= 2 repeats the analysis needs.
 pub fn needs_more_repeats(r: &RegressionReport) -> bool {
@@ -710,6 +866,86 @@ pub fn summary_line(r: &RegressionReport) -> String {
             None => "No regression detected; no config has >= 2 repeats".into(),
         },
     }
+}
+
+/// Verdict text of config `i` of a headline: "skipped (not supported)" when the config is not supported, "regression"
+/// for any regression verdict, otherwise [`verdict_text`] ("baseline", "insufficient data", "improved", "no
+/// significant change").
+pub fn headline_verdict_text(h: &HeadlineRegression, i: usize) -> String {
+    if h.configs[i].not_supported {
+        return "skipped (not supported)".into();
+    }
+    match h.progression.configs[i].verdict {
+        Verdict::Regression(_) => "regression".into(),
+        _ => verdict_text(&h.progression.configs[i]),
+    }
+}
+
+/// Machine key of [`headline_verdict_text`]: "skipped_not_supported", "regression", else [`Verdict::key`].
+pub fn headline_verdict_key(h: &HeadlineRegression, i: usize) -> &'static str {
+    if h.configs[i].not_supported {
+        return "skipped_not_supported";
+    }
+    match h.progression.configs[i].verdict {
+        Verdict::Regression(_) => "regression",
+        v => v.key(),
+    }
+}
+
+/// Column headers of a headline table (CLI); the GUI uses its own short headers.
+pub const HEADLINE_COLUMNS: [&str; 5] = ["Config", "n", "score ± CI95", "Δ score vs peak %", "verdict"];
+
+/// The score of config `i` of a headline as a cell: the rounded score (" *" when caveated), "—" when it has none.
+fn headline_score_cell(h: &HeadlineRegression, i: usize) -> String {
+    let c = &h.configs[i];
+    c.score.map_or_else(|| "—".to_string(), |v| score_cell(v, &c.score_caveats))
+}
+
+/// The cells of the table row of config `i` of a headline after the label, in [`HEADLINE_COLUMNS`] order (4 cells):
+/// n; the score cell with " ±x.x%" (CI95 half of the repeat-score mean over the mean, only when n >= 2 and the mean is
+/// not 0; "—" when there is no score); Δ score vs peak ("+x.xx" or "—"); [`headline_verdict_text`].
+pub fn headline_row_cells(h: &HeadlineRegression, i: usize) -> Vec<String> {
+    let c = &h.progression.configs[i];
+    let mut score = headline_score_cell(h, i);
+    if let Some(o) = c.ops.filter(|o| o.n >= 2 && o.mean != 0.0 && h.configs[i].score.is_some()) {
+        score.push_str(&format!(" ±{:.1}%", o.ci95_half / o.mean.abs() * 100.0));
+    }
+    vec![
+        c.ops.map_or(0, |o| o.n).to_string(),
+        score,
+        opt_fmt(c.vs_peak.map(|w| w.diff_pct), |v| format!("{v:+.2}")),
+        headline_verdict_text(h, i),
+    ]
+}
+
+/// The one-line summary under a headline table: "not supported" when every config is not supported; otherwise like
+/// [`summary_line`] but on scores ("Peak before regression: <label> (<score>); first regression: <label> —
+/// regression", "No regression detected; peak: <label>" or "No regression detected; no config has >= 2 repeats").
+pub fn headline_summary_line(h: &HeadlineRegression) -> String {
+    if !h.configs.is_empty() && h.configs.iter().all(|c| c.not_supported) {
+        return "not supported".into();
+    }
+    let p = &h.progression;
+    match (p.first_regression, p.peak_before_regression) {
+        (Some(f), Some(pk)) => format!(
+            "Peak before regression: {} ({}); first regression: {} — {}",
+            label_text(&p.configs[pk].label),
+            headline_score_cell(h, pk),
+            label_text(&p.configs[f].label),
+            headline_verdict_text(h, f)
+        ),
+        _ => match p.overall_peak {
+            Some(i) => format!("No regression detected; peak: {}", label_text(&p.configs[i].label)),
+            None => "No regression detected; no config has >= 2 repeats".into(),
+        },
+    }
+}
+
+/// True when any config of any headline, not counting the not-supported ones, has fewer than two repeat scores.
+pub fn bench_needs_more_repeats(r: &BenchRegressionReport) -> bool {
+    r.headlines.iter().any(|h| {
+        h.progression.configs.iter().zip(&h.configs).any(|(c, hc)| !hc.not_supported && c.ops.is_none_or(|o| o.n < 2))
+    })
 }
 
 impl NoClockReason {
@@ -893,16 +1129,23 @@ impl Store {
         Ok(DerivedScan { repeat_clocks, core_map, role_clocks })
     }
 
-    /// Selects runs like [`Store::compare`] (`req.baseline` is ignored) and loads their per-repeat points.
+    /// Selects runs like [`Store::compare`] (`req.baseline` is ignored) and loads their per-repeat points. Refuses
+    /// benchmark runs ([`NOT_FOR_BENCHMARKS`]): use [`Store::any_regression_input`] for those.
     pub fn regression_input(&self, req: &CompareRequest) -> Result<RegressionInput, CompareError> {
         let refuse = || CompareError::from(StoreError::Compare(NOT_FOR_BENCHMARKS.to_string()));
         if req.workload_id.as_deref().is_some_and(analysis::bench::is_benchmark) {
             return Err(refuse());
         }
-        let Loaded { rows, mut notes, workload_id, mixed } = self.load_rows(req)?;
-        if analysis::bench::is_benchmark(&workload_id) {
-            return Err(CompareError { error: refuse().error, notes });
+        let loaded = self.load_rows(req)?;
+        if analysis::bench::is_benchmark(&loaded.workload_id) {
+            return Err(CompareError { error: refuse().error, notes: loaded.notes });
         }
+        self.stress_regression_input(req, loaded)
+    }
+
+    /// The per-repeat points of the (non-benchmark) runs of `loaded`.
+    fn stress_regression_input(&self, req: &CompareRequest, loaded: Loaded) -> Result<RegressionInput, CompareError> {
+        let Loaded { rows, mut notes, workload_id, mixed } = loaded;
         let ops_unit = common_ops_unit(&rows);
         let run_units: Vec<(RunId, Option<String>)> = rows.iter().map(|r| (r.id, r.ops_unit.clone())).collect();
         let run_scores: Vec<(RunId, RunScore)> = rows.iter().map(|r| (r.id, r.score.clone())).collect();
@@ -915,6 +1158,26 @@ impl Store {
             notes.push(CompareNote::LinkChanged(c));
         }
         Ok(RegressionInput { workload_id, labels: req.labels.clone(), runs, notes, mixed, ops_unit, run_units, run_scores })
+    }
+
+    /// Selects runs like [`Store::regression_input`], but also accepts benchmark runs: the selected runs' workload
+    /// decides between the stress input and the benchmark input (headline scores per run, no per-repeat clock scan).
+    pub fn any_regression_input(&self, req: &CompareRequest) -> Result<AnyRegressionInput, CompareError> {
+        let loaded = self.load_rows(req)?;
+        if !analysis::bench::is_benchmark(&loaded.workload_id) {
+            return self.stress_regression_input(req, loaded).map(AnyRegressionInput::Stress);
+        }
+        let Loaded { rows, mut notes, workload_id, mixed } = loaded;
+        let runs: Vec<BenchRun> = rows
+            .iter()
+            .map(|r| BenchRun { run_id: r.id, label: r.label.clone(), headlines: r.headlines.clone() })
+            .collect();
+        let ids: Vec<RunId> = runs.iter().map(|r| r.run_id).collect();
+        if let Ok(Some(c)) = self.link_change(&ids) {
+            notes.push(CompareNote::LinkChanged(c));
+        }
+        let labels = req.labels.clone();
+        Ok(AnyRegressionInput::Bench(BenchRegressionInput { workload_id, labels, runs, notes, mixed }))
     }
 
     /// `regression_input(req)?.report(params)`. Config order is `req.labels` if non-empty, else ascending by each
@@ -1328,5 +1591,187 @@ mod tests {
         assert_eq!(row_cells(&r, 0)[7], "baseline");
         assert_eq!(row_cells(&r, 1)[7], UNITS_DIFFER);
         assert_eq!(row_cells(&r, 2)[7], UNITS_DIFFER);
+    }
+
+    fn scored_repeats(v: &[f64], caveats: Vec<crate::score::Caveat>) -> RunScore {
+        let score = v.iter().sum::<f64>() / v.len() as f64;
+        RunScore::Scored { score, repeat_scores: v.to_vec(), ci95_half: None, caveats }
+    }
+
+    fn not_supported() -> RunScore {
+        RunScore::NotScored(NotScored::NotSupported { parts: vec!["Single-thread".into()] })
+    }
+
+    fn bench_run(id: RunId, label: &str, single: RunScore, multi: RunScore) -> BenchRun {
+        let h = |key: &str, name: &str, score| Headline { key: key.into(), name: name.into(), score };
+        BenchRun {
+            run_id: id,
+            label: Some(label.into()),
+            headlines: vec![h("single", "Single-thread", single), h("multi", "Multi-thread", multi)],
+        }
+    }
+
+    fn bench_input(labels: &[&str], runs: Vec<BenchRun>) -> BenchRegressionInput {
+        BenchRegressionInput {
+            workload_id: "bench.cpu".into(),
+            labels: labels.iter().map(|l| l.to_string()).collect(),
+            runs,
+            notes: Vec::new(),
+            mixed: None,
+        }
+    }
+
+    const MULTI_FLAT: [f64; 3] = [20_005.0, 19_990.0, 20_000.0];
+
+    /// before 10,120 / after 9,700 on single-thread (-4.2 %), multi-thread unchanged.
+    fn before_after() -> BenchRegressionReport {
+        let multi = || scored_repeats(&MULTI_FLAT, Vec::new());
+        bench_input(
+            &[],
+            vec![
+                bench_run(1, "before", scored_repeats(&[10_100.0, 10_120.0, 10_140.0], Vec::new()), multi()),
+                bench_run(2, "after", scored_repeats(&[9_680.0, 9_700.0, 9_720.0], Vec::new()), multi()),
+            ],
+        )
+        .report(&RegressionParams::default())
+    }
+
+    #[test]
+    fn a_benchmark_report_has_one_verdict_per_headline_and_none_for_the_overall_score() {
+        let r = before_after();
+        assert_eq!(r.headlines.iter().map(|h| h.name.as_str()).collect::<Vec<_>>(), ["Single-thread", "Multi-thread"]);
+        let (single, multi) = (&r.headlines[0], &r.headlines[1]);
+        let texts = |h: &HeadlineRegression| (0..2).map(|i| headline_verdict_text(h, i)).collect::<Vec<_>>();
+        assert_eq!(texts(single), ["baseline", "regression"]);
+        assert_eq!(texts(multi), ["baseline", "no significant change"]);
+        let keys = |h: &HeadlineRegression| (0..2).map(|i| headline_verdict_key(h, i)).collect::<Vec<_>>();
+        assert_eq!(keys(single), ["baseline", "regression"]);
+        assert_eq!(keys(multi), ["baseline", "no_significant_change"]);
+        assert_eq!((single.progression.first_regression, single.progression.peak_before_regression), (Some(1), Some(0)));
+        assert_eq!(multi.progression.first_regression, None);
+        assert_eq!(headline_row_cells(single, 0), ["3", "10,120 ±0.5%", "—", "baseline"]);
+        assert_eq!(headline_row_cells(single, 1), ["3", "9,700 ±0.5%", "-4.15", "regression"]);
+        assert_eq!(
+            headline_summary_line(single),
+            "Peak before regression: before (10,120); first regression: after — regression"
+        );
+        assert_eq!(headline_summary_line(multi), "No regression detected; peak: before");
+        assert!(!bench_needs_more_repeats(&r));
+    }
+
+    #[test]
+    fn the_configs_of_a_headline_follow_the_label_order_and_a_missing_label_is_noted() {
+        let multi = || scored_repeats(&MULTI_FLAT, Vec::new());
+        let single = |v: f64| scored_repeats(&[v - 20.0, v, v + 20.0], Vec::new());
+        let input = bench_input(
+            &["after", "gone", "before"],
+            vec![bench_run(1, "before", single(10_000.0), multi()), bench_run(2, "after", single(10_100.0), multi())],
+        );
+        let r = input.report(&RegressionParams::default());
+        let labels: Vec<_> = r.headlines[0].progression.configs.iter().map(|c| c.label.clone().unwrap()).collect();
+        assert_eq!(labels, ["after", "before"]);
+        assert_eq!(r.notes, vec![CompareNote::NoRunsForLabel("gone".into())]);
+        // Without labels the configs come in first-seen (ascending run id) order.
+        let r = bench_input(&[], input.runs.clone()).report(&RegressionParams::default());
+        assert_eq!(r.headlines[0].progression.configs[0].label.as_deref(), Some("before"));
+        assert!(r.notes.is_empty());
+    }
+
+    #[test]
+    fn a_not_supported_config_has_no_samples_and_is_never_peak_or_regression() {
+        let multi = || scored_repeats(&MULTI_FLAT, Vec::new());
+        let ok = |v: f64| scored_repeats(&[v - 20.0, v, v + 20.0], Vec::new());
+        // Not supported first: the next config is the baseline.
+        let r = bench_input(
+            &[],
+            vec![bench_run(1, "a", not_supported(), multi()), bench_run(2, "b", ok(10_000.0), multi())],
+        )
+        .report(&RegressionParams::default());
+        let h = &r.headlines[0];
+        assert!(h.configs[0].not_supported && h.configs[0].score.is_none() && h.progression.configs[0].ops.is_none());
+        assert_eq!(headline_verdict_text(h, 0), "skipped (not supported)");
+        assert_eq!(headline_verdict_key(h, 0), "skipped_not_supported");
+        assert_eq!(headline_verdict_text(h, 1), "baseline");
+        assert_eq!(h.progression.overall_peak, Some(1));
+        assert_eq!(headline_row_cells(h, 0), ["0", "—", "—", "skipped (not supported)"]);
+        // The other headline of the same runs is untouched.
+        assert!(!r.headlines[1].configs[0].not_supported);
+        assert_eq!(headline_verdict_text(&r.headlines[1], 0), "baseline");
+        // Not supported after a peak (and before a drop): never the first regression, the peak stays the first config.
+        let r = bench_input(
+            &[],
+            vec![
+                bench_run(1, "a", ok(10_000.0), multi()),
+                bench_run(2, "b", not_supported(), multi()),
+                bench_run(3, "c", ok(9_000.0), multi()),
+            ],
+        )
+        .report(&RegressionParams::default());
+        let h = &r.headlines[0];
+        assert_eq!(h.progression.first_regression, Some(2));
+        assert_eq!(h.progression.peak_before_regression, Some(0));
+        assert_eq!((0..3).map(|i| headline_verdict_key(h, i)).collect::<Vec<_>>(), ["baseline", "skipped_not_supported", "regression"]);
+        // A skipped config never asks for more repeats; a one-repeat config does.
+        assert!(!bench_needs_more_repeats(&r));
+        let one = bench_input(&[], vec![bench_run(1, "a", scored_repeats(&[1.0], Vec::new()), multi())]);
+        assert!(bench_needs_more_repeats(&one.report(&RegressionParams::default())));
+    }
+
+    #[test]
+    fn a_headline_that_is_not_supported_in_every_config_says_so_in_its_summary() {
+        let multi = || scored_repeats(&MULTI_FLAT, Vec::new());
+        let r = bench_input(
+            &[],
+            vec![bench_run(1, "a", not_supported(), multi()), bench_run(2, "b", not_supported(), multi())],
+        )
+        .report(&RegressionParams::default());
+        assert_eq!(headline_summary_line(&r.headlines[0]), "not supported");
+        assert_eq!(headline_summary_line(&r.headlines[1]), "No regression detected; peak: a");
+        assert!(r.headlines[0].progression.overall_peak.is_none() && r.headlines[0].progression.first_regression.is_none());
+    }
+
+    #[test]
+    fn a_caveated_headline_score_keeps_its_star_and_still_gets_a_verdict() {
+        use crate::score::Caveat;
+        let multi = || scored_repeats(&MULTI_FLAT, Vec::new());
+        let r = bench_input(
+            &[],
+            vec![
+                bench_run(1, "a", scored_repeats(&[9_980.0, 10_000.0, 10_020.0], Vec::new()), multi()),
+                bench_run(2, "b", scored_repeats(&[8_980.0, 9_000.0, 9_020.0], vec![Caveat::Errors]), multi()),
+            ],
+        )
+        .report(&RegressionParams::default());
+        let h = &r.headlines[0];
+        assert_eq!(h.configs[1].score_caveats, ["errors"]);
+        assert_eq!(headline_row_cells(h, 1), ["3", "9,000 * ±0.6%", "-10.00", "regression"]);
+        assert_eq!(headline_summary_line(h), "Peak before regression: a (10,000); first regression: b — regression");
+        // A starred peak keeps its star in the summary.
+        let r = bench_input(
+            &[],
+            vec![
+                bench_run(1, "a", scored_repeats(&[9_980.0, 10_000.0, 10_020.0], vec![Caveat::Unfinished]), multi()),
+                bench_run(2, "b", scored_repeats(&[8_980.0, 9_000.0, 9_020.0], Vec::new()), multi()),
+            ],
+        )
+        .report(&RegressionParams::default());
+        assert_eq!(
+            headline_summary_line(&r.headlines[0]),
+            "Peak before regression: a (10,000 *); first regression: b — regression"
+        );
+    }
+
+    #[test]
+    fn a_member_without_a_score_leaves_the_config_unscored_but_keeps_the_samples_of_the_others() {
+        let multi = || scored_repeats(&MULTI_FLAT, Vec::new());
+        let mut run2 = bench_run(2, "a", scored_repeats(&[10_000.0, 10_010.0], Vec::new()), multi());
+        run2.headlines.retain(|h| h.key != "single");
+        let r = bench_input(&[], vec![bench_run(1, "a", scored_repeats(&[10_000.0, 10_020.0], Vec::new()), multi()), run2])
+            .report(&RegressionParams::default());
+        let h = &r.headlines[0];
+        assert_eq!(h.configs[0].score, None);
+        assert!(h.configs[0].score_caveats.is_empty());
+        assert_eq!(h.progression.configs[0].ops.map(|o| o.n), Some(2));
+        assert_eq!(headline_row_cells(h, 0)[1], "—");
     }
 }

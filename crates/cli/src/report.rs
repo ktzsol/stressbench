@@ -617,6 +617,130 @@ fn regress_json(r: &RegressionReport) -> Value {
     })
 }
 
+/// A text table: first and last column left-aligned, the others right-aligned, two spaces between columns, `indent`
+/// before every line, trailing blanks trimmed.
+fn table_text(rows: &[Vec<String>], indent: &str) -> String {
+    let cols = rows.first().map_or(0, Vec::len);
+    let widths: Vec<usize> = (0..cols).map(|j| rows.iter().map(|r| r[j].chars().count()).max().unwrap_or(0)).collect();
+    let mut s = String::new();
+    for row in rows {
+        let cells: Vec<String> = row
+            .iter()
+            .enumerate()
+            .map(|(j, c)| {
+                let pad = " ".repeat(widths[j] - c.chars().count());
+                if j == 0 || j == row.len() - 1 { format!("{c}{pad}") } else { format!("{pad}{c}") }
+            })
+            .collect();
+        s.push_str(indent);
+        s.push_str(cells.join("  ").trim_end());
+        s.push('\n');
+    }
+    s
+}
+
+/// Text of a benchmark regression report: one table per headline score, no overall score and no clock.
+fn bench_regress_text(r: &store::BenchRegressionReport) -> String {
+    let configs = r.headlines.first().map_or(0, |h| h.configs.len());
+    let (id, drop) = (&r.workload_id, r.params.drop_pct);
+    let mut s = format!("Benchmark {id} — headline scores of {configs} configs (drop ≥ {drop} %)\n");
+    for h in &r.headlines {
+        let mut rows: Vec<Vec<String>> = vec![regression::HEADLINE_COLUMNS.iter().map(|c| (*c).to_string()).collect()];
+        for (i, c) in h.progression.configs.iter().enumerate() {
+            let mark = if h.progression.peak_before_regression == Some(i) { " *" } else { "" };
+            let mut row = vec![format!("{}{mark}", regression::label_text(&c.label))];
+            row.extend(regression::headline_row_cells(h, i));
+            rows.push(row);
+        }
+        s.push_str(&format!("\n{}\n", h.name));
+        s.push_str(&table_text(&rows, "  "));
+        s.push_str(&format!("  {}\n", regression::headline_summary_line(h)));
+    }
+    if r.headlines.iter().flat_map(|h| &h.configs).any(|c| c.score.is_some()) {
+        s.push_str(&store::score::reference_note());
+        s.push('\n');
+    }
+    // The caveats of a label, over all its headlines, in the order errors, incomplete, custom settings.
+    let caveats_of = |i: usize| -> Vec<&str> {
+        ["errors", "incomplete", "custom settings"]
+            .into_iter()
+            .filter(|c| r.headlines.iter().any(|h| h.configs[i].score_caveats.iter().any(|x| x == c)))
+            .collect()
+    };
+    if r.headlines.iter().flat_map(|h| &h.configs).any(|c| !c.score_caveats.is_empty()) {
+        s.push_str(CAVEAT_LEGEND);
+        s.push('\n');
+        if let Some(first) = r.headlines.first() {
+            for (i, c) in first.progression.configs.iter().enumerate().filter(|(i, _)| !caveats_of(*i).is_empty()) {
+                let label = regression::label_text(&c.label);
+                s.push_str(&format!("  {label}: with caveats: {}\n", caveats_of(i).join(", ")));
+            }
+        }
+    }
+    s
+}
+
+/// JSON of a benchmark regression report; non-finite numbers render as null.
+fn bench_regress_json(r: &store::BenchRegressionReport) -> Value {
+    let headlines: Vec<Value> = r
+        .headlines
+        .iter()
+        .map(|h| {
+            let p = &h.progression;
+            let label_of = |i: Option<usize>| i.map_or(Value::Null, |i| json!(p.configs[i].label));
+            let configs: Vec<Value> = p
+                .configs
+                .iter()
+                .enumerate()
+                .map(|(i, c)| {
+                    json!({
+                        "label": c.label,
+                        "run_ids": c.run_ids,
+                        "n": c.ops.map_or(0, |o| o.n),
+                        "score": h.configs[i].score,
+                        "score_caveats": h.configs[i].score_caveats,
+                        "ci95_half": c.ops.map(|o| o.ci95_half),
+                        "vs_peak_pct": c.vs_peak.map(|w| w.diff_pct),
+                        "not_supported": h.configs[i].not_supported,
+                        "verdict": regression::headline_verdict_key(h, i),
+                        "verdict_text": regression::headline_verdict_text(h, i),
+                    })
+                })
+                .collect();
+            json!({
+                "key": h.key,
+                "name": h.name,
+                "configs": configs,
+                "overall_peak": p.overall_peak,
+                "overall_peak_label": label_of(p.overall_peak),
+                "first_regression": p.first_regression,
+                "first_regression_label": label_of(p.first_regression),
+                "peak_before_regression": p.peak_before_regression,
+                "peak_before_regression_label": label_of(p.peak_before_regression),
+                "summary": regression::headline_summary_line(h),
+            })
+        })
+        .collect();
+    json!({
+        "workload_id": r.workload_id,
+        "params": {"drop_pct": r.params.drop_pct},
+        "headlines": headlines,
+        "runs": r.runs.iter().map(|run| json!({"run_id": run.run_id, "label": run.label})).collect::<Vec<_>>(),
+        "notes": r.notes.iter().map(ToString::to_string).collect::<Vec<_>>(),
+        "mixed": r.mixed,
+    })
+}
+
+/// Prints the notes of a regression report to stderr: drop notes, the mixed-configuration warning, then label notes.
+fn print_regress_notes(notes: &[CompareNote], mixed: &Option<String>) {
+    let is_label_note = |n: &&CompareNote| matches!(n, CompareNote::NoRunsForLabel(_));
+    notes.iter().filter(|n| !is_label_note(n)).for_each(print_note);
+    if let Some(desc) = mixed {
+        eprintln!("warning: {desc}");
+    }
+    notes.iter().filter(is_label_note).for_each(print_note);
+}
+
 /// Runs `regress` and prints the result to stdout.
 pub fn run_regress(store: &Store, a: &RegressArgs) -> Result<(), ReportError> {
     if !(a.drop_pct.is_finite() && a.drop_pct > 0.0) {
@@ -635,8 +759,8 @@ pub fn run_regress(store: &Store, a: &RegressArgs) -> Result<(), ReportError> {
         allow_mixed: a.allow_mixed,
     };
     let params = RegressionParams { drop_pct: a.drop_pct, clock_tol_pct: a.clock_tol_pct };
-    let report = match store.regression(&req, &params) {
-        Ok(r) => r,
+    let input = match store.any_regression_input(&req) {
+        Ok(i) => i,
         Err(e) => {
             e.notes.iter().for_each(print_note);
             return match e.error {
@@ -645,19 +769,31 @@ pub fn run_regress(store: &Store, a: &RegressArgs) -> Result<(), ReportError> {
             };
         }
     };
-    let is_label_note = |n: &&CompareNote| matches!(n, CompareNote::NoRunsForLabel(_));
-    report.notes.iter().filter(|n| !is_label_note(n)).for_each(print_note);
-    if let Some(desc) = &report.mixed {
-        eprintln!("warning: {desc}");
-    }
-    report.notes.iter().filter(is_label_note).for_each(print_note);
-    if regression::needs_more_repeats(&report) {
-        eprintln!("{}", regression::FEW_REPEATS_HINT);
-    }
-    if a.json {
-        println!("{}", serde_json::to_string_pretty(&regress_json(&report))?);
-    } else {
-        print!("{}", regress_text(&report));
+    match input {
+        store::AnyRegressionInput::Stress(input) => {
+            let report = input.report(&params);
+            print_regress_notes(&report.notes, &report.mixed);
+            if regression::needs_more_repeats(&report) {
+                eprintln!("{}", regression::FEW_REPEATS_HINT);
+            }
+            if a.json {
+                println!("{}", serde_json::to_string_pretty(&regress_json(&report))?);
+            } else {
+                print!("{}", regress_text(&report));
+            }
+        }
+        store::AnyRegressionInput::Bench(input) => {
+            let report = input.report(&params);
+            print_regress_notes(&report.notes, &report.mixed);
+            if regression::bench_needs_more_repeats(&report) {
+                eprintln!("{}", regression::BENCH_FEW_REPEATS_HINT);
+            }
+            if a.json {
+                println!("{}", serde_json::to_string_pretty(&bench_regress_json(&report))?);
+            } else {
+                print!("{}", bench_regress_text(&report));
+            }
+        }
     }
     Ok(())
 }
@@ -784,9 +920,20 @@ fn track_text(r: &store::TrackReport, max_age_days: Option<f64>) -> String {
         }
         let a = &se.analysis;
         if bench {
-            s.push_str(
-                "  no ops/s trend for a benchmark: its headline scores are compared with `stressbench compare`\n",
-            );
+            // The summed ops/s of a benchmark mean nothing: each headline score is trended on its own.
+            for t in &se.headline_trends {
+                if t.not_supported {
+                    s.push_str(&format!("  {:<13} not supported\n", t.name));
+                    continue;
+                }
+                let m = &t.metric;
+                let change = match &m.trend {
+                    Some(tr) => format!("{:+.2} %", tr.total_pct),
+                    None => "n/a".to_string(),
+                };
+                let verdict = m.verdict.map_or("n/a", |v| v.key());
+                s.push_str(&format!("  {:<13} n {:<3} {change:<12} {verdict}\n", t.name, m.n));
+            }
         } else {
             s.push_str(&metric_line("ops/s", &a.ops, "%", false));
             s.push_str(&metric_line("clock MHz", &a.clock, "%", false));
@@ -798,6 +945,11 @@ fn track_text(r: &store::TrackReport, max_age_days: Option<f64>) -> String {
         }
         for v in &a.verdicts {
             s.push_str(&format!("  => {}\n", analysis::longitudinal::long_verdict_text(v)));
+        }
+        for t in &se.headline_trends {
+            if let Some(v) = t.verdict.as_ref().filter(|_| !t.not_supported) {
+                s.push_str(&format!("  => {}: {}\n", t.name, analysis::longitudinal::long_verdict_text(v)));
+            }
         }
         for t in &se.thermal {
             for v in &t.analysis.verdicts {
@@ -2060,6 +2212,7 @@ mod tests {
             link_note: None,
             thermal: vec![],
             role: None,
+            headline_trends: Vec::new(),
         }
     }
 
@@ -2132,24 +2285,70 @@ mod tests {
         store::TrackReport { label: "baseline".into(), series, notes: Vec::new(), skipped: vec!["run 9: unparseable started_at".into()] }
     }
 
-    #[test]
-    fn track_text_of_a_benchmark_shows_the_latest_headlines_and_no_ops_trend() {
-        let mut se = track_series(5, false);
-        se.workload_id = "bench.gpu".into();
-        let last = se.runs.last_mut().unwrap();
-        last.headlines = vec![
-            store::SeriesHeadline { key: "c".into(), name: "Compute".into(), score: Some(10_120.0), caveats: vec!["errors".into()], not_supported: false },
-            store::SeriesHeadline { key: "r".into(), name: "Ray tracing".into(), score: None, caveats: Vec::new(), not_supported: true },
+    fn headline_trend(key: &str, name: &str, scores: &[f64], not_supported: bool) -> store::HeadlineTrend {
+        use analysis::longitudinal::{LongParams, analyze_score};
+        let pts: Vec<(f64, f64)> = scores.iter().enumerate().map(|(i, v)| (i as f64 * 7.0, *v)).collect();
+        let (metric, verdict) = analyze_score(&pts, &LongParams::default());
+        if not_supported {
+            let metric = analysis::longitudinal::Metric { n: 0, trend: None, verdict: None };
+            return store::HeadlineTrend { key: key.into(), name: name.into(), not_supported, metric, verdict: None };
+        }
+        store::HeadlineTrend { key: key.into(), name: name.into(), not_supported, metric, verdict: Some(verdict) }
+    }
+
+    /// A bench.cpu series of five weekly runs: Single-thread falls (10,000 -> 9,500), Multi-thread is flat.
+    fn bench_track_series(overdue: bool) -> store::Series {
+        let mut se = track_series(5, overdue);
+        se.workload_id = "bench.cpu".into();
+        let single = [10_000.0, 9_900.0, 9_790.0, 9_700.0, 9_500.0];
+        let multi = [20_000.0, 20_010.0, 19_990.0, 20_005.0, 19_995.0];
+        for (i, run) in se.runs.iter_mut().enumerate() {
+            let h = |key: &str, name: &str, v: f64| store::SeriesHeadline {
+                key: key.into(),
+                name: name.into(),
+                score: Some(v),
+                caveats: Vec::new(),
+                not_supported: false,
+            };
+            run.headlines = vec![h("single", "Single-thread", single[i]), h("multi", "Multi-thread", multi[i])];
+        }
+        se.headline_trends = vec![
+            headline_trend("single", "Single-thread", &single, false),
+            headline_trend("multi", "Multi-thread", &multi, false),
         ];
+        // The store draws no verdict from the summed ops/s of a benchmark.
+        se.analysis.verdicts.clear();
+        se
+    }
+
+    #[test]
+    fn track_text_of_a_benchmark_shows_the_latest_headlines_and_one_trend_per_headline() {
+        let mut se = bench_track_series(false);
         // Nothing derived from the summed ops/s is printed, not even a note about the clock behind ops per MHz.
         se.clock_note = Some("clock unknown".into());
+        let last = se.runs.last_mut().unwrap();
+        last.headlines[0].caveats = vec!["errors".into()];
         let t = track_text(&track_report(vec![se]), None);
         assert!(!t.contains("clock unknown") && !t.contains("note:"), "{t}");
-        assert!(t.contains(" days) · latest Compute 10,120 * · Ray tracing n/s\n"), "{t}");
-        assert!(t.contains("no ops/s trend for a benchmark"), "{t}");
+        assert!(t.contains(" days) · latest Single-thread 9,500 * · Multi-thread 19,995\n"), "{t}");
+        assert!(!t.contains("no ops/s trend"), "{t}");
+        let lines: Vec<&str> = t.lines().collect();
+        let at = lines.iter().position(|l| l.starts_with("  Single-thread ")).expect(&t);
+        assert_eq!(lines[at], "  Single-thread n 5   -4.79 %      down", "{t}");
+        assert!(lines[at + 1].starts_with("  Multi-thread  n 5   ") && lines[at + 1].ends_with("stable"), "{t}");
+        assert_eq!(lines[at + 2], "  => Single-thread: score falling", "{t}");
+        assert_eq!(lines[at + 3], "  => Multi-thread: stable", "{t}");
         assert!(!t.contains("ops/s  ") && !t.contains("clock MHz") && !t.contains("ops/MHz"), "{t}");
         assert_eq!(t.matches(&store::score::reference_note()).count(), 1, "{t}");
         assert_eq!(t.matches(store::score::CAVEAT_LEGEND).count(), 1, "{t}");
+    }
+
+    #[test]
+    fn track_text_of_an_overdue_benchmark_series_prints_the_overdue_line() {
+        let t = track_text(&track_report(vec![bench_track_series(true)]), Some(7.0));
+        assert!(t.contains("  baseline overdue: last run 12.3 days ago (interval 7 days)\n"), "{t}");
+        let t = track_text(&track_report(vec![bench_track_series(false)]), Some(7.0));
+        assert!(!t.contains("baseline overdue"), "{t}");
     }
 
     #[test]
@@ -2379,7 +2578,7 @@ mod tests {
     }
 
     #[test]
-    fn a_benchmark_series_has_null_summed_rates_in_track_json() {
+    fn a_benchmark_series_has_null_summed_rates_and_its_headline_trends_in_track_json() {
         let store = bench_store();
         let req = store::TrackRequest {
             label: "a".into(),
@@ -2400,9 +2599,17 @@ mod tests {
             assert!(run["point"]["days"].is_number(), "{run}");
             assert!(run["headlines"].as_array().is_some_and(|h| h.len() == 2), "{run}");
         }
+        // Each headline has its own trend (two runs: too few for a verdict); the keys are those of the headlines.
+        let trends = v["series"][0]["headline_trends"].as_array().unwrap();
+        assert_eq!(trends.len(), 2);
+        assert_eq!((trends[0]["key"].as_str(), trends[0]["name"].as_str()), (Some("bandwidth"), Some("Bandwidth")));
+        assert_eq!(trends[1]["key"], "latency");
+        assert_eq!(trends[0]["verdict"]["insufficient"]["n"], 2);
+        assert_eq!((trends[0]["not_supported"].as_bool(), trends[0]["metric"]["n"].as_u64()), (Some(false), Some(2)));
         // Any other workload keeps its numbers.
         let plain = track_report(vec![track_series(3, false)]);
         let v = serde_json::to_value(track_masked(&plain)).unwrap();
+        assert!(v["series"][0].get("headline_trends").is_none(), "{}", v["series"][0]);
         assert!(v["series"][0]["runs"][0]["point"]["ops_per_sec"].is_number());
         assert!(v["series"][0]["runs"][0]["point"]["ops_per_mhz"].is_number());
         // The text of a report that has no benchmark is the one of the unmasked report, key order included.
@@ -2483,7 +2690,7 @@ mod tests {
     }
 
     #[test]
-    fn track_text_of_a_benchmark_without_any_supported_part_reads_not_supported() {
+    fn track_text_of_a_benchmark_without_any_supported_part_reads_not_supported_per_headline() {
         let mut se = track_series(5, false);
         se.workload_id = "bench.gpu".into();
         let hl = |name: &str, score: Option<f64>, not_supported: bool| store::SeriesHeadline {
@@ -2494,14 +2701,200 @@ mod tests {
             not_supported,
         };
         se.runs.last_mut().unwrap().headlines = vec![hl("Compute", None, true), hl("Ray tracing", None, true)];
+        se.headline_trends = vec![
+            headline_trend("compute", "Compute", &[], true),
+            headline_trend("ray tracing", "Ray tracing", &[], true),
+        ];
+        se.analysis.verdicts.clear();
         let t = track_text(&track_report(vec![se.clone()]), None);
         assert!(t.contains(" days) · latest not supported\n"), "{t}");
         assert!(!t.contains("n/s"), "{t}");
+        // A headline no run supports has a line that says so and no verdict.
+        assert!(t.contains("\n  Compute       not supported\n  Ray tracing   not supported\n"), "{t}");
+        assert!(!t.contains("=>"), "{t}");
         // One supported headline keeps the per-headline forms.
         let (compute, ray) = (hl("Compute", Some(10_000.0), false), hl("Ray tracing", None, true));
         se.runs.last_mut().unwrap().headlines = vec![compute, ray];
         let t = track_text(&track_report(vec![se]), None);
         assert!(t.contains(" · latest Compute 10,000 · Ray tracing n/s\n"), "{t}");
+    }
+
+    fn bench_head(key: &str, name: &str, score: store::score::RunScore) -> store::score::Headline {
+        store::score::Headline { key: key.into(), name: name.into(), score }
+    }
+
+    fn scored_of(repeats: &[f64], caveats: Vec<Caveat>) -> RunScore {
+        let score = repeats.iter().sum::<f64>() / repeats.len() as f64;
+        RunScore::Scored { score, repeat_scores: repeats.to_vec(), ci95_half: None, caveats }
+    }
+
+    fn bench_run(id: i64, label: &str, single: RunScore, multi: RunScore) -> store::BenchRun {
+        store::BenchRun {
+            run_id: id,
+            label: Some(label.into()),
+            headlines: vec![bench_head("single", "Single-thread", single), bench_head("multi", "Multi-thread", multi)],
+        }
+    }
+
+    fn bench_regress_report(runs: Vec<store::BenchRun>) -> store::BenchRegressionReport {
+        let input = store::BenchRegressionInput {
+            workload_id: "bench.cpu".into(),
+            labels: Vec::new(),
+            runs,
+            notes: Vec::new(),
+            mixed: None,
+        };
+        input.report(&RegressionParams::default())
+    }
+
+    const MULTI_FLAT: [f64; 3] = [20_010.0, 19_990.0, 20_000.0];
+
+    #[test]
+    fn bench_regress_text_has_one_table_per_headline() {
+        let multi = || scored_of(&MULTI_FLAT, Vec::new());
+        let r = bench_regress_report(vec![
+            bench_run(1, "before", scored_of(&[10_100.0, 10_120.0, 10_140.0], Vec::new()), multi()),
+            bench_run(2, "after", scored_of(&[9_680.0, 9_700.0, 9_720.0], Vec::new()), multi()),
+        ]);
+        let want = "Benchmark bench.cpu — headline scores of 2 configs (drop ≥ 2 %)\n\
+\n\
+Single-thread\n\
+\x20 Config    n  score ± CI95  Δ score vs peak %  verdict\n\
+\x20 before *  3  10,120 ±0.5%                  —  baseline\n\
+\x20 after     3   9,700 ±0.5%              -4.15  regression\n\
+\x20 Peak before regression: before (10,120); first regression: after — regression\n\
+\n\
+Multi-thread\n\
+\x20 Config  n  score ± CI95  Δ score vs peak %  verdict\n\
+\x20 before  3  20,000 ±0.1%                  —  baseline\n\
+\x20 after   3  20,000 ±0.1%              +0.00  no significant change\n\
+\x20 No regression detected; peak: before\n";
+        let t = bench_regress_text(&r);
+        assert_eq!(t, format!("{want}{}\n", store::score::reference_note()), "{t}");
+        assert!(!t.contains("clock") && !t.contains("Overall"), "{t}");
+    }
+
+    #[test]
+    fn bench_regress_text_shows_skipped_configs_and_the_caveats_of_a_label_once() {
+        let multi = |c: Vec<Caveat>| scored_of(&MULTI_FLAT, c);
+        let not_supported = RunScore::NotScored(NotScored::NotSupported { parts: vec!["Single-thread".into()] });
+        let r = bench_regress_report(vec![
+            bench_run(1, "a", scored_of(&[9_980.0, 10_000.0, 10_020.0], Vec::new()), multi(Vec::new())),
+            bench_run(2, "b", not_supported, multi(vec![Caveat::Errors, Caveat::Unfinished])),
+        ]);
+        let t = bench_regress_text(&r);
+        let lines: Vec<&str> = t.lines().collect();
+        assert!(lines.contains(&"  b       0             —                  —  skipped (not supported)"), "{t}");
+        assert_eq!(lines.iter().filter(|l| **l == "  No regression detected; peak: a").count(), 2, "{t}");
+        assert!(lines.contains(&"  b       3  20,000 * ±0.1%              +0.00  no significant change"), "{t}");
+        assert_eq!(t.matches(CAVEAT_LEGEND).count(), 1, "{t}");
+        assert_eq!(t.matches("  b: with caveats: errors, incomplete\n").count(), 1, "{t}");
+        assert_eq!(t.matches(&store::score::reference_note()).count(), 1, "{t}");
+    }
+
+    #[test]
+    fn bench_regress_json_parses_back_with_verdict_keys_and_no_nan() {
+        let multi = || scored_of(&MULTI_FLAT, Vec::new());
+        let not_supported = RunScore::NotScored(NotScored::NotSupported { parts: vec!["Single-thread".into()] });
+        let r = bench_regress_report(vec![
+            bench_run(1, "before", scored_of(&[10_100.0, 10_120.0, 10_140.0], Vec::new()), multi()),
+            bench_run(2, "after", scored_of(&[9_680.0, 9_700.0, 9_720.0], Vec::new()), multi()),
+            bench_run(3, "skipped", not_supported, multi()),
+        ]);
+        let text = serde_json::to_string_pretty(&bench_regress_json(&r)).unwrap();
+        assert!(!text.contains("NaN") && !text.contains("inf"), "{text}");
+        let v: Value = serde_json::from_str(&text).unwrap();
+        assert_eq!((v["workload_id"].as_str(), v["params"]["drop_pct"].as_f64()), (Some("bench.cpu"), Some(2.0)));
+        assert!(v["params"].get("clock_tol_pct").is_none() && v.get("configs").is_none());
+        let heads = v["headlines"].as_array().unwrap();
+        assert_eq!(heads.iter().map(|h| h["name"].as_str().unwrap()).collect::<Vec<_>>(), ["Single-thread", "Multi-thread"]);
+        let single = &heads[0];
+        let verdicts: Vec<&str> = single["configs"].as_array().unwrap().iter().map(|c| c["verdict"].as_str().unwrap()).collect();
+        assert_eq!(verdicts, ["baseline", "regression", "skipped_not_supported"]);
+        assert_eq!(single["key"], "single");
+        assert_eq!(single["configs"][1]["verdict_text"], "regression");
+        assert_eq!((single["configs"][1]["n"].as_u64(), single["configs"][1]["score"].as_f64()), (Some(3), Some(9_700.0)));
+        assert!(single["configs"][1]["vs_peak_pct"].as_f64().is_some_and(|d| (d + 4.15).abs() < 0.01), "{single}");
+        assert!(single["configs"][1]["ci95_half"].as_f64().is_some_and(|c| c > 0.0 && c < 100.0));
+        assert_eq!(single["configs"][1]["run_ids"], json!([2]));
+        assert_eq!(single["configs"][0]["vs_peak_pct"], Value::Null);
+        assert_eq!(single["configs"][2]["not_supported"], true);
+        assert_eq!((single["configs"][2]["score"].clone(), single["configs"][2]["n"].clone()), (Value::Null, json!(0)));
+        assert_eq!(single["configs"][2]["ci95_half"], Value::Null);
+        assert_eq!((single["first_regression"].as_u64(), single["peak_before_regression_label"].as_str()), (Some(1), Some("before")));
+        assert_eq!(single["first_regression_label"], "after");
+        assert_eq!(single["summary"], "Peak before regression: before (10,120); first regression: after — regression");
+        assert_eq!(heads[1]["first_regression"], Value::Null);
+        assert_eq!(v["runs"][2], json!({"run_id": 3, "label": "skipped"}));
+        assert_eq!(v["mixed"], Value::Null);
+        assert_eq!(v["notes"], json!([]));
+    }
+
+    fn regress_args(labels: &[&str], json: bool) -> RegressArgs {
+        RegressArgs {
+            run_ids: Vec::new(),
+            workload: None,
+            labels: labels.iter().map(|l| l.to_string()).collect(),
+            mode: None,
+            include_failed: false,
+            allow_mixed: false,
+            drop_pct: 2.0,
+            clock_tol_pct: 1.0,
+            json,
+        }
+    }
+
+    #[test]
+    fn regress_of_benchmark_runs_succeeds_in_text_and_json() {
+        let store = bench_store();
+        // Runs 1 and 2 are labelled "a", run 3 "b": a report, not a refusal.
+        assert!(run_regress(&store, &regress_args(&["a", "b"], false)).is_ok());
+        assert!(run_regress(&store, &regress_args(&["a", "b"], true)).is_ok());
+        let any = store.any_regression_input(&CompareRequest {
+            labels: vec!["a".into(), "b".into()],
+            ..CompareRequest::default()
+        });
+        match any.unwrap() {
+            store::AnyRegressionInput::Bench(b) => {
+                let r = b.report(&RegressionParams::default());
+                assert_eq!(r.headlines.len(), 2);
+                assert!(bench_regress_text(&r).starts_with("Benchmark bench.memory — headline scores of 2 configs"));
+            }
+            other => panic!("{other:?}"),
+        }
+        // A stress workload still takes the old path.
+        assert!(run_regress(&populated(), &regress_args(&[], false)).is_ok());
+    }
+
+    #[test]
+    fn report_compare_of_benchmarks_has_the_per_headline_section() {
+        use crate::report_cmd::{FormatArg, OutArgs, ReportCmd, ReportCompareArgs, run_report};
+        let store = bench_store();
+        let dir = std::env::temp_dir().join(format!("sb-report-bench-{}", uuid::Uuid::new_v4()));
+        let args = |no_regress: bool, file: &str| {
+            ReportCmd::Compare(ReportCompareArgs {
+                run_ids: Vec::new(),
+                workload: None,
+                labels: vec!["a".into(), "b".into()],
+                mode: None,
+                baseline: None,
+                include_failed: false,
+                allow_mixed: false,
+                drop_pct: 2.0,
+                clock_tol_pct: 1.0,
+                no_regress,
+                out: OutArgs { format: FormatArg::Md, out: Some(dir.join(file)) },
+            })
+        };
+        run_report(&store, &args(false, "with.md")).unwrap();
+        run_report(&store, &args(true, "without.md")).unwrap();
+        let with = std::fs::read_to_string(dir.join("with.md")).unwrap();
+        let without = std::fs::read_to_string(dir.join("without.md")).unwrap();
+        let _ = std::fs::remove_dir_all(&dir);
+        assert!(with.contains("Peak before regression (headline scores)"), "{with}");
+        assert!(with.contains("Bandwidth") && with.contains("Latency") && with.contains("baseline"), "{with}");
+        assert!(!with.contains("clock tolerance"), "{with}");
+        assert!(without.contains("Headline scores") && !without.contains("Peak before regression"), "{without}");
     }
 
     #[test]

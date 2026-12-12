@@ -260,6 +260,26 @@ fn regression_orders_configs_by_labels_or_first_run() {
     assert!(store.regression(&none, &params).is_err());
 }
 
+#[test]
+fn any_regression_input_of_stress_runs_is_the_stress_regression_input() {
+    let mut store = Store::open_in_memory().unwrap();
+    two_repeat_run(&mut store, "a", 4000.0, [100.0, 101.0]);
+    two_repeat_run(&mut store, "b", 3000.0, [90.0, 91.0]);
+    let req = CompareRequest { labels: vec!["b".into(), "a".into(), "zz".into()], ..CompareRequest::default() };
+    let params = RegressionParams::default();
+    let want = store.regression_input(&req).unwrap();
+    match store.any_regression_input(&req).unwrap() {
+        store::AnyRegressionInput::Stress(got) => {
+            assert_eq!(got, want);
+            assert_eq!(got.report(&params), want.report(&params));
+        }
+        other => panic!("{other:?}"),
+    }
+    // The same errors as before for a selection that finds no run.
+    let none = CompareRequest { workload_id: Some("nope".into()), ..Default::default() };
+    assert!(store.any_regression_input(&none).is_err());
+}
+
 fn gpu_devices_events(workload_pci: Option<&str>) -> Vec<RunEvent> {
     let tele = |i: u32, pci: &str| telemetry::TelemetryDevice {
         provider: "nvml".into(),

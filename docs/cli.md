@@ -178,7 +178,7 @@ stressbench bench <cpu|memory|gpu|storage> [options]
 
 | Flag | Value | Default | Meaning |
 |---|---|---|---|
-| `--label` | text | | Label for this run. `compare` and `track` group runs by label (`regress` does not take benchmarks). |
+| `--label` | text | | Label for this run. `compare`, `regress` and `track` group runs by label. |
 | `--no-store` | | | Do not store the run. |
 | `--telemetry` | `auto`, `pawnio`, `nvml`, `synthetic`, `none` | `auto` | Sensor source, as for `run`. |
 | `--no-telemetry` | | | Same as `--telemetry none`. |
@@ -269,8 +269,18 @@ flags is the progression order.
 stressbench regress --workload cpu.heat --label 4000 --label 4200 --label 4400
 ```
 
-`regress` does not accept a benchmark (`bench.*`): its summed throughput adds different units. Compare its headline
-scores with `compare`.
+For a benchmark (`bench.*`) `regress` compares the headline scores, not the summed throughput (which adds different
+units): one table per headline score with one row per label (`Config`, `n`, `score ± CI95`, `Δ score vs peak %`,
+`verdict`) and its own summary line, under the title `Benchmark bench.cpu — headline scores of 2 configs (drop ≥ 2 %)`.
+There is no overall score and no overall verdict. The verdict words are `baseline`, `insufficient data`, `improved`,
+`no significant change` and `regression`; a benchmark has no reference clock, so the clock-normalised kinds do not
+apply and `--clock-tol-pct` is accepted but unused. A label with a run that could not run a part of that headline reads
+`skipped (not supported)` and is never the peak or a regression. A score with caveats (errors, an incomplete run,
+custom settings) keeps its ` *` and still gets a verdict; the caveat legend and the reference note are printed once
+under the tables. The exit code is 0 as for any other report. With `--json` the output has `workload_id`, `params`
+(`drop_pct`), `headlines` (per headline: `key`, `name`, `configs` with `label`, `run_ids`, `n`, `score`,
+`score_caveats`, `ci95_half`, `vs_peak_pct`, `not_supported`, `verdict` and `verdict_text`, then `overall_peak`,
+`first_regression` and `peak_before_regression` with their `_label`, and `summary`), `runs`, `notes` and `mixed`.
 
 ## track
 
@@ -306,11 +316,16 @@ stressbench track --label baseline --workload cpu.heat --max-age-days 14
 ```
 
 For a benchmark, a series shows the headline scores of its latest run (`latest Compute 10,120 · Ray tracing n/s`, or
-`latest not supported` when every headline is) and the line "no ops/s trend for a benchmark": it has no ops/s, clock or
-ops/MHz trend and no drift verdict, so compare its headlines with `compare`.
+`latest not supported` when every headline is) and one trend line per headline score (`Single-thread  n 5  -4.79 %
+down`, or `Ray tracing  not supported` when every run of the series lacks it), followed by one verdict line per headline
+(`=> Single-thread: score falling`, `stable`, `improved`, `possible drift (not significant yet)` or
+`insufficient data: …`). It has no ops/s, clock or ops/MHz trend and no drift verdict of its own, because the summed
+throughput adds different units. The "baseline overdue" reminder applies to a benchmark series like to any other.
 
 In `track --json`, the series of a benchmark has `null` for each run's `point.ops_per_sec` and `point.ops_per_mhz`; its
-runs carry the `headlines`, and the series has no ops/s trend.
+runs carry the `headlines`, the series has no ops/s trend, and `headline_trends` lists one entry per headline (`key`,
+`name`, `not_supported`, `metric` with `n` and `trend`, and `verdict`, which is `null` when `not_supported`). Other
+series have no `headline_trends`.
 
 ## export
 
@@ -369,8 +384,9 @@ stressbench report suite 3 --format md --out -
 
 Comparison plus a clock-normalised regression report. It takes the selection and analysis options of `compare` and
 `regress`. The report includes the Thermal table when a compared run has thermal results. For a benchmark the report
-has the headline table and "mixed units" throughput cells like `compare`, and the regression section is left out
-(`regress` does not take benchmarks).
+has the headline table, "mixed units" throughput cells like `compare`, and a "Peak before regression (headline
+scores)" section with one table per headline score (the same words and rules as `regress`: no overall verdict, `skipped
+(not supported)`, a ` *` on a caveated score, no clock). `--no-regress` leaves the section out.
 
 | Flag | Value | Default | Meaning |
 |---|---|---|---|

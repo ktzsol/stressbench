@@ -7,6 +7,9 @@ All notable changes to Stressbench are documented here. The format follows Keep 
 
 ### Added
 
+- Benchmarks (`bench.*`) now work with `regress`, `track` and the GUI Compare and Track pages: one regression verdict
+  and one trend per headline score (never from the summed throughput or the overall score). The exported compare
+  reports (`report compare` and the GUI Compare export) carry the per-headline verdicts too.
 - `cpu.memory` (CPU + Memory): an application-style workload that loads the cores and RAM together and checks every
   step; listed under System in the GUI. Its runs are scored against a reference measured on the reference system.
 

@@ -100,6 +100,8 @@ pub enum LongVerdict {
     CoolingDegrading,
     /// °C/W falling.
     CoolingImproved,
+    /// A benchmark headline score falls (significant, >= drop_pct). Never produced by [`analyze`].
+    ScoreFalling,
 }
 
 /// Result of [`analyze`].
@@ -184,6 +186,27 @@ pub fn analyze(points: &[Point], p: &LongParams) -> SeriesAnalysis {
     SeriesAnalysis { ops, clock, ops_per_mhz, stretch, verdicts }
 }
 
+/// Trend of one benchmark headline score; `points` = (days, score) in ascending days, only runs that have a score.
+pub fn analyze_score(points: &[(f64, f64)], p: &LongParams) -> (Metric, LongVerdict) {
+    let need = p.min_points.max(3);
+    let m = metric(points, p.drop_pct, need);
+    if points.len() < need {
+        return (m, LongVerdict::Insufficient { n: points.len(), need });
+    }
+    let lo = points.iter().map(|pt| pt.0).fold(f64::INFINITY, f64::min);
+    let hi = points.iter().map(|pt| pt.0).fold(f64::NEG_INFINITY, f64::max);
+    if hi - lo < p.min_span_days {
+        return (m, LongVerdict::ShortSpan { days: hi - lo, need_days: p.min_span_days });
+    }
+    let v = match m.verdict {
+        Some(DriftVerdict::Down) => LongVerdict::ScoreFalling,
+        Some(DriftVerdict::Up) => LongVerdict::Improved,
+        Some(DriftVerdict::DownUnconfirmed) => LongVerdict::Unconfirmed,
+        Some(DriftVerdict::UpUnconfirmed) | Some(DriftVerdict::Stable) | None => LongVerdict::Stable,
+    };
+    (m, v)
+}
+
 /// One run's steady-state thermal numbers for one subject.
 #[derive(Debug, Clone, Serialize)]
 pub struct ThermalPoint {
@@ -250,6 +273,7 @@ pub fn long_verdict_text(v: &LongVerdict) -> String {
         LongVerdict::Unconfirmed => "possible drift (not significant yet)".into(),
         LongVerdict::CoolingDegrading => "COOLING DEGRADING: °C/W rising".into(),
         LongVerdict::CoolingImproved => "cooling improved: °C/W falling".into(),
+        LongVerdict::ScoreFalling => "score falling".into(),
     }
 }
 
@@ -467,5 +491,59 @@ mod tests {
     fn analyze_output_is_unchanged_by_cooling_params() {
         let a = analyze(&weekly(-1.0, Some(0.0)), &LongParams { cooling_pct: 99.0, ..LongParams::default() });
         assert!(has(&a, &LongVerdict::SameClockDrop), "{:?}", a.verdicts);
+    }
+
+    /// 5 weekly (days, score) points following `10000 * (1 + k*weekly_pct/100)` plus small noise.
+    fn scores(weekly_pct: f64, noise: f64) -> Vec<(f64, f64)> {
+        (0..5).map(|i| (i as f64 * 7.0, 10_000.0 * (1.0 + i as f64 * weekly_pct / 100.0) + NOISE[i] * noise)).collect()
+    }
+
+    #[test]
+    fn score_two_points_is_insufficient() {
+        let (m, v) = analyze_score(&[(0.0, 10_000.0), (7.0, 9_000.0)], &LongParams::default());
+        assert_eq!(v, LongVerdict::Insufficient { n: 2, need: 3 });
+        assert_eq!(m.n, 2);
+        assert_eq!(analyze_score(&[], &LongParams::default()).1, LongVerdict::Insufficient { n: 0, need: 3 });
+    }
+
+    #[test]
+    fn score_same_day_is_short_span() {
+        let pts = [(0.0, 10_000.0), (0.2, 9_900.0), (0.5, 9_800.0)];
+        let (_, v) = analyze_score(&pts, &LongParams::default());
+        assert!(matches!(v, LongVerdict::ShortSpan { .. }), "{v:?}");
+    }
+
+    #[test]
+    fn score_falling_five_percent_is_score_falling() {
+        // -5 % overall over 4 weeks (-1.25 % per week).
+        let (m, v) = analyze_score(&scores(-1.25, 20.0), &LongParams::default());
+        assert_eq!(v, LongVerdict::ScoreFalling, "{m:?}");
+        assert_eq!(m.n, 5);
+        assert_eq!(long_verdict_text(&v), "score falling");
+    }
+
+    #[test]
+    fn score_rising_is_improved() {
+        let (m, v) = analyze_score(&scores(1.25, 20.0), &LongParams::default());
+        assert_eq!(v, LongVerdict::Improved, "{m:?}");
+    }
+
+    #[test]
+    fn score_flat_is_stable() {
+        let (m, v) = analyze_score(&scores(0.0, 20.0), &LongParams::default());
+        assert_eq!(v, LongVerdict::Stable, "{m:?}");
+    }
+
+    #[test]
+    fn score_noisy_small_fall_is_unconfirmed() {
+        // -3 % overall under heavy noise: the drop passes the threshold but is not significant.
+        let pts: Vec<(f64, f64)> = [10_000.0, 10_450.0, 9_700.0, 10_300.0, 9_700.0]
+            .iter()
+            .enumerate()
+            .map(|(i, y)| (i as f64 * 7.0, *y))
+            .collect();
+        let (m, v) = analyze_score(&pts, &LongParams::default());
+        assert_eq!(m.verdict, Some(DriftVerdict::DownUnconfirmed), "{m:?}");
+        assert_eq!(v, LongVerdict::Unconfirmed);
     }
 }

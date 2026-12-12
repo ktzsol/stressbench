@@ -45,9 +45,10 @@ Every part checks its own output as the workloads do.
 
 **Comparing benchmark runs.** The summed throughput of a benchmark adds different units and means nothing, so
 `stressbench compare` masks it ("mixed units") and compares each headline score on its own: one row per headline, one
-column per label, and the change against the baseline with the usual significance mark. `regress` does not accept a
-benchmark; compare its headlines instead. `track` follows the headline scores of the latest run and draws no ops/s
-trend for a benchmark.
+column per label, and the change against the baseline with the usual significance mark. `regress` gives one verdict per
+headline score (never one for the summed throughput or the overall score): each label is compared with the best earlier
+one, and a headline a label could not run reads "skipped (not supported)". `track` shows the headline scores of the
+latest run and a trend with its own verdict for each headline score, and draws no ops/s trend for a benchmark.
 
 ## In the app
 
@@ -68,9 +69,10 @@ While a benchmark runs, the page shows the live monitor. When the run ends, the 
 tile each, then the overall score when every part ran, then a table of the parts with their result in the part's own
 unit and their score. A headline whose part the hardware cannot run reads "not supported"; when no part can run, the
 page shows the one line "This benchmark is not supported on this hardware" instead. History, Compare and Track show a
-benchmark by the same headline scores. Only one run is active at a time: while a benchmark runs the Stress page's Start
-is disabled, and while a stress run or a suite runs the Bench page's Start is disabled; each page's Stop stops its own
-run.
+benchmark by the same headline scores; Compare adds a verdict per headline score (its exported report carries them
+too) and Track a trend per headline score. Only one run is active at a time: while a benchmark runs the Stress page's
+Start is disabled, and while a stress run or a suite runs the Bench page's Start is disabled; each page's Stop stops
+its own run.
 
 ## CPU
 

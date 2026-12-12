@@ -10,7 +10,10 @@ use store::compare::{
     BASELINE_NOT_FOUND, CompareNote, CompareReport, CompareRequest, GROUP_COLUMNS, MULTIPLE_WORKLOADS,
     group_cells, thermal_cells,
 };
-use store::{RegressionInput, RegressionReport, Store, StoreError};
+use store::{
+    AnyRegressionInput, BenchRegressionInput, BenchRegressionReport, RegressionInput, RegressionReport, Store,
+    StoreError,
+};
 
 const CHART_HEIGHT: f32 = 260.0;
 const CAP_HALF_WIDTH: f64 = 0.1;
@@ -46,8 +49,6 @@ pub const THERMAL_SHOWN: [usize; 7] = [0, 1, 2, 4, 5, 8, 9];
 /// Index of the Steady column in [`THERMAL_HEADERS`] (it carries the hover with the dropped columns).
 const THERMAL_STEADY: usize = 4;
 
-/// Shown in place of the regression section of a benchmark comparison.
-pub(crate) const NO_BENCH_REGRESSION: &str = "Regression verdicts are not available for benchmarks";
 const CI_HOVER: &str = "95% CI of the mean; optimistic when a label has several runs";
 
 fn label_str(l: &Option<String>) -> &str {
@@ -136,6 +137,9 @@ pub struct CompareView {
     /// never reloads them).
     reg_input: Option<(RegKey, Result<RegressionInput, String>)>,
     regression: Option<Result<RegressionReport, String>>,
+    /// Headline scores of the selected benchmark runs, cached like `reg_input` (a benchmark has no per-repeat points).
+    bench_reg_input: Option<(RegKey, Result<BenchRegressionInput, String>)>,
+    bench_regression: Option<Result<BenchRegressionReport, String>>,
     /// Outcome of the last report export.
     export_result: Option<Result<PathBuf, String>>,
     /// Full description of the last mixed-configuration refusal (the error line itself is short).
@@ -162,6 +166,8 @@ impl CompareView {
             params: RegressionParams::default(),
             reg_input: None,
             regression: None,
+            bench_reg_input: None,
+            bench_regression: None,
             export_result: None,
             mixed_refusal: None,
         }
@@ -173,6 +179,7 @@ impl CompareView {
         self.baseline = None;
         self.export_result = None;
         self.reg_input = None;
+        self.bench_reg_input = None;
         self.stale = true;
     }
 
@@ -215,6 +222,7 @@ impl CompareView {
         self.stale = false;
         self.notes.clear();
         self.regression = None;
+        self.bench_regression = None;
         self.export_result = None;
         self.mixed_refusal = None;
         if self.run_ids.is_empty() {
@@ -234,25 +242,37 @@ impl CompareView {
             (res, notes, _, mixed) = self.run_once(&store);
         }
         let compared = res.is_ok();
-        // A benchmark has no regression analysis (the store refuses it): neither asked for nor kept.
+        // A benchmark gets one verdict per headline score instead of the clock-normalised throughput progression.
         let bench = matches!(&res, Ok(r) if analysis::bench::is_benchmark(&r.workload_id));
         self.result = Some(res);
         self.notes = notes;
         self.mixed_refusal = mixed;
-        if bench {
-            self.reg_input = None;
-            self.regression = None;
-        } else if compared {
+        if compared {
             let key: RegKey = (self.run_ids.clone(), self.include_failed, self.allow_mixed);
-            if self.reg_input.as_ref().is_none_or(|(k, _)| *k != key) {
+            let cached = if bench {
+                self.bench_reg_input.as_ref().map(|(k, _)| k)
+            } else {
+                self.reg_input.as_ref().map(|(k, _)| k)
+            };
+            if cached != Some(&key) {
                 let req = CompareRequest {
                     run_ids: self.run_ids.clone(),
                     include_failed: self.include_failed,
                     allow_mixed: self.allow_mixed,
                     ..CompareRequest::default()
                 };
-                let input = store.regression_input(&req).map_err(|e| user_error(&e.error));
-                self.reg_input = Some((key, input));
+                match store.any_regression_input(&req).map_err(|e| user_error(&e.error)) {
+                    Ok(AnyRegressionInput::Stress(i)) => self.reg_input = Some((key, Ok(i))),
+                    Ok(AnyRegressionInput::Bench(i)) => self.bench_reg_input = Some((key, Ok(i))),
+                    // An error belongs to the section the comparison's workload shows.
+                    Err(e) if bench => self.bench_reg_input = Some((key, Err(e))),
+                    Err(e) => self.reg_input = Some((key, Err(e))),
+                }
+            }
+            if bench {
+                self.reg_input = None;
+            } else {
+                self.bench_reg_input = None;
             }
             self.rebuild_regression();
         }
@@ -261,20 +281,31 @@ impl CompareView {
     /// Recomputes the report from the cached input (pure, no store access).
     fn rebuild_regression(&mut self) {
         self.regression = self.reg_input.as_ref().map(|(_, i)| i.as_ref().map(|i| i.report(&self.params)).map_err(Clone::clone));
+        self.bench_regression = self
+            .bench_reg_input
+            .as_ref()
+            .map(|(_, i)| i.as_ref().map(|i| i.report(&self.params)).map_err(Clone::clone));
     }
 
     /// Changes the regression thresholds; the report is rebuilt from the cached input without touching the store.
     pub fn set_regression_params(&mut self, p: RegressionParams) {
         self.params = p;
         self.export_result = None;
-        if self.regression.is_some() {
+        if self.regression.is_some() || self.bench_regression.is_some() {
             self.rebuild_regression();
         }
     }
 
-    /// The last regression analysis; `None` while no runs are selected or the comparison failed.
+    /// The last regression analysis; `None` while no runs are selected, the comparison failed or it is a benchmark
+    /// (see [`CompareView::bench_regression`]).
     pub fn regression(&self) -> Option<&Result<RegressionReport, String>> {
         self.regression.as_ref()
+    }
+
+    /// The last benchmark regression analysis (one verdict per headline score); `None` unless the comparison is of
+    /// benchmark runs.
+    pub fn bench_regression(&self) -> Option<&Result<BenchRegressionReport, String>> {
+        self.bench_regression.as_ref()
     }
 
     /// The last comparison; `None` while no runs are selected.
@@ -337,10 +368,7 @@ impl CompareView {
     /// configs (a single config has no progression to show); a regression error is always shown.
     fn regression_ui(&mut self, ui: &mut egui::Ui) {
         match &self.result {
-            Some(Ok(r)) if analysis::bench::is_benchmark(&r.workload_id) => {
-                ui.weak(NO_BENCH_REGRESSION);
-                return;
-            }
+            Some(Ok(r)) if analysis::bench::is_benchmark(&r.workload_id) => return self.bench_regression_ui(ui),
             Some(Ok(_)) => {}
             _ => return,
         }
@@ -374,6 +402,36 @@ impl CompareView {
         });
     }
 
+    /// The benchmark form of the "Peak before regression" section: one verdict table per headline score, with only
+    /// the drop threshold (there is no clock).
+    fn bench_regression_ui(&mut self, ui: &mut egui::Ui) {
+        match &self.bench_regression {
+            None => return,
+            Some(Err(e)) => {
+                ui.colored_label(theme::error(ui), e);
+                return;
+            }
+            Some(Ok(r)) if r.headlines.iter().all(|h| h.progression.configs.len() < 2) => return,
+            Some(Ok(_)) => {}
+        }
+        egui::CollapsingHeader::new("Peak before regression").default_open(false).show(ui, |ui| {
+            egui::CollapsingHeader::new("Thresholds").id_salt("compare-thresholds").default_open(false).show(ui, |ui| {
+                let mut p = self.params;
+                ui.horizontal_wrapped(|ui| {
+                    ui.label("Drop");
+                    ui.add(egui::DragValue::new(&mut p.drop_pct).range(0.1..=50.0).speed(0.1).suffix(" %"))
+                        .on_hover_text("Score drop that counts as a regression");
+                });
+                if p != self.params {
+                    self.set_regression_params(p);
+                }
+            });
+            if let Some(Ok(r)) = &self.bench_regression {
+                crate::regression_view::bench_ui(ui, r);
+            }
+        });
+    }
+
     /// Exports the current comparison (and its regression section, if any); blocking, on the UI thread.
     fn export(&mut self, fmt: reportgen::Format) {
         let Some((stem, content)) = self.export_content(fmt) else { return };
@@ -383,13 +441,18 @@ impl CompareView {
     /// The report file name stem and text `export` writes; None without a comparison.
     fn export_content(&self, fmt: reportgen::Format) -> Option<(String, String)> {
         let Some(Ok(c)) = &self.result else { return None };
-        let reg = match &self.regression {
-            Some(Ok(r)) => Some(Ok(r)),
-            Some(Err(e)) => Some(Err(e.as_str())),
-            None => None,
-        };
         let meta = reportgen::Meta::now();
-        let content = reportgen::render_compare(c, reg, fmt, &meta);
+        let content = if let Some(b) = &self.bench_regression {
+            let reg = b.as_ref().map_err(String::as_str);
+            reportgen::render_bench_compare(c, Some(reg), fmt, &meta)
+        } else {
+            let reg = match &self.regression {
+                Some(Ok(r)) => Some(Ok(r)),
+                Some(Err(e)) => Some(Err(e.as_str())),
+                None => None,
+            };
+            reportgen::render_compare(c, reg, fmt, &meta)
+        };
         Some((reportgen::compare_stem(&c.workload_id, &meta), content))
     }
 
@@ -834,18 +897,88 @@ mod tests {
         assert!(lines.iter().any(|l| l.contains("faster")), "{lines:?}");
     }
 
+    /// A `bench.gpu` regression report of `labels` (one run each): Compute falls by 10 % from the second label on,
+    /// Raster holds and Ray tracing is not supported by the second label.
+    fn bench_regression_report(labels: &[&str]) -> BenchRegressionReport {
+        use store::score::{Headline, NotScored, RunScore};
+        let scored = |v: f64| RunScore::Scored {
+            score: v,
+            repeat_scores: vec![v - 5.0, v, v + 5.0],
+            ci95_half: None,
+            caveats: Vec::new(),
+        };
+        let h = |key: &str, name: &str, score| Headline { key: key.into(), name: name.into(), score };
+        let runs = labels
+            .iter()
+            .enumerate()
+            .map(|(i, l)| store::BenchRun {
+                run_id: i as i64 + 1,
+                label: Some((*l).into()),
+                headlines: vec![
+                    h("compute", "Compute", scored(if i == 0 { 1000.0 } else { 900.0 })),
+                    h("raster", "Raster", scored(2000.0)),
+                    h(
+                        "ray",
+                        "Ray tracing",
+                        if i == 0 { scored(500.0) } else { RunScore::NotScored(NotScored::NotSupported { parts: vec![] }) },
+                    ),
+                ],
+            })
+            .collect();
+        let input = store::BenchRegressionInput {
+            workload_id: "bench.gpu".into(),
+            labels: Vec::new(),
+            runs,
+            notes: Vec::new(),
+            mixed: None,
+        };
+        input.report(&RegressionParams::default())
+    }
+
     #[test]
-    fn a_benchmark_comparison_says_it_has_no_regression_verdicts() {
+    fn a_benchmark_comparison_draws_its_headline_regression_and_never_a_not_available_text() {
         let mut v = CompareView::new();
-        // A leftover regression error must not show: the section is not drawn for a benchmark.
+        // A leftover stress regression error must not show for a benchmark.
         v.regression = Some(Err("stale".into()));
         v.result = Some(Ok(bench_report()));
-        let lines = crate::monitor::test_text::rendered_lines(1400.0, |ui| v.regression_ui(ui));
-        assert_eq!(lines, [NO_BENCH_REGRESSION], "{lines:?}");
-        // Any other workload keeps its own behaviour (here the error line).
+        let draw = |v: &mut CompareView| crate::monitor::test_text::rendered_lines(1400.0, |ui| v.regression_ui(ui));
+        assert_eq!(draw(&mut v), Vec::<String>::new());
+        // Two configs: the section header (collapsed by default); one config: nothing; an error: always shown.
+        v.bench_regression = Some(Ok(bench_regression_report(&["a", "b"])));
+        assert_eq!(draw(&mut v), ["Peak before regression"]);
+        v.bench_regression = Some(Ok(bench_regression_report(&["a"])));
+        assert_eq!(draw(&mut v), Vec::<String>::new());
+        v.bench_regression = Some(Err("boom".into()));
+        assert_eq!(draw(&mut v), ["boom"]);
+        // Any other workload keeps its own behaviour (here the stress error line) and never draws the benchmark one.
+        v.bench_regression = Some(Ok(bench_regression_report(&["a", "b"])));
         v.result = Some(Ok(thermal_report()));
-        let lines = crate::monitor::test_text::rendered_lines(1400.0, |ui| v.regression_ui(ui));
-        assert_eq!(lines, ["stale"], "{lines:?}");
+        assert_eq!(draw(&mut v), ["stale"]);
+        assert!(v.regression().is_some() && v.bench_regression().is_some());
+    }
+
+    #[test]
+    fn the_benchmark_thresholds_change_the_report_from_the_cached_input() {
+        let mut v = CompareView::new();
+        let runs = bench_regression_report(&["a", "b"]).runs;
+        let input = store::BenchRegressionInput {
+            workload_id: "bench.gpu".into(),
+            labels: Vec::new(),
+            runs,
+            notes: Vec::new(),
+            mixed: None,
+        };
+        v.bench_reg_input = Some(((vec![1, 2], false, false), Ok(input)));
+        v.rebuild_regression();
+        let compute = |v: &CompareView| {
+            let Some(Ok(r)) = v.bench_regression() else { panic!("no benchmark regression") };
+            store::headline_verdict_text(&r.headlines[0], 1)
+        };
+        assert_eq!(compute(&v), "regression");
+        // The 10 % drop is below a 50 % threshold: the same cached input, no store.
+        v.set_regression_params(RegressionParams { drop_pct: 50.0, clock_tol_pct: 1.0 });
+        assert_eq!(compute(&v), "no significant change");
+        assert!(v.regression().is_none());
     }
 
     /// Records a finished `bench.memory` run labelled `label`, every part at its reference throughput.
@@ -930,7 +1063,7 @@ mod tests {
     }
 
     #[test]
-    fn recomputing_a_benchmark_comparison_asks_for_no_regression_and_shows_no_refusal() {
+    fn recomputing_a_benchmark_comparison_builds_a_headline_regression_and_shows_no_refusal() {
         let db = std::env::temp_dir().join(format!("sb-gui-compare-{}.db", uuid::Uuid::new_v4()));
         let ids = vec![record_bench_memory(&db, "a"), record_bench_memory(&db, "b")];
         let mut v = CompareView::new();
@@ -947,19 +1080,140 @@ mod tests {
         }
         let Some(Ok(r)) = &v.result else { panic!("the comparison failed: {:?}", v.result.as_ref().map(|_| ())) };
         assert!(analysis::bench::is_benchmark(&r.workload_id) && r.groups.len() == 2);
-        // The store would refuse a regression analysis of a benchmark: it is neither asked for nor kept.
-        assert!(v.reg_input.is_none(), "a regression input was requested");
-        assert!(v.regression.is_none());
+        // The regression is the benchmark one: per headline, in the benchmark's group order; the stress one stays empty.
+        assert!(v.reg_input.is_none() && v.regression.is_none() && v.regression().is_none());
+        assert!(v.bench_reg_input.is_some());
+        let Some(Ok(b)) = v.bench_regression() else { panic!("no benchmark regression: {:?}", v.bench_regression()) };
+        assert_eq!(b.workload_id, "bench.memory");
+        assert_eq!(b.headlines.iter().map(|h| h.name.as_str()).collect::<Vec<_>>(), ["Bandwidth", "Latency"]);
+        // Both labels hold the same scores: the second is no regression, whatever the headline.
+        for h in &b.headlines {
+            let verdicts: Vec<String> = (0..2).map(|i| store::headline_verdict_text(h, i)).collect();
+            assert_eq!(verdicts, ["baseline", "no significant change"], "{}", h.name);
+        }
         assert!(v.mixed_refusal.is_none() && v.export_result.is_none());
-        assert_eq!(lines, [NO_BENCH_REGRESSION], "{lines:?}");
-        // The store's refusal ("not available for benchmarks: compare their headline scores with ...") shows nowhere.
+        assert_eq!(lines, ["Peak before regression"], "{lines:?}");
+        // No "not available" text, and not the store's old refusal either, anywhere on the page.
         let refusal = "compare their headline scores with";
-        assert!(!page.iter().any(|l| l.contains(refusal)), "{page:?}");
+        assert!(!page.iter().any(|l| l.contains(refusal) || l.contains("not available")), "{page:?}");
+        assert!(page.iter().any(|l| l == "Peak before regression"), "{page:?}");
+        // The export carries the per-headline regression section.
         for (stem, content) in [md.expect("a Markdown export"), html.expect("an HTML export")] {
             assert!(!stem.is_empty());
             assert!(!content.contains(refusal), "the refusal text is in the report");
             assert!(!content.contains("not available for benchmarks"), "a refusal is in the report");
+            assert!(content.contains("Peak before regression (headline scores)"), "no regression section in the report");
+            assert!(!content.contains("clock-normalised"), "the stress section is in the report");
         }
+    }
+
+    #[test]
+    fn a_benchmark_comparison_exports_its_per_headline_verdicts() {
+        let mut v = CompareView::new();
+        v.result = Some(Ok(bench_report()));
+        // A leftover stress regression must not reach a benchmark export.
+        v.regression = Some(Err("stale".into()));
+        let (_, none) = v.export_content(reportgen::Format::Markdown).unwrap();
+        assert!(!none.contains("Peak before regression") && !none.contains("stale"), "{none}");
+        v.bench_regression = Some(Ok(bench_regression_report(&["a", "b"])));
+        let (_, md) = v.export_content(reportgen::Format::Markdown).unwrap();
+        assert!(md.contains("Peak before regression (headline scores)"), "{md}");
+        assert!(md.contains("Compute") && md.contains("regression") && md.contains("skipped (not supported)"), "{md}");
+        assert!(md.contains("b (peak)") || md.contains("a (peak)"), "{md}");
+        v.bench_regression = Some(Err("boom".into()));
+        let (_, md) = v.export_content(reportgen::Format::Markdown).unwrap();
+        assert!(md.contains("Peak before regression (headline scores)") && md.contains("boom"), "{md}");
+        // A stress comparison keeps its own section.
+        v.bench_regression = None;
+        v.result = Some(Ok(thermal_report()));
+        let (_, md) = v.export_content(reportgen::Format::Markdown).unwrap();
+        assert!(!md.contains("headline scores)"), "{md}");
+    }
+
+    /// Records a finished stress run `test.mock` labelled `label` with three repeats around `ops` ops/s.
+    fn record_stress(db: &Path, label: &str, ops: f64) -> i64 {
+        use engine::{RepeatSummary, RunEvent, RunSpec, RunStatus, RunSummary};
+        use serde_json::json;
+        let mut store = Store::open(db).unwrap();
+        let mut spec = RunSpec::new("test.mock", workload_api::Mode::Stress);
+        spec.label = Some(label.into());
+        let descriptor = workload_api::Descriptor {
+            id: "test.mock".into(),
+            version: "1".into(),
+            class: workload_api::WorkloadClass::Cpu,
+            name: "mock".into(),
+            description: "mock".into(),
+            stresses: Vec::new(),
+            params_schema: json!({"type": "object"}),
+            default_params: json!({}),
+            ops_unit: "ops".into(),
+            requirements: workload_api::Requirements::default(),
+            contract_version: workload_api::CONTRACT_VERSION,
+        };
+        let mut rec = store.recorder();
+        let id = rec
+            .record(&RunEvent::Started {
+                run_id: uuid::Uuid::new_v4(),
+                started_at: chrono::Utc::now(),
+                spec,
+                descriptor,
+                resolved_params: json!({}),
+                threads: 1,
+                channels: Vec::new(),
+                system: engine::SystemInfo { schema: 1, ..engine::SystemInfo::default() },
+                affinity: Vec::new(),
+                cycle: Vec::new(),
+            })
+            .unwrap()
+            .unwrap();
+        let repeats: Vec<RepeatSummary> = (0..3u32)
+            .map(|i| RepeatSummary {
+                repeat: i,
+                wall_ns: 1,
+                busy_ns: 1,
+                ops: 1,
+                bytes: 0,
+                ops_per_sec: ops + f64::from(i),
+                iterations: 1,
+                errors: 0,
+                parts: Vec::new(),
+                skipped_parts: Vec::new(),
+            })
+            .collect();
+        rec.record(&RunEvent::Finished(RunSummary {
+            status: RunStatus::Completed,
+            wall_ns: 1,
+            iterations: 3,
+            errors: 0,
+            repeats,
+            failure: None,
+            hw_errors: 0,
+            hw_memory_errors: 0,
+            hw_sources: Vec::new(),
+            abort: None,
+            abandoned_workers: 0,
+        }))
+        .unwrap();
+        rec.finish().unwrap();
+        id
+    }
+
+    #[test]
+    fn a_stress_comparison_keeps_its_stress_regression_and_has_no_benchmark_one() {
+        let db = std::env::temp_dir().join(format!("sb-gui-compare-{}.db", uuid::Uuid::new_v4()));
+        let ids = vec![record_stress(&db, "a", 100.0), record_stress(&db, "b", 80.0)];
+        let mut v = CompareView::new();
+        v.set_runs(ids);
+        v.recompute(&db);
+        let page = crate::monitor::test_text::rendered_lines(1400.0, |ui| v.regression_ui(ui));
+        for ext in ["", "-wal", "-shm"] {
+            let mut p = db.clone().into_os_string();
+            p.push(ext);
+            let _ = std::fs::remove_file(p);
+        }
+        assert!(matches!(v.regression(), Some(Ok(r)) if r.progression.configs.len() == 2), "{:?}", v.regression());
+        assert!(v.bench_regression().is_none() && v.bench_reg_input.is_none() && v.reg_input.is_some());
+        assert_eq!(page, ["Peak before regression"], "{page:?}");
     }
 
     #[test]

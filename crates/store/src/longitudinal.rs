@@ -5,7 +5,10 @@
 use crate::compare::{CompareNote, ConfigKey, config_summary, drop_unusable, fill_wildcards};
 use crate::score::{NotScored, RunScore};
 use crate::{NoClockReason, RepeatPoint, RunFilter, RunId, RunRow, Store, StoreError};
-use analysis::longitudinal::{LongParams, Point, SeriesAnalysis, ThermalAnalysis, ThermalPoint, analyze, analyze_thermal};
+use analysis::longitudinal::{
+    LongParams, LongVerdict, Metric, Point, SeriesAnalysis, ThermalAnalysis, ThermalPoint, analyze, analyze_score,
+    analyze_thermal,
+};
 use chrono::{DateTime, Utc};
 use serde::Serialize;
 
@@ -78,6 +81,21 @@ pub fn series_headlines_cell(headlines: &[SeriesHeadline]) -> String {
     headlines.iter().map(SeriesHeadline::compact).collect::<Vec<_>>().join(" · ")
 }
 
+/// Trend of one headline score over a benchmark series.
+#[derive(Debug, Clone, Serialize)]
+pub struct HeadlineTrend {
+    /// Headline key (`analysis::bench::BenchGroup::key`).
+    pub key: String,
+    /// Display name.
+    pub name: String,
+    /// Every run of the series has this headline "not supported": no metric points, no verdict.
+    pub not_supported: bool,
+    /// Trend of the headline score; `n` = runs that have a score.
+    pub metric: Metric,
+    /// The verdict on the trend; None only when `not_supported`.
+    pub verdict: Option<LongVerdict>,
+}
+
 /// One run of a series.
 #[derive(Debug, Clone, Serialize)]
 pub struct SeriesRun {
@@ -138,6 +156,10 @@ pub struct Series {
     /// Set on the per-role series of a composite (sys.*) run; None on whole-run series.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub role: Option<SeriesRole>,
+    /// Trend of each headline score of a benchmark series, in the benchmark's group order; empty for every other
+    /// series.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub headline_trends: Vec<HeadlineTrend>,
 }
 
 /// The role of a composite (sys.*) run a [`Series`] follows.
@@ -495,6 +517,7 @@ impl Store {
         } else {
             analyze(&points, p)
         };
+        let headline_trends = if bench { headline_trends(workload_id, &runs, p) } else { Vec::new() };
         let series = Series {
             workload_id: workload_id.to_string(),
             config: config_summary(&items[0].key),
@@ -507,9 +530,40 @@ impl Store {
             link_note,
             thermal,
             role,
+            headline_trends,
         };
         (series, last)
     }
+}
+
+/// The trend of every headline score of a benchmark series, in the benchmark's group order. A headline is
+/// `not_supported` when the series has runs and every run reports it so; its trend then has no points and no verdict.
+fn headline_trends(workload_id: &str, runs: &[SeriesRun], p: &LongParams) -> Vec<HeadlineTrend> {
+    let Some(def) = analysis::bench::bench_def(workload_id) else { return Vec::new() };
+    def.groups
+        .iter()
+        .map(|g| {
+            fn of_run<'a>(r: &'a SeriesRun, key: &str) -> Option<&'a SeriesHeadline> {
+                r.headlines.iter().find(|h| h.key == key)
+            }
+            let unsupported = |r: &SeriesRun| of_run(r, g.key).is_some_and(|h| h.not_supported);
+            let not_supported = !runs.is_empty() && runs.iter().all(unsupported);
+            let (key, name) = (g.key.to_string(), g.name.to_string());
+            if not_supported {
+                let metric = Metric { n: 0, trend: None, verdict: None };
+                return HeadlineTrend { key, name, not_supported, metric, verdict: None };
+            }
+            let points: Vec<(f64, f64)> = runs
+                .iter()
+                .filter_map(|r| {
+                    let score = of_run(r, g.key).filter(|h| !h.not_supported).and_then(|h| h.score);
+                    score.map(|s| (r.point.days, s))
+                })
+                .collect();
+            let (metric, verdict) = analyze_score(&points, p);
+            HeadlineTrend { key, name, not_supported, metric, verdict: Some(verdict) }
+        })
+        .collect()
 }
 
 /// Splits one workload's runs into buckets that share hardware and every configuration field except the

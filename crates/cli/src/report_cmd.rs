@@ -165,16 +165,28 @@ fn report_compare(store: &Store, a: &ReportCompareArgs) -> Result<(), ReportErro
     }
     report.notes.iter().filter(is_label_note).for_each(print_note);
 
-    let reg = if a.no_regress {
-        None
-    } else {
-        let reg_req = CompareRequest { baseline: None, ..req };
-        let params = RegressionParams { drop_pct: a.drop_pct, clock_tol_pct: a.clock_tol_pct };
-        Some(store.regression(&reg_req, &params).map_err(|e| e.to_string()))
-    };
-    let reg_arg = reg.as_ref().map(|r| r.as_ref().map_err(String::as_str));
+    let reg_req = CompareRequest { baseline: None, ..req };
+    let params = RegressionParams { drop_pct: a.drop_pct, clock_tol_pct: a.clock_tol_pct };
     let meta = Meta::now();
-    let content = reportgen::render_compare(&report, reg_arg, a.out.format.format(), &meta);
+    let fmt = a.out.format.format();
+    let content = if a.no_regress {
+        if analysis::bench::is_benchmark(&report.workload_id) {
+            reportgen::render_bench_compare(&report, None, fmt, &meta)
+        } else {
+            reportgen::render_compare(&report, None, fmt, &meta)
+        }
+    } else if analysis::bench::is_benchmark(&report.workload_id) {
+        // A benchmark's export carries its per-headline verdicts, with the words and rules of `regress`.
+        let reg: Result<store::BenchRegressionReport, String> = match store.any_regression_input(&reg_req) {
+            Ok(store::AnyRegressionInput::Bench(b)) => Ok(b.report(&params)),
+            Ok(store::AnyRegressionInput::Stress(_)) => Err("internal: not a benchmark".into()),
+            Err(e) => Err(e.to_string()),
+        };
+        reportgen::render_bench_compare(&report, Some(reg.as_ref().map_err(String::as_str)), fmt, &meta)
+    } else {
+        let reg = store.regression(&reg_req, &params).map_err(|e| e.to_string());
+        reportgen::render_compare(&report, Some(reg.as_ref().map_err(String::as_str)), fmt, &meta)
+    };
     output(&content, &a.out, &reportgen::compare_stem(&report.workload_id, &meta))
 }
 

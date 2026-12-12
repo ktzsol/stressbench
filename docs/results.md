@@ -163,7 +163,11 @@ The verdicts are:
 Each row's throughput is shown in its own unit ("mixed units" when that configuration's own runs differ). The line
 under the table names the peak and the first regression, or says that none was detected. Notes list runs without a
 reference clock and the reason (for example "unpinned or recorded before LP tracking"). Flags and defaults are in
-[cli.md](cli.md). The Compare page of the GUI History tab uses the same analysis.
+[cli.md](cli.md). The Compare page of the GUI History tab uses the same analysis. For a benchmark the section is
+"Peak before regression" too, with one table per headline score (label, repeats, score, change against the peak,
+verdict: `baseline`, `insufficient data`, `improved`, `no significant change`, `regression` or `skipped (not
+supported)`), only the Drop threshold, and no clock; the exported report carries it as "Peak before regression
+(headline scores)".
 
 ## Load transitions
 
@@ -412,8 +416,11 @@ only if the CPU exposes it. This is tested against fixtures only and is not yet 
 
 ## Longitudinal tracking
 
-For a benchmark (`bench.*`) a series shows the headline scores of its latest run instead of a score, and no ops/s,
-clock or verdict lines: the summed throughput of a benchmark adds different units. Compare headlines with `compare`.
+For a benchmark (`bench.*`) a series shows the headline scores of its latest run instead of a score, and a trend and
+a verdict for each headline score instead of the ops/s, clock and ops/MHz lines: the summed throughput of a benchmark
+adds different units. A headline falls when its score drops by at least `--drop-pct` over the span and the drop is
+significant (verdict `score falling`); it reads "not supported" when no run of the series could run it. Compare the
+headlines of different configurations with `compare` or `regress`.
 
 `stressbench track` follows a baseline across days. Record a baseline run regularly with `--label baseline` (or pass
 another label to `track --label`); only finished runs with that label are used.
@@ -454,10 +461,12 @@ series have no clock stretch or °C/W and never trigger the reminder. The GUI Tr
 `sys.power [cpu: cpu.heat, ops/s]`. The whole-run `sys.*` ops/s sums roles in mixed units.
 
 In the GUI: the Track tab shows the same series as `stressbench track` (label and workload are editable; failed runs,
-the 30-run window and the thresholds are the defaults). Each series has a chart of ops/s, clock and ops/MHz as a percentage of its first run. "Remind
+the 30-run window and the thresholds are the defaults). Each series has a chart of ops/s, clock and ops/MHz as a percentage of its first run; a benchmark series has no chart
+but a table with one trend row per headline score (runs, change, trend), a falling headline in its header and a verdict
+line for each other headline. "Remind
 after" (default 7 days, 0 = off) is saved in `gui-settings.json`. At startup, after each run, after a bundle import and
 when switching tabs, the nav bar shows "baseline overdue: …" when a workload's newest series with the label `baseline`
-is older than that. Clicking it opens Track; ✕ hides it until restart. It never schedules or starts runs.
+is older than that (benchmark series included, named "<name> benchmark", e.g. "Memory benchmark"). Clicking it opens Track; ✕ hides it until restart. It never schedules or starts runs.
 
 Limitations: storage runs are split by their `dir` parameter, so swapping the drive behind the same directory is not
 detected.

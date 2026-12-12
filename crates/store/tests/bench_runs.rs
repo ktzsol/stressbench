@@ -1,6 +1,7 @@
-//! Benchmark (`bench.*`) runs through the store: headline scores on the run row, "not supported" parts, a refused
-//! regression and a track series that carries headlines instead of an ops/s trend.
-use analysis::longitudinal::LongParams;
+//! Benchmark (`bench.*`) runs through the store: headline scores on the run row, "not supported" parts, one regression
+//! verdict per headline score (never for the summed throughput or the overall score) and a track series that carries
+//! headlines and their trends instead of an ops/s trend.
+use analysis::longitudinal::{LongParams, LongVerdict};
 use chrono::{Duration, TimeZone, Utc};
 use engine::{PartSummary, RepeatSummary, RunEvent, RunSpec, RunStatus, RunSummary, SystemInfo};
 use serde_json::json;
@@ -40,7 +41,13 @@ fn part_mult(key: &str) -> f64 {
 /// One repeat of bench.memory: every part at `factor` times its own multiplier (`part_mult`) times its reference
 /// throughput, `skip` not measured but listed.
 fn repeat(i: u32, factor: f64, skip: &[&str]) -> RepeatSummary {
-    let def = analysis::bench::bench_def("bench.memory").unwrap();
+    repeat_by("bench.memory", i, &|_| factor, skip)
+}
+
+/// Like `repeat` for benchmark `bench_id`, with a factor of its own for each part (by key). Only bench.memory parts
+/// have a multiplier of their own (`part_mult`); every other benchmark runs its parts at exactly the factor.
+fn repeat_by(bench_id: &str, i: u32, factor_of: &dyn Fn(&str) -> f64, skip: &[&str]) -> RepeatSummary {
+    let def = analysis::bench::bench_def(bench_id).unwrap();
     let parts: Vec<PartSummary> = def
         .parts
         .iter()
@@ -48,7 +55,8 @@ fn repeat(i: u32, factor: f64, skip: &[&str]) -> RepeatSummary {
         .map(|p| {
             let (id, version, variant) = p.reference;
             let row = analysis::score::reference_variant(id, version, variant).expect("a reference row");
-            let ops_per_sec = row.ops_per_sec * factor * part_mult(p.key);
+            let mult = if bench_id == "bench.memory" { part_mult(p.key) } else { 1.0 };
+            let ops_per_sec = row.ops_per_sec * factor_of(p.key) * mult;
             PartSummary { part: p.key.into(), ops: 1, busy_ns: 1, ops_per_sec }
         })
         .collect();
@@ -69,7 +77,21 @@ fn repeat(i: u32, factor: f64, skip: &[&str]) -> RepeatSummary {
 
 /// Records a finished bench.memory run `day` days after 2026-01-01 with three repeats at `factor` x the reference.
 fn record(store: &mut Store, label: &str, day: i64, factor: f64, skip: &[&str]) -> i64 {
-    let mut spec = RunSpec::new("bench.memory", Mode::Bench);
+    record_by(store, "bench.memory", label, day, &|_| factor, skip, 0)
+}
+
+/// Like `record` for benchmark `bench_id`, with a factor of its own for each part (by key) and `hw_errors` hardware
+/// errors on the run (a caveat of every score).
+fn record_by(
+    store: &mut Store,
+    bench_id: &str,
+    label: &str,
+    day: i64,
+    factor_of: &dyn Fn(&str) -> f64,
+    skip: &[&str],
+    hw_errors: u64,
+) -> i64 {
+    let mut spec = RunSpec::new(bench_id, Mode::Bench);
     spec.label = Some(label.into());
     let at = Utc.with_ymd_and_hms(2026, 1, 1, 12, 0, 0).unwrap() + Duration::days(day);
     let mut w = store.recorder();
@@ -78,7 +100,7 @@ fn record(store: &mut Store, label: &str, day: i64, factor: f64, skip: &[&str]) 
             run_id: uuid::Uuid::new_v4(),
             started_at: at,
             spec,
-            descriptor: descriptor("bench.memory", "1.0.0"),
+            descriptor: descriptor(bench_id, "1.0.0"),
             resolved_params: json!({}),
             threads: 4,
             channels: Vec::new(),
@@ -88,7 +110,8 @@ fn record(store: &mut Store, label: &str, day: i64, factor: f64, skip: &[&str]) 
         })
         .expect("started")
         .expect("id");
-    let repeats: Vec<RepeatSummary> = (0..3).map(|i| repeat(i, factor + f64::from(i) * 0.001, skip)).collect();
+    let repeats: Vec<RepeatSummary> =
+        (0..3).map(|i| repeat_by(bench_id, i, &|key| factor_of(key) + f64::from(i) * 0.001, skip)).collect();
     w.record(&RunEvent::Finished(RunSummary {
         status: RunStatus::Completed,
         wall_ns: 1,
@@ -96,7 +119,7 @@ fn record(store: &mut Store, label: &str, day: i64, factor: f64, skip: &[&str]) 
         errors: 0,
         repeats,
         failure: None,
-        hw_errors: 0,
+        hw_errors,
         hw_memory_errors: 0,
         hw_sources: Vec::new(),
         abort: None,
@@ -183,28 +206,131 @@ fn a_tracked_run_reads_not_supported_when_every_headline_is_and_n_s_when_only_so
     assert_eq!(store::score::headlines_cell(&r.headlines), "not supported");
 }
 
-#[test]
-fn regression_refuses_benchmark_runs() {
-    let mut store = Store::open_in_memory().unwrap();
-    record(&mut store, "a", 0, 1.0, &[]);
-    record(&mut store, "b", 1, 1.0, &[]);
-    for req in [
-        CompareRequest { labels: vec!["a".into(), "b".into()], ..CompareRequest::default() },
-        CompareRequest { workload_id: Some("bench.memory".into()), ..CompareRequest::default() },
-    ] {
-        let e = store.regression(&req, &analysis::RegressionParams::default()).expect_err("refused");
-        match e.error {
-            StoreError::Compare(m) => {
-                assert_eq!(m, store::NOT_FOR_BENCHMARKS);
-                assert!(m.contains("not available for benchmarks") && m.contains("stressbench compare"), "{m}");
-            }
-            other => panic!("{other:?}"),
-        }
+/// Bandwidth and Latency factors: the headline of the part under test moves, the other stays put.
+fn bandwidth_only(f: f64) -> impl Fn(&str) -> f64 {
+    move |key| if key == "latency" { 1.0 } else { f }
+}
+
+fn bench_input(store: &Store, labels: &[&str]) -> store::BenchRegressionInput {
+    let req = CompareRequest { labels: labels.iter().map(|l| l.to_string()).collect(), ..CompareRequest::default() };
+    match store.any_regression_input(&req).expect("input") {
+        store::AnyRegressionInput::Bench(b) => b,
+        other => panic!("{other:?}"),
     }
 }
 
+fn verdicts(h: &store::HeadlineRegression) -> Vec<String> {
+    (0..h.configs.len()).map(|i| store::headline_verdict_text(h, i)).collect()
+}
+
 #[test]
-fn track_carries_headlines_and_draws_no_ops_trend_from_summed_throughput() {
+fn any_regression_input_gives_each_headline_its_own_verdict_and_none_for_the_overall_score() {
+    let mut store = Store::open_in_memory().unwrap();
+    record_by(&mut store, "bench.memory", "before", 0, &bandwidth_only(1.0), &[], 0);
+    record_by(&mut store, "bench.memory", "after", 1, &bandwidth_only(0.95), &[], 0);
+    let input = bench_input(&store, &["before", "after"]);
+    assert_eq!(input.workload_id, "bench.memory");
+    assert_eq!(input.runs.iter().map(|r| r.label.as_deref().unwrap()).collect::<Vec<_>>(), ["before", "after"]);
+    let r = input.report(&analysis::RegressionParams::default());
+    // One headline each, in the benchmark's group order, and nothing for the overall score.
+    assert_eq!(r.headlines.iter().map(|h| h.name.as_str()).collect::<Vec<_>>(), ["Bandwidth", "Latency"]);
+    let (bandwidth, latency) = (&r.headlines[0], &r.headlines[1]);
+    assert_eq!(verdicts(bandwidth), ["baseline", "regression"]);
+    assert_eq!(verdicts(latency), ["baseline", "no significant change"]);
+    assert_eq!((bandwidth.progression.first_regression, bandwidth.progression.peak_before_regression), (Some(1), Some(0)));
+    assert_eq!(latency.progression.first_regression, None);
+    assert_eq!(store::headline_row_cells(bandwidth, 1)[3], "regression");
+    assert!(r.notes.is_empty() && r.mixed.is_none());
+    // The pooled score is the mean of the three repeats (factor 1.0, 1.001, 1.002): Bandwidth is 2 x the reference.
+    let score = bandwidth.configs[0].score.expect("a score");
+    assert!((score - 20_020.0).abs() < 1.0, "{score}");
+    assert!(!store::bench_needs_more_repeats(&r));
+    // The stress path still refuses a benchmark: the internal guard behind `regression_input`.
+    let req = CompareRequest { labels: vec!["before".into(), "after".into()], ..CompareRequest::default() };
+    let e = store.regression(&req, &analysis::RegressionParams::default()).expect_err("refused");
+    assert!(matches!(e.error, StoreError::Compare(ref m) if m == store::NOT_FOR_BENCHMARKS), "{:?}", e.error);
+}
+
+#[test]
+fn a_config_whose_run_skipped_a_part_is_skipped_in_that_headline_only() {
+    let mut store = Store::open_in_memory().unwrap();
+    record(&mut store, "full", 0, 1.0, &[]);
+    record(&mut store, "no latency", 1, 1.0, &["latency"]);
+    record(&mut store, "full again", 2, 1.0, &[]);
+    let r = bench_input(&store, &["full", "no latency", "full again"]).report(&analysis::RegressionParams::default());
+    let (bandwidth, latency) = (&r.headlines[0], &r.headlines[1]);
+    assert_eq!(verdicts(bandwidth), ["baseline", "no significant change", "no significant change"]);
+    assert_eq!(verdicts(latency), ["baseline", "skipped (not supported)", "no significant change"]);
+    assert!(latency.configs[1].not_supported && latency.configs[1].score.is_none());
+    assert_eq!(latency.progression.first_regression, None);
+    // First: the skipped config leaves the next one as the baseline.
+    let r = bench_input(&store, &["no latency", "full", "full again"]).report(&analysis::RegressionParams::default());
+    assert_eq!(verdicts(&r.headlines[1]), ["skipped (not supported)", "baseline", "no significant change"]);
+    assert_eq!(store::headline_summary_line(&r.headlines[1]), "No regression detected; peak: full");
+}
+
+/// Single-thread and Multi-thread factors of bench.cpu.
+fn single_and_multi(single: f64, multi: f64) -> impl Fn(&str) -> f64 {
+    move |key| if key == "single" { single } else { multi }
+}
+
+#[test]
+fn a_cpu_benchmark_regresses_in_single_thread_only_and_has_no_verdict_for_the_overall_score() {
+    let mut store = Store::open_in_memory().unwrap();
+    record_by(&mut store, "bench.cpu", "before", 0, &single_and_multi(1.0, 1.0), &[], 0);
+    record_by(&mut store, "bench.cpu", "after", 1, &single_and_multi(0.95, 1.0), &[], 0);
+    let input = bench_input(&store, &["before", "after"]);
+    assert_eq!(input.workload_id, "bench.cpu");
+    let r = input.report(&analysis::RegressionParams::default());
+    // Two headlines (the groups of bench.cpu) and nothing for the overall score.
+    assert_eq!(r.headlines.iter().map(|h| h.name.as_str()).collect::<Vec<_>>(), ["Single-thread", "Multi-thread"]);
+    assert_eq!(verdicts(&r.headlines[0]), ["baseline", "regression"]);
+    assert_eq!(verdicts(&r.headlines[1]), ["baseline", "no significant change"]);
+    assert_eq!(r.headlines[0].progression.first_regression, Some(1));
+    assert_eq!(r.headlines[1].progression.first_regression, None);
+    assert_eq!(
+        store::headline_summary_line(&r.headlines[0]),
+        "Peak before regression: before (10,010); first regression: after — regression"
+    );
+}
+
+#[test]
+fn a_gpu_config_that_skipped_the_ray_part_is_skipped_in_ray_tracing_and_nowhere_else() {
+    let mut store = Store::open_in_memory().unwrap();
+    record_by(&mut store, "bench.gpu", "full", 0, &|_| 1.0, &[], 0);
+    record_by(&mut store, "bench.gpu", "no ray", 1, &|_| 1.0, &["ray"], 0);
+    record_by(&mut store, "bench.gpu", "full again", 2, &|_| 1.0, &[], 0);
+    let r = bench_input(&store, &["full", "no ray", "full again"]).report(&analysis::RegressionParams::default());
+    assert_eq!(r.headlines.iter().map(|h| h.name.as_str()).collect::<Vec<_>>(), ["Compute", "Raster", "Ray tracing"]);
+    let quiet = ["baseline", "no significant change", "no significant change"];
+    assert_eq!(verdicts(&r.headlines[0]), quiet);
+    assert_eq!(verdicts(&r.headlines[1]), quiet);
+    let ray = &r.headlines[2];
+    assert_eq!(verdicts(ray), ["baseline", "skipped (not supported)", "no significant change"]);
+    assert!(ray.configs[1].not_supported && ray.configs[1].score.is_none());
+    assert_eq!(ray.progression.first_regression, None);
+    assert_eq!(store::headline_row_cells(ray, 1)[3], "skipped (not supported)");
+}
+
+#[test]
+fn a_caveated_benchmark_run_keeps_its_star_and_still_gets_a_headline_verdict() {
+    let mut store = Store::open_in_memory().unwrap();
+    record_by(&mut store, "bench.memory", "clean", 0, &bandwidth_only(1.0), &[], 0);
+    record_by(&mut store, "bench.memory", "errors", 1, &bandwidth_only(0.9), &[], 1);
+    let r = bench_input(&store, &["clean", "errors"]).report(&analysis::RegressionParams::default());
+    let bandwidth = &r.headlines[0];
+    assert_eq!(bandwidth.configs[1].score_caveats, ["errors"]);
+    let cells = store::headline_row_cells(bandwidth, 1);
+    assert_eq!(cells[1], "18,020 * ±0.3%", "{cells:?}");
+    assert_eq!(cells[3], "regression", "{cells:?}");
+    assert_eq!(
+        store::headline_summary_line(bandwidth),
+        "Peak before regression: clean (20,020); first regression: errors — regression"
+    );
+}
+
+#[test]
+fn track_carries_headlines_and_their_trends_but_draws_no_ops_trend_from_summed_throughput() {
     let mut store = Store::open_in_memory().unwrap();
     for (day, f) in [(0, 1.0), (10, 0.9), (20, 0.7), (30, 0.5)] {
         record(&mut store, "baseline", day, f, &[]);
@@ -234,6 +360,106 @@ fn track_carries_headlines_and_draws_no_ops_trend_from_summed_throughput() {
     assert!(last.headlines[0].compact().starts_with("Bandwidth 10,0"), "{}", last.headlines[0].compact());
     // Nothing derived from the summed ops/s is reported: no clock note (see the clock test below for ops per MHz).
     assert_eq!(s.clock_note, None);
+    // Each headline has its own trend and verdict: both fall steeply here.
+    assert_eq!(s.headline_trends.iter().map(|t| t.name.as_str()).collect::<Vec<_>>(), ["Bandwidth", "Latency"]);
+    for t in &s.headline_trends {
+        assert!(!t.not_supported && t.metric.n == 4 && t.metric.trend.is_some(), "{t:?}");
+        assert_eq!(t.verdict, Some(LongVerdict::ScoreFalling), "{t:?}");
+    }
+}
+
+fn track_req(max_age_days: Option<f64>, now: chrono::DateTime<Utc>) -> TrackRequest {
+    TrackRequest {
+        label: "baseline".into(),
+        workload_id: None,
+        mode: None,
+        include_failed: false,
+        last: 0,
+        max_age_days,
+        now,
+    }
+}
+
+#[test]
+fn each_headline_of_a_benchmark_series_is_trended_on_its_own() {
+    let mut store = Store::open_in_memory().unwrap();
+    // Bandwidth falls 5 % per 10 days, Latency wobbles around a constant (a small non-zero spread, no trend).
+    for (day, bw, lat) in [(0, 1.0, 1.0), (10, 0.95, 1.002), (20, 0.9, 0.998), (30, 0.85, 1.001)] {
+        let f = move |key: &str| if key == "latency" { lat } else { bw };
+        record_by(&mut store, "bench.memory", "baseline", day, &f, &[], 0);
+    }
+    let now = Utc.with_ymd_and_hms(2026, 2, 15, 12, 0, 0).unwrap();
+    let report = store.track(&track_req(None, now), &LongParams::default()).expect("track");
+    let s = &report.series[0];
+    let (bandwidth, latency) = (&s.headline_trends[0], &s.headline_trends[1]);
+    assert_eq!((bandwidth.key.as_str(), bandwidth.name.as_str()), ("bandwidth", "Bandwidth"));
+    assert_eq!(bandwidth.verdict, Some(LongVerdict::ScoreFalling), "{bandwidth:?}");
+    assert_eq!(latency.verdict, Some(LongVerdict::Stable), "{latency:?}");
+    assert_eq!(bandwidth.metric.n, 4);
+    // The summed throughput is still not trended and the series has no verdicts of its own.
+    assert!(s.analysis.verdicts.is_empty() && s.analysis.ops.n == 0);
+    // Two runs are too few for a verdict.
+    let report = store.track(&TrackRequest { last: 2, ..track_req(None, now) }, &LongParams::default()).expect("track");
+    for t in &report.series[0].headline_trends {
+        assert_eq!(t.verdict, Some(LongVerdict::Insufficient { n: 2, need: 3 }), "{t:?}");
+    }
+}
+
+#[test]
+fn a_cpu_series_with_a_falling_single_thread_score_is_trended_as_score_falling() {
+    let mut store = Store::open_in_memory().unwrap();
+    // Single-thread falls 5 % per 10 days, Multi-thread wobbles around a constant.
+    for (day, single, multi) in [(0, 1.0, 1.0), (10, 0.95, 1.002), (20, 0.9, 0.998), (30, 0.85, 1.001)] {
+        record_by(&mut store, "bench.cpu", "baseline", day, &single_and_multi(single, multi), &[], 0);
+    }
+    let now = Utc.with_ymd_and_hms(2026, 2, 15, 12, 0, 0).unwrap();
+    let report = store.track(&track_req(None, now), &LongParams::default()).expect("track");
+    let s = &report.series[0];
+    assert_eq!(s.workload_id, "bench.cpu");
+    let keys: Vec<&str> = s.headline_trends.iter().map(|t| t.key.as_str()).collect();
+    assert_eq!(keys, ["single", "multi"]);
+    assert_eq!(s.headline_trends[0].verdict, Some(LongVerdict::ScoreFalling), "{:?}", s.headline_trends[0]);
+    assert_eq!(s.headline_trends[1].verdict, Some(LongVerdict::Stable), "{:?}", s.headline_trends[1]);
+    assert!(s.analysis.verdicts.is_empty() && s.analysis.ops.n == 0);
+}
+
+#[test]
+fn a_headline_that_every_run_of_a_series_skipped_is_not_supported_and_has_no_verdict() {
+    let mut store = Store::open_in_memory().unwrap();
+    for (day, bw) in [(0, 1.0), (10, 0.95), (20, 0.9)] {
+        record_by(&mut store, "bench.memory", "baseline", day, &bandwidth_only(bw), &["latency"], 0);
+    }
+    let now = Utc.with_ymd_and_hms(2026, 2, 15, 12, 0, 0).unwrap();
+    let report = store.track(&track_req(None, now), &LongParams::default()).expect("track");
+    let s = &report.series[0];
+    let latency = &s.headline_trends[1];
+    assert!(latency.not_supported && latency.verdict.is_none(), "{latency:?}");
+    assert!(latency.metric.n == 0 && latency.metric.trend.is_none() && latency.metric.verdict.is_none());
+    assert!(!s.headline_trends[0].not_supported);
+    assert_eq!(s.headline_trends[0].verdict, Some(LongVerdict::ScoreFalling), "{:?}", s.headline_trends[0]);
+    // Only the runs that have a score are trended: one run skips the latency part, two do not.
+    record_by(&mut store, "bench.memory", "baseline", 30, &bandwidth_only(0.85), &[], 0);
+    let report = store.track(&track_req(None, now), &LongParams::default()).expect("track");
+    let latency = &report.series[0].headline_trends[1];
+    assert!(!latency.not_supported && latency.metric.n == 1, "{latency:?}");
+    assert_eq!(latency.verdict, Some(LongVerdict::Insufficient { n: 1, need: 3 }));
+}
+
+#[test]
+fn a_benchmark_series_is_overdue_like_a_stress_series() {
+    let mut store = Store::open_in_memory().unwrap();
+    for day in [0, 10, 20] {
+        record(&mut store, "baseline", day, 1.0, &[]);
+    }
+    // The newest run is from 2026-01-21; 100 days later it is older than 30 days, 5 days later it is not.
+    let late = Utc.with_ymd_and_hms(2026, 5, 1, 12, 0, 0).unwrap();
+    let report = store.track(&track_req(Some(30.0), late), &LongParams::default()).expect("track");
+    assert!(report.series[0].overdue, "{}", report.series[0].last_run_age_days);
+    let soon = Utc.with_ymd_and_hms(2026, 1, 26, 12, 0, 0).unwrap();
+    let report = store.track(&track_req(Some(30.0), soon), &LongParams::default()).expect("track");
+    assert!(!report.series[0].overdue);
+    let report = store.track(&track_req(None, late), &LongParams::default()).expect("track");
+    assert!(!report.series[0].overdue);
 }
 
 const MS: u64 = 1_000_000;

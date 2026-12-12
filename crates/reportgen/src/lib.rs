@@ -267,7 +267,19 @@ pub fn render_compare(
     fmt: Format,
     meta: &Meta,
 ) -> String {
-    let (title, blocks) = compare::compare_blocks(c, reg, meta);
+    let (title, blocks) = compare::compare_blocks(c, reg.map(compare::RegSection::Stress), meta);
+    render(&title, &blocks, fmt)
+}
+
+/// Renders a benchmark comparison. `reg`: `Some(Ok)` adds the per-headline regression section, `Some(Err(msg))` a
+/// warning in its place, `None` omits it.
+pub fn render_bench_compare(
+    c: &store::compare::CompareReport,
+    reg: Option<Result<&store::BenchRegressionReport, &str>>,
+    fmt: Format,
+    meta: &Meta,
+) -> String {
+    let (title, blocks) = compare::compare_blocks(c, reg.map(compare::RegSection::Bench), meta);
     render(&title, &blocks, fmt)
 }
 
@@ -509,7 +521,7 @@ mod tests {
     }
 
     #[test]
-    fn a_benchmark_comparison_page_has_the_headline_table_and_no_regression_section() {
+    fn a_benchmark_comparison_page_has_the_headline_table_and_a_per_headline_regression_section() {
         use store::compare::HeadlineReport;
         let mut c = compare_report(None);
         c.workload_id = "bench.gpu".into();
@@ -535,19 +547,107 @@ mod tests {
             ];
         }
         let reg = regression_report();
+        let bench_reg = bench_regression_report();
+        const HEADING: &str = "Peak before regression (headline scores)";
         for fmt in [Format::Markdown, Format::Html] {
-            let out = render_compare(&c, Some(Ok(&reg)), fmt, &meta());
+            let out = render_bench_compare(&c, None, fmt, &meta());
             assert!(out.contains("Headline scores") && out.contains("Ray tracing") && out.contains("not supported"), "{out}");
             assert!(out.contains("11,000"), "{out}");
             let plain = render_compare(&compare_report(None), Some(Ok(&reg)), fmt, &meta());
             assert!(!plain.contains("Headline scores"), "{plain}");
-            // `regress` refuses a benchmark, so its section is left out.
-            assert!(plain.contains("Peak before regression") && !out.contains("Peak before regression"), "{out}");
+            assert!(plain.contains("Peak before regression (clock-normalised)"), "{plain}");
+            // Without a benchmark section, or with a stress one, a benchmark page has no regression heading.
+            assert!(!out.contains("Peak before regression"), "{out}");
+            let stress = render_compare(&c, Some(Ok(&reg)), fmt, &meta());
+            assert!(!stress.contains("Peak before regression"), "{stress}");
             // The summed throughput of different units is not charted for a benchmark.
             // (The Markdown page has no chart, so only the HTML page is checked.)
             if fmt == Format::Html {
                 assert!(plain.contains("Mean throughput") && !out.contains("Mean throughput"), "{out}");
             }
+            // The per-headline section: the words and rules of `regress`, one table per headline, no overall score.
+            let out = render_bench_compare(&c, Some(Ok(&bench_reg)), fmt, &meta());
+            assert_eq!(out.matches(HEADING).count(), 1, "{out}");
+            let tail = &out[out.find(HEADING).unwrap()..];
+            for name in ["Compute", "Raster", "Ray tracing"] {
+                assert!(tail.contains(name), "{name} missing: {tail}");
+            }
+            assert!(tail.contains("regression") && tail.contains("skipped (not supported)"), "{tail}");
+            assert!(tail.contains(" *"), "{tail}");
+            assert!(tail.contains("(peak) = peak before the first regression"), "{tail}");
+            assert!(!out.contains("clock tolerance"), "{out}");
+            let tables = match fmt {
+                Format::Markdown => tail.matches("| Config |").count(),
+                Format::Html => tail.matches("<table").count(),
+            };
+            assert_eq!(tables, 3, "{tail}");
+            assert!(!tail.to_lowercase().contains("overall"), "{tail}");
+            // A benchmark section still adds nothing to the page above it.
+            let head = &out[..out.find(HEADING).unwrap()];
+            assert!(head.contains("11,000") && !head.contains("clock tolerance"), "{head}");
+            let out = render_bench_compare(&c, Some(Err("boom")), fmt, &meta());
+            assert!(out.contains(HEADING) && out.contains("boom"), "{out}");
+            // A stress comparison gets no benchmark section.
+            let out = render_bench_compare(&compare_report(None), Some(Ok(&bench_reg)), fmt, &meta());
+            assert!(!out.contains("Peak before regression"), "{out}");
+        }
+    }
+
+    /// A `bench.gpu` regression of two labels: Compute falls by 10 %, Raster holds (the second label's score has a
+    /// caveat) and Ray tracing is not supported by the second label.
+    fn bench_regression_report() -> store::BenchRegressionReport {
+        use store::score::{Caveat, Headline, NotScored, RunScore};
+        let scored = |v: f64, caveats: Vec<Caveat>| RunScore::Scored {
+            score: v,
+            repeat_scores: vec![v - 5.0, v, v + 5.0],
+            ci95_half: None,
+            caveats,
+        };
+        let h = |key: &str, name: &str, score| Headline { key: key.into(), name: name.into(), score };
+        let run = |id: i64, label: &str, second: bool| store::BenchRun {
+            run_id: id,
+            label: Some(label.into()),
+            headlines: vec![
+                h("compute", "Compute", scored(if second { 9_000.0 } else { 10_000.0 }, Vec::new())),
+                h("raster", "Raster", scored(20_000.0, if second { vec![Caveat::Errors] } else { Vec::new() })),
+                h(
+                    "ray",
+                    "Ray tracing",
+                    if second {
+                        RunScore::NotScored(NotScored::NotSupported { parts: vec![] })
+                    } else {
+                        scored(500.0, Vec::new())
+                    },
+                ),
+            ],
+        };
+        store::BenchRegressionInput {
+            workload_id: "bench.gpu".into(),
+            labels: Vec::new(),
+            runs: vec![run(1, "base<x>", false), run(2, "fast", true)],
+            notes: Vec::new(),
+            mixed: None,
+        }
+        .report(&analysis::RegressionParams::default())
+    }
+
+    #[test]
+    fn a_benchmark_section_prints_a_mixed_warning() {
+        let mut c = compare_report(None);
+        c.workload_id = "bench.gpu".into();
+        c.groups[0].headlines = vec![store::compare::HeadlineReport {
+            key: "compute".into(),
+            name: "Compute".into(),
+            score: Some(1.0),
+            caveats: Vec::new(),
+            not_supported: false,
+            vs_baseline: None,
+        }];
+        let mut r = bench_regression_report();
+        r.mixed = Some("configs differ".into());
+        for fmt in [Format::Markdown, Format::Html] {
+            let out = render_bench_compare(&c, Some(Ok(&r)), fmt, &meta());
+            assert!(out.contains("configs differ") && out.contains("Warning:"), "{out}");
         }
     }
 

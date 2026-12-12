@@ -3,7 +3,7 @@
 use crate::doc::{Bar, Block};
 use crate::run::footer;
 use crate::Meta;
-use store::RegressionReport;
+use store::{BenchRegressionReport, RegressionReport};
 use store::compare::{CAVEAT, CompareReport, GROUP_COLUMNS, THERMAL_COLUMNS, THERMAL_COMPARE_NOTE, group_cells, thermal_cells};
 
 fn regression_blocks(reg: Result<&RegressionReport, &str>) -> Vec<Block> {
@@ -39,11 +39,53 @@ fn regression_blocks(reg: Result<&RegressionReport, &str>) -> Vec<Block> {
     b
 }
 
-pub(crate) fn compare_blocks(
-    c: &CompareReport,
-    reg: Option<Result<&RegressionReport, &str>>,
-    meta: &Meta,
-) -> (String, Vec<Block>) {
+/// The regression section of a comparison page: the stress one or the per-headline one of a benchmark.
+pub(crate) enum RegSection<'a> {
+    /// Clock-normalised throughput progression of a stress workload.
+    Stress(Result<&'a RegressionReport, &'a str>),
+    /// One progression per headline score of a benchmark.
+    Bench(Result<&'a BenchRegressionReport, &'a str>),
+}
+
+/// The per-headline regression section of a benchmark comparison: one table per headline score.
+fn bench_regression_blocks(reg: Result<&BenchRegressionReport, &str>) -> Vec<Block> {
+    let heading = Block::Heading("Peak before regression (headline scores)".into());
+    let r = match reg {
+        Ok(r) => r,
+        Err(msg) => return vec![heading, Block::Warn(msg.to_string())],
+    };
+    let mut b = vec![heading, Block::Para(format!("drop ≥ {} %", r.params.drop_pct))];
+    for h in &r.headlines {
+        b.push(Block::Para(h.name.clone()));
+        let rows = h
+            .progression
+            .configs
+            .iter()
+            .enumerate()
+            .map(|(i, c)| {
+                let mark = if h.progression.peak_before_regression == Some(i) { " (peak)" } else { "" };
+                let mut row = vec![format!("{}{mark}", store::label_text(&c.label))];
+                row.extend(store::headline_row_cells(h, i));
+                row
+            })
+            .collect();
+        b.push(Block::Table {
+            head: store::HEADLINE_COLUMNS.iter().map(|c| (*c).to_string()).collect(),
+            rows,
+            numeric_from: 1,
+        });
+        b.push(Block::Para(store::headline_summary_line(h)));
+    }
+    if r.headlines.iter().any(|h| h.progression.peak_before_regression.is_some()) {
+        b.push(Block::Para("(peak) = peak before the first regression".into()));
+    }
+    if let Some(m) = &r.mixed {
+        b.push(Block::Warn(m.clone()));
+    }
+    b
+}
+
+pub(crate) fn compare_blocks(c: &CompareReport, reg: Option<RegSection>, meta: &Meta) -> (String, Vec<Block>) {
     let title = format!("Stressbench comparison — {}", c.workload_id);
     let baseline = store::label_text(&c.groups[c.baseline].group.label);
     let mut b = vec![Block::Title(title.clone()), Block::Para(format!("Baseline: {baseline}"))];
@@ -58,13 +100,19 @@ pub(crate) fn compare_blocks(
         rows: (0..c.groups.len()).map(|i| group_cells(c, i)).collect(),
         numeric_from: 1,
     });
-    // A benchmark is compared by its headline scores (its summed throughput is masked), and `regress` refuses it.
+    // A benchmark is compared by its headline scores (its summed throughput is masked).
     let headlines = store::compare::headline_table(c);
     if let Some((head, rows)) = headlines.clone() {
         b.push(Block::Heading("Headline scores".into()));
         b.push(Block::Table { head, rows, numeric_from: 1 });
     }
-    let reg = reg.filter(|_| headlines.is_none());
+    // A stress section is dropped for a benchmark comparison, a benchmark one is kept only for it. The benchmark one
+    // feeds neither the scale note nor the caveat lines: the headline table above already does.
+    let (reg, bench_reg) = match reg {
+        Some(RegSection::Stress(r)) => (Some(r).filter(|_| headlines.is_none()), None),
+        Some(RegSection::Bench(r)) => (None, Some(r).filter(|_| headlines.is_some())),
+        None => (None, None),
+    };
     let head_scored = c.groups.iter().any(|g| g.headlines.iter().any(|h| h.score.is_some()));
     let head_marked = c.groups.iter().any(|g| g.headlines.iter().any(|h| !h.caveats.is_empty()));
     let scored = c.groups.iter().any(|g| g.score.is_some())
@@ -134,6 +182,9 @@ pub(crate) fn compare_blocks(
     }
     if let Some(reg) = reg {
         b.extend(regression_blocks(reg));
+    }
+    if let Some(reg) = bench_reg {
+        b.extend(bench_regression_blocks(reg));
     }
     b.push(footer(meta));
     (title, b)

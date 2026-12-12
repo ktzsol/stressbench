@@ -30,7 +30,7 @@ pub enum Tone {
 /// Colour class of a verdict.
 pub fn verdict_tone(v: &LongVerdict) -> Tone {
     match v {
-        LongVerdict::SameClockDrop => Tone::Bad,
+        LongVerdict::SameClockDrop | LongVerdict::ScoreFalling => Tone::Bad,
         LongVerdict::ClockDrop
         | LongVerdict::ClockUnknownDrop
         | LongVerdict::EfficiencyDrop
@@ -102,9 +102,20 @@ pub fn norm_lines(series: &Series) -> NormLines {
     }
 }
 
-/// Whether the series is of a fixed benchmark: Track shows only its latest headline scores.
+/// Whether the series is of a fixed benchmark: Track shows its latest headline scores and one trend per headline
+/// score instead of the summed-throughput trend.
 fn is_bench(se: &Series) -> bool {
     analysis::bench::is_benchmark(&se.workload_id)
+}
+
+/// The headline trends of a benchmark series that have a verdict (all but the not-supported ones) with that verdict.
+fn bench_verdicts(se: &Series) -> impl Iterator<Item = (&store::HeadlineTrend, &LongVerdict)> {
+    se.headline_trends.iter().filter(|t| !t.not_supported).filter_map(|t| t.verdict.as_ref().map(|v| (t, v)))
+}
+
+/// Whether a verdict is flagged (shown in the header and opening the section).
+fn flagged(v: &LongVerdict) -> bool {
+    matches!(verdict_tone(v), Tone::Bad | Tone::Warn)
 }
 
 /// Nav-bar reminder text, None when no series is overdue.
@@ -118,7 +129,11 @@ pub fn overdue_summary(r: &TrackReport, workloads: &[(String, String)]) -> Optio
     if ids.is_empty() {
         return None;
     }
-    let shown = ids.iter().take(MAX_REMINDER_IDS).map(|id| workload_name(workloads, id)).collect::<Vec<_>>().join(", ");
+    let name_of = |id: &&str| {
+        let name = workload_name(workloads, id);
+        if analysis::bench::is_benchmark(id) { format!("{name} benchmark") } else { name.to_string() }
+    };
+    let shown = ids.iter().take(MAX_REMINDER_IDS).map(name_of).collect::<Vec<_>>().join(", ");
     let more = if ids.len() > MAX_REMINDER_IDS { format!(" (+{} more)", ids.len() - MAX_REMINDER_IDS) } else { String::new() };
     Some(format!("Re-run {}: {shown}{more}", r.label))
 }
@@ -128,6 +143,7 @@ pub fn default_open(se: &Series, n_series: usize) -> bool {
     n_series == 1
         || se.overdue
         || se.analysis.verdicts.iter().any(|v| matches!(verdict_tone(v), Tone::Bad | Tone::Warn))
+        || bench_verdicts(se).any(|(_, v)| flagged(v))
         || se.thermal.iter().flat_map(|t| &t.analysis.verdicts).any(|v| matches!(verdict_tone(v), Tone::Bad | Tone::Warn))
 }
 
@@ -418,8 +434,16 @@ fn series_header(se: &Series, workloads: &[(String, String)]) -> String {
             format!("{name} [{}: {role_workload}, {}/s] \u{b7} {mode}", r.role, r.ops_unit)
         }
     };
-    // A benchmark's header is its name and mode only: its scores are in the body, no trend or thermal verdict applies.
+    // A benchmark's header adds the flagged verdicts of its headline scores; no thermal verdict applies.
     if is_bench(se) {
+        let texts: Vec<String> = bench_verdicts(se)
+            .filter(|(_, v)| flagged(v))
+            .map(|(t, v)| format!("{}: {}", t.name, long_verdict_text(v)))
+            .collect();
+        if !texts.is_empty() {
+            header.push_str(" \u{2014} ");
+            header.push_str(&texts.join("; "));
+        }
         return header;
     }
     if !a.verdicts.is_empty() {
@@ -488,7 +512,7 @@ fn series_ui(
                 se.last_run_age_days
             ));
             if !last.headlines.is_empty() {
-                // Track shows only the latest headline scores of a benchmark series.
+                // A benchmark series shows its latest headline scores here and its trends below.
                 let line = ui.label(format!("Latest scores {}", store::series_headlines_cell(&last.headlines)));
                 let caveats = run_caveats(last);
                 if !caveats.is_empty() {
@@ -502,6 +526,33 @@ fn series_ui(
             }
         }
         if is_bench(se) {
+            if !se.headline_trends.is_empty() {
+                egui::Grid::new(sid.with("headline-trends")).striped(true).show(ui, |ui| {
+                    for h in ["Score", "Runs", "Change", "Trend"] {
+                        ui.strong(h);
+                    }
+                    ui.end_row();
+                    for t in &se.headline_trends {
+                        ui.label(&t.name);
+                        if t.not_supported {
+                            for cell in ["\u{2014}", "\u{2014}", store::score::NOT_SUPPORTED] {
+                                ui.label(cell);
+                            }
+                        } else {
+                            ui.label(t.metric.n.to_string());
+                            ui.label(change_text(&t.metric, "%", false));
+                            ui.label(trend_text(t.metric.verdict.map_or("n/a", |v| v.key())));
+                        }
+                        ui.end_row();
+                    }
+                });
+            }
+            // The flagged verdicts are already in the header; only the others (stable, improved, too little data)
+            // are shown here.
+            for (t, v) in bench_verdicts(se).filter(|(_, v)| !flagged(v)) {
+                ui.colored_label(tone_colour(ui, v), format!("{}: {}", t.name, long_verdict_text(v)));
+            }
+            link_and_overdue_ui(ui, se, interval_days);
             return;
         }
         egui::Grid::new(sid.with("metrics")).striped(true).show(ui, |ui| {
@@ -552,15 +603,7 @@ fn series_ui(
         if let Some(note) = &se.clock_note {
             ui.colored_label(theme::muted(ui), note);
         }
-        if let Some(note) = &se.link_note {
-            ui.colored_label(theme::warn(ui), note);
-        }
-        if se.overdue {
-            ui.colored_label(
-                theme::warn(ui),
-                format!("Re-run due (every {interval_days} days)"),
-            );
-        }
+        link_and_overdue_ui(ui, se, interval_days);
         if se.runs.len() >= 2 {
             chart(ui, se, sid);
         }
@@ -571,6 +614,16 @@ fn series_ui(
         se.config,
         hardware_line(hw)
     ));
+}
+
+/// The PCIe link note and the "Re-run due" line of a series.
+fn link_and_overdue_ui(ui: &mut egui::Ui, se: &Series, interval_days: f64) {
+    if let Some(note) = &se.link_note {
+        ui.colored_label(theme::warn(ui), note);
+    }
+    if se.overdue {
+        ui.colored_label(theme::warn(ui), format!("Re-run due (every {interval_days} days)"));
+    }
 }
 
 fn chart(ui: &mut egui::Ui, se: &Series, sid: egui::Id) {
@@ -647,6 +700,7 @@ mod tests {
             link_note: None,
             thermal: vec![],
             role: None,
+            headline_trends: Vec::new(),
         }
     }
 
@@ -716,6 +770,13 @@ mod tests {
         assert_eq!(overdue_summary(&r, &names).as_deref(), Some("Re-run baseline: Mixed integer, mem.y"));
         let five = report((1..=5).map(|i| two(&format!("w{i}"), true)).collect());
         assert_eq!(overdue_summary(&five, &[]).as_deref(), Some("Re-run baseline: w1, w2, w3 (+2 more)"));
+    }
+
+    #[test]
+    fn overdue_summary_suffixes_only_benchmark_series() {
+        let r = report(vec![two("cpu.x", true), two("bench.memory", true)]);
+        let names = [("cpu.x".to_string(), "Mixed integer".to_string()), ("bench.memory".to_string(), "Memory".to_string())];
+        assert_eq!(overdue_summary(&r, &names).as_deref(), Some("Re-run baseline: Mixed integer, Memory benchmark"));
     }
 
     #[test]
@@ -850,20 +911,88 @@ mod tests {
         se
     }
 
-    #[test]
-    fn a_benchmark_series_shows_only_its_header_and_its_latest_scores() {
+    fn trend_of(key: &str, name: &str, scores: &[f64], not_supported: bool) -> store::HeadlineTrend {
+        let pts: Vec<(f64, f64)> = scores.iter().enumerate().map(|(i, v)| (i as f64 * 7.0, *v)).collect();
+        let (metric, verdict) = analysis::longitudinal::analyze_score(&pts, &LongParams::default());
+        let (metric, verdict) =
+            if not_supported { (Metric { n: 0, trend: None, verdict: None }, None) } else { (metric, Some(verdict)) };
+        store::HeadlineTrend { key: key.into(), name: name.into(), not_supported, metric, verdict }
+    }
+
+    /// A two-run `bench.cpu` series, like `rate_series`, with the headline trends of a real five-run series: Single-thread
+    /// falls, Multi-thread is flat and Ray tracing is not supported.
+    fn bench_series_with_trends() -> Series {
         let mut se = rate_series("bench.cpu");
-        // Everything a trend view would draw: sensor trends, thermal data and verdicts, notes and an overdue run.
+        se.analysis.verdicts.clear();
+        se.runs.last_mut().unwrap().headlines = vec![series_head("Single-thread", Some(1234.0), &[], false)];
+        se.headline_trends = vec![
+            trend_of("single", "Single-thread", &[10_000.0, 9_900.0, 9_790.0, 9_700.0, 9_500.0], false),
+            trend_of("multi", "Multi-thread", &[20_000.0, 20_010.0, 19_990.0, 20_005.0, 19_995.0], false),
+            trend_of("ray", "Ray tracing", &[], true),
+        ];
+        se
+    }
+
+    #[test]
+    fn a_benchmark_series_shows_one_trend_per_headline_and_none_of_the_summed_rate_rows() {
+        let mut se = bench_series_with_trends();
+        // Everything a stress trend view would draw: sensor trends, thermal data and verdicts, notes.
         se.thermal = vec![thermal_with(LongVerdict::CoolingDegrading), thermal_with(LongVerdict::CoolingImproved)];
         se.link_note = Some("the link is slow".into());
         se.overdue = true;
-        se.runs.last_mut().unwrap().headlines = vec![series_head("Single-thread", Some(1234.0), &[], false)];
         assert!(se.runs.iter().all(|r| r.point.clock_mhz.is_some()), "the fixture has clock data");
         let lines = lines_of(&report(vec![se]));
-        assert!(lines.iter().any(|l| l == "CPU \u{b7} Bench"), "the plain header: {lines:?}");
+        let has = |t: &str| lines.iter().any(|l| l == t);
+        // The falling headline is flagged in the header (and not repeated in the body).
+        assert!(has("CPU \u{b7} Bench \u{2014} Single-thread: score falling"), "{lines:?}");
+        assert!(!has("Single-thread: score falling"), "{lines:?}");
         assert!(lines.iter().any(|l| l.starts_with("2 runs \u{b7} ")), "{lines:?}");
         assert!(lines.iter().any(|l| l.starts_with("Latest scores Single-thread ")), "{lines:?}");
-        assert_eq!(lines.len(), 3, "nothing else: {lines:?}");
+        // The trend grid: one row per headline, its own words.
+        for t in ["Score", "Runs", "Change", "Trend", "Single-thread", "Multi-thread", "Ray tracing"] {
+            assert!(has(t), "{t} in {lines:?}");
+        }
+        assert!(has("-4.79 %") && has("Down"), "{lines:?}");
+        assert!(has("Stable"), "{lines:?}");
+        assert!(has(store::score::NOT_SUPPORTED), "{lines:?}");
+        // The not-flagged verdict has a line of its own; a not-supported headline has none.
+        assert!(has("Multi-thread: stable"), "{lines:?}");
+        assert!(!lines.iter().any(|l| l.starts_with("Ray tracing:")), "{lines:?}");
+        // Still nothing derived from the summed rate: no rate rows, no thermal rows or verdicts, no clock note.
+        for t in ["Metric", "Throughput", "Clock (MHz)", "Ops/MHz", "Stretch", "the clock explains the change"] {
+            assert!(!lines.iter().any(|l| l.contains(t)), "{t} in {lines:?}");
+        }
+        assert!(!lines.iter().any(|l| l.contains("CPU package") || l.contains("°C/W")), "{lines:?}");
+        // The link note and the overdue line are shown for a benchmark like for any other series.
+        assert!(has("the link is slow") && has("Re-run due (every 7 days)"), "{lines:?}");
+        assert!(!has("Days"), "no chart: {lines:?}");
+    }
+
+    #[test]
+    fn a_benchmark_series_without_a_flagged_headline_keeps_a_plain_header_and_only_an_overdue_series_nags() {
+        let mut se = bench_series_with_trends();
+        se.headline_trends.remove(0);
+        let lines = lines_of(&report(vec![se.clone()]));
+        assert!(lines.iter().any(|l| l == "CPU \u{b7} Bench"), "the plain header: {lines:?}");
+        assert!(!lines.iter().any(|l| l.starts_with("Re-run due")), "{lines:?}");
+        // The header of a series with a falling headline opens a collapsed section; a calm one does not.
+        assert!(!default_open(&se, 2));
+        se.overdue = true;
+        assert!(default_open(&se, 2));
+        let mut falling = bench_series_with_trends();
+        assert!(default_open(&falling, 2));
+        falling.headline_trends[0].verdict = Some(LongVerdict::Unconfirmed);
+        assert!(!default_open(&falling, 2));
+        // A series without any headline trend (an older report) draws no grid and nothing else changes.
+        let mut bare = bench_series_with_trends();
+        bare.headline_trends.clear();
+        let lines = lines_of(&report(vec![bare]));
+        assert!(!lines.iter().any(|l| l == "Score" || l == "Runs"), "{lines:?}");
+    }
+
+    #[test]
+    fn a_falling_headline_is_bad() {
+        assert_eq!(verdict_tone(&LongVerdict::ScoreFalling), Tone::Bad);
     }
 
     #[test]
@@ -899,7 +1028,7 @@ mod tests {
     }
 
     #[test]
-    fn a_benchmark_series_shows_the_headline_scores_of_its_latest_run() {
+    fn a_benchmark_series_shows_the_headline_scores_of_its_latest_run_and_a_trend_row_per_headline() {
         let mut se = two("bench.cpu", false);
         se.runs.last_mut().unwrap().headlines =
             vec![
@@ -913,9 +1042,15 @@ mod tests {
         assert!(!lines.iter().any(|l| l.starts_with("Latest score ")), "{lines:?}");
         // Every headline unsupported reads as one phrase, not as a row of dashes.
         se.runs.last_mut().unwrap().headlines = vec![series_head("Single-thread", None, &[], true)];
-        let lines = lines_of(&report(vec![se]));
+        let lines = lines_of(&report(vec![se.clone()]));
         let want = format!("Latest scores {}", store::score::NOT_SUPPORTED);
         assert!(lines.iter().any(|l| *l == want), "{want} not in {lines:?}");
+        // Its trend row says so as well, with no verdict line.
+        se.headline_trends = vec![trend_of("single", "Single-thread", &[], true)];
+        let lines = lines_of(&report(vec![se]));
+        assert!(lines.iter().any(|l| l == "Single-thread"), "{lines:?}");
+        assert!(lines.iter().filter(|l| *l == store::score::NOT_SUPPORTED).count() == 1, "{lines:?}");
+        assert!(!lines.iter().any(|l| l.starts_with("Single-thread:")), "{lines:?}");
     }
 
     #[test]
@@ -976,5 +1111,117 @@ mod tests {
         let mut flagged = two("cpu.x", false);
         flagged.analysis.verdicts = vec![LongVerdict::StretchRising];
         assert!(series_header(&flagged, &names).starts_with("Mixed integer · Bench — "), "{}", series_header(&flagged, &names));
+    }
+
+    #[test]
+    fn overdue_summary_names_an_overdue_benchmark_series() {
+        let mut se = bench_series_with_trends();
+        assert_eq!(overdue_summary(&report(vec![se.clone()]), &[]), None);
+        se.overdue = true;
+        let names = [("bench.cpu".to_string(), "CPU".to_string())];
+        assert_eq!(overdue_summary(&report(vec![se.clone()]), &names).as_deref(), Some("Re-run baseline: CPU benchmark"));
+        assert_eq!(overdue_summary(&report(vec![se]), &[]).as_deref(), Some("Re-run baseline: bench.cpu benchmark"));
+    }
+
+    /// Records a finished `bench.memory` run labelled `label` that started at `at`, every part at its reference throughput.
+    fn record_bench_memory(db: &Path, label: &str, at: DateTime<Utc>) {
+        use engine::{PartSummary, RepeatSummary, RunEvent, RunSpec, RunStatus};
+        use serde_json::json;
+        let def = analysis::bench::bench_def("bench.memory").unwrap();
+        let mut store = Store::open(db).unwrap();
+        let mut spec = RunSpec::new(def.id, workload_api::Mode::Bench);
+        spec.label = Some(label.into());
+        let descriptor = workload_api::Descriptor {
+            id: def.id.into(),
+            version: def.version.into(),
+            class: workload_api::WorkloadClass::Memory,
+            name: "bench".into(),
+            description: "bench".into(),
+            stresses: Vec::new(),
+            params_schema: json!({"type": "object"}),
+            default_params: json!({}),
+            ops_unit: "mixed".into(),
+            requirements: workload_api::Requirements::default(),
+            contract_version: workload_api::CONTRACT_VERSION,
+        };
+        let mut rec = store.recorder();
+        rec.record(&RunEvent::Started {
+            run_id: uuid::Uuid::new_v4(),
+            started_at: at,
+            spec,
+            descriptor,
+            resolved_params: json!({}),
+            threads: 4,
+            channels: Vec::new(),
+            system: engine::SystemInfo { schema: 1, ..engine::SystemInfo::default() },
+            affinity: Vec::new(),
+            cycle: Vec::new(),
+        })
+        .unwrap();
+        let repeats: Vec<RepeatSummary> = (0..3u32)
+            .map(|i| {
+                let parts: Vec<PartSummary> = def
+                    .parts
+                    .iter()
+                    .map(|p| {
+                        let (rid, version, variant) = p.reference;
+                        let row = analysis::score::reference_variant(rid, version, variant).expect("a reference row");
+                        let ops_per_sec = row.ops_per_sec * (1.0 + f64::from(i) * 0.001);
+                        PartSummary { part: p.key.into(), ops: 1, busy_ns: 1, ops_per_sec }
+                    })
+                    .collect();
+                RepeatSummary {
+                    repeat: i,
+                    wall_ns: 1,
+                    busy_ns: 1,
+                    ops: 1,
+                    bytes: 0,
+                    ops_per_sec: parts.iter().map(|p| p.ops_per_sec).sum(),
+                    iterations: 1,
+                    errors: 0,
+                    parts,
+                    skipped_parts: Vec::new(),
+                }
+            })
+            .collect();
+        rec.record(&RunEvent::Finished(engine::RunSummary {
+            status: RunStatus::Completed,
+            wall_ns: 1,
+            iterations: 3,
+            errors: 0,
+            repeats,
+            failure: None,
+            hw_errors: 0,
+            hw_memory_errors: 0,
+            hw_sources: Vec::new(),
+            abort: None,
+            abandoned_workers: 0,
+        }))
+        .unwrap();
+        rec.finish().unwrap();
+    }
+
+    /// The nav-bar path: the reminder the app computes from the store with the workload list it builds from the
+    /// registered descriptors (`app::workload_names`), which lists the benchmarks under their display names.
+    #[test]
+    fn the_nav_bar_reminder_of_an_overdue_benchmark_names_it_as_a_benchmark() {
+        let db = std::env::temp_dir().join(format!("sb-track-bench-{}.db", uuid::Uuid::new_v4()));
+        let now = Utc::now();
+        record_bench_memory(&db, DEFAULT_TRACK_LABEL, now - chrono::Duration::days(30));
+        // Built the way `GuiApp::refresh_reminder` does: the registry's descriptors, no plugin labels.
+        let ctrl = crate::controller::RunController::new(crate::controller::default_registry().unwrap());
+        let workloads = crate::app::workload_names(&ctrl.descriptors(), &std::collections::BTreeMap::new());
+        let overdue = overdue_check(&db, DEFAULT_TRACK_LABEL, 7.0, now, &workloads);
+        let fresh = overdue_check(&db, DEFAULT_TRACK_LABEL, 60.0, now, &workloads);
+        let other_label = overdue_check(&db, "nightly", 7.0, now, &workloads);
+        for ext in ["", "-wal", "-shm"] {
+            let mut p = db.clone().into_os_string();
+            p.push(ext);
+            let _ = std::fs::remove_file(p);
+        }
+        assert_eq!(workload_name(&workloads, "bench.memory"), "Memory");
+        assert_eq!(overdue.as_deref(), Some("Re-run baseline: Memory benchmark"));
+        assert_eq!(fresh, None);
+        assert_eq!(other_label, None);
     }
 }
