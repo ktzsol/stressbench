@@ -707,8 +707,9 @@ impl LiveRun {
         store::score::part_scores(&self.workload_id, &self.workload_version, Some(summary))
     }
 
-    /// Planned run length in seconds (duration x repeats); `None` for iteration-bounded or unbounded runs. A benchmark's
-    /// stored duration is a cap per part, so its plan is the nominal length (parts x part length x repeats).
+    /// Planned run length in seconds (duration x repeats); `None` for iteration-bounded or unbounded runs. A
+    /// benchmark's stored duration is a cap per part, so its plan is the nominal length (parts x part length x
+    /// repeats).
     pub fn planned_secs(&self) -> Option<f64> {
         let spec = self.spec.as_ref()?;
         if let Some(def) = analysis::bench::bench_def(&spec.workload_id) {

@@ -376,7 +376,13 @@ impl CompareView {
 
     /// Exports the current comparison (and its regression section, if any); blocking, on the UI thread.
     fn export(&mut self, fmt: reportgen::Format) {
-        let Some(Ok(c)) = &self.result else { return };
+        let Some((stem, content)) = self.export_content(fmt) else { return };
+        self.export_result = Some(export::write(&stem, fmt, &content));
+    }
+
+    /// The report file name stem and text `export` writes; None without a comparison.
+    fn export_content(&self, fmt: reportgen::Format) -> Option<(String, String)> {
+        let Some(Ok(c)) = &self.result else { return None };
         let reg = match &self.regression {
             Some(Ok(r)) => Some(Ok(r)),
             Some(Err(e)) => Some(Err(e.as_str())),
@@ -384,7 +390,7 @@ impl CompareView {
         };
         let meta = reportgen::Meta::now();
         let content = reportgen::render_compare(c, reg, fmt, &meta);
-        self.export_result = Some(export::write(&reportgen::compare_stem(&c.workload_id, &meta), fmt, &content));
+        Some((reportgen::compare_stem(&c.workload_id, &meta), content))
     }
 
     /// Draws the view; recomputes first when stale.
@@ -840,6 +846,120 @@ mod tests {
         v.result = Some(Ok(thermal_report()));
         let lines = crate::monitor::test_text::rendered_lines(1400.0, |ui| v.regression_ui(ui));
         assert_eq!(lines, ["stale"], "{lines:?}");
+    }
+
+    /// Records a finished `bench.memory` run labelled `label`, every part at its reference throughput.
+    fn record_bench_memory(db: &Path, label: &str) -> i64 {
+        use engine::{PartSummary, RepeatSummary, RunEvent, RunSpec, RunStatus, RunSummary};
+        use serde_json::json;
+        let def = analysis::bench::bench_def("bench.memory").unwrap();
+        let mut store = Store::open(db).unwrap();
+        let mut spec = RunSpec::new(def.id, workload_api::Mode::Bench);
+        spec.label = Some(label.into());
+        let descriptor = workload_api::Descriptor {
+            id: def.id.into(),
+            version: def.version.into(),
+            class: workload_api::WorkloadClass::Memory,
+            name: "bench".into(),
+            description: "bench".into(),
+            stresses: Vec::new(),
+            params_schema: json!({"type": "object"}),
+            default_params: json!({}),
+            ops_unit: "mixed".into(),
+            requirements: workload_api::Requirements::default(),
+            contract_version: workload_api::CONTRACT_VERSION,
+        };
+        let mut rec = store.recorder();
+        let id = rec
+            .record(&RunEvent::Started {
+                run_id: uuid::Uuid::new_v4(),
+                started_at: chrono::Utc::now(),
+                spec,
+                descriptor,
+                resolved_params: json!({}),
+                threads: 4,
+                channels: Vec::new(),
+                system: engine::SystemInfo { schema: 1, ..engine::SystemInfo::default() },
+                affinity: Vec::new(),
+                cycle: Vec::new(),
+            })
+            .unwrap()
+            .unwrap();
+        let repeats: Vec<RepeatSummary> = (0..3u32)
+            .map(|i| {
+                let parts: Vec<PartSummary> = def
+                    .parts
+                    .iter()
+                    .map(|p| {
+                        let (rid, version, variant) = p.reference;
+                        let row = analysis::score::reference_variant(rid, version, variant).expect("a reference row");
+                        let ops_per_sec = row.ops_per_sec * (1.0 + f64::from(i) * 0.001);
+                        PartSummary { part: p.key.into(), ops: 1, busy_ns: 1, ops_per_sec }
+                    })
+                    .collect();
+                RepeatSummary {
+                    repeat: i,
+                    wall_ns: 1,
+                    busy_ns: 1,
+                    ops: 1,
+                    bytes: 0,
+                    ops_per_sec: parts.iter().map(|p| p.ops_per_sec).sum(),
+                    iterations: 1,
+                    errors: 0,
+                    parts,
+                    skipped_parts: Vec::new(),
+                }
+            })
+            .collect();
+        rec.record(&RunEvent::Finished(RunSummary {
+            status: RunStatus::Completed,
+            wall_ns: 1,
+            iterations: 3,
+            errors: 0,
+            repeats,
+            failure: None,
+            hw_errors: 0,
+            hw_memory_errors: 0,
+            hw_sources: Vec::new(),
+            abort: None,
+            abandoned_workers: 0,
+        }))
+        .unwrap();
+        rec.finish().unwrap();
+        id
+    }
+
+    #[test]
+    fn recomputing_a_benchmark_comparison_asks_for_no_regression_and_shows_no_refusal() {
+        let db = std::env::temp_dir().join(format!("sb-gui-compare-{}.db", uuid::Uuid::new_v4()));
+        let ids = vec![record_bench_memory(&db, "a"), record_bench_memory(&db, "b")];
+        let mut v = CompareView::new();
+        v.set_runs(ids);
+        v.recompute(&db);
+        let lines = crate::monitor::test_text::rendered_lines(1400.0, |ui| v.regression_ui(ui));
+        let page = crate::monitor::test_text::rendered_lines(1400.0, |ui| v.ui(ui, &db, &[]));
+        let md = v.export_content(reportgen::Format::Markdown);
+        let html = v.export_content(reportgen::Format::Html);
+        for ext in ["", "-wal", "-shm"] {
+            let mut p = db.clone().into_os_string();
+            p.push(ext);
+            let _ = std::fs::remove_file(p);
+        }
+        let Some(Ok(r)) = &v.result else { panic!("the comparison failed: {:?}", v.result.as_ref().map(|_| ())) };
+        assert!(analysis::bench::is_benchmark(&r.workload_id) && r.groups.len() == 2);
+        // The store would refuse a regression analysis of a benchmark: it is neither asked for nor kept.
+        assert!(v.reg_input.is_none(), "a regression input was requested");
+        assert!(v.regression.is_none());
+        assert!(v.mixed_refusal.is_none() && v.export_result.is_none());
+        assert_eq!(lines, [NO_BENCH_REGRESSION], "{lines:?}");
+        // The store's refusal ("not available for benchmarks: compare their headline scores with ...") shows nowhere.
+        let refusal = "compare their headline scores with";
+        assert!(!page.iter().any(|l| l.contains(refusal)), "{page:?}");
+        for (stem, content) in [md.expect("a Markdown export"), html.expect("an HTML export")] {
+            assert!(!stem.is_empty());
+            assert!(!content.contains(refusal), "the refusal text is in the report");
+            assert!(!content.contains("not available for benchmarks"), "a refusal is in the report");
+        }
     }
 
     #[test]

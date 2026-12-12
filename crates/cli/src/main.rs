@@ -2744,6 +2744,24 @@ mod tests {
     }
 
     #[test]
+    fn readme_tables_carry_every_tooltip() {
+        let readme = include_str!("../../../README.md");
+        let start =
+            readme.lines().position(|l| l.trim_end() == "## Workloads").expect("README has no Workloads section");
+        let section: Vec<&str> = readme.lines().skip(start + 1).take_while(|l| !l.starts_with("## ")).collect();
+        let all: Vec<&(&str, &str)> = TOOLTIPS.iter().chain(BENCH_TOOLTIPS.iter()).collect();
+        for (id, text) in &all {
+            let hits = section
+                .iter()
+                .filter(|l| l.contains(&format!("| `{id}` |")) && l.trim_end().ends_with(&format!("| {text} |")))
+                .count();
+            assert_eq!(hits, 1, "README row for `{id}` must carry its tooltip exactly once");
+        }
+        let rows = section.iter().filter(|l| l.split('|').nth(2).is_some_and(|c| c.trim().starts_with('`'))).count();
+        assert_eq!(rows, all.len(), "README workload/benchmark tables must have one row per tooltip");
+    }
+
+    #[test]
     fn docs_list_every_benchmark() {
         let doc = include_str!("../../../docs/benchmarks.md");
         for def in analysis::bench::BENCHMARKS {

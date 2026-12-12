@@ -492,11 +492,14 @@ impl RunController {
         let store: Option<Store> = opts.store_path.as_deref().and_then(|path| open_store(path, &mut notes));
         let store_status = if store.is_some() { StoreStatus::Pending } else { StoreStatus::Off };
 
+        let workload_id = spec.workload_id.clone();
         let handle = self
             .engine
             .start_with(spec, providers, hw)
             .map_err(|e| e.to_string())?;
         let mut initial = LiveRun::new();
+        // The run's first event names it; until then the id is the spec's (the pages decide who owns the run by it).
+        initial.workload_id = workload_id;
         initial.notes = notes;
         initial.lp_noted = lp_noted;
         initial.store = store_status;

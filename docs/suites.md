@@ -143,16 +143,21 @@ failed pre-flight or bad arguments exit with 1.
 
 ### In the GUI
 
-The Stress page can run a suite too: choose the "Suites" tab, next to the workload category tabs at the top of the form,
-and pick a built-in or user suite (Reload rescans the user suite folder). The step list shows each step with its pre-check (an optional step whose workload is missing shows
-"skipped", an invalid step blocks Start). Start runs the same pre-flight as `suite run`. The abort settings of a single
-run do not apply to suites; "Extra abort limits" in Suite mode are added to every step like `suite run --abort-*`
-(strict, and a limit set there replaces the suite's value of the same limit; only temperature and power are offered,
-the other limits and the sustain count keep the suite's own or are CLI-only). Suites use the automatic sensor and
-hardware error sources, and "Save run to history" under Advanced is the one of the Stress page. While the suite runs, the
-header shows "step k/N" and the list shows every step's outcome and run id. Stop
-cancels the current step and ends the suite (the remaining steps are `not_run`). When the suite has ended, the
-Export menu (HTML or Markdown) writes the suite report, the same as `report suite`.
+The Stress page can run a suite too: choose the "Suites" tab, next to the workload category tabs at the top of the
+form, and pick a built-in or user suite (Reload rescans the user suite folder). The step list shows each step with its
+pre-check (an optional step whose workload is missing shows "skipped", an invalid step blocks Start). Start runs the
+same pre-flight as `suite run`. The abort settings of a single run do not apply to suites; "Extra abort limits" in
+Suite mode are added to every step like `suite run --abort-*` (strict, and a limit set there replaces the suite's
+value of the same limit; only temperature and power are offered, the other limits and the sustain count keep the
+suite's own or are CLI-only). Suites use the automatic sensor and hardware error sources, and "Save run to history"
+under Advanced is the one of the Stress page. While the suite runs, the header shows "step k/N" and the list shows
+every step's outcome and run id. Stop cancels the current step and ends the suite (the remaining steps are
+`not_run`). When the suite has ended, the Export menu (HTML or Markdown) writes the suite report, the same as
+`report suite`.
+
+The Stress page has no bench mode, so a suite run from the app runs every step in stress mode, whatever the step's
+`mode` and `repeats` say: a suite you made with steps written for bench mode still runs, as stress steps without
+repeats. `stressbench suite run` honours `mode` and `repeats`.
 
 ## Suite report
 
@@ -181,6 +186,10 @@ run, so it shows `not_run`.
 | `baseline`         | 6     | 6 min  | Bench, 3 repeats of 20 s each, label `baseline`, continues after a failure: `cpu.heat`, `cpu.clock` (method `hash`), `mem.bandwidth`, `mem.latency`, `gpu.compute` (FP32, optional), `gpu.vram` (optional). |
 | `transition-check` | 2     | 13 min | Idle↔load schedule (default load 250 ms, idles 2 ms, 20 ms, 200 ms, 2 s): `cpu.heat` all threads 5 min; `cpu.clock` (method `hash`) core cycle, 8 min at 30 s per core. |
 | `thermal-soak`     | 2     | 74 min | Label `thermal-soak`; each step 2 min idle baseline, 30 min load, 5 min cooldown: `cpu.heat`; `gpu.compute` (FP32, optional). |
+
+`baseline` is for the command line only (`stressbench suite run baseline` runs it in bench mode as above): the app does
+not list it. In the app, run the benchmarks from the Bench page (see [benchmarks.md](benchmarks.md)); earlier
+`baseline` runs stay visible in History and Track.
 
 The 4 minute core cycle of `quick-check` at 15 s per core covers 16 cores. For a CPU with more cores, copy the preset
 into a user suite and raise that step's `duration`.

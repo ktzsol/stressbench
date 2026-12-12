@@ -66,8 +66,8 @@ apart. It changes nothing about the run, and the Stress page uses the same Label
 
 While a benchmark runs, the page shows the live monitor. When the run ends, the header shows the headline scores one
 tile each, then the overall score when every part ran, then a table of the parts with their result in the part's own
-unit and their score. A headline whose part the hardware cannot run reads "not supported"; when no part can run, the page
-shows the one line "This benchmark is not supported on this hardware" instead. History, Compare and Track show a
+unit and their score. A headline whose part the hardware cannot run reads "not supported"; when no part can run, the
+page shows the one line "This benchmark is not supported on this hardware" instead. History, Compare and Track show a
 benchmark by the same headline scores. Only one run is active at a time: while a benchmark runs the Stress page's Start
 is disabled, and while a stress run or a suite runs the Bench page's Start is disabled; each page's Stop stops its own
 run.

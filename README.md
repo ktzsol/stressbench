@@ -60,25 +60,35 @@ is why the example uses `--mode bench` (three repeats by default; `--repeats` al
 
 ## Workloads
 
-The built-in workloads are listed below. Details, parameters and defaults are in [docs/workloads.md](docs/workloads.md).
+The 16 built-in workloads are listed below. Details, parameters and defaults are in [docs/workloads.md](docs/workloads.md).
 
-| Class | Workload | What it does |
+| Class | Workload | What it is for |
 |---|---|---|
-| CPU | `cpu.clock` | Light integer loads that hold each core at its top boost clock (`method`: hash, mix, sort, chase or cycle). |
-| CPU | `cpu.heat` | Forward and inverse FFT round-trips in f64 with SIMD dispatch: peak CPU power and heat. |
-| CPU | `cpu.memory` | Application-style records pipeline (sort, table updates, math, compression) on a 256 MiB working set per thread: cores and RAM together. |
-| Memory | `mem.bandwidth` | Streaming read, write and copy bandwidth. |
-| Memory | `mem.latency` | Dependent pointer chase through a large buffer. |
-| Memory | `mem.stability` | Pattern tester with inline checking of every word. |
-| GPU | `gpu.compute` | Shader-core math chains, bit-checked: FP32, FP16 or INT32 (`math`, Vulkan). |
-| GPU | `gpu.heat` | Sustained maximum-power load: FMA, integer hash and VRAM reads (Vulkan). |
-| GPU | `gpu.raster` | Game-like 3D scene rendered off-screen, with frame times (DirectX 12 or Vulkan, `api`). |
-| GPU | `gpu.ray` | Ray-tracing load with inline ray queries (DirectX 12 or Vulkan, `api`). |
-| GPU | `gpu.vram` | VRAM pattern test (Vulkan). |
-| GPU | `gpu.pcie` | Host↔GPU copy bandwidth over PCIe (Vulkan). |
-| Storage | `storage.responsiveness` | Unbuffered random file I/O with verification. |
-| Storage | `storage.sustained` | Finds where the drive's SLC write cache runs out. |
-| Storage | `storage.throughput` | Unbuffered sequential file I/O with verification. |
+| CPU | `cpu.clock` | Simple integer operations to maximize clock speeds. |
+| CPU | `cpu.heat` | Heavy floating point operations to maximize heat. |
+| CPU | `cpu.memory` | Application-style data processing to stress the CPU and memory together. |
+| Memory | `mem.bandwidth` | Streaming reads and writes to maximize memory bandwidth. |
+| Memory | `mem.latency` | Dependent random reads to measure memory latency. |
+| Memory | `mem.stability` | Pattern writes and checks to expose RAM bit errors. |
+| GPU | `gpu.compute` | Long shader math chains to maximize GPU compute throughput. |
+| GPU | `gpu.heat` | Mixed shader math and VRAM reads to maximize GPU power and heat. |
+| GPU | `gpu.raster` | Game-like 3D rendering to maximize rasterization throughput. |
+| GPU | `gpu.ray` | Ray-traced rendering to maximize load on the ray-tracing units. |
+| GPU | `gpu.vram` | Pattern writes and checks to expose VRAM bit errors. |
+| GPU | `gpu.pcie` | Host-to-GPU and GPU-to-host copies to maximize PCIe transfer rate. |
+| Storage | `storage.responsiveness` | Small random reads and writes to maximize drive IOPS. |
+| Storage | `storage.sustained` | Long sequential writes to exhaust the drive's fast write cache. |
+| Storage | `storage.throughput` | Large sequential reads or writes to maximize drive throughput. |
+| System | `sys.power` | CPU, memory and GPU loads at once to maximize total system power draw. |
+
+The 4 benchmarks each run a fixed mix of these loads and are described in [docs/benchmarks.md](docs/benchmarks.md).
+
+| Hardware | Benchmark | What it is for |
+|---|---|---|
+| CPU | `bench.cpu` | Single-thread, integer, vector and memory loads in turn to rate the whole CPU. |
+| Memory | `bench.memory` | Read, write, copy and random-access loads in turn to rate memory speed. |
+| GPU | `bench.gpu` | Compute, raster and ray-tracing loads in turn to rate the whole GPU. |
+| Storage | `bench.storage` | Sequential and random reads and writes in turn to rate the whole drive. |
 
 Plugins can add more workloads. See [docs/plugins.md](docs/plugins.md).
 

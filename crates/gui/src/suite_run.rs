@@ -1,6 +1,6 @@
-//! Unattended suite runs for the Stress page: the shared progress state, the cancel plumbing and the driver thread body.
-//! The sequencing is `suite::drive_steps` (shared with `stressbench suite run`); every step is a stored run linked to
-//! the suite, driven on the suite thread so the UI never blocks on a step.
+//! Unattended suite runs for the Stress page: the shared progress state, the cancel plumbing and the driver thread
+//! body. The sequencing is `suite::drive_steps` (shared with `stressbench suite run`); every step is a stored run
+//! linked to the suite, driven on the suite thread so the UI never blocks on a step.
 use crate::controller::{RunOptions, SharedLive, Sources, TelemetryChoice, lock_live, open_sources, pump_events};
 use crate::live::{LiveRun, LiveStatus, StoreStatus};
 use engine::{AbortLimits, Engine, RunEvent, RunStatus};

@@ -95,16 +95,14 @@ fn norm(values: impl Iterator<Item = (f64, Option<f64>)>) -> Vec<[f64; 2]> {
 /// Normalized lines of a series.
 pub fn norm_lines(series: &Series) -> NormLines {
     let pts = || series.runs.iter().map(|r| &r.point);
-    // A benchmark's summed rate adds different units: only its clock is a line.
-    let rate = !is_bench(series);
     NormLines {
-        ops: if rate { norm(pts().map(|p| (p.days, Some(p.ops_per_sec)))) } else { Vec::new() },
+        ops: norm(pts().map(|p| (p.days, Some(p.ops_per_sec)))),
         clock: norm(pts().map(|p| (p.days, p.clock_mhz))),
-        ops_per_mhz: if rate { norm(pts().map(|p| (p.days, p.ops_per_mhz))) } else { Vec::new() },
+        ops_per_mhz: norm(pts().map(|p| (p.days, p.ops_per_mhz))),
     }
 }
 
-/// Whether the series is of a fixed benchmark (its summed rate is shown nowhere).
+/// Whether the series is of a fixed benchmark: Track shows only its latest headline scores.
 fn is_bench(se: &Series) -> bool {
     analysis::bench::is_benchmark(&se.workload_id)
 }
@@ -378,9 +376,23 @@ fn show_report(ui: &mut egui::Ui, report: &TrackReport, interval_days: f64, work
     }
 }
 
-/// Whether the series' latest score carries caveats (its cell then ends with " *").
+/// Whether the series' latest score carries caveats (its cell then has a " *"): the score's own, or those of any
+/// headline of a benchmark run.
 fn latest_score_starred(se: &Series) -> bool {
-    se.runs.last().is_some_and(|l| l.score.is_some() && !l.score_caveats.is_empty())
+    se.runs.last().is_some_and(|l| {
+        (l.score.is_some() && !l.score_caveats.is_empty()) || l.headlines.iter().any(|h| !h.caveats.is_empty())
+    })
+}
+
+/// The caveats of a series run's score, or of its headlines (each once, in order) for a benchmark.
+fn run_caveats(r: &store::SeriesRun) -> Vec<String> {
+    let mut out = r.score_caveats.clone();
+    for c in r.headlines.iter().flat_map(|h| &h.caveats) {
+        if !out.contains(c) {
+            out.push(c.clone());
+        }
+    }
+    out
 }
 
 /// The "Hardware: ..." line of a series (shown in the series header's hover).
@@ -406,8 +418,11 @@ fn series_header(se: &Series, workloads: &[(String, String)]) -> String {
             format!("{name} [{}: {role_workload}, {}/s] \u{b7} {mode}", r.role, r.ops_unit)
         }
     };
-    // The verdicts are about the rate; a benchmark has none to show.
-    if !a.verdicts.is_empty() && !is_bench(se) {
+    // A benchmark's header is its name and mode only: its scores are in the body, no trend or thermal verdict applies.
+    if is_bench(se) {
+        return header;
+    }
+    if !a.verdicts.is_empty() {
         let texts: Vec<String> = a.verdicts.iter().map(long_verdict_text).collect();
         header.push_str(" \u{2014} ");
         header.push_str(&texts.join("; "));
@@ -473,8 +488,12 @@ fn series_ui(
                 se.last_run_age_days
             ));
             if !last.headlines.is_empty() {
-                // A benchmark series has no trend verdict: the headline scores of its latest run stand in its place.
-                ui.label(format!("Latest scores {}", store::series_headlines_cell(&last.headlines)));
+                // Track shows only the latest headline scores of a benchmark series.
+                let line = ui.label(format!("Latest scores {}", store::series_headlines_cell(&last.headlines)));
+                let caveats = run_caveats(last);
+                if !caveats.is_empty() {
+                    line.on_hover_text(format!("Caveats: {}", caveats.join(", ")));
+                }
             } else if let Some(v) = last.score {
                 let line = ui.label(format!("Latest score {}", store::score::score_cell(v, &last.score_caveats)));
                 if !last.score_caveats.is_empty() {
@@ -482,41 +501,36 @@ fn series_ui(
                 }
             }
         }
-        // A benchmark's summed rate adds different units: its grid has no Throughput or Ops/MHz row, and (with only
-        // sensor rows left) just the rows that have data.
-        let bench = is_bench(se);
-        let rows: Vec<(&str, &Metric, &str, bool)> = [
-            ("Throughput", &a.ops, "%", false),
-            ("Clock (MHz)", &a.clock, "%", false),
-            ("Ops/MHz", &a.ops_per_mhz, "%", false),
-            ("Stretch", &a.stretch, "pp", true),
-        ]
-        .into_iter()
-        .filter(|(name, m, ..)| !bench || (!matches!(*name, "Throughput" | "Ops/MHz") && m.n > 0))
-        .collect();
-        if !bench || !rows.is_empty() || !se.thermal.is_empty() {
-            egui::Grid::new(sid.with("metrics")).striped(true).show(ui, |ui| {
-                for h in ["Metric", "Runs", "Change", "Trend"] {
-                    ui.strong(h);
-                }
-                ui.end_row();
-                for (name, m, unit, negate) in rows {
-                    ui.label(name);
-                    ui.label(m.n.to_string());
-                    ui.label(change_text(m, unit, negate));
-                    ui.label(trend_text(m.verdict.map_or("n/a", |v| v.key())));
-                    ui.end_row();
-                }
-                for t in &se.thermal {
-                    let m = &t.analysis.c_per_w;
-                    ui.label(format!("°C/W ({})", t.subject));
-                    ui.label(m.n.to_string());
-                    ui.label(change_text(m, "%", false));
-                    ui.label(trend_text(m.verdict.map_or("n/a", |v| v.key())));
-                    ui.end_row();
-                }
-            });
+        if is_bench(se) {
+            return;
         }
+        egui::Grid::new(sid.with("metrics")).striped(true).show(ui, |ui| {
+            for h in ["Metric", "Runs", "Change", "Trend"] {
+                ui.strong(h);
+            }
+            ui.end_row();
+            let rows: [(&str, &Metric, &str, bool); 4] = [
+                ("Throughput", &a.ops, "%", false),
+                ("Clock (MHz)", &a.clock, "%", false),
+                ("Ops/MHz", &a.ops_per_mhz, "%", false),
+                ("Stretch", &a.stretch, "pp", true),
+            ];
+            for (name, m, unit, negate) in rows {
+                ui.label(name);
+                ui.label(m.n.to_string());
+                ui.label(change_text(m, unit, negate));
+                ui.label(trend_text(m.verdict.map_or("n/a", |v| v.key())));
+                ui.end_row();
+            }
+            for t in &se.thermal {
+                let m = &t.analysis.c_per_w;
+                ui.label(format!("°C/W ({})", t.subject));
+                ui.label(m.n.to_string());
+                ui.label(change_text(m, "%", false));
+                ui.label(trend_text(m.verdict.map_or("n/a", |v| v.key())));
+                ui.end_row();
+            }
+        });
         // The series verdicts and the flagged thermal ones are already in the header; only the unflagged thermal
         // verdicts (stable / improved) are shown here.
         for t in &se.thermal {
@@ -535,8 +549,7 @@ fn series_ui(
                 );
             }
         }
-        // The clock note explains the rate's clock dependence: a benchmark has none.
-        if let Some(note) = se.clock_note.as_ref().filter(|_| !bench) {
+        if let Some(note) = &se.clock_note {
             ui.colored_label(theme::muted(ui), note);
         }
         if let Some(note) = &se.link_note {
@@ -564,10 +577,6 @@ fn chart(ui: &mut egui::Ui, se: &Series, sid: egui::Id) {
     let dark = ui.visuals().dark_mode;
     let muted = theme::muted(ui);
     let lines = norm_lines(se);
-    // A benchmark's chart has only a clock line: without one there is nothing to draw (no empty frame).
-    if is_bench(se) && lines.clock.is_empty() {
-        return;
-    }
     Plot::new(sid.with("chart"))
         .height(CHART_HEIGHT)
         .allow_drag(false)
@@ -842,36 +851,39 @@ mod tests {
     }
 
     #[test]
-    fn a_benchmark_series_has_no_rate_trend_chart_verdict_or_clock_note() {
-        let lines = lines_of(&report(vec![rate_series("bench.cpu")]));
-        for t in ["Throughput", "Ops/MHz"] {
-            assert!(!lines.iter().any(|l| l == t || l.starts_with(t)), "{t} in {lines:?}");
-        }
-        assert!(!lines.iter().any(|l| l.contains("the clock explains")), "{lines:?}");
-        // The header is the plain workload and mode, without the rate's verdict.
-        assert!(lines.iter().any(|l| l == "CPU \u{b7} Bench"), "{lines:?}");
-        // Sensor rows stay.
-        assert!(lines.iter().any(|l| l == "Clock (MHz)"), "{lines:?}");
-        // The lines of the chart: the clock only.
-        let n = norm_lines(&rate_series("bench.cpu"));
-        assert!(n.ops.is_empty() && n.ops_per_mhz.is_empty() && n.clock.len() == 2);
+    fn a_benchmark_series_shows_only_its_header_and_its_latest_scores() {
+        let mut se = rate_series("bench.cpu");
+        // Everything a trend view would draw: sensor trends, thermal data and verdicts, notes and an overdue run.
+        se.thermal = vec![thermal_with(LongVerdict::CoolingDegrading), thermal_with(LongVerdict::CoolingImproved)];
+        se.link_note = Some("the link is slow".into());
+        se.overdue = true;
+        se.runs.last_mut().unwrap().headlines = vec![series_head("Single-thread", Some(1234.0), &[], false)];
+        assert!(se.runs.iter().all(|r| r.point.clock_mhz.is_some()), "the fixture has clock data");
+        let lines = lines_of(&report(vec![se]));
+        assert!(lines.iter().any(|l| l == "CPU \u{b7} Bench"), "the plain header: {lines:?}");
+        assert!(lines.iter().any(|l| l.starts_with("2 runs \u{b7} ")), "{lines:?}");
+        assert!(lines.iter().any(|l| l.starts_with("Latest scores Single-thread ")), "{lines:?}");
+        assert_eq!(lines.len(), 3, "nothing else: {lines:?}");
     }
 
     #[test]
-    fn a_benchmark_series_without_sensor_data_shows_neither_grid_nor_chart() {
-        let mut se = series_of(
-            "bench.cpu",
-            vec![point(1, 0.0, 123_456_789.0, None), point(2, 1.0, 100_000_000.0, None)],
-            false,
-        );
-        se.analysis.verdicts.clear();
-        se.runs.last_mut().unwrap().headlines = vec![series_head("Single-thread", Some(1234.0), &[], false)];
+    fn headline_caveats_star_the_latest_scores_and_show_the_legend_and_the_hover_caveats() {
+        let mut se = two("bench.cpu", false);
+        se.runs.last_mut().unwrap().headlines = vec![
+            series_head("Single-thread", Some(1234.0), &["errors"], false),
+            series_head("Multi-thread", Some(9876.0), &["errors", "custom settings"], false),
+        ];
+        assert!(latest_score_starred(&se));
+        assert_eq!(run_caveats(se.runs.last().unwrap()), ["errors", "custom settings"], "each once, in order");
         let lines = lines_of(&report(vec![se.clone()]));
-        assert!(lines.iter().any(|l| l.starts_with("Latest scores ")), "{lines:?}");
-        for t in ["Metric", "Throughput", "Clock (MHz)", "Ops/MHz", "Stretch", "Days"] {
-            assert!(!lines.iter().any(|l| l == t || l.starts_with(t)), "{t} in {lines:?}");
+        assert!(lines.iter().any(|l| l == store::score::CAVEAT_LEGEND), "{lines:?}");
+        // No caveat on any headline: no star, no legend.
+        for h in &mut se.runs.last_mut().unwrap().headlines {
+            h.caveats.clear();
         }
-        assert!(norm_lines(&se).clock.is_empty());
+        assert!(!latest_score_starred(&se));
+        let lines = lines_of(&report(vec![se]));
+        assert!(!lines.iter().any(|l| l == store::score::CAVEAT_LEGEND), "{lines:?}");
     }
 
     #[test]

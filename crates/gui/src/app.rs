@@ -15,7 +15,7 @@ use crate::settings::{self, GuiSettings, RunKind, WindowChoice};
 use crate::suite_run::{SuiteProgress, lock_suite, suite_score};
 use crate::theme::{self, ThemeChoice};
 use crate::track_view::{self, TrackView};
-use analysis::bench::BENCHMARKS;
+use analysis::bench::{BENCH_REPEATS, BENCHMARKS, run_duration_secs};
 use analysis::units::fmt_score;
 use eframe::egui;
 use egui_plot::PlotPoint;
@@ -202,14 +202,14 @@ pub struct GuiApp {
     /// Page of the live monitor (never persisted).
     monitor_page: monitor::MonitorPage,
     last_error: Option<String>,
+    /// The page `last_error` belongs to: the error of a failed Start is shown under that page's action bar only.
+    last_error_page: View,
     scratch: Vec<Vec<PlotPoint>>,
     smoke: Option<SmokeState>,
     /// Label of the hardware configuration, shared by the Stress and Bench pages (never persisted).
     label: String,
     view: View,
     bench: BenchState,
-    /// The run just started from `start_run` is a benchmark (the live run knows its id only once it has started).
-    bench_started: bool,
     history: HistoryView,
     track: TrackView,
     track_reminder_days: f64,
@@ -310,6 +310,23 @@ fn stress_only_loaded(mut l: suite::Loaded) -> suite::Loaded {
     l
 }
 
+/// Whether the app lists `l`. A built-in suite whose steps are all bench mode (today `baseline`) is for the CLI: the
+/// app runs benchmarks from the Bench page and runs every suite step in stress mode. A user suite is always listed,
+/// also when all its steps say bench mode (`stress_only` turns them into stress steps). Call it on the suite as
+/// loaded, before `stress_only`.
+fn offered_in_app(l: &suite::Loaded) -> bool {
+    let all_bench = !l.def.steps.is_empty() && l.def.steps.iter().all(|s| s.mode == Mode::Bench);
+    !(l.source == suite::Source::Builtin && all_bench)
+}
+
+/// The suites the app lists (see `offered_in_app`), every step in stress mode, with the load notices. `dir` is the
+/// user suite folder.
+fn load_offered(dir: Option<&std::path::Path>) -> (Vec<suite::Loaded>, Vec<String>) {
+    let (loaded, notices) = suite::load_all(dir);
+    let suites = loaded.into_iter().filter(offered_in_app).map(stress_only_loaded).collect();
+    (suites, notices)
+}
+
 /// The first sentence of `s`, trimmed: up to and including the first '.' that is followed by whitespace; the whole
 /// trimmed text when there is none ("v1.5" does not end a sentence).
 fn first_sentence(s: &str) -> &str {
@@ -384,8 +401,9 @@ pub(crate) fn is_info_note(n: &str) -> bool {
         || (n.starts_with("hw-errors: whea ") && n != "hw-errors: whea off, mca off" && !n.contains("likely blind"))
 }
 
-/// The suite header of the Stress page: title line, per-step grid, warning notes. Returns the clicked export action (only
-/// offered once a stored suite has ended). Reads `p` only; the caller holds the lock for the duration of the call.
+/// The suite header of the Stress page: title line, per-step grid, warning notes. Returns the clicked export action
+/// (only offered once a stored suite has ended). Reads `p` only; the caller holds the lock for the duration of the
+/// call.
 fn suite_header(ui: &mut egui::Ui, p: &SuiteProgress, export_enabled: bool) -> Option<export::ExportAction> {
     let finished = p.summary.is_some() || p.error.is_some();
     if let Some(s) = &p.summary {
@@ -483,8 +501,7 @@ impl GuiApp {
         }
         let core_ids: Vec<u32> =
             platform::cached().topology.cores.iter().filter(|c| !c.lps.is_empty()).map(|c| c.id).collect();
-        let (suites, suite_notices) = suite::load_all(suite::user_dir().as_deref());
-        let suites = suites.into_iter().map(stress_only_loaded).collect();
+        let (suites, suite_notices) = load_offered(suite::user_dir().as_deref());
         let selected = first_listed(&descriptors);
         Self {
             ctrl,
@@ -516,6 +533,7 @@ impl GuiApp {
             window: WindowChoice::Min1,
             monitor_page: monitor::MonitorPage::default(),
             last_error,
+            last_error_page: View::Stress,
             scratch: Vec::new(),
             smoke: smoke.map(|opts| SmokeState {
                 opts,
@@ -528,7 +546,6 @@ impl GuiApp {
             label: String::new(),
             view: View::Stress,
             bench: BenchState::default(),
-            bench_started: false,
             history: HistoryView::new(),
             track: TrackView::new(),
             track_reminder_days: 7.0,
@@ -701,8 +718,7 @@ impl GuiApp {
     /// Rescans the suite folder; the selection stays on the same suite name (else the first).
     fn reload_suites(&mut self) {
         let name = self.suites.get(self.selected_suite).map(|l| l.def.name.clone());
-        let (suites, notices) = suite::load_all(suite::user_dir().as_deref());
-        let suites: Vec<suite::Loaded> = suites.into_iter().map(stress_only_loaded).collect();
+        let (suites, notices) = load_offered(suite::user_dir().as_deref());
         self.selected_suite = name.and_then(|n| suites.iter().position(|l| l.def.name == n)).unwrap_or(0);
         self.suites = suites;
         self.suite_notices = notices;
@@ -886,9 +902,7 @@ impl GuiApp {
         self.suite_export = None;
         let is_bench = analysis::bench::is_benchmark(&spec.workload_id);
         self.last_error = self.ctrl.start_with(spec, &opts).err();
-        if self.last_error.is_none() {
-            self.bench_started = is_bench;
-        }
+        self.last_error_page = if is_bench { View::Bench } else { View::Stress };
     }
 
     /// Sources and storage of a GUI run: every source on Auto, the default PawnIO module folder, stored unless
@@ -958,9 +972,9 @@ impl GuiApp {
         let Some(live) = self.ctrl.live() else {
             return false;
         };
+        // The controller seeds the live run's id from the spec, so this holds from the moment of Start.
         let id = lock_live(&live).workload_id.clone();
-        // The id is empty until the run's first event has been applied.
-        if id.is_empty() { self.bench_started } else { analysis::bench::is_benchmark(&id) }
+        analysis::bench::is_benchmark(&id)
     }
 
     /// The Stress page: the setup panel and the monitor of the stress run or suite the page started.
@@ -1057,10 +1071,11 @@ impl GuiApp {
                 return;
             };
             let spec = if let Some(def) = analysis::bench::bench_def(&sm.opts.workload_id) {
-                // A fixed benchmark runs on the Bench page with its own setup, and takes its nominal length.
+                // A fixed benchmark runs on the Bench page with its own setup; the run may take as long as its cap
+                // (per part, per repeat) on top of the usual allowance.
                 self.view = View::Bench;
                 self.bench.selected = BENCHMARKS.iter().position(|b| b.id == def.id).unwrap_or(0);
-                sm.timeout = SMOKE_TIMEOUT + Duration::from_secs(bench_view::nominal_secs(def));
+                sm.timeout = SMOKE_TIMEOUT + Duration::from_secs(run_duration_secs(def) * u64::from(BENCH_REPEATS));
                 bench_view::bench_spec(def, &self.bench, self.gpu_names.len(), &self.label)
             } else {
                 self.selected = idx;
@@ -1275,9 +1290,7 @@ impl GuiApp {
                         self.suite_export_result = None;
                         self.suite_export = None;
                         self.last_error = self.ctrl.start_suite(def, label, ambient_c, overlay, &opts).err();
-                        if self.last_error.is_none() {
-                            self.bench_started = false;
-                        }
+                        self.last_error_page = View::Stress;
                     }
                 } else if let Some(spec) = self.build_spec() {
                     let opts = self.run_options();
@@ -1288,7 +1301,7 @@ impl GuiApp {
                 self.ctrl.stop();
             }
         });
-        self.reason_and_error(ui, blocker.as_deref());
+        self.reason_and_error(ui, blocker.as_deref(), View::Stress);
         ui.add_space(4.0);
     }
 
@@ -1309,7 +1322,7 @@ impl GuiApp {
                 self.ctrl.stop();
             }
         });
-        self.reason_and_error(ui, blocker.as_deref());
+        self.reason_and_error(ui, blocker.as_deref(), View::Bench);
         ui.add_space(4.0);
     }
 
@@ -1331,9 +1344,10 @@ impl GuiApp {
         });
     }
 
-    /// The reason Start is disabled (a plain "Run in progress" is not repeated: the disabled Start, the enabled Stop and
-    /// the nav "Running" already say it) and the last start error, under the buttons of either page's action bar.
-    fn reason_and_error(&self, ui: &mut egui::Ui, blocker: Option<&str>) {
+    /// The reason Start is disabled (a plain "Run in progress" is not repeated: the disabled Start, the enabled Stop
+    /// and the nav "Running" already say it) and the last start error when it belongs to `page`, under the buttons of
+    /// that page's action bar.
+    fn reason_and_error(&self, ui: &mut egui::Ui, blocker: Option<&str>, page: View) {
         if let Some(reason) = blocker {
             let shown = ellipsize(reason, 70).into_owned();
             let hover = if reason.starts_with("Invalid option") {
@@ -1355,7 +1369,7 @@ impl GuiApp {
                 }
             }
         }
-        if let Some(e) = self.last_error.clone() {
+        if let Some(e) = self.last_error.clone().filter(|_| self.last_error_page == page) {
             let (cause, action) = error_lines(&e);
             ui.add(egui::Label::new(egui::RichText::new(cause).color(theme::error(ui))).wrap()).on_hover_text(e);
             if let Some(action) = action {
@@ -1983,6 +1997,23 @@ impl eframe::App for GuiApp {
             self.refresh_reminder();
         }
         egui::Panel::top("nav").show(ui, |ui| self.nav_bar(ui));
+        self.page(ui);
+    }
+
+    fn on_exit(&mut self, _gl: Option<&eframe::glow::Context>) {
+        if let Some(path) = &self.settings_path {
+            let snap = self.settings_snapshot();
+            if Some(&snap) != self.saved.as_ref() {
+                let _ = settings::save(path, &snap);
+            }
+        }
+        self.ctrl.shutdown();
+    }
+}
+
+impl GuiApp {
+    /// The page of the current tab, below the nav bar.
+    fn page(&mut self, ui: &mut egui::Ui) {
         match self.view {
             View::Stress => self.stress_view(ui),
             View::Bench => self.bench_view(ui),
@@ -2001,16 +2032,6 @@ impl eframe::App for GuiApp {
                 }
             }
         }
-    }
-
-    fn on_exit(&mut self, _gl: Option<&eframe::glow::Context>) {
-        if let Some(path) = &self.settings_path {
-            let snap = self.settings_snapshot();
-            if Some(&snap) != self.saved.as_ref() {
-                let _ = settings::save(path, &snap);
-            }
-        }
-        self.ctrl.shutdown();
     }
 }
 
@@ -2803,6 +2824,21 @@ mod tests {
             render_with(size, |ui| a.stress_view(ui));
             render_with(size, |ui| a.bench_view(ui));
         }
+        // All four pages render through the page switch the window uses. History and Track read a store at a temp
+        // path, never the real one.
+        a.db_path = std::env::temp_dir().join(format!("sb-gui-pages-{}.db", uuid::Uuid::new_v4()));
+        for view in [View::Stress, View::Bench, View::History, View::Track] {
+            a.view = view;
+            for size in [egui::vec2(960.0, 600.0), egui::vec2(1400.0, 900.0)] {
+                render_with(size, |ui| a.page(ui));
+            }
+        }
+        // Opening the store may have created the temp file and its journal files.
+        for ext in ["", "-wal", "-shm", "-journal"] {
+            let mut p = a.db_path.clone().into_os_string();
+            p.push(ext);
+            let _ = std::fs::remove_file(p);
+        }
         a.ctrl.shutdown();
     }
 
@@ -2949,6 +2985,19 @@ mod tests {
         a.ctrl.shutdown();
     }
 
+    /// Stops the run (or suite) and waits for it to end, as the controller tests do; returns how long it took.
+    fn stop_and_wait(a: &mut GuiApp) -> std::time::Duration {
+        let t0 = std::time::Instant::now();
+        a.ctrl.stop();
+        while a.ctrl.is_running() {
+            assert!(t0.elapsed() < std::time::Duration::from_secs(30), "the run did not stop");
+            a.ctrl.poll();
+            std::thread::sleep(std::time::Duration::from_millis(10));
+        }
+        a.ctrl.shutdown();
+        t0.elapsed()
+    }
+
     #[test]
     fn a_running_benchmark_belongs_to_the_bench_page_and_blocks_the_stress_page() {
         let mut a = app();
@@ -2970,9 +3019,61 @@ mod tests {
         let stress = page_text(1400.0, |ui| a.stress_view(ui));
         assert!(bench.iter().any(|l| l.starts_with("Status\n")), "{bench:?}");
         assert!(!stress.iter().any(|l| l.starts_with("Status\n")), "{stress:?}");
-        a.ctrl.shutdown();
+        // The run is stopped right away (it would take minutes) and waited for before the test returns.
+        let stopped_in = stop_and_wait(&mut a);
+        eprintln!("bench.cpu started and stopped again in {stopped_in:?}");
         assert!(!a.ctrl.is_running());
         assert_eq!(a.bench_blocker(), None);
+    }
+
+    #[test]
+    fn the_live_run_of_a_benchmark_is_named_from_the_moment_of_start() {
+        let mut a = app();
+        let spec = bench_spec_of(&a, "bench.cpu");
+        a.start_run(spec, RunOptions::default());
+        assert_eq!(a.last_error, None);
+        // No event has been applied yet: the controller seeded the id.
+        let live = a.ctrl.live().expect("a live run");
+        assert_eq!(crate::controller::lock_live(&live).workload_id, "bench.cpu");
+        assert!(a.live_is_benchmark());
+        let bench = page_text(1400.0, |ui| a.bench_view(ui));
+        assert!(!bench.iter().any(|l| l.starts_with("Throughput")), "{bench:?}");
+        stop_and_wait(&mut a);
+        // A stress run is not one.
+        a.duration_secs = 1;
+        a.threads = 1;
+        let spec = a.build_spec().unwrap();
+        a.start_run(spec, RunOptions::default());
+        let live = a.ctrl.live().expect("a live run");
+        assert_eq!(crate::controller::lock_live(&live).workload_id, a.descriptors[a.selected].id);
+        assert!(!a.live_is_benchmark());
+        stop_and_wait(&mut a);
+    }
+
+    #[test]
+    fn a_failed_start_shows_its_error_only_under_its_own_pages_buttons() {
+        let mut a = app();
+        a.duration_secs = 1;
+        a.threads = 1;
+        let spec = a.build_spec().unwrap();
+        a.start_run(spec.clone(), RunOptions::default());
+        assert_eq!(a.last_error, None);
+        // A second Start fails because a run is active; the error belongs to the page that asked.
+        a.start_run(bench_spec_of(&a, "bench.cpu"), RunOptions::default());
+        let err = a.last_error.clone().expect("the second start fails");
+        assert!(a.last_error_page == View::Bench);
+        let cause = super::error_lines(&err).0;
+        let bench = page_text(1400.0, |ui| a.bench_view(ui));
+        let stress = page_text(1400.0, |ui| a.stress_view(ui));
+        assert!(bench.iter().any(|l| l.contains(&cause)), "{cause} in {bench:?}");
+        assert!(!stress.iter().any(|l| l.contains(&cause)), "{cause} in {stress:?}");
+        a.start_run(spec, RunOptions::default());
+        assert!(a.last_error_page == View::Stress && a.last_error.is_some());
+        let bench = page_text(1400.0, |ui| a.bench_view(ui));
+        let stress = page_text(1400.0, |ui| a.stress_view(ui));
+        assert!(stress.iter().any(|l| l.contains(&cause)), "{cause} in {stress:?}");
+        assert!(!bench.iter().any(|l| l.contains(&cause)), "{cause} in {bench:?}");
+        stop_and_wait(&mut a);
     }
 
     #[test]
@@ -2991,7 +3092,7 @@ mod tests {
         assert!(stress.iter().any(|l| l.starts_with("Status\n")), "{stress:?}");
         assert!(!bench.iter().any(|l| l.starts_with("Status\n")), "{bench:?}");
         assert!(bench.iter().any(|l| l == "A stress run is in progress (Stress page)"), "{bench:?}");
-        a.ctrl.shutdown();
+        stop_and_wait(&mut a);
     }
 
     #[test]
@@ -3112,6 +3213,8 @@ mod tests {
         let def = suite::SuiteDef::from_json(text, "test").unwrap();
         // Synthetic telemetry, no hardware sources, not stored: the test never opens real PawnIO, WHEA or NVML.
         a.ctrl.start_suite(def, None, None, None, &RunOptions::default()).unwrap();
+        // A suite never counts as a benchmark, whatever its steps' live runs are named.
+        assert!(!a.live_is_benchmark());
         let ctx = egui::Context::default();
         let input = egui::RawInput {
             screen_rect: Some(egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(960.0, 600.0))),
@@ -3151,6 +3254,76 @@ mod tests {
         assert_eq!(b.selected_suite, 0);
         assert_eq!(b.run_kind, RunKind::Workload);
         b.ctrl.shutdown();
+    }
+
+    /// A suite JSON text named `name` with one step per `modes` entry ("stress" or "bench").
+    fn suite_json(name: &str, modes: &[&str]) -> String {
+        let steps: Vec<String> = modes
+            .iter()
+            .map(|m| format!(r#"{{ "workload": "cpu.heat", "mode": "{m}", "repeats": 3, "duration": "20s" }}"#))
+            .collect();
+        format!(r#"{{ "name": "{name}", "description": "t", "steps": [{}] }}"#, steps.join(", "))
+    }
+
+    #[test]
+    fn a_builtin_suite_of_only_bench_steps_is_not_offered_but_stress_and_mixed_ones_are() {
+        let (all, _) = suite::load_all(None);
+        let baseline = all.iter().find(|l| l.def.name == "baseline").expect("built-in baseline");
+        assert!(baseline.def.steps.iter().all(|s| s.mode == workload_api::Mode::Bench));
+        assert!(!super::offered_in_app(baseline));
+        for l in all.iter().filter(|l| l.def.name != "baseline") {
+            assert!(super::offered_in_app(l), "{} is offered", l.def.name);
+        }
+        // A built-in with a bench step among stress steps is offered; one with no steps counts as not all bench.
+        let mut mixed = all.iter().find(|l| l.def.name == "quick-check").unwrap().clone();
+        mixed.def.steps[0].mode = workload_api::Mode::Bench;
+        assert!(mixed.def.steps.len() > 1 && super::offered_in_app(&mixed));
+        mixed.def.steps.clear();
+        assert!(super::offered_in_app(&mixed));
+    }
+
+    #[test]
+    fn a_user_suite_of_only_bench_steps_is_listed_and_runs_as_stress() {
+        let dir = std::env::temp_dir().join(format!("sb-gui-suites-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(dir.join("mine.json"), suite_json("mine", &["bench", "bench"])).unwrap();
+        // A user file cannot take a built-in's name: it is skipped with a notice and the built-in stays hidden.
+        std::fs::write(dir.join("baseline.json"), suite_json("baseline", &["bench"])).unwrap();
+        let (suites, notices) = super::load_offered(Some(&dir));
+        let _ = std::fs::remove_dir_all(&dir);
+        let mine = suites.iter().find(|l| l.def.name == "mine").expect("the user suite is listed");
+        assert!(matches!(mine.source, suite::Source::File(_)));
+        assert_eq!(mine.def.steps.len(), 2);
+        assert!(mine.def.steps.iter().all(|s| s.mode == workload_api::Mode::Stress && s.repeats.is_none()));
+        assert!(suites.iter().all(|l| l.def.name != "baseline"));
+        assert_eq!(notices.len(), 1, "{notices:?}");
+    }
+
+    #[test]
+    fn every_listed_suite_runs_in_stress_mode_and_baseline_is_not_listed() {
+        let mut a = app();
+        assert!(a.suites.iter().all(|l| l.def.name != "baseline"));
+        assert!(!a.suites.is_empty());
+        for l in &a.suites {
+            assert!(l.def.steps.iter().all(|s| s.mode == workload_api::Mode::Stress && s.repeats.is_none()));
+        }
+        a.selected_suite = a.suites.len() - 1;
+        a.reload_suites();
+        assert!(a.suites.iter().all(|l| l.def.name != "baseline"));
+        assert!(a.selected_suite < a.suites.len());
+        a.ctrl.shutdown();
+    }
+
+    #[test]
+    fn a_saved_selection_of_a_hidden_suite_falls_back_to_the_default_without_a_message() {
+        let gs =
+            GuiSettings { run_kind: RunKind::Suite, suite_name: Some("baseline".into()), ..GuiSettings::default() };
+        let mut a = app().with_settings(gs, temp_settings_path());
+        assert_eq!(a.selected_suite, 0);
+        assert!(a.suites.get(a.selected_suite).is_some_and(|l| l.def.name != "baseline"));
+        assert!(a.settings_error.is_none() && a.last_error.is_none());
+        assert!(a.suite_notices.iter().all(|n| !n.contains("baseline")), "{:?}", a.suite_notices);
+        a.ctrl.shutdown();
     }
 
     fn temp_settings_path() -> std::path::PathBuf {

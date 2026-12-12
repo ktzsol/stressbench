@@ -58,8 +58,8 @@ pub fn status_text(status: Option<&str>) -> (String, StatusTone) {
 }
 
 /// Whether a stored run is a verified pass: completed with zero errors, and its summary passes
-/// `live::clean_pass` (hardware-error detection ran and found nothing). `None` summary -> false. A benchmark whose every
-/// headline is "not supported" is never a pass: it measured nothing.
+/// `live::clean_pass` (hardware-error detection ran and found nothing). `None` summary -> false. A benchmark whose
+/// every headline is "not supported" is never a pass: it measured nothing.
 pub fn row_passed(row: &RunRow, summary: Option<&engine::RunSummary>) -> bool {
     row.status.as_deref() == Some("completed")
         && row.errors == Some(0)
