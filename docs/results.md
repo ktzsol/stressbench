@@ -465,8 +465,8 @@ the 30-run window and the thresholds are the defaults). Each series has a chart 
 but a table with one trend row per headline score (runs, change, trend), a falling headline in its header and a verdict
 line for each other headline. "Remind
 after" (default 7 days, 0 = off) is saved in `gui-settings.json`. At startup, after each run, after a bundle import and
-when switching tabs, the nav bar shows "baseline overdue: …" when a workload's newest series with the label `baseline`
-is older than that (benchmark series included, named "<name> benchmark", e.g. "Memory benchmark"). Clicking it opens Track; ✕ hides it until restart. It never schedules or starts runs.
+when switching tabs, the nav bar shows "Re-run baseline: …" when a workload's newest series with the label `baseline`
+is older than that (benchmark series included, named "<name> benchmark", e.g. "Re-run baseline: Memory benchmark"). Clicking it opens Track; ✕ hides it until restart. It never schedules or starts runs.
 
 Limitations: storage runs are split by their `dir` parameter, so swapping the drive behind the same directory is not
 detected.
