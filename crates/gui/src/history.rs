@@ -58,11 +58,27 @@ pub fn status_text(status: Option<&str>) -> (String, StatusTone) {
 }
 
 /// Whether a stored run is a verified pass: completed with zero errors, and its summary passes
-/// `live::clean_pass` (hardware-error detection ran and found nothing). `None` summary -> false.
+/// `live::clean_pass` (hardware-error detection ran and found nothing). `None` summary -> false. A benchmark whose every
+/// headline is "not supported" is never a pass: it measured nothing.
 pub fn row_passed(row: &RunRow, summary: Option<&engine::RunSummary>) -> bool {
     row.status.as_deref() == Some("completed")
         && row.errors == Some(0)
         && summary.is_some_and(crate::live::clean_pass)
+        && !store::score::all_not_supported(&row.headlines)
+}
+
+/// The Score cell of a run and its hover. A benchmark shows its headline scores (`headlines_cell`) and the hover lists
+/// one line per headline, then the overall score when there is one; any other run shows its score.
+fn score_cell(r: &RunRow) -> (String, String) {
+    if r.headlines.is_empty() {
+        return (r.score.cell(), crate::monitor::score_parts(&r.score).2);
+    }
+    let mut lines: Vec<String> =
+        r.headlines.iter().map(|h| format!("{}: {}", h.name, crate::monitor::score_parts(&h.score).2)).collect();
+    if matches!(r.score, store::score::RunScore::Scored { .. }) {
+        lines.push(format!("Overall: {}", r.score.cell()));
+    }
+    (store::score::headlines_cell(&r.headlines), lines.join("\n"))
 }
 
 /// "YYYY-MM-DD HH:MM" in local time from an RFC 3339 string; falls back to the first 16 characters with 'T' as ' '.
@@ -95,8 +111,12 @@ pub enum HistoryPage {
 const DEFAULT_LIMIT: u32 = 200;
 
 /// "<mean rate> ±9.1%" with at least two repeats, "<mean rate>" with one, "-" without samples (rate in human units).
-/// Scene runs (GPU Raster, GPU Ray) append " · <n> FPS" (derived wall-clock FPS at the same mean).
+/// Scene runs (GPU Raster, GPU Ray) append " · <n> FPS" (derived wall-clock FPS at the same mean). A benchmark's
+/// summed rate adds different units, so its cell is "\u{2014}" (its scores are in the Score column).
 pub fn ops_ci_text(row: &RunRow) -> String {
+    if analysis::bench::is_benchmark(&row.workload_id) {
+        return "\u{2014}".to_string();
+    }
     let Some(st) = sample_stats(&row.repeat_ops_per_sec) else {
         return "-".to_string();
     };
@@ -135,6 +155,7 @@ impl RowText {
         if passed {
             status_tone = StatusTone::Pass;
         }
+        let score = score_cell(r);
         Self {
             id: r.id,
             id_text: r.id.to_string(),
@@ -143,8 +164,8 @@ impl RowText {
             status,
             status_tone,
             passed,
-            score: r.score.cell(),
-            score_hover: crate::monitor::score_parts(&r.score).2,
+            score: score.0,
+            score_hover: score.1,
             ops: ops_ci_text(r),
             errors: r.errors.map_or("-".to_string(), |e| e.to_string()),
             label: r.label.clone().unwrap_or_default(),
@@ -176,6 +197,8 @@ struct Detail {
     repeats: Vec<RepeatSummary>,
     /// Run score (shown above the stats).
     score: store::score::RunScore,
+    /// Headline scores and per-part results of a benchmark run (shown in place of the score line).
+    bench: Option<(Vec<store::score::Headline>, Vec<store::score::PartScore>)>,
     /// Unit of the per-core map (a sys.* run's map covers the CPU role, not the run unit).
     core_unit: String,
     /// Per-repeat score cells aligned with `repeats` ("" when not scored).
@@ -249,7 +272,10 @@ fn load_detail(db: &Path, id: i64) -> Result<Detail, store::StoreError> {
     let mean_text = |mean: f64| {
         with_fps(fmt_rate(mean, r.unit()), derived_fps(&r.workload_id, resolved_params.as_ref(), mean))
     };
+    let is_bench = analysis::bench::is_benchmark(&r.workload_id);
     let stats = match sample_stats(&r.repeat_ops_per_sec) {
+        // A benchmark's summed rate adds different units: only the number of repeats is stated.
+        Some(st) if is_bench => format!("{} {}", st.n, if st.n == 1 { "repeat" } else { "repeats" }),
         Some(st) if st.n >= 2 && st.mean > 0.0 => format!(
             "Mean {} ±{:.1}% (95% CI) · CV {:.2}% · {} repeats",
             mean_text(st.mean),
@@ -280,16 +306,19 @@ fn load_detail(db: &Path, id: i64) -> Result<Detail, store::StoreError> {
         Some(s) => {
             // Load the per-repeat clock only when a confirmed drop has to be classified.
             let params = analysis::drift::DriftParams::default();
-            let mut dr = store::drift::run_drift(&r.workload_id, &s, None, &params);
-            if store::drift::needs_points(&dr)
-                && let Ok(p) = store.repeat_points(id)
-            {
-                dr = store::drift::run_drift(&r.workload_id, &s, Some(&p), &params);
+            // A benchmark has no drift line or warning: its drift would be that of the summed rate.
+            if !is_bench {
+                let mut dr = store::drift::run_drift(&r.workload_id, &s, None, &params);
+                if store::drift::needs_points(&dr)
+                    && let Ok(p) = store.repeat_points(id)
+                {
+                    dr = store::drift::run_drift(&r.workload_id, &s, Some(&p), &params);
+                }
+                if let Some(w) = store::drift::drift_warning(&dr) {
+                    warnings.push(w);
+                }
+                drift = store::drift::drift_summary(&dr, s.repeats.len());
             }
-            if let Some(w) = store::drift::drift_warning(&dr) {
-                warnings.push(w);
-            }
-            drift = store::drift::drift_summary(&dr, s.repeats.len());
             if let Some(v) = &role_tp {
                 // Load the role clocks only when a confirmed drop of a cpu./gpu. role has to be classified.
                 let mut ds = store::drift::role_drifts(&s, v, None, &params);
@@ -385,8 +414,15 @@ fn load_detail(db: &Path, id: i64) -> Result<Detail, store::StoreError> {
         }
     }
     let repeat_ops: Vec<f64> = repeats.iter().map(|x| x.ops_per_sec).collect();
-    let repeat_scores = repeat_score_cells(r, resolved_params.as_ref(), &repeat_ops);
-    let repeat_rates = repeat_rate_cells(r, resolved_params.as_ref(), &repeat_ops);
+    // A benchmark's table has neither the summed rate nor a score derived from it.
+    let (repeat_scores, repeat_rates) = if is_bench {
+        (Vec::new(), Vec::new())
+    } else {
+        (
+            repeat_score_cells(r, resolved_params.as_ref(), &repeat_ops),
+            repeat_rate_cells(r, resolved_params.as_ref(), &repeat_ops),
+        )
+    };
     let core_unit = if r.workload_id.starts_with("sys.") { "ops".to_string() } else { r.unit().to_string() };
     Ok(Detail {
         run_id: r.id,
@@ -403,6 +439,8 @@ fn load_detail(db: &Path, id: i64) -> Result<Detail, store::StoreError> {
         frame_times,
         repeats,
         score: r.score.clone(),
+        bench: store::score::part_scores_json(&r.workload_id, &r.workload_version, d.summary_json.as_deref())
+            .map(|parts| (r.headlines.clone(), parts)),
         core_unit,
         repeat_scores,
         repeat_rates,
@@ -967,7 +1005,8 @@ impl HistoryView {
                     });
                 }
             });
-        if self.texts.iter().any(|t| t.score.ends_with(" *")) {
+        // A benchmark's cell lists several scores: any of them may carry the mark.
+        if self.texts.iter().any(|t| t.score.contains(" *")) {
             ui.weak(store::score::CAVEAT_LEGEND);
         }
         clicked
@@ -978,8 +1017,12 @@ impl HistoryView {
         let (_, d) = self.detail.as_ref()?;
         ui.separator();
         detail_header(ui, d, workloads);
-        crate::monitor::score_line(ui, &d.score, 20.0);
-        if matches!(d.score, store::score::RunScore::Scored { .. }) {
+        match &d.bench {
+            Some((headlines, parts)) => crate::bench_view::result_ui(ui, headlines, &d.score, parts),
+            None => crate::monitor::score_line(ui, &d.score, 20.0),
+        }
+        let headline_scored = d.bench.as_ref().is_some_and(|(h, _)| h.iter().any(|x| x.score.value().is_some()));
+        if matches!(d.score, store::score::RunScore::Scored { .. }) || headline_scored {
             ui.weak(store::score::reference_note());
         }
         let action = export::export_menu(ui, true, true);
@@ -1004,16 +1047,25 @@ impl HistoryView {
             ui.weak(l);
         }
         if !d.repeats.is_empty() {
+            // A benchmark has no rate and no per-repeat score columns (same as its exported report).
+            let bench = d.bench.is_some();
             egui::Grid::new("history-repeats").striped(true).show(ui, |ui| {
-                for h in ["Repeat", "Throughput", "Score", "Iterations", "Errors", "Time (s)"] {
-                    ui.strong(h);
+                let heads: &[&str] = if bench {
+                    &["Repeat", "Iterations", "Errors", "Time (s)"]
+                } else {
+                    &["Repeat", "Throughput", "Score", "Iterations", "Errors", "Time (s)"]
+                };
+                for h in heads {
+                    ui.strong(*h);
                 }
                 ui.end_row();
                 for (idx, r) in d.repeats.iter().enumerate() {
                     // Counted from 1 for display; stored values, exports and bundles keep the 0-based index.
                     ui.label((r.repeat + 1).to_string());
-                    ui.label(d.repeat_rates.get(idx).map_or("", String::as_str));
-                    ui.label(d.repeat_scores.get(idx).map_or("", String::as_str));
+                    if !bench {
+                        ui.label(d.repeat_rates.get(idx).map_or("", String::as_str));
+                        ui.label(d.repeat_scores.get(idx).map_or("", String::as_str));
+                    }
                     ui.label(r.iterations.to_string());
                     ui.label(r.errors.to_string());
                     ui.label(format!("{:.2}", r.wall_ns as f64 / 1e9));
@@ -1523,6 +1575,194 @@ mod tests {
         assert!(lines.iter().any(|l| l == store::score::CAVEAT_LEGEND), "{lines:?}");
     }
 
+    fn scored_with(score: f64, caveats: Vec<store::score::Caveat>) -> store::score::RunScore {
+        store::score::RunScore::Scored { score, repeat_scores: vec![score], ci95_half: None, caveats }
+    }
+
+    fn unsupported(parts: &[&str]) -> store::score::RunScore {
+        store::score::RunScore::NotScored(store::score::NotScored::NotSupported {
+            parts: parts.iter().map(|p| p.to_string()).collect(),
+        })
+    }
+
+    fn bench_row(headlines: Vec<store::score::Headline>, overall: store::score::RunScore) -> RunRow {
+        let mut r = row(&[]);
+        r.workload_id = "bench.gpu".into();
+        r.headlines = headlines;
+        r.score = overall;
+        r
+    }
+
+    fn headline(name: &str, score: store::score::RunScore) -> store::score::Headline {
+        store::score::Headline { key: name.to_lowercase(), name: name.into(), score }
+    }
+
+    #[test]
+    fn a_benchmark_row_shows_its_headlines_and_lists_them_in_the_hover() {
+        use store::score::Caveat;
+        let r = bench_row(
+            vec![
+                headline("Compute", scored_with(10_120.0, Vec::new())),
+                headline("Raster", scored_with(9_980.0, vec![Caveat::Errors])),
+                headline("Ray tracing", unsupported(&["Ray tracing"])),
+            ],
+            unsupported(&["Ray tracing"]),
+        );
+        let (cell, hover) = score_cell(&r);
+        assert_eq!(cell, "Compute 10,120 · Raster 9,980 * · Ray tracing n/s");
+        let lines: Vec<&str> = hover.lines().collect();
+        assert!(lines[0].starts_with("Compute: "), "{hover}");
+        assert!(hover.contains("\nRaster: ") && hover.contains("\nRay tracing: "), "{hover}");
+        // No overall score, so no Overall line.
+        assert!(!hover.contains("Overall:"), "{hover}");
+        let t = RowText::new(&r, false);
+        assert_eq!(t.score, cell);
+
+        let both = bench_row(
+            vec![
+                headline("Compute", scored_with(100.0, Vec::new())),
+                headline("Memory", scored_with(400.0, Vec::new())),
+            ],
+            scored_with(200.0, Vec::new()),
+        );
+        let (cell, hover) = score_cell(&both);
+        assert_eq!(cell, "Compute 100 · Memory 400");
+        assert!(hover.ends_with(&format!("Overall: {}", both.score.cell())), "{hover}");
+    }
+
+    #[test]
+    fn a_benchmark_row_with_every_headline_unsupported_reads_not_supported_and_is_no_pass() {
+        let r = bench_row(
+            vec![headline("Compute", unsupported(&["Compute"])), headline("Raster", unsupported(&["Raster"]))],
+            unsupported(&["Compute", "Raster"]),
+        );
+        assert_eq!(score_cell(&r).0, store::score::NOT_SUPPORTED);
+        let mut r = r;
+        r.errors = Some(0);
+        assert!(!row_passed(&r, Some(&summary(&["whea"]))), "it measured nothing");
+        // The same clean run with a scored headline passes.
+        r.headlines[0] = headline("Compute", scored_with(100.0, Vec::new()));
+        assert!(row_passed(&r, Some(&summary(&["whea"]))));
+        // A run that is not a benchmark has no headlines and keeps its score cell.
+        let plain = row(&[]);
+        assert_eq!(score_cell(&plain).0, plain.score.cell());
+    }
+
+    #[test]
+    fn the_legend_shows_for_a_star_inside_a_benchmark_cell() {
+        use store::score::Caveat;
+        let r = bench_row(
+            vec![
+                headline("Compute", scored_with(10_120.0, vec![Caveat::Errors])),
+                headline("Raster", scored_with(9_980.0, Vec::new())),
+            ],
+            scored_with(10_000.0, vec![Caveat::Errors]),
+        );
+        assert!(!RowText::new(&r, false).score.ends_with(" *"), "the star is not the last character");
+        let mut h = HistoryView::new();
+        h.texts = vec![RowText::new(&r, false)];
+        h.rows = vec![r];
+        h.stale = false;
+        let db = temp_db();
+        let workloads = [("bench.gpu".to_string(), "GPU".to_string())];
+        let lines = crate::monitor::test_text::rendered_lines(1600.0, |ui| {
+            h.ui(ui, &db, &workloads, &[("Benchmarks", vec![0])]);
+        });
+        let _ = std::fs::remove_file(&db);
+        assert!(lines.iter().any(|l| l == store::score::CAVEAT_LEGEND), "{lines:?}");
+    }
+
+    /// Five repeats whose summed rate falls from 123,456,789; a benchmark's repeats also carry every part at its
+    /// reference rate.
+    fn falling_repeats(workload: &str) -> Vec<engine::RepeatSummary> {
+        let parts: Vec<engine::PartSummary> = analysis::bench::bench_def(workload)
+            .map(|def| {
+                def.parts
+                    .iter()
+                    .map(|p| {
+                        let (id, version, variant) = p.reference;
+                        let row = analysis::score::reference_variant(id, version, variant).expect("a reference row");
+                        engine::PartSummary { part: p.key.into(), ops: 1, busy_ns: 1, ops_per_sec: row.ops_per_sec }
+                    })
+                    .collect()
+            })
+            .unwrap_or_default();
+        (0..5u32)
+            .map(|i| engine::RepeatSummary {
+                repeat: i,
+                wall_ns: 10_000_000_000,
+                busy_ns: 10_000_000_000,
+                ops: 1,
+                bytes: 0,
+                ops_per_sec: 123_456_789.0 * (1.0 - 0.1 * f64::from(i)),
+                iterations: 400,
+                errors: 0,
+                parts: parts.clone(),
+                skipped_parts: Vec::new(),
+            })
+            .collect()
+    }
+
+    #[test]
+    fn a_benchmark_row_and_detail_show_no_summed_rate_and_the_other_workloads_still_do() {
+        let db = temp_db();
+        let bench = record_full(&db, "bench.cpu", engine::Pinning::None, true, &["whea"], falling_repeats("bench.cpu"));
+        let plain = record_full(&db, "cpu.mock", engine::Pinning::None, true, &["whea"], falling_repeats("cpu.mock"));
+        let mut h = HistoryView::new();
+        h.refresh(&db);
+        h.open_detail(&db, bench);
+        let bench_lines = detail_lines(&h);
+        let bench_detail = h.detail.take().expect("detail").1;
+        h.open_detail(&db, plain);
+        let plain_lines = detail_lines(&h);
+        let plain_detail = h.detail.take().expect("detail").1;
+        let (bench_row, plain_row) = (
+            h.texts.iter().find(|t| t.id == bench).expect("row").ops.clone(),
+            h.texts.iter().find(|t| t.id == plain).expect("row").ops.clone(),
+        );
+        let _ = std::fs::remove_file(&db);
+        let rates: Vec<String> = falling_repeats("cpu.mock").iter().map(|r| fmt_rate(r.ops_per_sec, "ops")).collect();
+        assert_eq!(rates.len(), 5);
+        // The list cell is a dash for a benchmark and the mean rate for the control.
+        assert_eq!(bench_row, "\u{2014}");
+        assert!(plain_row.starts_with(&fmt_rate(123_456_789.0 * 0.8, "ops")), "{plain_row}");
+        // The detail has no rate anywhere: no statistics line, no column, no cell, no drift.
+        for r in &rates {
+            assert!(!bench_lines.iter().any(|l| l.contains(r.as_str())), "{r} in {bench_lines:?}");
+        }
+        assert!(!bench_lines.iter().any(|l| l == "Throughput" || l.starts_with("Mean ")), "{bench_lines:?}");
+        assert_eq!(bench_detail.stats, "5 repeats");
+        assert!(bench_detail.drift.is_none() && bench_detail.warnings.is_empty(), "{:?}", bench_detail.warnings);
+        // What is not derived from the rate stays: the repeat table with its iterations, errors and time.
+        for h in ["Repeat", "Iterations", "Errors", "Time (s)"] {
+            assert!(bench_lines.iter().any(|l| l == h), "{h} in {bench_lines:?}");
+        }
+        // Control: the rate, its statistics and the drift are all there.
+        assert!(plain_lines.iter().any(|l| l == "Throughput"), "{plain_lines:?}");
+        for r in &rates {
+            assert!(plain_lines.iter().any(|l| l.contains(r.as_str())), "{r} in {plain_lines:?}");
+        }
+        assert!(plain_detail.stats.starts_with("Mean "), "{}", plain_detail.stats);
+        assert!(plain_detail.drift.is_some() || !plain_detail.warnings.is_empty());
+    }
+
+    fn detail_lines(h: &HistoryView) -> Vec<String> {
+        let workloads = [("bench.cpu".to_string(), "CPU".to_string()), ("cpu.mock".to_string(), "Mock".to_string())];
+        crate::monitor::test_text::rendered_lines(1600.0, |ui| {
+            h.detail_ui(ui, &workloads);
+        })
+    }
+
+    #[test]
+    fn a_benchmark_row_cell_is_a_dash_whatever_its_repeats_hold() {
+        let mut r = bench_row(Vec::new(), store::score::RunScore::NotScored(store::score::NotScored::NoData));
+        r.repeat_ops_per_sec = vec![123_456_789.0, 120_000_000.0];
+        assert_eq!(ops_ci_text(&r), "\u{2014}");
+        assert_eq!(RowText::new(&r, false).ops, "\u{2014}");
+        r.workload_id = "cpu.mock".into();
+        assert!(ops_ci_text(&r).starts_with(&fmt_rate(121_728_394.5, "ops")), "{}", ops_ci_text(&r));
+    }
+
     fn temp_db() -> PathBuf {
         std::env::temp_dir().join(format!("stressbench-gui-{}.db", uuid::Uuid::new_v4()))
     }
@@ -1534,6 +1774,18 @@ mod tests {
 
     /// Like `record`, with the hardware-error sources the finished run reports.
     fn record_with(db: &Path, workload: &str, pinning: engine::Pinning, finish: bool, hw_sources: &[&str]) -> i64 {
+        record_full(db, workload, pinning, finish, hw_sources, Vec::new())
+    }
+
+    /// Like `record_with`, with the repeats the finished run reports (the benchmark version for a benchmark id).
+    fn record_full(
+        db: &Path,
+        workload: &str,
+        pinning: engine::Pinning,
+        finish: bool,
+        hw_sources: &[&str],
+        repeats: Vec<engine::RepeatSummary>,
+    ) -> i64 {
         use engine::{RunEvent, RunSpec, RunStatus, RunSummary};
         use serde_json::json;
         let mut store = Store::open(db).unwrap();
@@ -1543,7 +1795,7 @@ mod tests {
         let system = serde_json::from_value(json!({"topology": {"cores": [core(0, 0), core(1, 1)]}})).unwrap();
         let descriptor = workload_api::Descriptor {
             id: workload.into(),
-            version: "1".into(),
+            version: analysis::bench::bench_def(workload).map_or("1", |d| d.version).into(),
             class: workload_api::WorkloadClass::Cpu,
             name: "mock".into(),
             description: "mock".into(),
@@ -1576,7 +1828,7 @@ mod tests {
                 wall_ns: 1,
                 iterations: 1,
                 errors: 0,
-                repeats: Vec::new(),
+                repeats,
                 failure: None,
                 hw_errors: 0,
                 hw_memory_errors: 0,

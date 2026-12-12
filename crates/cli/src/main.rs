@@ -2576,7 +2576,8 @@ mod tests {
         use super::bench_end_lines;
         use store::score::{NotScored, RunScore};
         let ns = RunScore::NotScored(NotScored::NotSupported { parts: vec!["Ray".into()] });
-        let heads = vec![headline("a", "Compute", scored(10_120.0, Vec::new())), headline("b", "Ray tracing", ns.clone())];
+        let heads =
+            vec![headline("a", "Compute", scored(10_120.0, Vec::new())), headline("b", "Ray tracing", ns.clone())];
         let parts = vec![part("Cmp", 5.0e6, Some(10_120.0), false), part("Ray", 0.0, None, true)];
         let lines = bench_end_lines(&heads, Some(&ns), &parts, true);
         assert_eq!(lines[..3], ["Compute: 10,120", "Ray tracing: not supported", "parts:"], "{lines:?}");

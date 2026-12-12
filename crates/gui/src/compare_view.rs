@@ -46,6 +46,8 @@ pub const THERMAL_SHOWN: [usize; 7] = [0, 1, 2, 4, 5, 8, 9];
 /// Index of the Steady column in [`THERMAL_HEADERS`] (it carries the hover with the dropped columns).
 const THERMAL_STEADY: usize = 4;
 
+/// Shown in place of the regression section of a benchmark comparison.
+pub(crate) const NO_BENCH_REGRESSION: &str = "Regression verdicts are not available for benchmarks";
 const CI_HOVER: &str = "95% CI of the mean; optimistic when a label has several runs";
 
 fn label_str(l: &Option<String>) -> &str {
@@ -232,10 +234,15 @@ impl CompareView {
             (res, notes, _, mixed) = self.run_once(&store);
         }
         let compared = res.is_ok();
+        // A benchmark has no regression analysis (the store refuses it): neither asked for nor kept.
+        let bench = matches!(&res, Ok(r) if analysis::bench::is_benchmark(&r.workload_id));
         self.result = Some(res);
         self.notes = notes;
         self.mixed_refusal = mixed;
-        if compared {
+        if bench {
+            self.reg_input = None;
+            self.regression = None;
+        } else if compared {
             let key: RegKey = (self.run_ids.clone(), self.include_failed, self.allow_mixed);
             if self.reg_input.as_ref().is_none_or(|(k, _)| *k != key) {
                 let req = CompareRequest {
@@ -329,8 +336,13 @@ impl CompareView {
     /// The "Peak before regression" section: only for a successful comparison whose regression has at least two
     /// configs (a single config has no progression to show); a regression error is always shown.
     fn regression_ui(&mut self, ui: &mut egui::Ui) {
-        if !matches!(self.result, Some(Ok(_))) {
-            return;
+        match &self.result {
+            Some(Ok(r)) if analysis::bench::is_benchmark(&r.workload_id) => {
+                ui.weak(NO_BENCH_REGRESSION);
+                return;
+            }
+            Some(Ok(_)) => {}
+            _ => return,
         }
         match &self.regression {
             None => return,
@@ -429,6 +441,23 @@ fn report_ui(ui: &mut egui::Ui, r: &CompareReport, workloads: &[(String, String)
         ui.colored_label(theme::warn(ui), format!("Mixed configurations: {}", mixed_fields(d))).on_hover_text(d);
     }
     ui.label(format!("Workload: {}", workload_name(workloads, &r.workload_id)));
+    if analysis::bench::is_benchmark(&r.workload_id)
+        && let Some((header, rows)) = store::compare::headline_table(r)
+    {
+        egui::Grid::new("compare-headlines").striped(true).show(ui, |ui| {
+            for (j, h) in header.iter().enumerate() {
+                // The first column is the headline name; the others carry the group labels as written.
+                ui.strong(if j == 0 { "Headline" } else { h.as_str() });
+            }
+            ui.end_row();
+            for row in &rows {
+                for cell in row {
+                    ui.label(cell);
+                }
+                ui.end_row();
+            }
+        });
+    }
     egui::Grid::new("compare-table").striped(true).show(ui, |ui| {
         debug_assert_eq!(GROUP_HEADERS.len(), GROUP_COLUMNS.len());
         for j in GROUP_SHOWN {
@@ -451,31 +480,38 @@ fn report_ui(ui: &mut egui::Ui, r: &CompareReport, workloads: &[(String, String)
                 let c = std::mem::take(&mut cells[j]);
                 let resp = match j {
                     0 if i == r.baseline => ui.label(egui::RichText::new(c).strong()),
-                    10 if i != r.baseline => ui.label(vs_text(r.groups[i].vs_baseline.as_ref())),
+                    // A benchmark's cell is the store's ("see headlines"): the summed rate's Welch test is no result.
+                    10 if i != r.baseline && !analysis::bench::is_benchmark(&r.workload_id) => {
+                        ui.label(vs_text(r.groups[i].vs_baseline.as_ref()))
+                    }
                     _ => ui.label(c),
                 };
                 // Column 4 is the score; its hover names the caveats of a starred cell.
-                if j == 4 && !r.groups[i].score_caveats.is_empty() {
-                    resp.on_hover_text(format!("Caveats: {}", r.groups[i].score_caveats.join(", ")));
+                let caveats = store::compare::group_caveats(&r.groups[i]);
+                if j == 4 && !caveats.is_empty() {
+                    resp.on_hover_text(format!("Caveats: {}", caveats.join(", ")));
                 }
             }
             ui.end_row();
         }
     });
-    if r.groups.iter().any(|g| g.score.is_some()) {
+    if r.groups.iter().any(|g| g.score.is_some() || g.headlines.iter().any(|h| h.score.is_some())) {
         ui.weak(store::score::reference_note());
     }
-    if r.groups.iter().any(|g| !g.score_caveats.is_empty()) {
+    if r.groups.iter().any(|g| !store::compare::group_caveats(g).is_empty()) {
         ui.weak(store::score::CAVEAT_LEGEND);
     }
-    let unit = if r.ops_unit.is_empty() || r.ops_unit == "mixed" { "ops" } else { r.ops_unit.as_str() };
-    let caption = if r.ops_unit == store::compare::MIXED_UNITS {
-        "Throughput (units differ between groups, see the table), higher is better".to_string()
-    } else {
-        format!("Throughput ({unit}/s), higher is better")
-    };
-    ui.weak(caption).on_hover_text("Dots: repeats. Large dot: mean. Bars: 95% CI.");
-    chart(ui, r);
+    // A benchmark's summed throughput adds different units: no chart of it (the headline table is its result).
+    if !analysis::bench::is_benchmark(&r.workload_id) {
+        let unit = if r.ops_unit.is_empty() || r.ops_unit == "mixed" { "ops" } else { r.ops_unit.as_str() };
+        let caption = if r.ops_unit == store::compare::MIXED_UNITS {
+            "Throughput (units differ between groups, see the table), higher is better".to_string()
+        } else {
+            format!("Throughput ({unit}/s), higher is better")
+        };
+        ui.weak(caption).on_hover_text("Dots: repeats. Large dot: mean. Bars: 95% CI.");
+        chart(ui, r);
+    }
     if !r.thermal.is_empty() {
         ui.strong("Thermal")
             .on_hover_text("Compare only runs with the same idle start, fans and room temperature");
@@ -715,6 +751,95 @@ mod tests {
         for j in (0..GROUP_HEADERS.len()).filter(|j| !GROUP_SHOWN.contains(j)) {
             assert!(!lines.iter().any(|l| l == GROUP_HEADERS[j]), "dropped header shown: {}", GROUP_HEADERS[j]);
         }
+    }
+
+    fn head(name: &str, score: Option<f64>, caveats: &[&str], not_supported: bool) -> store::compare::HeadlineReport {
+        store::compare::HeadlineReport {
+            key: name.to_lowercase(),
+            name: name.into(),
+            score,
+            caveats: caveats.iter().map(|c| c.to_string()).collect(),
+            not_supported,
+            vs_baseline: None,
+        }
+    }
+
+    /// A two-group `bench.gpu` report: the first group has all three headlines, the second cannot run the last one.
+    fn bench_report() -> CompareReport {
+        let mut r = thermal_report();
+        r.workload_id = "bench.gpu".into();
+        r.thermal.clear();
+        r.ops_unit = store::compare::MIXED_UNITS.into();
+        r.groups[0].ops_unit = store::compare::MIXED_UNITS.into();
+        let mut b = r.groups[0].clone();
+        r.groups[0].headlines =
+            vec![head("Compute", Some(1000.0), &[], false), head("Raster", Some(2000.0), &["errors"], false)];
+        b.group.label = Some("b".into());
+        b.group.run_ids = vec![8];
+        b.headlines = vec![head("Compute", Some(1100.0), &[], false), head("Raster", None, &[], true)];
+        r.groups.push(b);
+        r
+    }
+
+    #[test]
+    fn a_benchmark_report_shows_the_headline_table_and_no_summed_throughput_chart() {
+        let r = bench_report();
+        let lines = crate::monitor::test_text::rendered_lines(1400.0, |ui| report_ui(ui, &r, &[]));
+        let has = |t: &str| lines.iter().any(|l| l == t);
+        assert!(has("Headline") && has("Compute") && has("Raster"), "{lines:?}");
+        assert!(has("a") && has("b"), "{lines:?}");
+        assert!(has(store::score::NOT_SUPPORTED), "{lines:?}");
+        assert!(has("vs baseline (b)"), "{lines:?}");
+        assert!(!lines.iter().any(|l| l.starts_with("Throughput (")), "{lines:?}");
+        // The caveat of a group's headline is explained; the reference note is there because a headline has a score.
+        assert!(has(store::score::CAVEAT_LEGEND), "{lines:?}");
+        assert!(has(&store::score::reference_note()), "{lines:?}");
+        // A stress report keeps its throughput caption and has no headline table.
+        let s = thermal_report();
+        let lines = crate::monitor::test_text::rendered_lines(1400.0, |ui| report_ui(ui, &s, &[]));
+        assert!(lines.iter().any(|l| l.starts_with("Throughput (")), "{lines:?}");
+        assert!(!lines.iter().any(|l| l == "Headline"), "{lines:?}");
+    }
+
+    #[test]
+    fn a_benchmark_group_table_has_no_rate_and_no_rate_comparison_but_another_workload_keeps_both() {
+        let mut r = bench_report();
+        let w = welch(3.2, true);
+        for (g, mean) in r.groups.iter_mut().zip([123_456_789.0, 120_000_000.0]) {
+            g.group.stats = analysis::sample_stats(&[mean, mean * 1.01, mean * 0.99]);
+            g.vs_baseline = Some(w.clone());
+        }
+        let lines = crate::monitor::test_text::rendered_lines(1400.0, |ui| report_ui(ui, &r, &[]));
+        let rate = |v: f64| analysis::units::fmt_rate(v, "ops");
+        for v in [123_456_789.0, 120_000_000.0, 123_456_789.0 * 0.99, 120_000_000.0 * 1.01] {
+            assert!(!lines.iter().any(|l| l.contains(&rate(v))), "{} in {lines:?}", rate(v));
+        }
+        assert!(lines.iter().any(|l| l == store::compare::MIXED_UNITS), "{lines:?}");
+        assert!(lines.iter().any(|l| l == "see headlines"), "{lines:?}");
+        assert!(!lines.iter().any(|l| l.contains("faster") || l.contains("slower")), "{lines:?}");
+        // Control: a workload that is not a benchmark shows its rate and its comparison.
+        let mut s = thermal_report();
+        s.groups[0].group.stats = analysis::sample_stats(&[123_456_789.0, 123_456_789.0 * 1.01]);
+        s.groups.push(s.groups[0].clone());
+        s.groups[1].group.label = Some("b".into());
+        s.groups[1].vs_baseline = Some(w);
+        let lines = crate::monitor::test_text::rendered_lines(1400.0, |ui| report_ui(ui, &s, &[]));
+        assert!(lines.iter().any(|l| l.contains(&rate(123_456_789.0 * 1.005))), "{lines:?}");
+        assert!(lines.iter().any(|l| l.contains("faster")), "{lines:?}");
+    }
+
+    #[test]
+    fn a_benchmark_comparison_says_it_has_no_regression_verdicts() {
+        let mut v = CompareView::new();
+        // A leftover regression error must not show: the section is not drawn for a benchmark.
+        v.regression = Some(Err("stale".into()));
+        v.result = Some(Ok(bench_report()));
+        let lines = crate::monitor::test_text::rendered_lines(1400.0, |ui| v.regression_ui(ui));
+        assert_eq!(lines, [NO_BENCH_REGRESSION], "{lines:?}");
+        // Any other workload keeps its own behaviour (here the error line).
+        v.result = Some(Ok(thermal_report()));
+        let lines = crate::monitor::test_text::rendered_lines(1400.0, |ui| v.regression_ui(ui));
+        assert_eq!(lines, ["stale"], "{lines:?}");
     }
 
     #[test]

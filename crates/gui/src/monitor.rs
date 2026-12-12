@@ -81,6 +81,18 @@ pub(crate) fn relevant_providers(class: Option<WorkloadClass>, workload_id: &str
     if workload_id.starts_with("sys.") {
         return None;
     }
+    // A fixed benchmark follows the family it measures (bench.gpu the GPU, bench.cpu the CPU), whatever class its
+    // composite workload reports.
+    let class = if analysis::bench::is_benchmark(workload_id) {
+        match analysis::bench::family_prefix(workload_id) {
+            "gpu." => Some(WorkloadClass::Gpu),
+            "mem." => Some(WorkloadClass::Memory),
+            "storage." => Some(WorkloadClass::Storage),
+            _ => Some(WorkloadClass::Cpu),
+        }
+    } else {
+        class
+    };
     match class? {
         WorkloadClass::Cpu | WorkloadClass::Memory | WorkloadClass::Storage => Some(&["amd", "intel", "synthetic"]),
         WorkloadClass::Gpu => Some(&["nvml", "synthetic"]),
@@ -702,13 +714,13 @@ fn group_card(ui: &mut egui::Ui, v: &View<'_>, g: &ChartGroup) {
 }
 
 /// Value size of the four big tiles on the first row of the header.
-const HERO_SIZE: f32 = 26.0;
+pub(crate) const HERO_SIZE: f32 = 26.0;
 /// Value size of the other header tiles.
-const TILE_SIZE: f32 = 18.0;
+pub(crate) const TILE_SIZE: f32 = 18.0;
 
 /// A header tile: a small caption above a value of `size` points (and an optional note). It is one label, so the
 /// wrapped row moves the whole tile to the next line instead of squeezing it.
-fn tile(
+pub(crate) fn tile(
     ui: &mut egui::Ui,
     caption: &str,
     value: &str,
@@ -732,9 +744,11 @@ fn tile(
     ui.add(egui::Label::new(job).wrap_mode(egui::TextWrapMode::Extend))
 }
 
-/// A finished run with no errors whose hardware-error detection ran and found nothing (the pass colour).
+/// A finished run with no errors whose hardware-error detection ran and found nothing (the pass colour). A benchmark
+/// whose every headline is "not supported" is never a pass: it measured nothing.
 fn passed(live: &LiveRun) -> bool {
     matches!(&live.status, LiveStatus::Finished(s) if crate::live::clean_pass(s))
+        && !store::score::all_not_supported(&live.headlines())
 }
 
 /// Run status in words and the colour to show it in, if any.
@@ -825,7 +839,13 @@ fn saved_value(store: &StoreStatus, finished: bool) -> (String, bool) {
 fn progress_text(live: &LiveRun) -> Option<(f32, String)> {
     let planned = live.planned_secs()?;
     let t = live.latest_t().unwrap_or(0.0);
-    let mut text = format!("{} of ~{}", fmt_clock(t), fmt_clock(planned));
+    // A benchmark's nominal length leaves out its preparation, so the clock stops at the plan instead of passing it.
+    let shown = if live.spec.as_ref().is_some_and(|s| analysis::bench::is_benchmark(&s.workload_id)) {
+        t.clamp(0.0, planned)
+    } else {
+        t
+    };
+    let mut text = format!("{} of ~{}", fmt_clock(shown), fmt_clock(planned));
     if let (Some(spec), Some(r)) = (&live.spec, live.current_repeat)
         && spec.repeats > 1
     {
@@ -886,10 +906,21 @@ fn header(ui: &mut egui::Ui, live: &LiveRun, score: Option<&RunScore>) {
     let running = matches!(live.status, LiveStatus::Running);
     let progress = if running { progress_text(live) } else { None };
     let hw = hw_tile(live);
+    // A benchmark shows its headline scores, its overall score and its parts; its summed throughput adds different
+    // units and is shown nowhere.
+    let bench = analysis::bench::is_benchmark(&live.workload_id);
+    let result = match &live.status {
+        LiveStatus::Finished(_) if bench => {
+            let overall = score.cloned().unwrap_or(RunScore::NotScored(store::score::NotScored::Incomplete));
+            let parts = live.part_scores().unwrap_or_default();
+            Some(crate::bench_view::result_texts(&live.headlines(), &overall, &parts))
+        }
+        _ => None,
+    };
     // A finished run that is not scored leads with its mean throughput instead of the score (and then has no
     // secondary Throughput tile).
     let hero_mean = match (&live.status, score) {
-        (LiveStatus::Finished(s), Some(RunScore::NotScored(_))) => mean_throughput_text(live, s),
+        (LiveStatus::Finished(s), Some(RunScore::NotScored(_))) if !bench => mean_throughput_text(live, s),
         _ => None,
     };
     egui::Frame::group(ui.style()).show(ui, |ui| {
@@ -902,6 +933,11 @@ fn header(ui: &mut egui::Ui, live: &LiveRun, score: Option<&RunScore>) {
             let phase = if running { live.phase } else { None };
             tile(ui, "Status", status, color, phase, HERO_SIZE);
             match (&live.status, score) {
+                _ if bench => {
+                    if let Some(texts) = &result {
+                        crate::bench_view::result_tiles(ui, texts);
+                    }
+                }
                 (LiveStatus::Finished(_), Some(sc @ RunScore::NotScored(_))) if hero_mean.is_some() => {
                     let hover = score_parts(sc).2;
                     tile(ui, "Throughput", hero_mean.as_deref().unwrap_or_default(), None, None, HERO_SIZE)
@@ -945,6 +981,9 @@ fn header(ui: &mut egui::Ui, live: &LiveRun, score: Option<&RunScore>) {
                 resp.on_hover_text(h);
             }
         });
+        if let Some(texts) = &result {
+            crate::bench_view::parts_grid(ui, texts);
+        }
         if let LiveStatus::Finished(s) = &live.status {
             if let Some(f) = &s.failure {
                 ui.colored_label(error, crate::live::failure_label(f));
@@ -982,6 +1021,7 @@ fn header(ui: &mut egui::Ui, live: &LiveRun, score: Option<&RunScore>) {
             }
             if let LiveStatus::Finished(s) = &live.status
                 && hero_mean.is_none()
+                && !bench
             {
                 let text = mean_throughput_text(live, s).unwrap_or_else(|| "\u{2014}".to_string());
                 tile(ui, "Throughput", &text, None, None, TILE_SIZE);
@@ -994,11 +1034,30 @@ fn header(ui: &mut egui::Ui, live: &LiveRun, score: Option<&RunScore>) {
 
 /// The per-repeat table and the drift warning (when there is one) of a finished run with more than one repeat.
 fn repeats_card(ui: &mut egui::Ui, live: &LiveRun, s: &engine::RunSummary, score: Option<&RunScore>) {
+    let scores: &[f64] = match score {
+        Some(RunScore::Scored { repeat_scores, .. }) => repeat_scores,
+        _ => &[],
+    };
+    // A benchmark's summed rate adds different units: its table keeps the repeat and the score of the repeat, and has
+    // no drift warning (the drift is the summed rate's). Without a score for every repeat nothing is left to show.
+    if analysis::bench::is_benchmark(&live.workload_id) {
+        if scores.len() == s.repeats.len() {
+            card(ui, |ui| {
+                egui::Grid::new("repeats-grid").striped(true).num_columns(2).show(ui, |ui| {
+                    ui.strong("Repeat");
+                    ui.strong("Score");
+                    ui.end_row();
+                    for (r, v) in s.repeats.iter().zip(scores) {
+                        ui.label((r.repeat + 1).to_string());
+                        ui.label(fmt_score(*v));
+                        ui.end_row();
+                    }
+                });
+            });
+        }
+        return;
+    }
     card(ui, |ui| {
-        let scores: &[f64] = match score {
-            Some(RunScore::Scored { repeat_scores, .. }) => repeat_scores,
-            _ => &[],
-        };
         // `repeat_scores` skips repeats without a usable rate; walk it in step with the repeats.
         let mut next = 0;
         egui::Grid::new("repeats-grid").striped(true).num_columns(3).show(ui, |ui| {
@@ -1078,7 +1137,10 @@ fn overview(ui: &mut egui::Ui, v: &View<'_>, score: Option<&RunScore>) {
     {
         repeats_card(ui, v.live, s, score);
     }
-    throughput_card(ui, v);
+    // A benchmark's summed rate adds different units: no throughput graph for it.
+    if !analysis::bench::is_benchmark(&v.live.workload_id) {
+        throughput_card(ui, v);
+    }
     glance_section(ui, v.live, v.groups, [v.missing, v.no_sensors]);
 }
 
@@ -1154,17 +1216,20 @@ fn table(
     other: &[ChartGroup],
     notes: [Option<&Notice>; 2],
 ) {
-    egui::CollapsingHeader::new("Workload").id_salt("table-workload").default_open(true).show(ui, |ui| {
-        egui::Grid::new("table-workload-grid").striped(true).num_columns(5).show(ui, |ui| {
-            stat_header(ui);
-            stat_row(ui, "Throughput", &live.throughput_stats, |v| fmt_rate(v, &live.ops_unit));
-            if live.fps(1.0).is_some() {
-                stat_row(ui, "FPS (wall clock)", &live.throughput_stats, |v| {
-                    live.fps(v).map_or_else(|| "\u{2014}".to_string(), analysis::fps::fmt_fps_number)
-                });
-            }
+    // A benchmark's summed rate adds different units: its only workload row would be that rate, so there is no section.
+    if !analysis::bench::is_benchmark(&live.workload_id) {
+        egui::CollapsingHeader::new("Workload").id_salt("table-workload").default_open(true).show(ui, |ui| {
+            egui::Grid::new("table-workload-grid").striped(true).num_columns(5).show(ui, |ui| {
+                stat_header(ui);
+                stat_row(ui, "Throughput", &live.throughput_stats, |v| fmt_rate(v, &live.ops_unit));
+                if live.fps(1.0).is_some() {
+                    stat_row(ui, "FPS (wall clock)", &live.throughput_stats, |v| {
+                        live.fps(v).map_or_else(|| "\u{2014}".to_string(), analysis::fps::fmt_fps_number)
+                    });
+                }
+            });
         });
-    });
+    }
     for n in notes.into_iter().flatten() {
         notice(ui, n);
     }
@@ -1230,7 +1295,10 @@ fn fill_scratch(
     }
     match page {
         MonitorPage::Overview => {
-            live.throughput.decimate(x.0, x.1, columns, |t, v| scratch[0].push(PlotPoint::new(t, v)));
+            // No throughput graph for a benchmark, so nothing is decimated for it.
+            if !analysis::bench::is_benchmark(&live.workload_id) {
+                live.throughput.decimate(x.0, x.1, columns, |t, v| scratch[0].push(PlotPoint::new(t, v)));
+            }
         }
         MonitorPage::Graphs => {
             for g in groups.iter().chain(other).filter(|g| g.graph) {
@@ -2698,6 +2766,218 @@ mod tests {
         let live = finished_run(RunStatus::Completed, |s| s.repeats = repeats_of(&[1.0e9; 5]));
         let lines = page_lines(&live, MonitorPage::Overview, 1400.0);
         assert!(!lines.iter().any(|l| l.contains("Throughput fell") || l.contains("drift")), "{lines:?}");
+    }
+
+    /// The summed rate every repeat of `bench_live` reports; it must be shown nowhere.
+    const SUMMED_RATE: f64 = 123_456_789.0;
+
+    /// A `bench.gpu` run in the given state: three repeats, every part at the reference rate except those in `skip`
+    /// (listed as skipped, as the engine does for a part the hardware cannot run). `finish` = false leaves it running.
+    fn bench_live(skip: &[&str], finish: bool) -> LiveRun {
+        let def = analysis::bench::bench_def("bench.gpu").unwrap();
+        let mut live = run_with(Vec::new(), false);
+        live.workload_id = def.id.to_string();
+        live.workload_version = def.version.to_string();
+        live.spec = Some(crate::bench_view::bench_spec(def, &Default::default(), 1, ""));
+        live.throughput.push(1.0, SUMMED_RATE);
+        live.throughput_stats.push(SUMMED_RATE);
+        if !finish {
+            return live;
+        }
+        let repeats = (0..3u32)
+            .map(|i| {
+                let parts: Vec<engine::PartSummary> = def
+                    .parts
+                    .iter()
+                    .filter(|p| !skip.contains(&p.key))
+                    .map(|p| {
+                        let (id, version, variant) = p.reference;
+                        let row = analysis::score::reference_variant(id, version, variant).expect("a reference row");
+                        engine::PartSummary { part: p.key.into(), ops: 1, busy_ns: 1, ops_per_sec: row.ops_per_sec }
+                    })
+                    .collect();
+                engine::RepeatSummary {
+                    repeat: i,
+                    wall_ns: 1,
+                    busy_ns: 1,
+                    ops: 1,
+                    bytes: 0,
+                    ops_per_sec: SUMMED_RATE,
+                    iterations: 1,
+                    errors: 0,
+                    parts,
+                    skipped_parts: skip.iter().map(|k| k.to_string()).collect(),
+                }
+            })
+            .collect();
+        let mut s = summary_of(RunStatus::Completed);
+        s.repeats = repeats;
+        s.hw_sources = vec!["whea".into()];
+        live.apply(&engine::RunEvent::Finished(s));
+        live
+    }
+
+    fn bench_header(live: &LiveRun) -> Vec<String> {
+        let overall = live.score().unwrap_or(RunScore::NotScored(store::score::NotScored::Incomplete));
+        header_lines(live, &overall)
+    }
+
+    #[test]
+    fn a_finished_benchmark_shows_headline_tiles_overall_and_parts_but_no_throughput() {
+        let def = analysis::bench::bench_def("bench.gpu").unwrap();
+        let live = bench_live(&[], true);
+        assert!(passed(&live));
+        let lines = bench_header(&live);
+        for g in def.groups {
+            assert!(
+                lines.iter().any(|l| l.starts_with(&format!("{}\n", g.name)) && l.chars().any(|c| c.is_ascii_digit())),
+                "{} in {lines:?}",
+                g.name
+            );
+        }
+        assert!(lines.iter().any(|l| l.starts_with("Overall\n")), "{lines:?}");
+        assert!(!lines.iter().any(|l| l.starts_with("Throughput\n") || l.starts_with("Score\n")), "{lines:?}");
+        // The parts grid: its header and one row per part.
+        for h in ["Part", "Result", "Score"] {
+            assert!(has(&lines, h), "{h} in {lines:?}");
+        }
+        for p in def.parts {
+            assert!(has(&lines, p.name), "{} in {lines:?}", p.name);
+        }
+        assert!(!has(&lines, store::score::BENCH_NOT_SUPPORTED), "{lines:?}");
+    }
+
+    #[test]
+    fn a_benchmark_with_one_part_the_hardware_cannot_run_reads_not_supported_for_that_part_only() {
+        let def = analysis::bench::bench_def("bench.gpu").unwrap();
+        let live = bench_live(&["ray"], true);
+        let lines = bench_header(&live);
+        let ray = def.parts.iter().find(|p| p.key == "ray").unwrap();
+        let group = def.groups.iter().find(|g| g.parts.contains(&"ray")).unwrap();
+        assert!(tile_has(&lines, group.name, store::score::NOT_SUPPORTED), "{lines:?}");
+        assert!(!lines.iter().any(|l| l.starts_with("Overall\n")), "no overall when a part is missing: {lines:?}");
+        assert!(has(&lines, ray.name) && has(&lines, store::score::NOT_SUPPORTED), "{lines:?}");
+        // The other parts still show their rows, and there is no banner while any part ran.
+        assert!(def.parts.iter().filter(|p| p.key != "ray").all(|p| has(&lines, p.name)), "{lines:?}");
+        assert!(!has(&lines, store::score::BENCH_NOT_SUPPORTED), "{lines:?}");
+        assert!(!lines.iter().any(|l| l.starts_with("Throughput\n")), "{lines:?}");
+        assert!(passed(&live), "the other headlines are scored");
+    }
+
+    #[test]
+    fn a_benchmark_no_part_of_which_runs_is_one_line_and_never_a_pass() {
+        let def = analysis::bench::bench_def("bench.gpu").unwrap();
+        let keys: Vec<&str> = def.parts.iter().map(|p| p.key).collect();
+        let live = bench_live(&keys, true);
+        assert!(!passed(&live), "it measured nothing, whatever the hardware error check found");
+        let lines = bench_header(&live);
+        assert_eq!(lines.iter().filter(|l| *l == store::score::BENCH_NOT_SUPPORTED).count(), 1, "{lines:?}");
+        assert!(!has(&lines, "Part"), "no parts grid: {lines:?}");
+        assert!(!lines.iter().any(|l| l.starts_with("Throughput\n") || l.starts_with("Overall\n")), "{lines:?}");
+        for g in def.groups {
+            assert!(!lines.iter().any(|l| l.starts_with(&format!("{}\n", g.name))), "{} in {lines:?}", g.name);
+        }
+    }
+
+    /// Every text the monitor draws for `live` on every page (and its header), joined.
+    fn all_texts(live: &LiveRun) -> Vec<String> {
+        let mut all = test_text::rendered_lines(1400.0, |u| header(u, live, live.score().as_ref()));
+        for page in [MonitorPage::Overview, MonitorPage::Graphs, MonitorPage::Table, MonitorPage::Log] {
+            all.extend(page_lines(live, page, 1400.0));
+        }
+        all
+    }
+
+    #[test]
+    fn a_benchmark_monitor_shows_no_summed_rate_on_any_page_running_or_finished() {
+        let rate = fmt_rate(SUMMED_RATE, "op");
+        assert!(rate.contains("123"), "{rate}");
+        for live in [bench_live(&[], false), bench_live(&[], true), bench_live(&["ray"], true)] {
+            assert_eq!(live.throughput.len(), 1, "the fixture holds a throughput point");
+            let all = all_texts(&live);
+            assert!(!all.iter().any(|l| l.contains(&rate)), "{rate} in {all:?}");
+            assert!(!all.iter().any(|l| l == "Throughput" || l.starts_with("Throughput\n")), "{all:?}");
+            assert!(!all.iter().any(|l| l.contains("FPS") || l == "Waiting for data\u{2026}"), "{all:?}");
+        }
+    }
+
+    #[test]
+    fn the_same_texts_show_the_rate_for_a_workload_that_is_not_a_benchmark() {
+        let mut live = finished_run(RunStatus::Completed, |s| {
+            s.repeats = repeats_of(&[SUMMED_RATE, SUMMED_RATE]);
+            s.hw_sources = vec!["whea".into()];
+        });
+        live.throughput.push(1.0, SUMMED_RATE);
+        live.throughput_stats.push(SUMMED_RATE);
+        let rate = live.rate_text(SUMMED_RATE);
+        let overview = page_lines(&live, MonitorPage::Overview, 1400.0);
+        assert!(has(&overview, "Throughput"), "the repeats table column: {overview:?}");
+        assert!(overview.iter().any(|l| l == &rate), "{rate} in {overview:?}");
+        let table = page_lines(&live, MonitorPage::Table, 1400.0);
+        assert!(has(&table, "Throughput") && has(&table, "Workload"), "{table:?}");
+        assert!(table.iter().any(|l| l == &rate), "{rate} in {table:?}");
+        assert!(header_lines(&live, &scored()).iter().any(|l| l.starts_with("Throughput\n")));
+    }
+
+    #[test]
+    fn a_benchmark_repeats_table_has_only_the_repeat_and_its_score() {
+        let lines = page_lines(&bench_live(&[], true), MonitorPage::Overview, 1400.0);
+        assert!(has(&lines, "Repeat") && !has(&lines, "Throughput"), "{lines:?}");
+        for n in ["1", "2", "3"] {
+            assert!(has(&lines, n), "repeat {n} in {lines:?}");
+        }
+        // No score for the run (a part is not supported): nothing is left of the table.
+        let lines = page_lines(&bench_live(&["ray"], true), MonitorPage::Overview, 1400.0);
+        assert!(!has(&lines, "Repeat"), "{lines:?}");
+    }
+
+    #[test]
+    fn a_running_benchmark_has_no_throughput_tile() {
+        let live = bench_live(&[], false);
+        let lines = test_text::rendered_lines(1400.0, |u| header(u, &live, None));
+        assert!(has(&lines, "Running") || lines.iter().any(|l| l.starts_with("Status\n")), "{lines:?}");
+        assert!(!lines.iter().any(|l| l.starts_with("Throughput\n")), "{lines:?}");
+        assert!(!lines.iter().any(|l| l.starts_with("Score\n") || l.starts_with("Overall\n")), "{lines:?}");
+    }
+
+    #[test]
+    fn a_benchmark_follows_the_sensors_of_the_family_it_measures() {
+        let cpu: &[&str] = &["amd", "intel", "synthetic"];
+        let gpu: &[&str] = &["nvml", "synthetic"];
+        // Whatever class the composite workload reports, the id decides.
+        for class in [None, Some(WorkloadClass::Cpu), Some(WorkloadClass::Memory)] {
+            assert_eq!(relevant_providers(class, "bench.gpu"), Some(gpu), "{class:?}");
+        }
+        for id in ["bench.cpu", "bench.memory", "bench.storage"] {
+            assert_eq!(relevant_providers(None, id), Some(cpu), "{id}");
+        }
+        // A workload that is not a benchmark still uses the class it is given.
+        assert_eq!(relevant_providers(Some(WorkloadClass::Gpu), "gpu.rt"), Some(gpu));
+        assert_eq!(relevant_providers(None, "gpu.rt"), None);
+    }
+
+    #[test]
+    fn a_benchmark_progress_clock_stops_at_its_nominal_length() {
+        use telemetry::Reading;
+        let mut live = populated(false);
+        let def = analysis::bench::bench_def("bench.gpu").unwrap();
+        live.spec = Some(crate::bench_view::bench_spec(def, &Default::default(), 1, ""));
+        assert_eq!(progress_text(&live).unwrap().1, "0:04 of ~3:00");
+        // Past the plan (preparation is not in the nominal length): the clock stays at the plan.
+        live.apply(&engine::RunEvent::Telemetry {
+            t_ns: 400_000_000_000,
+            readings: vec![Reading { channel: "amd.core0_clock".into(), value: 3000.0 }],
+        });
+        let (frac, text) = progress_text(&live).unwrap();
+        assert_eq!(text, "3:00 of ~3:00");
+        assert!((frac - 1.0).abs() < 1e-6);
+        // A stress run keeps its real elapsed time.
+        let mut stress = populated(false);
+        stress.apply(&engine::RunEvent::Telemetry {
+            t_ns: 40_000_000_000,
+            readings: vec![Reading { channel: "amd.core0_clock".into(), value: 3000.0 }],
+        });
+        assert_eq!(progress_text(&stress).unwrap().1, "0:40 of ~0:30");
     }
 
     #[test]

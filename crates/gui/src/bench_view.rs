@@ -1,0 +1,519 @@
+//! The Bench page: the four fixed benchmarks with a minimal setup, and the widgets that show a benchmark result (the
+//! live monitor header and the History detail read the same texts).
+use crate::drives;
+use crate::monitor::{self, HERO_SIZE, TILE_SIZE};
+use analysis::bench::{BENCH_REPEATS, BENCHMARKS, BenchDef, PART_SECS, run_duration_secs};
+use analysis::units::{fmt_rate, fmt_score};
+use eframe::egui;
+use engine::RunSpec;
+use std::time::Duration;
+use store::score::{
+    BENCH_NOT_SUPPORTED, Headline, NOT_SUPPORTED, NotScored, PartScore, RunScore, all_parts_not_supported,
+};
+use workload_api::Mode;
+
+/// What the Bench page holds between frames. Not persisted.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub(crate) struct BenchState {
+    /// Index into `analysis::bench::BENCHMARKS`.
+    pub selected: usize,
+    /// Index into the GPU list (`device` order); used only with 2+ GPUs.
+    pub gpu: usize,
+    /// Storage test folder; "" = the default (temp) folder.
+    pub dir: String,
+}
+
+impl BenchState {
+    /// The selected benchmark (the first when the index is out of range).
+    pub(crate) fn def(&self) -> &'static BenchDef {
+        BENCHMARKS.get(self.selected).unwrap_or(&BENCHMARKS[0])
+    }
+}
+
+/// The run a click on Start begins for `def`: mode bench, `BENCH_REPEATS` repeats, duration `run_duration_secs(def)`,
+/// every other `RunSpec::new` default (automatic threads, no pinning, no abort limits, no load schedule, no soak, no
+/// ambient). `label` is the page's Label text: trimmed, None when blank (the same rule as the Stress page). Params:
+/// `{}`; `{"device": gpu}` when the benchmark forwards "device" and `gpu_count >= 2` (index clamped to the list, 0 when
+/// out of range); `{"dir": dir}` when it forwards "dir" and `dir` is not empty.
+pub(crate) fn bench_spec(def: &BenchDef, state: &BenchState, gpu_count: usize, label: &str) -> RunSpec {
+    let mut spec = RunSpec::new(def.id, Mode::Bench);
+    spec.repeats = BENCH_REPEATS;
+    spec.duration = Duration::from_secs(run_duration_secs(def));
+    let label = label.trim();
+    spec.label = (!label.is_empty()).then(|| label.to_string());
+    let mut params = serde_json::Map::new();
+    match def.forward_param {
+        Some("device") if gpu_count >= 2 => {
+            let device = if state.gpu < gpu_count { state.gpu } else { 0 };
+            params.insert("device".to_string(), serde_json::Value::from(device));
+        }
+        Some("dir") if !state.dir.is_empty() => {
+            params.insert("dir".to_string(), serde_json::Value::from(state.dir.clone()));
+        }
+        _ => {}
+    }
+    spec.params = serde_json::Value::Object(params);
+    spec
+}
+
+/// Nominal length of a benchmark run in seconds: parts x PART_SECS x BENCH_REPEATS (preparation not counted).
+pub(crate) fn nominal_secs(def: &BenchDef) -> u64 {
+    def.parts.len() as u64 * PART_SECS * u64::from(BENCH_REPEATS)
+}
+
+/// (name, one-sentence hover) of every benchmark in the list, in `BENCHMARKS` order.
+pub(crate) fn lineup() -> Vec<(&'static str, &'static str)> {
+    BENCHMARKS.iter().map(|d| (d.name, d.description)).collect()
+}
+
+/// The "About n min" line of a benchmark.
+pub(crate) fn about_minutes(def: &BenchDef) -> String {
+    format!("About {} min", nominal_secs(def).div_ceil(60))
+}
+
+/// One headline or overall tile of a result.
+#[derive(Debug, Clone, PartialEq)]
+pub(crate) struct ResultTile {
+    pub caption: String,
+    pub value: String,
+    pub note: Option<String>,
+    pub hover: Option<String>,
+    /// The Overall tile, drawn smaller than the headline tiles.
+    pub overall: bool,
+}
+
+/// One row of the parts table: part, result, score.
+pub(crate) type PartRow = [String; 3];
+
+/// The texts of a benchmark result, independent of drawing.
+#[derive(Debug, Clone, PartialEq)]
+pub(crate) struct ResultTexts {
+    /// The one plain line that replaces tiles and parts table when the hardware can run no part.
+    pub banner: Option<&'static str>,
+    /// One tile per headline in group order, then Overall when there is one.
+    pub tiles: Vec<ResultTile>,
+    /// The parts table; empty while the run has no part results and under the banner.
+    pub parts: Vec<PartRow>,
+}
+
+fn dash() -> String {
+    "\u{2014}".to_string()
+}
+
+/// A tile of a scored value or of a missing one: the score text with " *" when it has caveats and the caveats (or the
+/// reason it is missing) as the note.
+fn score_tile(caption: &str, score: &RunScore, overall: bool) -> ResultTile {
+    let (mut value, reason, hover) = monitor::score_parts(score);
+    let caveat = matches!(score, RunScore::Scored { .. }) && reason.is_some();
+    if caveat {
+        value.push_str(" *");
+    }
+    let note = reason.map(|r| if caveat { format!("* {r}") } else { r });
+    ResultTile { caption: caption.to_string(), value, note, hover: Some(hover), overall }
+}
+
+/// The texts of a benchmark result. A headline the hardware cannot run reads `NOT_SUPPORTED` with no note and no mark;
+/// the Overall tile exists only when the overall score is scored (any other reason is shown with a dash, except "not
+/// supported", which adds nothing). When `all_parts_not_supported(parts)` the result is the one `BENCH_NOT_SUPPORTED`
+/// line and nothing else.
+pub(crate) fn result_texts(headlines: &[Headline], overall: &RunScore, parts: &[PartScore]) -> ResultTexts {
+    if all_parts_not_supported(parts) {
+        return ResultTexts { banner: Some(BENCH_NOT_SUPPORTED), tiles: Vec::new(), parts: Vec::new() };
+    }
+    let mut tiles: Vec<ResultTile> = headlines
+        .iter()
+        .map(|h| match &h.score {
+            RunScore::NotScored(n @ NotScored::NotSupported { .. }) => ResultTile {
+                caption: h.name.clone(),
+                value: NOT_SUPPORTED.to_string(),
+                note: None,
+                hover: Some(n.detail()),
+                overall: false,
+            },
+            other => score_tile(&h.name, other, false),
+        })
+        .collect();
+    match overall {
+        RunScore::NotScored(NotScored::NotSupported { .. }) => {}
+        other => tiles.push(score_tile("Overall", other, true)),
+    }
+    let rows = parts
+        .iter()
+        .map(|p| {
+            if p.not_supported {
+                [p.name.clone(), dash(), NOT_SUPPORTED.to_string()]
+            } else {
+                [p.name.clone(), fmt_rate(p.ops_per_sec, &p.unit), p.score.map_or_else(dash, fmt_score)]
+            }
+        })
+        .collect();
+    ResultTexts { banner: None, tiles, parts: rows }
+}
+
+/// Draws the banner or the tiles of `texts` into the current row (the caller provides the wrapping row; the headline
+/// tiles are the big ones, Overall the smaller secondary one).
+pub(crate) fn result_tiles(ui: &mut egui::Ui, texts: &ResultTexts) {
+    if let Some(line) = texts.banner {
+        ui.label(line);
+        return;
+    }
+    for t in &texts.tiles {
+        let size = if t.overall { TILE_SIZE } else { HERO_SIZE };
+        let resp = monitor::tile(ui, &t.caption, &t.value, None, t.note.as_deref(), size);
+        if let Some(h) = &t.hover {
+            resp.on_hover_text(h);
+        }
+    }
+}
+
+/// Draws the parts table of `texts` (nothing when there are no parts).
+pub(crate) fn parts_grid(ui: &mut egui::Ui, texts: &ResultTexts) {
+    if texts.parts.is_empty() {
+        return;
+    }
+    egui::Grid::new("bench-parts").striped(true).show(ui, |ui| {
+        for h in ["Part", "Result", "Score"] {
+            ui.strong(h);
+        }
+        ui.end_row();
+        for row in &texts.parts {
+            for cell in row {
+                ui.label(cell);
+            }
+            ui.end_row();
+        }
+    });
+}
+
+/// A benchmark result as the History detail shows it: the tiles in a wrapping row, then the parts table.
+pub(crate) fn result_ui(ui: &mut egui::Ui, headlines: &[Headline], overall: &RunScore, parts: &[PartScore]) {
+    let texts = result_texts(headlines, overall, parts);
+    ui.horizontal_wrapped(|ui| {
+        ui.spacing_mut().item_spacing = egui::vec2(22.0, 6.0);
+        result_tiles(ui, &texts);
+    });
+    parts_grid(ui, &texts);
+}
+
+/// The Label row both pages share: one label for the hardware configuration, never persisted.
+pub(crate) fn label_row(ui: &mut egui::Ui, label: &mut String) {
+    ui.horizontal(|ui| {
+        ui.label("Label");
+        ui.add(egui::TextEdit::singleline(label)).on_hover_text("Compare and Track group runs by label");
+    });
+}
+
+/// The setup form of the Bench page: the benchmark list, its description and length, the GPU or drive choice where the
+/// benchmark has one, the Label and "Save run to history". Nothing else.
+pub(crate) fn setup_form(
+    ui: &mut egui::Ui,
+    state: &mut BenchState,
+    gpu_names: &[String],
+    volumes: &mut Option<Vec<platform::VolumeEntry>>,
+    label: &mut String,
+    store_enabled: &mut bool,
+) {
+    for (i, (name, hover)) in lineup().into_iter().enumerate() {
+        if ui.selectable_label(state.selected == i, name).on_hover_text(hover).clicked() && state.selected != i {
+            state.selected = i;
+            // Entering the storage benchmark re-lists the drives (free space and removable drives change).
+            *volumes = None;
+        }
+    }
+    let def = state.def();
+    monitor::card(ui, |ui| {
+        ui.add(egui::Label::new(egui::RichText::new(def.description).weak()).wrap());
+        ui.label(about_minutes(def));
+    });
+    if def.forward_param == Some("device") && gpu_names.len() >= 2 {
+        let labels = crate::app::gpu_labels(gpu_names);
+        let gpu = state.gpu.min(labels.len() - 1);
+        ui.horizontal(|ui| {
+            ui.label("GPU");
+            egui::ComboBox::from_id_salt("bench-gpu").selected_text(labels[gpu].as_str()).show_ui(ui, |ui| {
+                for (i, name) in labels.iter().enumerate() {
+                    ui.selectable_value(&mut state.gpu, i, name);
+                }
+            });
+        });
+    }
+    if def.forward_param == Some("dir") {
+        drive_choice(ui, &mut state.dir, volumes);
+    }
+    ui.separator();
+    label_row(ui, label);
+    ui.checkbox(store_enabled, "Save run to history");
+}
+
+/// "Drive to test" (only with 2+ drives) and the folder the test file goes to (always).
+fn drive_choice(ui: &mut egui::Ui, dir: &mut String, volumes: &mut Option<Vec<platform::VolumeEntry>>) {
+    let vols = volumes.get_or_insert_with(platform::list_volumes);
+    let temp = std::env::temp_dir().to_string_lossy().into_owned();
+    if vols.len() >= 2 {
+        let windows_drive = drives::drive_letter(&std::env::var("SystemDrive").unwrap_or_else(|_| "C:".into()));
+        ui.label("Drive to test").on_hover_text("Writes a temporary test file here and deletes it afterwards");
+        for v in vols.iter() {
+            let text = drives::volume_text(v, windows_drive);
+            if ui.selectable_label(drives::is_selected(v, dir, &temp), text).clicked() {
+                *dir = drives::button_value(v, &temp);
+            }
+        }
+    }
+    ui.weak(format!("Test file goes to: {}", drives::effective_folder(dir, &temp)));
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::monitor::test_text::rendered_lines;
+    use store::score::{Caveat, Headline};
+
+    fn scored(v: f64, caveats: Vec<Caveat>) -> RunScore {
+        RunScore::Scored { score: v, repeat_scores: vec![v], ci95_half: None, caveats }
+    }
+
+    fn headline(key: &str, name: &str, score: RunScore) -> Headline {
+        Headline { key: key.into(), name: name.into(), score }
+    }
+
+    fn part(key: &str, name: &str, unit: &str, ops: f64, score: Option<f64>, not_supported: bool) -> PartScore {
+        PartScore { key: key.into(), name: name.into(), unit: unit.into(), ops_per_sec: ops, score, not_supported }
+    }
+
+    fn unsupported(parts: &[&str]) -> RunScore {
+        RunScore::NotScored(NotScored::NotSupported { parts: parts.iter().map(|p| (*p).to_string()).collect() })
+    }
+
+    fn gpu_parts(ray_supported: bool) -> Vec<PartScore> {
+        vec![
+            part("compute", "Compute", "FLOP", 2.0e12, Some(10_100.0), false),
+            part("raster", "Raster", "pixel", 3.0e9, Some(9_900.0), false),
+            if ray_supported {
+                part("ray", "Ray tracing", "ray", 1.0e9, Some(10_000.0), false)
+            } else {
+                part("ray", "Ray tracing", "ray", 0.0, None, true)
+            },
+        ]
+    }
+
+    #[test]
+    fn nominal_length_is_parts_times_part_secs_times_repeats() {
+        let want = [("bench.cpu", 240), ("bench.memory", 240), ("bench.gpu", 180), ("bench.storage", 240)];
+        for (id, secs) in want {
+            let def = analysis::bench::bench_def(id).unwrap();
+            assert_eq!(nominal_secs(def), secs, "{id}");
+            assert_eq!(nominal_secs(def), def.parts.len() as u64 * PART_SECS * u64::from(BENCH_REPEATS));
+        }
+        assert_eq!(about_minutes(analysis::bench::bench_def("bench.gpu").unwrap()), "About 3 min");
+        assert_eq!(about_minutes(analysis::bench::bench_def("bench.cpu").unwrap()), "About 4 min");
+    }
+
+    #[test]
+    fn lineup_is_the_four_benchmarks_with_their_descriptions() {
+        let lineup = lineup();
+        assert_eq!(BENCHMARKS.len(), 4);
+        assert_eq!(lineup.iter().map(|(n, _)| *n).collect::<Vec<_>>(), ["CPU", "Memory", "GPU", "Storage"]);
+        for ((_, hover), def) in lineup.iter().zip(BENCHMARKS) {
+            assert_eq!(*hover, def.description);
+        }
+    }
+
+    #[test]
+    fn all_parts_ran_gives_a_tile_per_headline_and_overall() {
+        let def = analysis::bench::bench_def("bench.gpu").unwrap();
+        let heads: Vec<Headline> = def
+            .groups
+            .iter()
+            .zip([10_100.0, 9_900.0, 10_000.0])
+            .map(|(g, v)| headline(g.key, g.name, scored(v, Vec::new())))
+            .collect();
+        let t = result_texts(&heads, &scored(10_000.0, Vec::new()), &gpu_parts(true));
+        assert_eq!(t.banner, None);
+        let captions: Vec<&str> = t.tiles.iter().map(|x| x.caption.as_str()).collect();
+        assert_eq!(captions, ["Compute", "Raster", "Ray tracing", "Overall"]);
+        assert!(t.tiles[..3].iter().all(|x| !x.overall && x.note.is_none() && !x.value.contains('*')));
+        assert!(t.tiles[3].overall);
+        assert_eq!(t.parts.len(), 3);
+        assert_eq!(t.parts[0][0], "Compute");
+        assert_eq!(t.parts[0][2], fmt_score(10_100.0));
+    }
+
+    #[test]
+    fn a_caveat_marks_the_value_and_notes_the_reason() {
+        let heads = [headline("compute", "Compute", scored(10_100.0, vec![Caveat::Errors]))];
+        let t = result_texts(&heads, &scored(10_100.0, vec![Caveat::Errors]), &[]);
+        assert_eq!(t.tiles[0].value, "10,100 *");
+        assert_eq!(t.tiles[0].note.as_deref(), Some("* errors"));
+    }
+
+    #[test]
+    fn one_unsupported_part_reads_not_supported_and_has_no_overall() {
+        let heads = vec![
+            headline("compute", "Compute", scored(10_100.0, Vec::new())),
+            headline("raster", "Raster", scored(9_900.0, Vec::new())),
+            headline("ray", "Ray tracing", unsupported(&["Ray tracing"])),
+        ];
+        let overall = unsupported(&["Ray tracing"]);
+        let t = result_texts(&heads, &overall, &gpu_parts(false));
+        assert_eq!(t.banner, None);
+        assert_eq!(t.tiles.len(), 3, "no Overall tile");
+        assert_eq!((t.tiles[2].caption.as_str(), t.tiles[2].value.as_str()), ("Ray tracing", NOT_SUPPORTED));
+        assert_eq!(t.tiles[2].note, None);
+        for x in &t.tiles[..2] {
+            assert!(!x.value.contains('*') && x.note.is_none(), "{x:?}");
+        }
+        assert_eq!(t.parts[2], ["Ray tracing".to_string(), dash(), NOT_SUPPORTED.to_string()]);
+        // Any other reason for a missing overall is shown with a dash and the reason.
+        let t = result_texts(&heads[..2], &RunScore::NotScored(NotScored::Incomplete), &[]);
+        let overall = t.tiles.last().unwrap();
+        assert_eq!((overall.caption.as_str(), overall.value.as_str()), ("Overall", "\u{2014}"));
+        assert_eq!(overall.note.as_deref(), Some("incomplete"));
+    }
+
+    #[test]
+    fn no_part_supported_is_the_one_line_and_nothing_else() {
+        let heads: Vec<Headline> = ["Compute", "Raster", "Ray tracing"]
+            .iter()
+            .map(|n| headline(&n.to_lowercase(), n, unsupported(&[n])))
+            .collect();
+        let parts: Vec<PartScore> = gpu_parts(false)
+            .into_iter()
+            .map(|p| part(&p.key, &p.name, &p.unit, 0.0, None, true))
+            .collect();
+        let t = result_texts(&heads, &unsupported(&["Compute"]), &parts);
+        assert_eq!(t.banner, Some(BENCH_NOT_SUPPORTED));
+        assert!(t.tiles.is_empty() && t.parts.is_empty());
+        let lines = rendered_lines(900.0, |ui| result_ui(ui, &heads, &unsupported(&["Compute"]), &parts));
+        assert_eq!(lines, vec![BENCH_NOT_SUPPORTED.to_string()]);
+    }
+
+    #[test]
+    fn every_headline_unsupported_but_a_part_ran_shows_tiles_and_the_parts() {
+        let names = ["Sequential", "Random"];
+        let heads: Vec<Headline> =
+            names.iter().map(|n| headline(&n.to_lowercase(), n, unsupported(&["Sequential write"]))).collect();
+        let parts = vec![
+            part("seq_read", "Sequential read", "MiB", 3.0e9, Some(10_000.0), false),
+            part("seq_write", "Sequential write", "MiB", 0.0, None, true),
+        ];
+        let t = result_texts(&heads, &unsupported(&["Sequential write"]), &parts);
+        assert_eq!(t.banner, None);
+        assert_eq!(t.tiles.len(), 2);
+        assert!(t.tiles.iter().all(|x| x.value == NOT_SUPPORTED && x.note.is_none()));
+        assert_eq!(t.parts.len(), 2);
+        let lines = rendered_lines(900.0, |ui| result_ui(ui, &heads, &unsupported(&["Sequential write"]), &parts));
+        assert!(lines.iter().any(|l| l.starts_with("Sequential\n") && l.contains(NOT_SUPPORTED)), "{lines:?}");
+        assert!(lines.iter().any(|l| l == "Sequential read"), "{lines:?}");
+        assert!(!lines.iter().any(|l| l == BENCH_NOT_SUPPORTED), "{lines:?}");
+    }
+
+    #[test]
+    fn spec_is_the_fixed_benchmark_setup() {
+        let defaults = |id: &str| RunSpec::new(id, Mode::Bench);
+        for def in BENCHMARKS {
+            let s = bench_spec(def, &BenchState::default(), 1, "");
+            let d = defaults(def.id);
+            assert_eq!((s.mode, s.repeats), (Mode::Bench, BENCH_REPEATS), "{}", def.id);
+            assert_eq!(s.duration, Duration::from_secs(run_duration_secs(def)));
+            assert_eq!(s.params, serde_json::json!({}));
+            assert_eq!((s.threads, s.pinning, s.max_iterations), (d.threads, d.pinning, d.max_iterations));
+            assert_eq!((s.verify_every, s.stop_on_error, s.seed), (d.verify_every, d.stop_on_error, d.seed));
+            let fixed = |s: &RunSpec| (s.abort.clone(), s.load_schedule.clone(), s.soak.clone(), s.ambient_c);
+            assert_eq!(fixed(&s), fixed(&d));
+            assert_eq!((s.cores, s.cycle_dwell, s.telemetry_interval), (d.cores, d.cycle_dwell, d.telemetry_interval));
+            assert_eq!(s.label, None);
+        }
+    }
+
+    #[test]
+    fn spec_label_is_trimmed_and_blank_is_none() {
+        let def = &BENCHMARKS[0];
+        let label = |t: &str| bench_spec(def, &BenchState::default(), 1, t).label;
+        assert_eq!((label(""), label("  ")), (None, None));
+        assert_eq!(label(" cl30 "), Some("cl30".to_string()));
+    }
+
+    #[test]
+    fn spec_params_forward_only_the_benchmarks_own_param() {
+        let gpu = analysis::bench::bench_def("bench.gpu").unwrap();
+        let storage = analysis::bench::bench_def("bench.storage").unwrap();
+        let cpu = analysis::bench::bench_def("bench.cpu").unwrap();
+        let state = BenchState { selected: 2, gpu: 1, dir: "D:\\".to_string() };
+        let params = |def: &BenchDef, s: &BenchState, gpus: usize| bench_spec(def, s, gpus, "").params;
+        assert_eq!(params(gpu, &state, 1), serde_json::json!({}));
+        assert_eq!(params(gpu, &state, 2), serde_json::json!({"device": 1}));
+        assert_eq!(params(gpu, &BenchState { gpu: 7, ..state.clone() }, 2), serde_json::json!({"device": 0}));
+        assert_eq!(params(storage, &state, 2), serde_json::json!({"dir": "D:\\"}));
+        assert_eq!(params(storage, &BenchState::default(), 2), serde_json::json!({}));
+        assert_eq!(params(cpu, &state, 2), serde_json::json!({}));
+        for def in BENCHMARKS {
+            let p = params(def, &state, 3);
+            let keys: Vec<&str> = p.as_object().unwrap().keys().map(String::as_str).collect();
+            match def.forward_param {
+                Some(k) => assert_eq!(keys, [k], "{}", def.id),
+                None => assert!(keys.is_empty(), "{}", def.id),
+            }
+        }
+    }
+
+    /// A complete summary of `def`: three repeats, every part at the reference rate.
+    fn complete_summary(def: &BenchDef) -> engine::RunSummary {
+        let repeats = (0..BENCH_REPEATS)
+            .map(|i| {
+                let parts: Vec<engine::PartSummary> = def
+                    .parts
+                    .iter()
+                    .map(|p| {
+                        let (id, version, variant) = p.reference;
+                        let row = analysis::score::reference_variant(id, version, variant).expect("a reference row");
+                        engine::PartSummary { part: p.key.into(), ops: 1, busy_ns: 1, ops_per_sec: row.ops_per_sec }
+                    })
+                    .collect();
+                engine::RepeatSummary {
+                    repeat: i,
+                    wall_ns: 1,
+                    busy_ns: 1,
+                    ops: 1,
+                    bytes: 0,
+                    ops_per_sec: parts.iter().map(|p| p.ops_per_sec).sum(),
+                    iterations: 1,
+                    errors: 0,
+                    parts,
+                    skipped_parts: Vec::new(),
+                }
+            })
+            .collect();
+        engine::RunSummary {
+            status: engine::RunStatus::Completed,
+            wall_ns: 1,
+            iterations: 3,
+            errors: 0,
+            repeats,
+            failure: None,
+            hw_errors: 0,
+            hw_memory_errors: 0,
+            hw_sources: Vec::new(),
+            abort: None,
+            abandoned_workers: 0,
+        }
+    }
+
+    #[test]
+    fn the_pages_own_spec_is_a_run_under_reference_conditions() {
+        for def in BENCHMARKS {
+            let spec = bench_spec(def, &BenchState::default(), 1, "");
+            let heads = store::score::headlines(
+                def.id,
+                def.version,
+                Some(&spec),
+                Some(&serde_json::json!({})),
+                Some(&complete_summary(def)),
+            );
+            assert_eq!(heads.len(), def.groups.len(), "{}", def.id);
+            for h in &heads {
+                assert!(matches!(h.score, RunScore::Scored { .. }), "{}: {h:?}", def.id);
+                assert!(h.score.caveats().is_empty(), "{}: {} has caveats {:?}", def.id, h.name, h.score.caveats());
+            }
+        }
+    }
+}

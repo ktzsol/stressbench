@@ -49,6 +49,29 @@ column per label, and the change against the baseline with the usual significanc
 benchmark; compare its headlines instead. `track` follows the headline scores of the latest run and draws no ops/s
 trend for a benchmark.
 
+## In the app
+
+The **Bench** page of the app lists the four benchmarks (CPU, Memory, GPU, Storage). The **Stress** page is where the 16
+workloads and the suites run; it does not list the benchmarks. Pick a benchmark, read the one-sentence description and
+the rough length ("About n min"), and press Start. A benchmark has no settings to tune, so the page asks only for what
+the hardware needs:
+
+- **GPU**: which GPU to run on, offered only on a machine with more than one GPU (the GPU benchmark).
+- **Drive to test**: which drive the temporary test file goes to, offered only on a machine with more than one drive
+  (the Storage benchmark). The page always shows the folder the file goes to.
+- **Save run to history**: on by default, the same setting as on the Stress page.
+
+The optional **Label** names the hardware configuration so History and Compare can tell runs of the same benchmark
+apart. It changes nothing about the run, and the Stress page uses the same Label field.
+
+While a benchmark runs, the page shows the live monitor. When the run ends, the header shows the headline scores one
+tile each, then the overall score when every part ran, then a table of the parts with their result in the part's own
+unit and their score. A headline whose part the hardware cannot run reads "not supported"; when no part can run, the page
+shows the one line "This benchmark is not supported on this hardware" instead. History, Compare and Track show a
+benchmark by the same headline scores. Only one run is active at a time: while a benchmark runs the Stress page's Start
+is disabled, and while a stress run or a suite runs the Bench page's Start is disabled; each page's Stop stops its own
+run.
+
 ## CPU
 
 ### `bench.cpu` — CPU

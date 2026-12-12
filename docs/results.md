@@ -302,7 +302,7 @@ stressbench suite run thermal-soak --label paste-b
 stressbench compare --workload cpu.heat --label paste-a --label paste-b
 ```
 
-In the GUI set the suite Label in the Run setup, then compare those labels on the Compare page of the History tab.
+In the GUI set the suite Label on the Stress page, then compare those labels on the Compare page of the History tab.
 
 ## Frame-time analysis
 

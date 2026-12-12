@@ -143,13 +143,13 @@ failed pre-flight or bad arguments exit with 1.
 
 ### In the GUI
 
-The Run tab can run a suite too: choose the "Suites" tab, next to the workload category tabs at the top of the form, and pick a built-in or user suite (Reload rescans the user
-suite folder). The step list shows each step with its pre-check (an optional step whose workload is missing shows
+The Stress page can run a suite too: choose the "Suites" tab, next to the workload category tabs at the top of the form,
+and pick a built-in or user suite (Reload rescans the user suite folder). The step list shows each step with its pre-check (an optional step whose workload is missing shows
 "skipped", an invalid step blocks Start). Start runs the same pre-flight as `suite run`. The abort settings of a single
 run do not apply to suites; "Extra abort limits" in Suite mode are added to every step like `suite run --abort-*`
 (strict, and a limit set there replaces the suite's value of the same limit; only temperature and power are offered,
 the other limits and the sustain count keep the suite's own or are CLI-only). Suites use the automatic sensor and
-hardware error sources, and "Save run to history" under Advanced is the one of the Run tab. While the suite runs, the
+hardware error sources, and "Save run to history" under Advanced is the one of the Stress page. While the suite runs, the
 header shows "step k/N" and the list shows every step's outcome and run id. Stop
 cancels the current step and ends the suite (the remaining steps are `not_run`). When the suite has ended, the
 Export menu (HTML or Markdown) writes the suite report, the same as `report suite`.

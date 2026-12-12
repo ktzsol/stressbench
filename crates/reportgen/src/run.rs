@@ -311,7 +311,8 @@ pub(crate) fn run_body(r: &RunReport, system: bool) -> Vec<Block> {
     b.push(Block::Heading(if bench { "Run result" } else { "Throughput" }.into()));
     let resolved = serde_json::from_str::<Value>(&r.detail.resolved_params_json).ok();
     // No part runs on this hardware: the banner of `bench_blocks` is the only statement, no score and no `n` row.
-    let parts = store::score::part_scores_json(&row.workload_id, &row.workload_version, r.detail.summary_json.as_deref());
+    let parts =
+        store::score::part_scores_json(&row.workload_id, &row.workload_version, r.detail.summary_json.as_deref());
     let banner_only = parts.as_deref().is_some_and(store::score::all_parts_not_supported);
     match &r.summary {
         None => b.push(Block::Para("Run did not finish; no per-repeat data.".into())),
@@ -514,12 +515,12 @@ fn bench_blocks(row: &store::RunRow, summary_json: Option<&str>) -> Vec<Block> {
     let parts = store::score::part_scores_json(&row.workload_id, &row.workload_version, summary_json);
     let mut b = vec![Block::Heading("Headline scores".into())];
     if parts.as_deref().is_some_and(store::score::all_parts_not_supported) {
-        // No part runs on this hardware: one line in place of the headline table. (A headline whose own parts are
-        // unsupported while others ran reads "not supported" in the table.)
+        // No part runs on this hardware: one line in place of the headline table and the parts table. (A headline
+        // whose own parts are unsupported while others ran reads "not supported" in the table.)
         b.push(Block::Para(store::score::BENCH_NOT_SUPPORTED.into()));
-    } else {
-        b.push(Block::KeyValues(row.headlines.iter().map(|h| (h.name.clone(), text(&h.score))).collect()));
+        return b;
     }
+    b.push(Block::KeyValues(row.headlines.iter().map(|h| (h.name.clone(), text(&h.score))).collect()));
     if let Some(parts) = parts {
         let head = ["part", "throughput", "score"].map(String::from).to_vec();
         let rows: Vec<Vec<String>> = parts

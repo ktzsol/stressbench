@@ -2,7 +2,6 @@
 use crate::controller::default_db_path;
 use crate::theme::ThemeChoice;
 use std::path::{Path, PathBuf};
-use workload_api::Mode;
 
 /// Dashboard time window.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
@@ -30,7 +29,7 @@ impl WindowChoice {
     }
 }
 
-/// What the Run tab starts: a single workload run or a suite.
+/// What the Stress page starts: a single workload run or a suite.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum RunKind {
@@ -52,12 +51,8 @@ pub struct GuiSettings {
     pub theme: ThemeChoice,
     /// Selected workload id.
     pub workload_id: Option<String>,
-    /// Run mode.
-    pub mode: Mode,
     /// Run duration in seconds.
     pub duration_secs: u64,
-    /// Bench repeats.
-    pub repeats: u32,
     /// Core-cycle dwell in seconds.
     pub cycle_dwell_secs: f64,
     /// Whether runs are stored.
@@ -66,11 +61,11 @@ pub struct GuiSettings {
     pub window: WindowChoice,
     /// Abort limits.
     pub abort: AbortSettings,
-    /// Abort limits added on top of a suite's own (Suite mode of the Run tab).
+    /// Abort limits added on top of a suite's own (suite mode of the Stress page).
     pub suite_abort: AbortSettings,
     /// Days after which the newest baseline series of a workload counts as overdue (Track tab and nav reminder); 0 = off.
     pub track_reminder_days: f64,
-    /// Run tab mode: single workload or suite.
+    /// Stress page mode: single workload or suite.
     pub run_kind: RunKind,
     /// Name of the selected suite (restored by name; a missing one selects the first).
     pub suite_name: Option<String>,
@@ -194,9 +189,7 @@ impl Default for GuiSettings {
             version: 1,
             theme: ThemeChoice::System,
             workload_id: None,
-            mode: Mode::Stress,
             duration_secs: 60,
-            repeats: 3,
             cycle_dwell_secs: 30.0,
             store_enabled: true,
             window: WindowChoice::Min1,
@@ -217,7 +210,6 @@ impl GuiSettings {
     /// Clamps values to the UI ranges.
     pub fn sanitized(mut self) -> Self {
         self.duration_secs = self.duration_secs.clamp(1, 86_400);
-        self.repeats = self.repeats.clamp(1, 100);
         self.cycle_dwell_secs = if self.cycle_dwell_secs.is_nan() {
             30.0
         } else {
@@ -345,7 +337,7 @@ mod tests {
         let s = GuiSettings {
             theme: ThemeChoice::Light,
             workload_id: Some("w".into()),
-            repeats: 7,
+            duration_secs: 120,
             abort: AbortSettings {
                 temp_on: true,
                 temp_c: 88.5,
@@ -379,7 +371,7 @@ mod tests {
             serde_json::from_str(r#"{"repeats": 0, "duration_secs": 0, "threads": 999, "cycle_dwell_secs": -1}"#)
                 .unwrap();
         let s = s.sanitized();
-        assert_eq!((s.duration_secs, s.repeats, s.cycle_dwell_secs), (1, 1, 0.1));
+        assert_eq!((s.duration_secs, s.cycle_dwell_secs), (1, 0.1));
         let n = GuiSettings {
             cycle_dwell_secs: f64::NAN,
             ..GuiSettings::default()
@@ -457,8 +449,25 @@ mod tests {
 
     #[test]
     fn unknown_fields_ignored() {
-        let s: GuiSettings = serde_json::from_str(r#"{"foo":1,"label":"x","repeats":5}"#).unwrap();
-        assert_eq!(s.repeats, 5);
+        let s: GuiSettings = serde_json::from_str(r#"{"foo":1,"label":"x","duration_secs":5}"#).unwrap();
+        assert_eq!(s.duration_secs, 5);
+    }
+
+    #[test]
+    fn old_mode_and_repeats_keys_load_and_are_dropped_on_save() {
+        let s: GuiSettings = serde_json::from_str(r#"{"mode":"bench","repeats":7,"duration_secs":90}"#).unwrap();
+        assert_eq!(s.duration_secs, 90);
+        let saved = serde_json::to_value(&s).unwrap();
+        assert!(saved.get("mode").is_none() && saved.get("repeats").is_none(), "{saved}");
+        let dir = temp_dir();
+        let path = dir.join("old.json");
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(&path, r#"{"mode":"bench","repeats":7}"#).unwrap();
+        let loaded = load(&path).unwrap().unwrap();
+        save(&path, &loaded).unwrap();
+        let text = std::fs::read_to_string(&path).unwrap();
+        assert!(!text.contains("\"mode\"") && !text.contains("\"repeats\""), "{text}");
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]
@@ -467,8 +476,7 @@ mod tests {
         assert_eq!(d.version, 1);
         assert_eq!(d.theme, ThemeChoice::System);
         assert_eq!(d.workload_id, None);
-        assert_eq!(d.mode, Mode::Stress);
-        assert_eq!((d.duration_secs, d.repeats), (60, 3));
+        assert_eq!(d.duration_secs, 60);
         assert_eq!(d.cycle_dwell_secs, 30.0);
         assert!(d.store_enabled);
         assert_eq!(d.window, WindowChoice::Min1);

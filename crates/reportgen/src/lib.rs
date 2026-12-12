@@ -805,10 +805,12 @@ mod tests {
         }
         let out = render_run(&r, Format::Markdown, &meta());
         assert!(!out.contains("| n |"), "{out}");
-        // The parts table stays with exactly its four rows, each not supported.
-        let rows = ["Read", "Write", "Copy", "Latency"].map(|p| format!("| {p} | — | not supported |\n")).concat();
-        assert!(out.contains(&format!("| part | throughput | score |\n|---|---:|---:|\n{rows}")), "{out}");
-        assert_eq!(out.matches("not supported").count(), 5, "{out}");
+        // The banner is the only statement: no parts table (four "not supported" rows would repeat it).
+        assert!(!out.contains("| part |") && !out.contains("Parts"), "{out}");
+        for part in ["Read", "Write", "Copy", "Latency"] {
+            assert!(!out.contains(&format!("| {part} |")), "`{part}` row in {out}");
+        }
+        assert_eq!(out.matches("not supported").count(), 1, "{out}");
     }
 
     #[test]

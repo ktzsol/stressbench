@@ -634,7 +634,12 @@ impl LiveRun {
                 self.push_log(format!("repeat {} started", repeat + 1))
             }
             RunEvent::RepeatFinished(r) => {
-                let line = format!("repeat {}: {}", r.repeat + 1, self.rate_text(r.ops_per_sec));
+                // A benchmark's summed rate adds different units: its log says only that the repeat is done.
+                let line = if analysis::bench::is_benchmark(&self.workload_id) {
+                    format!("repeat {} finished", r.repeat + 1)
+                } else {
+                    format!("repeat {}: {}", r.repeat + 1, self.rate_text(r.ops_per_sec))
+                };
                 self.push_log(line);
             }
             RunEvent::Finished(summary) => {
@@ -684,9 +689,31 @@ impl LiveRun {
         ))
     }
 
-    /// Planned run length in seconds (duration x repeats); `None` for iteration-bounded or unbounded runs.
+    /// Headline scores of the finished benchmark run; empty while running and for any other workload.
+    pub fn headlines(&self) -> Vec<store::score::Headline> {
+        let LiveStatus::Finished(summary) = &self.status else { return Vec::new() };
+        store::score::headlines(
+            &self.workload_id,
+            &self.workload_version,
+            self.spec.as_ref(),
+            Some(&self.resolved_params),
+            Some(summary),
+        )
+    }
+
+    /// Per-part results of the finished benchmark run; None while running and for any other workload.
+    pub fn part_scores(&self) -> Option<Vec<store::score::PartScore>> {
+        let LiveStatus::Finished(summary) = &self.status else { return None };
+        store::score::part_scores(&self.workload_id, &self.workload_version, Some(summary))
+    }
+
+    /// Planned run length in seconds (duration x repeats); `None` for iteration-bounded or unbounded runs. A benchmark's
+    /// stored duration is a cap per part, so its plan is the nominal length (parts x part length x repeats).
     pub fn planned_secs(&self) -> Option<f64> {
         let spec = self.spec.as_ref()?;
+        if let Some(def) = analysis::bench::bench_def(&spec.workload_id) {
+            return Some(crate::bench_view::nominal_secs(def) as f64);
+        }
         let d = spec.duration.as_secs_f64();
         // A soak adds idle and cooldown phases outside duration x repeats.
         (spec.max_iterations.is_none() && spec.soak.is_none() && d > 0.0)
@@ -1317,6 +1344,21 @@ mod tests {
     }
 
     #[test]
+    fn a_benchmark_repeat_log_line_has_no_rate_and_the_other_workloads_keep_theirs() {
+        let mut l = LiveRun::new();
+        l.apply(&started(&[]));
+        l.apply(&repeat_finished(123_456_789.0));
+        let rate = l.rate_text(123_456_789.0);
+        assert_eq!(l.log.back().cloned(), Some(format!("repeat 1: {rate}")));
+        let mut b = LiveRun::new();
+        b.apply(&started(&[]));
+        b.workload_id = "bench.cpu".into();
+        b.apply(&repeat_finished(123_456_789.0));
+        assert_eq!(b.log.back().map(String::as_str), Some("repeat 1 finished"));
+        assert!(!b.log.iter().any(|line| line.contains(&rate)), "{:?}", b.log);
+    }
+
+    #[test]
     fn repeat_log_shows_the_derived_fps_of_a_scene_run() {
         let mut l = LiveRun::new();
         let mut ev = started(&[]);
@@ -1433,6 +1475,41 @@ mod tests {
         spec.duration = std::time::Duration::ZERO;
         l.spec = Some(spec);
         assert_eq!(l.planned_secs(), None);
+    }
+
+    #[test]
+    fn a_benchmark_plans_its_nominal_length_not_the_part_caps() {
+        let mut l = LiveRun::new();
+        for (id, nominal) in [("bench.cpu", 240.0), ("bench.gpu", 180.0)] {
+            let def = analysis::bench::bench_def(id).unwrap();
+            let mut spec = crate::bench_view::bench_spec(def, &Default::default(), 1, "");
+            // The stored duration is a cap per part and would triple the plan.
+            assert!(spec.duration.as_secs_f64() * f64::from(spec.repeats) > nominal);
+            l.spec = Some(spec.clone());
+            assert_eq!(l.planned_secs(), Some(nominal), "{id}");
+            spec.max_iterations = Some(1);
+            l.spec = Some(spec);
+            assert_eq!(l.planned_secs(), Some(nominal), "{id}: the cap does not apply to a benchmark");
+        }
+    }
+
+    #[test]
+    fn headlines_and_parts_only_when_finished_and_only_for_a_benchmark() {
+        let mut l = LiveRun::new();
+        l.apply(&started(&[]));
+        assert!(l.headlines().is_empty() && l.part_scores().is_none());
+        l.apply(&RunEvent::Finished(summary()));
+        assert!(l.headlines().is_empty(), "not a benchmark");
+        assert!(l.part_scores().is_none());
+        let def = analysis::bench::bench_def("bench.gpu").unwrap();
+        l.workload_id = def.id.to_string();
+        l.workload_version = def.version.to_string();
+        assert_eq!(l.headlines().len(), def.groups.len());
+        assert_eq!(l.part_scores(), Some(Vec::new()), "no repeat has a part result");
+        let mut running = LiveRun::new();
+        running.workload_id = def.id.to_string();
+        running.workload_version = def.version.to_string();
+        assert!(running.headlines().is_empty() && running.part_scores().is_none());
     }
 
     #[test]

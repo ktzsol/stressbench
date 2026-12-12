@@ -56,7 +56,7 @@ pub(crate) fn workload_category(id: &str, class: WorkloadClass) -> Category {
 
 /// Descriptor indices per category in `CATEGORIES` order; categories without workloads are omitted. Inside a category,
 /// built-ins (ids not in `plugin_labels`) come first, then plugin workloads, each part in registry order. Every index
-/// appears exactly once, except the fixed benchmarks (`bench.*`), which the Run page does not list.
+/// appears exactly once, except the fixed benchmarks (`bench.*`), which the Stress page does not list.
 pub(crate) fn group_workloads(
     descriptors: &[Descriptor],
     plugin_labels: &BTreeMap<String, String>,

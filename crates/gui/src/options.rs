@@ -95,7 +95,7 @@ pub(crate) fn shown(workload_id: &str) -> Option<&'static [Shown]> {
         "gpu.raster" | "gpu.ray" => &GPU_FRAME,
         "gpu.vram" => &GPU_VRAM,
         "gpu.pcie" => &GPU_PCIE,
-        // A fixed benchmark has no options on the Run page.
+        // A fixed benchmark has no options on the Stress page.
         id if analysis::bench::is_benchmark(id) => &[],
         _ => return None,
     })

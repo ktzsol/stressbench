@@ -2,6 +2,7 @@
 use crate::controller::{
     HwErrorsChoice, RunController, RunOptions, TelemetryChoice, default_db_path, lock_live,
 };
+use crate::bench_view::{self, BenchState};
 use crate::drives;
 use crate::export;
 use crate::form::{Field, FieldKind, FieldValue, FormState};
@@ -14,6 +15,7 @@ use crate::settings::{self, GuiSettings, RunKind, WindowChoice};
 use crate::suite_run::{SuiteProgress, lock_suite, suite_score};
 use crate::theme::{self, ThemeChoice};
 use crate::track_view::{self, TrackView};
+use analysis::bench::BENCHMARKS;
 use analysis::units::fmt_score;
 use eframe::egui;
 use egui_plot::PlotPoint;
@@ -31,6 +33,8 @@ const SMOKE_CLOSE_GRACE: Duration = Duration::from_secs(10);
 const SETTINGS_DEBOUNCE: Duration = Duration::from_secs(1);
 const SETTINGS_ERROR_CHARS: usize = 60;
 const PLUGIN_NOTICE_CHARS: usize = 32;
+/// Heading of the benchmarks in the History workload filter.
+const BENCH_GROUP: &str = "Benchmarks";
 const STARTUP_NOTICE_CHARS: usize = 60;
 
 /// `s` cut to at most `max_chars` characters, ending in "…" when cut; never splits a character.
@@ -55,6 +59,8 @@ pub struct SmokeOpts {
 struct SmokeState {
     opts: SmokeOpts,
     started_at: Option<Instant>,
+    /// How long the run may take before smoke gives up (a benchmark gets its nominal length on top).
+    timeout: Duration,
     reported: bool,
     timed_out_at: Option<Instant>,
     closed: bool,
@@ -147,7 +153,10 @@ fn advanced_title(n: usize) -> String {
 /// Top-level view selected in the navigation bar.
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum View {
-    Run,
+    /// The 16 workloads and the suites.
+    Stress,
+    /// The four fixed benchmarks.
+    Bench,
     History,
     Track,
 }
@@ -160,7 +169,6 @@ pub struct GuiApp {
     /// Workload last selected in each picker category this session (never persisted).
     last_in_category: HashMap<picker::Category, usize>,
     forms: HashMap<String, FormState>,
-    mode: Mode,
     duration_secs: u64,
     /// "Custom" duration chip ticked (never persisted); a duration that matches no preset also counts as custom.
     duration_custom: bool,
@@ -168,7 +176,6 @@ pub struct GuiApp {
     threads: u32,
     /// Hardware GPU names in `device` order (see `workloads_gpu::gpu_names`); filled once at start.
     gpu_names: Vec<String>,
-    repeats: u32,
     pinning: Pinning,
     core_ids: Vec<u32>,
     core_sel: Vec<bool>,
@@ -197,8 +204,12 @@ pub struct GuiApp {
     last_error: Option<String>,
     scratch: Vec<Vec<PlotPoint>>,
     smoke: Option<SmokeState>,
+    /// Label of the hardware configuration, shared by the Stress and Bench pages (never persisted).
     label: String,
     view: View,
+    bench: BenchState,
+    /// The run just started from `start_run` is a benchmark (the live run knows its id only once it has started).
+    bench_started: bool,
     history: HistoryView,
     track: TrackView,
     track_reminder_days: f64,
@@ -257,26 +268,46 @@ fn join_hms(h: u64, m: u64, s: u64) -> u64 {
         .clamp(1, 86_400)
 }
 
-/// Preset durations (seconds, button label) for a mode.
-fn duration_presets(mode: Mode) -> &'static [(u64, &'static str)] {
-    match mode {
-        Mode::Bench => &[(10, "10 s"), (30, "30 s"), (60, "1 min"), (120, "2 min"), (300, "5 min")],
-        Mode::Stress => &[
-            (60, "1 min"),
-            (900, "15 min"),
-            (1800, "30 min"),
-            (3600, "1 h"),
-            (7200, "2 h"),
-            (14_400, "4 h"),
-            (28_800, "8 h"),
-            (43_200, "12 h"),
-        ],
-    }
+/// Preset durations of a stress run (seconds, button label).
+const DURATION_PRESETS: &[(u64, &str)] = &[
+    (60, "1 min"),
+    (900, "15 min"),
+    (1800, "30 min"),
+    (3600, "1 h"),
+    (7200, "2 h"),
+    (14_400, "4 h"),
+    (28_800, "8 h"),
+    (43_200, "12 h"),
+];
+
+/// Whether the h/min/s fields show: the "Custom" chip is ticked or `secs` is none of the presets.
+fn duration_is_custom(secs: u64, flag: bool) -> bool {
+    flag || !DURATION_PRESETS.iter().any(|&(p, _)| p == secs)
 }
 
-/// Whether the h/min/s fields show: the "Custom" chip is ticked or `secs` is none of the mode's presets.
-fn duration_is_custom(mode: Mode, secs: u64, flag: bool) -> bool {
-    flag || !duration_presets(mode).iter().any(|&(p, _)| p == secs)
+/// Index of the first workload the Stress page lists (the benchmarks are not listed); 0 when there is none.
+fn first_listed(descriptors: &[Descriptor]) -> usize {
+    picker::group_workloads(descriptors, &BTreeMap::new())
+        .first()
+        .and_then(|(_, rows)| rows.first().copied())
+        .unwrap_or(0)
+}
+
+/// `def` as the Stress page runs it: every step in stress mode and without repeats. The page has no bench mode, so a
+/// suite step written for bench mode runs as a stress step; the CLI is unchanged.
+fn stress_only(def: &suite::SuiteDef) -> suite::SuiteDef {
+    let mut def = def.clone();
+    for step in &mut def.steps {
+        step.mode = Mode::Stress;
+        step.repeats = None;
+    }
+    def
+}
+
+/// `stress_only` over a loaded suite.
+fn stress_only_loaded(mut l: suite::Loaded) -> suite::Loaded {
+    l.def = stress_only(&l.def);
+    l
 }
 
 /// The first sentence of `s`, trimmed: up to and including the first '.' that is followed by whitespace; the whole
@@ -353,7 +384,7 @@ pub(crate) fn is_info_note(n: &str) -> bool {
         || (n.starts_with("hw-errors: whea ") && n != "hw-errors: whea off, mca off" && !n.contains("likely blind"))
 }
 
-/// The suite header of the Run tab: title line, per-step grid, warning notes. Returns the clicked export action (only
+/// The suite header of the Stress page: title line, per-step grid, warning notes. Returns the clicked export action (only
 /// offered once a stored suite has ended). Reads `p` only; the caller holds the lock for the duration of the call.
 fn suite_header(ui: &mut egui::Ui, p: &SuiteProgress, export_enabled: bool) -> Option<export::ExportAction> {
     let finished = p.summary.is_some() || p.error.is_some();
@@ -453,18 +484,18 @@ impl GuiApp {
         let core_ids: Vec<u32> =
             platform::cached().topology.cores.iter().filter(|c| !c.lps.is_empty()).map(|c| c.id).collect();
         let (suites, suite_notices) = suite::load_all(suite::user_dir().as_deref());
+        let suites = suites.into_iter().map(stress_only_loaded).collect();
+        let selected = first_listed(&descriptors);
         Self {
             ctrl,
             descriptors,
-            selected: 0,
+            selected,
             last_in_category: HashMap::new(),
             forms,
-            mode: Mode::Stress,
             duration_secs: 60,
             duration_custom: false,
             threads: 0,
             gpu_names: workloads_gpu::gpu_names(),
-            repeats: 3,
             pinning: Pinning::None,
             core_sel: vec![true; core_ids.len()],
             core_ids,
@@ -489,12 +520,15 @@ impl GuiApp {
             smoke: smoke.map(|opts| SmokeState {
                 opts,
                 started_at: None,
+                timeout: SMOKE_TIMEOUT,
                 reported: false,
                 timed_out_at: None,
                 closed: false,
             }),
             label: String::new(),
-            view: View::Run,
+            view: View::Stress,
+            bench: BenchState::default(),
+            bench_started: false,
             history: HistoryView::new(),
             track: TrackView::new(),
             track_reminder_days: 7.0,
@@ -526,18 +560,15 @@ impl GuiApp {
     /// Applies loaded settings and enables persistence to `path`. Not used in smoke mode.
     pub fn with_settings(mut self, settings: GuiSettings, path: std::path::PathBuf) -> Self {
         let s = settings.sanitized();
-        if let Some(i) = s
-            .workload_id
-            .as_ref()
-            .and_then(|id| self.descriptors.iter().position(|d| &d.id == id))
-        {
+        // A persisted benchmark id (the Stress page never lists one) keeps the first listed workload.
+        if let Some(i) = s.workload_id.as_ref().and_then(|id| {
+            self.descriptors.iter().position(|d| &d.id == id && !analysis::bench::is_benchmark(&d.id))
+        }) {
             self.selected = i;
         }
         // Pinning is not persisted: every restore starts on all cores.
         self.pinning = Pinning::None;
-        self.mode = s.mode;
         self.duration_secs = s.duration_secs;
-        self.repeats = s.repeats;
         self.cycle_dwell_secs = s.cycle_dwell_secs;
         self.load_ms = s.load_ms;
         self.idle_text = settings::idle_ms_text(&s.idle_ms);
@@ -571,6 +602,10 @@ impl GuiApp {
     /// Selects workload `i`; the pinning choice carries over unchanged. Entering a storage workload re-lists the
     /// drives.
     fn select_workload(&mut self, i: usize) {
+        // The Stress page never selects a fixed benchmark (those run on the Bench page).
+        if self.descriptors.get(i).is_none_or(|d| analysis::bench::is_benchmark(&d.id)) {
+            return;
+        }
         if i != self.selected && let Some(d) = self.descriptors.get(i) {
             // Entering a storage workload re-lists the drives (free space and removable drives change).
             if picker::workload_category(&d.id, d.class) == picker::Category::Storage {
@@ -634,9 +669,12 @@ impl GuiApp {
         display_name(d, &self.plugin_labels)
     }
 
-    /// Category the picker shows: the selected workload's.
+    /// Category the picker shows: the selected workload's (none for a benchmark, which the picker does not list).
     fn shown_category(&self) -> Option<picker::Category> {
-        self.descriptors.get(self.selected).map(|d| picker::workload_category(&d.id, d.class))
+        self.descriptors
+            .get(self.selected)
+            .filter(|d| !analysis::bench::is_benchmark(&d.id))
+            .map(|d| picker::workload_category(&d.id, d.class))
     }
 
     fn settings_snapshot(&self) -> GuiSettings {
@@ -644,9 +682,7 @@ impl GuiApp {
             version: 1,
             theme: self.theme,
             workload_id: self.descriptors.get(self.selected).map(|d| d.id.clone()),
-            mode: self.mode,
             duration_secs: self.duration_secs,
-            repeats: self.repeats,
             cycle_dwell_secs: self.cycle_dwell_secs,
             load_ms: self.load_ms,
             idle_ms: self.idle_ms.clone(),
@@ -666,6 +702,7 @@ impl GuiApp {
     fn reload_suites(&mut self) {
         let name = self.suites.get(self.selected_suite).map(|l| l.def.name.clone());
         let (suites, notices) = suite::load_all(suite::user_dir().as_deref());
+        let suites: Vec<suite::Loaded> = suites.into_iter().map(stress_only_loaded).collect();
         self.selected_suite = name.and_then(|n| suites.iter().position(|l| l.def.name == n)).unwrap_or(0);
         self.suites = suites;
         self.suite_notices = notices;
@@ -691,6 +728,9 @@ impl GuiApp {
 
     /// Why Start is disabled in Suite mode, or None when it is allowed.
     fn suite_blocker(&self) -> Option<String> {
+        if let Some(reason) = self.benchmark_blocker() {
+            return Some(reason);
+        }
         if self.ctrl.is_running() {
             return Some("Run in progress".into());
         }
@@ -728,11 +768,35 @@ impl GuiApp {
         Ok(params)
     }
 
+    /// Why the Stress page cannot start while the Bench page's run is active: a benchmark is running.
+    fn benchmark_blocker(&self) -> Option<String> {
+        (self.ctrl.is_running() && self.live_is_benchmark()).then(|| "A benchmark is running (Bench page)".to_string())
+    }
+
+    /// Why Start is disabled on the Bench page, or None when Start is allowed.
+    fn bench_blocker(&self) -> Option<String> {
+        if self.ctrl.is_running() {
+            return Some(if self.live_is_benchmark() {
+                "Run in progress".to_string()
+            } else {
+                "A stress run is in progress (Stress page)".to_string()
+            });
+        }
+        let id = self.bench.def().id;
+        if !self.descriptors.iter().any(|d| d.id == id) {
+            return Some("Not available on this system".to_string());
+        }
+        None
+    }
+
     /// Why Start is disabled for the current run kind, or None when Start is allowed. The Start button is enabled iff
     /// this returns None. In Suite kind `ensure_suite_checks` must have run first.
     fn start_blocker(&self) -> Option<String> {
         if self.run_kind == RunKind::Suite {
             return self.suite_blocker();
+        }
+        if let Some(reason) = self.benchmark_blocker() {
+            return Some(reason);
         }
         if self.ctrl.is_running() {
             return Some("Run in progress".into());
@@ -820,7 +884,11 @@ impl GuiApp {
     fn start_run(&mut self, spec: RunSpec, opts: RunOptions) {
         self.suite_export_result = None;
         self.suite_export = None;
+        let is_bench = analysis::bench::is_benchmark(&spec.workload_id);
         self.last_error = self.ctrl.start_with(spec, &opts).err();
+        if self.last_error.is_none() {
+            self.bench_started = is_bench;
+        }
     }
 
     /// Sources and storage of a GUI run: every source on Auto, the default PawnIO module folder, stored unless
@@ -845,13 +913,10 @@ impl GuiApp {
     fn build_spec(&self) -> Option<RunSpec> {
         let d = self.descriptors.get(self.selected)?;
         let params = self.run_params(d, self.forms.get(&d.id)?).ok()?;
-        let mut spec = RunSpec::new(d.id.clone(), self.mode);
+        let mut spec = RunSpec::new(d.id.clone(), Mode::Stress);
         spec.params = params;
         spec.duration = Duration::from_secs(self.duration_secs);
         spec.threads = self.threads;
-        if self.mode == Mode::Bench {
-            spec.repeats = self.repeats;
-        }
         let pinning = self.effective_pinning();
         spec.pinning = pinning;
         spec.abort = self.abort.to_limits();
@@ -884,16 +949,32 @@ impl GuiApp {
         Some(spec)
     }
 
-    fn run_view(&mut self, ui: &mut egui::Ui) {
+    /// Whether the live run is a benchmark (started on the Bench page); false while a suite is in progress or shown.
+    /// Never call it while a `LiveRun` guard is held.
+    fn live_is_benchmark(&self) -> bool {
+        if self.ctrl.suite_progress().is_some() {
+            return false;
+        }
+        let Some(live) = self.ctrl.live() else {
+            return false;
+        };
+        let id = lock_live(&live).workload_id.clone();
+        // The id is empty until the run's first event has been applied.
+        if id.is_empty() { self.bench_started } else { analysis::bench::is_benchmark(&id) }
+    }
+
+    /// The Stress page: the setup panel and the monitor of the stress run or suite the page started.
+    fn stress_view(&mut self, ui: &mut egui::Ui) {
         egui::Panel::left("setup")
             .resizable(true)
             .default_size(320.0)
             .show(ui, |ui| {
                 self.setup_panel(ui);
             });
+        let bench_live = self.live_is_benchmark();
         egui::CentralPanel::default().show(ui, |ui| {
             let progress = self.ctrl.suite_progress();
-            let live = self.ctrl.live();
+            let live = if bench_live { None } else { self.ctrl.live() };
             if progress.is_none() && live.is_none() {
                 return;
             }
@@ -927,6 +1008,26 @@ impl GuiApp {
         });
     }
 
+    /// The Bench page: the setup panel and the monitor of the benchmark the page started.
+    fn bench_view(&mut self, ui: &mut egui::Ui) {
+        egui::Panel::left("bench-setup")
+            .resizable(true)
+            .default_size(320.0)
+            .show(ui, |ui| {
+                self.bench_panel(ui);
+            });
+        let bench_live = self.live_is_benchmark();
+        egui::CentralPanel::default().show(ui, |ui| {
+            if !bench_live {
+                return;
+            }
+            if let Some(live) = self.ctrl.live() {
+                let guard = lock_live(&live);
+                monitor::ui(ui, &guard, &mut self.monitor_page, &mut self.window, &mut self.scratch);
+            }
+        });
+    }
+
     fn smoke_step(&mut self, ctx: &egui::Context) {
         let Some(mut sm) = self.smoke.take() else {
             return;
@@ -955,20 +1056,28 @@ impl GuiApp {
                 Self::smoke_fail(sm, ctx, "unknown workload");
                 return;
             };
-            self.selected = idx;
-            self.mode = Mode::Stress;
-            self.duration_secs = 5;
-            self.threads = 2;
-            self.pinning = Pinning::None;
-            self.transitions = false;
-            self.soak = false;
-            self.abort = settings::AbortSettings::default();
-            if let Some(f) = self.forms.get_mut(&sm.opts.workload_id) {
-                f.reset();
-            }
-            let Some(spec) = self.build_spec() else {
-                Self::smoke_fail(sm, ctx, "invalid default params");
-                return;
+            let spec = if let Some(def) = analysis::bench::bench_def(&sm.opts.workload_id) {
+                // A fixed benchmark runs on the Bench page with its own setup, and takes its nominal length.
+                self.view = View::Bench;
+                self.bench.selected = BENCHMARKS.iter().position(|b| b.id == def.id).unwrap_or(0);
+                sm.timeout = SMOKE_TIMEOUT + Duration::from_secs(bench_view::nominal_secs(def));
+                bench_view::bench_spec(def, &self.bench, self.gpu_names.len(), &self.label)
+            } else {
+                self.selected = idx;
+                self.duration_secs = 5;
+                self.threads = 2;
+                self.pinning = Pinning::None;
+                self.transitions = false;
+                self.soak = false;
+                self.abort = settings::AbortSettings::default();
+                if let Some(f) = self.forms.get_mut(&sm.opts.workload_id) {
+                    f.reset();
+                }
+                let Some(spec) = self.build_spec() else {
+                    Self::smoke_fail(sm, ctx, "invalid default params");
+                    return;
+                };
+                spec
             };
             self.start_run(spec, RunOptions::default());
             if let Some(e) = self.last_error.clone() {
@@ -1007,7 +1116,7 @@ impl GuiApp {
             ctx.send_viewport_cmd(egui::ViewportCommand::Close);
             return;
         }
-        if sm.timed_out_at.is_none() && t0.elapsed() > SMOKE_TIMEOUT {
+        if sm.timed_out_at.is_none() && t0.elapsed() > sm.timeout {
             println!("SMOKE: timeout");
             SMOKE_EXIT.store(1, Ordering::SeqCst);
             self.ctrl.stop();
@@ -1035,11 +1144,24 @@ impl GuiApp {
                 self.history.mark_stale();
             }
             View::Track => self.track.mark_stale(),
-            View::Run => {}
+            View::Stress | View::Bench => {}
         }
         if view != before {
             self.refresh_reminder();
         }
+    }
+
+    /// The History filter groups: the picker's categories, then the benchmarks (runs of their own, in `BENCHMARKS`
+    /// order) when any is registered.
+    fn history_groups(&self) -> Vec<(&'static str, Vec<usize>)> {
+        let picked = picker::group_workloads(&self.descriptors, &self.plugin_labels);
+        let mut groups: Vec<(&'static str, Vec<usize>)> = picked.iter().map(|(c, v)| (c.label(), v.clone())).collect();
+        let benches: Vec<usize> =
+            BENCHMARKS.iter().filter_map(|b| self.descriptors.iter().position(|d| d.id == b.id)).collect();
+        if !benches.is_empty() {
+            groups.push((BENCH_GROUP, benches));
+        }
+        groups
     }
 
     /// Notes the run state of this frame: History and Track refresh when a run ends, and when a step of a running
@@ -1063,7 +1185,13 @@ impl GuiApp {
     fn nav_bar(&mut self, ui: &mut egui::Ui) {
         ui.horizontal(|ui| {
             let mut clicked = None;
-            for (view, name) in [(View::Run, "Run"), (View::History, "History"), (View::Track, "Track")] {
+            let tabs = [
+                (View::Stress, "Stress"),
+                (View::Bench, "Bench"),
+                (View::History, "History"),
+                (View::Track, "Track"),
+            ];
+            for (view, name) in tabs {
                 if ui.selectable_label(self.view == view, name).clicked() {
                     clicked = Some(view);
                 }
@@ -1130,7 +1258,8 @@ impl GuiApp {
     /// The sticky bottom bar of the setup panel: Start (primary) and Stop, the reason Start is disabled and the last
     /// start error.
     fn action_bar(&mut self, ui: &mut egui::Ui) {
-        let running = self.ctrl.is_running();
+        // Stop is for a run this page owns: the Bench page stops a benchmark.
+        let owns_run = self.ctrl.is_running() && !self.live_is_benchmark();
         if self.run_kind == RunKind::Suite {
             self.ensure_suite_checks();
         }
@@ -1146,28 +1275,77 @@ impl GuiApp {
                         self.suite_export_result = None;
                         self.suite_export = None;
                         self.last_error = self.ctrl.start_suite(def, label, ambient_c, overlay, &opts).err();
+                        if self.last_error.is_none() {
+                            self.bench_started = false;
+                        }
                     }
                 } else if let Some(spec) = self.build_spec() {
                     let opts = self.run_options();
                     self.start_run(spec, opts);
                 }
             }
-            if ui.add_enabled(running, egui::Button::new("Stop").min_size(egui::vec2(70.0, 30.0))).clicked() {
+            if ui.add_enabled(owns_run, egui::Button::new("Stop").min_size(egui::vec2(70.0, 30.0))).clicked() {
                 self.ctrl.stop();
             }
         });
-        if let Some(reason) = &blocker {
+        self.reason_and_error(ui, blocker.as_deref());
+        ui.add_space(4.0);
+    }
+
+    /// The bottom bar of the Bench page: Start (primary) and Stop, the reason Start is disabled and the last start
+    /// error.
+    fn bench_action_bar(&mut self, ui: &mut egui::Ui) {
+        let owns_run = self.ctrl.is_running() && self.live_is_benchmark();
+        let blocker = self.bench_blocker();
+        ui.add_space(4.0);
+        ui.horizontal(|ui| {
+            let start = theme::primary_button(ui, "Start");
+            if ui.add_enabled(blocker.is_none(), start).clicked() {
+                let spec = bench_view::bench_spec(self.bench.def(), &self.bench, self.gpu_names.len(), &self.label);
+                let opts = self.run_options();
+                self.start_run(spec, opts);
+            }
+            if ui.add_enabled(owns_run, egui::Button::new("Stop").min_size(egui::vec2(70.0, 30.0))).clicked() {
+                self.ctrl.stop();
+            }
+        });
+        self.reason_and_error(ui, blocker.as_deref());
+        ui.add_space(4.0);
+    }
+
+    /// The Bench page's setup panel: the form (disabled while any run is active) above the sticky action bar.
+    fn bench_panel(&mut self, ui: &mut egui::Ui) {
+        let running = self.ctrl.is_running();
+        egui::Panel::bottom("bench-actions").resizable(false).show(ui, |ui| self.bench_action_bar(ui));
+        egui::ScrollArea::vertical().show(ui, |ui| {
+            ui.add_enabled_ui(!running, |ui| {
+                bench_view::setup_form(
+                    ui,
+                    &mut self.bench,
+                    &self.gpu_names,
+                    &mut self.volumes,
+                    &mut self.label,
+                    &mut self.store_enabled,
+                );
+            });
+        });
+    }
+
+    /// The reason Start is disabled (a plain "Run in progress" is not repeated: the disabled Start, the enabled Stop and
+    /// the nav "Running" already say it) and the last start error, under the buttons of either page's action bar.
+    fn reason_and_error(&self, ui: &mut egui::Ui, blocker: Option<&str>) {
+        if let Some(reason) = blocker {
             let shown = ellipsize(reason, 70).into_owned();
             let hover = if reason.starts_with("Invalid option") {
                 Some(
                     self.descriptors
                         .get(self.selected)
                         .and_then(|d| self.run_params(d, self.forms.get(&d.id)?).err())
-                        .map_or_else(|| reason.clone(), |errs| errs.join("\n")),
+                        .map_or_else(|| reason.to_string(), |errs| errs.join("\n")),
                 )
             } else {
                 // Only a cut line needs its full text on hover.
-                (shown != *reason).then(|| reason.clone())
+                (shown != reason).then(|| reason.to_string())
             };
             // The disabled Start, the enabled Stop and the nav "Running" already say a run is active.
             if reason != "Run in progress" {
@@ -1184,7 +1362,6 @@ impl GuiApp {
                 ui.add(egui::Label::new(action).wrap());
             }
         }
-        ui.add_space(4.0);
     }
 
     /// The "About this run" tile directly under the workload or suite picker: the first sentence of the description
@@ -1375,7 +1552,7 @@ impl GuiApp {
             .map(|(_, c)| c.as_slice())
             .unwrap_or_default();
         egui::Grid::new("suite-steps").striped(true).show(ui, |ui| {
-            for h in ["#", "Step", "Mode", "Duration", "Check"] {
+            for h in ["#", "Step", "Duration", "Check"] {
                 ui.strong(h);
             }
             ui.end_row();
@@ -1386,10 +1563,6 @@ impl GuiApp {
                     step.push_str(" (optional)");
                 }
                 ui.label(step);
-                ui.label(match s.mode {
-                    Mode::Stress => "Stress",
-                    Mode::Bench => "Bench",
-                });
                 ui.label(step_bound_text(s));
                 match checks.get(i) {
                     Some(suite::StepCheck::Skipped(m)) => {
@@ -1510,17 +1683,10 @@ impl GuiApp {
             return;
         };
         self.about_tile(ui);
-        ui.horizontal(|ui| {
-            ui.label("Mode");
-            ui.radio_value(&mut self.mode, Mode::Stress, "Stress")
-                .on_hover_text("One continuous run");
-            ui.radio_value(&mut self.mode, Mode::Bench, "Bench")
-                .on_hover_text("Timed repeats with a confidence interval");
-        });
-        let custom = duration_is_custom(self.mode, self.duration_secs, self.duration_custom);
+        let custom = duration_is_custom(self.duration_secs, self.duration_custom);
         ui.horizontal_wrapped(|ui| {
-            ui.label(if self.mode == Mode::Bench { "Per repeat" } else { "Duration" });
-            for &(secs, label) in duration_presets(self.mode) {
+            ui.label("Duration");
+            for &(secs, label) in DURATION_PRESETS {
                 if ui.selectable_label(!custom && self.duration_secs == secs, label).clicked() {
                     self.duration_secs = secs;
                     self.duration_custom = false;
@@ -1530,7 +1696,7 @@ impl GuiApp {
                 self.duration_custom = true;
             }
         });
-        if duration_is_custom(self.mode, self.duration_secs, self.duration_custom) {
+        if duration_is_custom(self.duration_secs, self.duration_custom) {
             ui.horizontal(|ui| {
                 let (mut h, mut m, mut s) = split_hms(self.duration_secs);
                 let mut changed = ui.add(egui::DragValue::new(&mut h).range(0..=24).suffix(" h")).changed();
@@ -1541,12 +1707,6 @@ impl GuiApp {
                     // Keep the fields on screen when the edit lands on a preset value.
                     self.duration_custom = true;
                 }
-            });
-        }
-        if self.mode == Mode::Bench {
-            ui.horizontal(|ui| {
-                ui.label("Repeats");
-                ui.add(egui::DragValue::new(&mut self.repeats).range(1..=100));
             });
         }
         let show_cores = pinning_applies(&cur) && !self.core_ids.is_empty();
@@ -1592,11 +1752,7 @@ impl GuiApp {
             }
         }
         ui.separator();
-        ui.horizontal(|ui| {
-            ui.label("Label");
-            ui.add(egui::TextEdit::singleline(&mut self.label))
-                .on_hover_text("Compare and Track group runs by label");
-        });
+        bench_view::label_row(ui, &mut self.label);
         let title = advanced_title(self.advanced_changed());
         egui::CollapsingHeader::new(title).id_salt("advanced").default_open(false).show(ui, |ui| {
             self.workload_advanced(ui);
@@ -1657,7 +1813,7 @@ fn generic_options(
 }
 
 /// Drop-down entries for the GPU option: the names in `device` order; a name that occurs twice gets " ({i})".
-fn gpu_labels(names: &[String]) -> Vec<String> {
+pub(crate) fn gpu_labels(names: &[String]) -> Vec<String> {
     names
         .iter()
         .enumerate()
@@ -1828,12 +1984,11 @@ impl eframe::App for GuiApp {
         }
         egui::Panel::top("nav").show(ui, |ui| self.nav_bar(ui));
         match self.view {
-            View::Run => self.run_view(ui),
+            View::Stress => self.stress_view(ui),
+            View::Bench => self.bench_view(ui),
             View::History => {
                 let workloads = workload_names(&self.descriptors, &self.plugin_labels);
-                let picked = picker::group_workloads(&self.descriptors, &self.plugin_labels);
-                let groups: Vec<(&'static str, Vec<usize>)> =
-                    picked.iter().map(|(c, v)| (c.label(), v.clone())).collect();
+                let groups = self.history_groups();
                 egui::CentralPanel::default().show(ui, |ui| self.history.ui(ui, &self.db_path, &workloads, &groups));
             }
             View::Track => {
@@ -2027,7 +2182,7 @@ mod tests {
         };
         let mut a = app().with_settings(gs, path.clone());
         assert_eq!(a.duration_secs, 42);
-        assert_eq!(a.selected, 0);
+        assert_eq!(a.selected, super::first_listed(&a.descriptors), "an unknown id keeps the first listed workload");
         assert_eq!(a.settings_path.as_ref(), Some(&path));
         assert_eq!(a.saved, Some(a.settings_snapshot()));
         assert!(!path.exists());
@@ -2598,10 +2753,10 @@ mod tests {
     }
 
     #[test]
-    fn run_view_renders_nested_panels() {
+    fn stress_view_renders_nested_panels() {
         let mut a = app();
         for size in [egui::vec2(960.0, 600.0), egui::vec2(1400.0, 900.0)] {
-            render_with(size, |ui| a.run_view(ui));
+            render_with(size, |ui| a.stress_view(ui));
         }
         a.duration_secs = 1;
         a.threads = 1;
@@ -2609,8 +2764,241 @@ mod tests {
         a.ctrl.start(spec).unwrap();
         assert!(a.ctrl.is_running());
         for size in [egui::vec2(960.0, 600.0), egui::vec2(1400.0, 900.0)] {
-            render_with(size, |ui| a.run_view(ui));
+            render_with(size, |ui| a.stress_view(ui));
         }
+        a.ctrl.shutdown();
+    }
+
+    fn page_text(width: f32, f: impl FnMut(&mut egui::Ui)) -> Vec<String> {
+        crate::monitor::test_text::rendered_lines(width, f)
+    }
+
+    fn has_line(lines: &[String], text: &str) -> bool {
+        lines.iter().any(|l| l == text)
+    }
+
+    /// Positions of `names` among the rendered lines, in the order given; panics when one is missing.
+    fn positions(lines: &[String], names: &[&str]) -> Vec<usize> {
+        names
+            .iter()
+            .map(|n| lines.iter().position(|l| l == n).unwrap_or_else(|| panic!("{n} missing in {lines:?}")))
+            .collect()
+    }
+
+    fn bench_spec_of(a: &GuiApp, id: &str) -> engine::RunSpec {
+        let def = analysis::bench::bench_def(id).unwrap();
+        crate::bench_view::bench_spec(def, &a.bench, a.gpu_names.len(), &a.label)
+    }
+
+    #[test]
+    fn the_app_opens_on_the_stress_page_and_the_tabs_are_stress_bench_history_track() {
+        let mut a = app();
+        assert!(matches!(a.view, View::Stress));
+        let lines = page_text(1200.0, |ui| a.nav_bar(ui));
+        let at = positions(&lines, &["Stress", "Bench", "History", "Track"]);
+        assert!(at.windows(2).all(|w| w[0] < w[1]), "{lines:?}");
+        assert!(!has_line(&lines, "Run"), "{lines:?}");
+        // The Stress and Bench pages (with the shared monitor) render in every size the app is used at.
+        for size in [egui::vec2(960.0, 600.0), egui::vec2(1400.0, 900.0)] {
+            render_with(size, |ui| a.stress_view(ui));
+            render_with(size, |ui| a.bench_view(ui));
+        }
+        a.ctrl.shutdown();
+    }
+
+    #[test]
+    fn the_stress_page_has_no_mode_or_repeats_and_lists_the_16_workloads_only() {
+        let mut a = app();
+        let lines = page_text(1000.0, |ui| a.setup_form(ui));
+        for t in ["Mode", "Bench", "Per repeat", "Repeats"] {
+            assert!(!has_line(&lines, t), "{t} in {lines:?}");
+        }
+        let listed: Vec<usize> =
+            picker::group_workloads(&a.descriptors, &a.plugin_labels).into_iter().flat_map(|(_, v)| v).collect();
+        let ids: Vec<&str> = listed.iter().map(|&i| a.descriptors[i].id.as_str()).collect();
+        assert_eq!(ids.len(), 16, "{ids:?}");
+        assert!(ids.iter().all(|id| !id.starts_with("bench.")), "{ids:?}");
+        assert_eq!(a.descriptors.len() - ids.len(), analysis::bench::BENCHMARKS.len());
+        let default_repeats = engine::RunSpec::new("x", workload_api::Mode::Stress).repeats;
+        for &i in &listed {
+            a.select_workload(i);
+            let spec = a.build_spec().unwrap_or_else(|| panic!("{}: no spec", a.descriptors[i].id));
+            assert_eq!(spec.mode, workload_api::Mode::Stress, "{}", a.descriptors[i].id);
+            assert_eq!(spec.repeats, default_repeats, "{}", a.descriptors[i].id);
+        }
+        a.ctrl.shutdown();
+    }
+
+    #[test]
+    fn old_settings_with_a_bench_mode_and_a_benchmark_workload_open_as_a_stress_run() {
+        let gs: GuiSettings =
+            serde_json::from_str(r#"{"mode":"bench","repeats":7,"workload_id":"bench.cpu"}"#).expect("loads");
+        let path = std::env::temp_dir().join(format!("sb-gui-settings-{}.json", uuid::Uuid::new_v4()));
+        let mut a = app().with_settings(gs, path);
+        let id = a.descriptors[a.selected].id.clone();
+        assert!(!id.starts_with("bench."), "{id}");
+        assert_eq!(a.selected, super::first_listed(&a.descriptors));
+        let spec = a.build_spec().expect("spec");
+        assert_eq!(spec.mode, workload_api::Mode::Stress);
+        assert_eq!(spec.repeats, engine::RunSpec::new("x", workload_api::Mode::Stress).repeats);
+        // A benchmark cannot be selected on the Stress page.
+        let before = a.selected;
+        a.select_workload(idx(&a, "bench.cpu"));
+        assert_eq!(a.selected, before);
+        assert!(a.shown_category().is_some());
+        a.ctrl.shutdown();
+    }
+
+    #[test]
+    fn a_bench_step_in_a_suite_file_runs_as_a_stress_step_on_the_stress_page() {
+        let text = r#"{"name": "mixed", "description": "d", "steps": [
+            {"workload": "cpu.clock", "mode": "bench", "duration": "5s", "repeats": 3, "threads": 2},
+            {"workload": "cpu.heat", "mode": "stress", "duration": "7s", "threads": 1}]}"#;
+        let def = suite::SuiteDef::from_json(text, "test").unwrap();
+        assert_eq!(def.steps[0].mode, workload_api::Mode::Bench);
+        let got = super::stress_only(&def);
+        let mut want = def.clone();
+        want.steps[0].mode = workload_api::Mode::Stress;
+        want.steps[0].repeats = None;
+        assert_eq!(got, want, "only the mode and the repeats change");
+        assert_eq!(super::stress_only(&got), got);
+    }
+
+    #[test]
+    fn the_suite_table_has_no_mode_column_and_a_suite_naming_a_benchmark_cannot_start() {
+        let mut a = app();
+        a.run_kind = RunKind::Suite;
+        let lines = page_text(1000.0, |ui| a.setup_form(ui));
+        assert!(!has_line(&lines, "Mode"), "{lines:?}");
+        assert!(has_line(&lines, "Duration") && has_line(&lines, "Check"), "{lines:?}");
+        let text = r#"{"name": "no-bench", "description": "d",
+            "steps": [{"workload": "cpu.clock", "duration": "1s"}, {"workload": "bench.cpu", "duration": "1s"}]}"#;
+        a.suites.push(suite::Loaded {
+            def: suite::SuiteDef::from_json(text, "test").unwrap(),
+            source: suite::Source::Builtin,
+        });
+        a.selected_suite = a.suites.len() - 1;
+        a.ensure_suite_checks();
+        let r = a.start_blocker().expect("the benchmark step is invalid");
+        assert!(r.starts_with("Step 2 is invalid"), "{r}");
+        a.ctrl.shutdown();
+    }
+
+    #[test]
+    fn the_bench_page_lists_the_four_benchmarks_and_nothing_else() {
+        let mut a = app();
+        let lines = page_text(1000.0, |ui| a.bench_view(ui));
+        let at = positions(&lines, &["CPU", "Memory", "GPU", "Storage"]);
+        assert!(at.windows(2).all(|w| w[0] < w[1]), "{lines:?}");
+        for d in a.descriptors.iter().filter(|d| !d.id.starts_with("bench.")) {
+            assert!(!has_line(&lines, &d.name), "{} listed on the Bench page", d.name);
+        }
+        assert!(lines.iter().any(|l| l.starts_with("About ") && l.ends_with(" min")), "{lines:?}");
+        a.ctrl.shutdown();
+    }
+
+    #[test]
+    fn the_bench_page_has_a_minimal_setup() {
+        let mut a = app();
+        a.gpu_names = vec!["Alpha Card".into(), "Beta Card".into()];
+        // The CPU benchmark: no GPU choice, whatever the machine has.
+        let lines = page_text(1000.0, |ui| a.bench_view(ui));
+        for t in ["Mode", "Duration", "Repeats", "Threads", "Advanced", "Reset", "Pinning", "Per repeat"] {
+            assert!(!has_line(&lines, t), "{t} in {lines:?}");
+        }
+        assert!(has_line(&lines, "Label") && has_line(&lines, "Save run to history"), "{lines:?}");
+        assert!(!lines.iter().any(|l| l.contains("Alpha Card")), "{lines:?}");
+        // The GPU benchmark with two GPUs asks which one.
+        a.bench.selected = analysis::bench::BENCHMARKS.iter().position(|b| b.id == "bench.gpu").unwrap();
+        let lines = page_text(1000.0, |ui| a.bench_view(ui));
+        assert!(lines.iter().any(|l| l.contains("Alpha Card")), "{lines:?}");
+        assert_eq!(bench_spec_of(&a, "bench.gpu").params, serde_json::json!({"device": 0}));
+        // With one GPU there is nothing to choose.
+        a.gpu_names = vec!["Alpha Card".into()];
+        let lines = page_text(1000.0, |ui| a.bench_view(ui));
+        assert!(!lines.iter().any(|l| l.contains("Alpha Card")), "{lines:?}");
+        a.ctrl.shutdown();
+    }
+
+    #[test]
+    fn one_label_serves_both_pages() {
+        let mut a = app();
+        a.label = "rig-7".into();
+        let stress = page_text(1000.0, |ui| a.setup_form(ui));
+        let bench = page_text(1000.0, |ui| a.bench_view(ui));
+        assert!(has_line(&stress, "rig-7"), "{stress:?}");
+        assert!(has_line(&bench, "rig-7"), "{bench:?}");
+        assert_eq!(bench_spec_of(&a, "bench.cpu").label.as_deref(), Some("rig-7"));
+        assert_eq!(a.build_spec().unwrap().label.as_deref(), Some("rig-7"));
+        // The label is never persisted.
+        assert!(!serde_json::to_string(&a.settings_snapshot()).unwrap().contains("rig-7"));
+        a.ctrl.shutdown();
+    }
+
+    #[test]
+    fn history_filters_by_category_then_by_the_benchmarks() {
+        let mut a = app();
+        let groups = a.history_groups();
+        let (last, rest) = groups.split_last().unwrap();
+        assert_eq!(last.0, super::BENCH_GROUP);
+        let ids: Vec<&str> = last.1.iter().map(|&i| a.descriptors[i].id.as_str()).collect();
+        assert_eq!(ids, ["bench.cpu", "bench.memory", "bench.gpu", "bench.storage"]);
+        for (_, idxs) in rest {
+            assert!(idxs.iter().all(|&i| !a.descriptors[i].id.starts_with("bench.")));
+        }
+        a.ctrl.shutdown();
+    }
+
+    #[test]
+    fn a_running_benchmark_belongs_to_the_bench_page_and_blocks_the_stress_page() {
+        let mut a = app();
+        assert!(!a.live_is_benchmark());
+        assert_eq!(a.bench_blocker(), None);
+        let spec = bench_spec_of(&a, "bench.cpu");
+        a.start_run(spec, RunOptions::default());
+        assert_eq!(a.last_error, None);
+        assert!(a.ctrl.is_running());
+        // True from the moment of Start, before the first event names the run.
+        assert!(a.live_is_benchmark());
+        assert_eq!(a.start_blocker().as_deref(), Some("A benchmark is running (Bench page)"));
+        a.run_kind = RunKind::Suite;
+        assert_eq!(a.start_blocker().as_deref(), Some("A benchmark is running (Bench page)"));
+        a.run_kind = RunKind::Workload;
+        assert_eq!(a.bench_blocker().as_deref(), Some("Run in progress"));
+        // The Bench page shows the monitor of the run, the Stress page does not.
+        let bench = page_text(1400.0, |ui| a.bench_view(ui));
+        let stress = page_text(1400.0, |ui| a.stress_view(ui));
+        assert!(bench.iter().any(|l| l.starts_with("Status\n")), "{bench:?}");
+        assert!(!stress.iter().any(|l| l.starts_with("Status\n")), "{stress:?}");
+        a.ctrl.shutdown();
+        assert!(!a.ctrl.is_running());
+        assert_eq!(a.bench_blocker(), None);
+    }
+
+    #[test]
+    fn a_running_stress_run_belongs_to_the_stress_page_and_blocks_the_bench_page() {
+        let mut a = app();
+        a.duration_secs = 1;
+        a.threads = 1;
+        let spec = a.build_spec().unwrap();
+        a.start_run(spec, RunOptions::default());
+        assert_eq!(a.last_error, None);
+        assert!(a.ctrl.is_running() && !a.live_is_benchmark());
+        assert_eq!(a.start_blocker().as_deref(), Some("Run in progress"));
+        assert_eq!(a.bench_blocker().as_deref(), Some("A stress run is in progress (Stress page)"));
+        let bench = page_text(1400.0, |ui| a.bench_view(ui));
+        let stress = page_text(1400.0, |ui| a.stress_view(ui));
+        assert!(stress.iter().any(|l| l.starts_with("Status\n")), "{stress:?}");
+        assert!(!bench.iter().any(|l| l.starts_with("Status\n")), "{bench:?}");
+        assert!(bench.iter().any(|l| l == "A stress run is in progress (Stress page)"), "{bench:?}");
+        a.ctrl.shutdown();
+    }
+
+    #[test]
+    fn a_benchmark_the_registry_lacks_cannot_start() {
+        let mut a = app();
+        a.descriptors.retain(|d| d.id != "bench.cpu");
+        assert_eq!(a.bench_blocker().as_deref(), Some("Not available on this system"));
         a.ctrl.shutdown();
     }
 
@@ -2655,7 +3043,7 @@ mod tests {
     #[test]
     fn missing_form_renders_without_panic_and_cannot_start() {
         let a = app();
-        let id = a.descriptors[0].id.clone();
+        let id = a.descriptors[a.selected].id.clone();
         let mut labels = BTreeMap::new();
         labels.insert(id.clone(), "plugin p 1, x".to_string());
         let mut a = a.with_plugins(vec!["a".into(), "b".into()], labels);
@@ -2729,14 +3117,14 @@ mod tests {
             screen_rect: Some(egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(960.0, 600.0))),
             ..Default::default()
         };
-        ctx.run_ui(input.clone(), |ui| a.run_view(ui)).drop_without_applying_deltas();
+        ctx.run_ui(input.clone(), |ui| a.stress_view(ui)).drop_without_applying_deltas();
         let t0 = std::time::Instant::now();
         while a.ctrl.is_running() {
             assert!(t0.elapsed() < std::time::Duration::from_secs(30), "suite did not finish");
             a.ctrl.poll();
             std::thread::sleep(std::time::Duration::from_millis(20));
         }
-        ctx.run_ui(input, |ui| a.run_view(ui)).drop_without_applying_deltas();
+        ctx.run_ui(input, |ui| a.stress_view(ui)).drop_without_applying_deltas();
         let p = a.ctrl.suite_progress().expect("suite progress");
         assert!(crate::suite_run::lock_suite(&p).summary.is_some());
         a.ctrl.shutdown();
@@ -2817,8 +3205,10 @@ mod tests {
             assert!(!a.history.is_stale() && !a.track.is_stale());
         };
         fresh(&mut a);
-        // Tab open: History and Track refresh, Run does not.
-        a.open_tab(View::Run);
+        // Tab open: History and Track refresh, the Stress and Bench pages do not.
+        a.open_tab(View::Stress);
+        assert!(!a.history.is_stale() && !a.track.is_stale());
+        a.open_tab(View::Bench);
         assert!(!a.history.is_stale() && !a.track.is_stale());
         a.open_tab(View::History);
         assert!(a.history.is_stale() && !a.track.is_stale());
@@ -2951,18 +3341,14 @@ mod tests {
 
     #[test]
     fn duration_custom_rules() {
-        use super::Mode;
-        assert!(super::duration_presets(Mode::Stress).iter().any(|&(s, _)| s == 60));
-        for mode in [Mode::Stress, Mode::Bench] {
-            for &(secs, _) in super::duration_presets(mode) {
-                assert!(!duration_is_custom(mode, secs, false), "{secs}");
-                assert!(duration_is_custom(mode, secs, true), "{secs}");
-            }
-            assert!(duration_is_custom(mode, 61, false));
+        assert!(super::DURATION_PRESETS.iter().any(|&(s, _)| s == 60));
+        for &(secs, _) in super::DURATION_PRESETS {
+            assert!(!duration_is_custom(secs, false), "{secs}");
+            assert!(duration_is_custom(secs, true), "{secs}");
         }
-        // Presets belong to their mode.
-        assert!(duration_is_custom(Mode::Stress, 10, false));
-        assert!(duration_is_custom(Mode::Bench, 3600, false));
+        assert!(duration_is_custom(61, false));
+        // The short presets of the old bench mode are gone.
+        assert!(duration_is_custom(10, false));
         let size = egui::vec2(960.0, 600.0);
         let mut a = app();
         render(&mut a, size);
@@ -2970,8 +3356,6 @@ mod tests {
         render(&mut a, size);
         a.duration_secs = 61;
         a.duration_custom = false;
-        render(&mut a, size);
-        a.mode = Mode::Bench;
         render(&mut a, size);
         a.ctrl.shutdown();
     }
@@ -3053,12 +3437,10 @@ mod tests {
         assert_eq!(super::join_hms(1, 2, 5), 3725);
         assert_eq!(super::join_hms(0, 0, 0), 1);
         assert_eq!(super::join_hms(24, 59, 59), 86_400);
-        for mode in [super::Mode::Bench, super::Mode::Stress] {
-            for &(secs, _) in super::duration_presets(mode) {
-                assert!((1..=86_400).contains(&secs));
-                let (h, m, s) = super::split_hms(secs);
-                assert_eq!(super::join_hms(h, m, s), secs);
-            }
+        for &(secs, _) in super::DURATION_PRESETS {
+            assert!((1..=86_400).contains(&secs));
+            let (h, m, s) = super::split_hms(secs);
+            assert_eq!(super::join_hms(h, m, s), secs);
         }
     }
 

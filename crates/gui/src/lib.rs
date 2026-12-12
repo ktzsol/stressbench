@@ -3,6 +3,7 @@
 
 pub mod app;
 pub mod args;
+pub(crate) mod bench_view;
 pub mod bundles;
 pub mod compare_view;
 pub mod controller;
