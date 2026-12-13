@@ -174,9 +174,9 @@ under the table names the peak and the first regression, or says that none was d
 reference clock and the reason (for example "unpinned or recorded before LP tracking"). Flags and defaults are in
 [cli.md](cli.md). The Compare page of the GUI History tab uses the same analysis. For a benchmark the section is
 "Peak before regression" too, with one table per headline score (label, repeats, score, change against the peak,
-verdict: `baseline`, `insufficient data`, `improved`, `no significant change`, `regression` or `skipped (not
-supported)`), only the Drop threshold, and no clock; the exported report carries it as "Peak before regression
-(headline scores)".
+verdict: `baseline`, `insufficient data`, `improved`, `no significant change`, `regression`, `skipped (not
+supported)` or `no score (<reason>)`), only the Drop threshold, and no clock; the exported report carries it as
+"Peak before regression (headline scores)".
 
 ## Load transitions
 
@@ -548,7 +548,7 @@ stressbench bundle import my-runs.sbrun
 A bundle is redacted by default. Redaction strips:
 
 - the value of every `dir` parameter (the storage test directory) in the run options and resolved parameters, replaced
-  by `<redacted>`;
+  by `<redacted>`, and also in the device information;
 - the PawnIO library path in the system information, replaced by `<redacted>`;
 - the user-profile part of Windows paths in the stored text (run options, parameters, channel list, summary, system
   information, affinity, devices, crash report, events and per-iteration extra data). Your profile folder, and any

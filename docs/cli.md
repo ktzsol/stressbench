@@ -33,6 +33,8 @@ error exits with 1.
 | 130 | Cancelled |
 | 1 | Command error (bad arguments, invalid parameters, and so on) |
 
+`--help` and `--version` exit 0.
+
 ## list
 
 List the workloads: id, version, class and name, then the fixed benchmarks as a group of their own. Plugins named
@@ -275,12 +277,17 @@ units): one table per headline score with one row per label (`Config`, `n`, `sco
 There is no overall score and no overall verdict. The verdict words are `baseline`, `insufficient data`, `improved`,
 `no significant change` and `regression`; a benchmark has no reference clock, so the clock-normalised kinds do not
 apply and `--clock-tol-pct` is accepted but unused. A label with a run that could not run a part of that headline reads
-`skipped (not supported)` and is never the peak or a regression. A score with caveats (errors, an incomplete run,
-custom settings) keeps its ` *` and still gets a verdict; the caveat legend and the reference note are printed once
-under the tables. The exit code is 0 as for any other report. With `--json` the output has `workload_id`, `params`
-(`drop_pct`), `headlines` (per headline: `key`, `name`, `configs` with `label`, `run_ids`, `n`, `score`,
-`score_caveats`, `ci95_half`, `vs_peak_pct`, `not_supported`, `verdict` and `verdict_text`, then `overall_peak`,
-`first_regression` and `peak_before_regression` with their `_label`, and `summary`), `runs`, `notes` and `mixed`.
+`skipped (not supported)` and is never the peak or a regression. A label gets a score only when every one of its runs
+has one for that headline. A label without a score for another reason reads `no score (<reason>)`, with the short
+reason of its first unscored run (for example `no data`): it has no verdict, is never the peak or a regression, and
+never asks for more repeats. The summary line of that headline then ends with `; no score: <label> (<reason>)`, with
+several labels separated by `, `. A score with caveats (errors, an incomplete run, custom settings) keeps its ` *` and
+still gets a verdict; the caveat legend and the reference note are printed once under the tables. The exit code is 0
+as for any other report. With `--json` the output has `workload_id`, `params` (`drop_pct`), `headlines` (per headline:
+`key`, `name`, `configs` with `label`, `run_ids`, `n`, `score`, `score_caveats`, `ci95_half`, `vs_peak_pct`,
+`not_supported`, `no_score` (the reason as a string, or null), `verdict` and `verdict_text`, then `overall_peak`,
+`first_regression` and `peak_before_regression` with their `_label`, and `summary`), `runs`, `notes` and `mixed`. The
+`verdict` key is `skipped_not_supported`, `no_score`, `regression` or the key of the other verdict words.
 
 ## track
 

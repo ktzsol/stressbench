@@ -46,7 +46,8 @@ drive) still fails the run, and the error names the part. Every part checks its 
 `stressbench compare` masks it ("mixed units") and compares each headline score on its own: one row per headline, one
 column per label, and the change against the baseline with the usual significance mark. `regress` gives one verdict per
 headline score (never one for the summed throughput or the overall score): each label is compared with the best earlier
-one, and a headline a label could not run reads "skipped (not supported)". `track` shows the headline scores of the
+one, and a headline a label could not run reads "skipped (not supported)", and one with no score for another reason
+reads "no score (<reason>)" and has no verdict. `track` shows the headline scores of the
 latest run and a trend with its own verdict for each headline score, and draws no ops/s trend for a benchmark.
 
 ## In the app
