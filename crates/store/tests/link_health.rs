@@ -1,7 +1,7 @@
 //! PCIe link health is recomputed on read from devices_json, telemetry and iteration extras.
 use engine::{IterationRecord, RepeatSummary, RunEvent, RunSpec, RunStatus, RunSummary};
 use serde_json::{Value, json};
-use store::link_health::{LinkSubject, LinkVerdict};
+use store::link_health::{LinkSubject, LinkVerdict, NotRecordedReason, assess, link_target};
 use store::compare::{CompareNote, CompareRequest};
 use store::{DEFAULT_TRACK_LABEL, Store, StoreError, TrackRequest};
 use telemetry::{PcieCaps, Reading, TelemetryDevice};
@@ -435,4 +435,331 @@ fn cpu_compare_has_no_link_note() {
     let a = record_labelled(&mut store, "cpu.int", Some("A"), Vec::new(), true);
     let b = record_labelled(&mut store, "cpu.int", Some("B"), Vec::new(), true);
     assert!(link_notes(&store.compare(&cmp_req(a, b)).expect("compare").notes).is_empty());
+}
+
+// Partial per-iteration extras: a metric that only some iterations carry is aggregated over the iterations that have it.
+
+#[test]
+fn gpu_pcie_throughput_means_only_the_iterations_that_carry_the_metric() {
+    let mut store = Store::open_in_memory().unwrap();
+    let mut ev = gpu_events(Some(caps((5, 16), (5, 16))), Some(PCI));
+    ev.extend(link_ticks(&[5.0], 16.0));
+    ev.push(iteration(0, &[("result.h2d_gbs", 40.0), ("result.bidir_gbs", 50.0)]));
+    ev.push(iteration(1, &[]));
+    ev.push(iteration(2, &[("result.h2d_gbs", 60.0)]));
+    ev.push(iteration(3, &[("other", 1.0)]));
+    ev.push(iteration(4, &[("result.bidir_gbs", 54.0)]));
+    let id = record_as(&mut store, "gpu.pcie", ev, true);
+    let h = store.link_health(id).unwrap().expect("some");
+    let gbs = |name: &str| h.throughput.iter().find(|t| t.name == name).map(|t| t.gbs);
+    assert_eq!(h.throughput.len(), 2, "{:?}", h.throughput);
+    assert!((gbs("h2d").unwrap() - 50.0).abs() < 1e-9, "{:?}", h.throughput);
+    assert!((gbs("bidir").unwrap() - 52.0).abs() < 1e-9, "{:?}", h.throughput);
+    // d2h is in no iteration: no row, no panic.
+    assert_eq!(gbs("d2h"), None);
+}
+
+#[test]
+fn storage_loaded_link_is_the_max_over_the_iterations_that_carry_it() {
+    let mut store = Store::open_in_memory().unwrap();
+    let ev = vec![
+        storage_info(json!([{"pcie": {"max_gen": 4, "max_width": 4}}])),
+        iteration(0, &[("pcie_gen", 3.0)]),
+        iteration(1, &[]),
+        iteration(2, &[("pcie_gen", 4.0), ("other", 9.0)]),
+        iteration(3, &[("pcie_width", 2.0)]),
+        iteration(4, &[("pcie_width", 4.0)]),
+        iteration(5, &[("pcie_gen", 2.0)]),
+    ];
+    let id = record_as(&mut store, "storage.throughput", ev, true);
+    let h = store.link_health(id).unwrap().expect("some");
+    assert_eq!((h.loaded_gen, h.loaded_width), (Some(4), Some(4)));
+    assert_eq!(h.verdict, LinkVerdict::AtCapability);
+}
+
+/// A storage run whose link extras sit in `gen_at` / `width_at` iterations only (`n` iterations in all); every other
+/// iteration carries nothing the link code reads.
+fn storage_run(store: &mut Store, label: &str, link: (f64, f64), gen_at: &[u64], width_at: &[u64], n: u64) -> i64 {
+    let mut ev = vec![storage_info(json!([{"pcie": {"max_gen": 4, "max_width": 4}}]))];
+    for i in 0..n {
+        let mut extras: Vec<(&str, f64)> = Vec::new();
+        if gen_at.contains(&i) {
+            extras.push(("pcie_gen", link.0));
+        }
+        if width_at.contains(&i) {
+            extras.push(("pcie_width", link.1));
+        }
+        if extras.is_empty() {
+            extras.push(("nvme_temp_c", 40.0 + i as f64));
+        }
+        ev.push(iteration(i, &extras));
+    }
+    record_labelled(store, "storage.throughput", Some(label), ev, true)
+}
+
+#[test]
+fn storage_link_change_with_partial_extras_equals_the_same_runs_with_full_extras() {
+    // (link of run A, link of run B, a change is expected)
+    for (a_link, b_link, changed) in [((4.0, 4.0), (3.0, 4.0), true), ((4.0, 4.0), (4.0, 4.0), false)] {
+        let mut store = Store::open_in_memory().unwrap();
+        let every: Vec<u64> = (0..6).collect();
+        let (pa, pb) = (
+            storage_run(&mut store, "A", a_link, &[1, 4], &[0, 5], 6),
+            storage_run(&mut store, "B", b_link, &[3], &[2, 4], 6),
+        );
+        let (fa, fb) = (
+            storage_run(&mut store, "A", a_link, &every, &every, 6),
+            storage_run(&mut store, "B", b_link, &every, &every, 6),
+        );
+        let partial = store.link_change(&[pa, pb]).unwrap();
+        let full = store.link_change(&[fa, fb]).unwrap();
+        let texts = |c: &Option<store::link_health::LinkChange>| {
+            c.as_ref().map(|c| c.links.iter().map(|(t, ids)| (t.clone(), ids.len())).collect::<Vec<_>>())
+        };
+        assert_eq!(texts(&partial), texts(&full), "{partial:?} vs {full:?}");
+        assert_eq!(partial.is_some(), changed, "{partial:?}");
+        if changed {
+            assert_eq!(partial.unwrap().links, vec![("Gen4 x4".to_string(), vec![pa]), ("Gen3 x4".to_string(), vec![pb])]);
+        }
+    }
+}
+
+#[test]
+fn storage_link_change_ignores_a_run_that_has_only_one_of_gen_and_width() {
+    let mut store = Store::open_in_memory().unwrap();
+    let a = storage_run(&mut store, "A", (4.0, 4.0), &[0], &[1], 3);
+    // Gen only, no width anywhere: a partial link is never a change.
+    let b = storage_run(&mut store, "B", (3.0, 4.0), &[0, 2], &[], 3);
+    assert_eq!(store.link_change(&[a, b]).unwrap(), None);
+}
+
+// Why a link was not recorded, and per-drive judgement of a spanned storage volume.
+
+#[test]
+fn not_recorded_reason_gpu_without_any_sensor_devices() {
+    let mut store = Store::open_in_memory().unwrap();
+    let id = record_as(&mut store, "gpu.fp32", vec![gpu_info(Some(PCI))], true);
+    let h = store.link_health(id).unwrap().unwrap();
+    assert_eq!(h.verdict, LinkVerdict::NotRecorded);
+    assert_eq!(h.not_recorded_reason, Some(NotRecordedReason::NoSensorData));
+    assert!(
+        h.summary_line().contains("not recorded under load (no GPU sensor data: NVML unavailable or sensors off)"),
+        "{}",
+        h.summary_line()
+    );
+    // An empty device list says the same.
+    let id = record_as(
+        &mut store,
+        "gpu.fp32",
+        vec![RunEvent::TelemetryDevices { t_ns: 0, devices: Vec::new() }, gpu_info(Some(PCI))],
+        true,
+    );
+    let h = store.link_health(id).unwrap().unwrap();
+    assert_eq!(h.not_recorded_reason, Some(NotRecordedReason::NoSensorData));
+}
+
+#[test]
+fn not_recorded_reason_gpu_with_no_matching_sensor() {
+    let mut store = Store::open_in_memory().unwrap();
+    let ev = gpu_events(Some(caps((5, 16), (5, 16))), Some("00000000:0A:00.0"));
+    let id = record_as(&mut store, "gpu.fp32", ev, true);
+    let h = store.link_health(id).unwrap().unwrap();
+    assert_eq!(h.not_recorded_reason, Some(NotRecordedReason::NoMatchingSensor));
+    assert!(h.summary_line().contains("not recorded under load (no NVML sensor matched this GPU)"), "{}", h.summary_line());
+}
+
+#[test]
+fn not_recorded_reason_gpu_matched_without_link_rows_is_no_samples() {
+    let mut store = Store::open_in_memory().unwrap();
+    // The Recorder always writes the "pcie" key (null when the driver knew nothing), so both are NoSamples.
+    for pcie in [Some(caps((5, 16), (5, 16))), None] {
+        let id = record_as(&mut store, "gpu.fp32", gpu_events(pcie, Some(PCI)), true);
+        let h = store.link_health(id).unwrap().unwrap();
+        assert_eq!(h.not_recorded_reason, Some(NotRecordedReason::NoSamples));
+        assert!(h.summary_line().contains("not recorded under load (no usable link reading under load)"));
+    }
+    // Rows that `norm` rejects (0) are no usable reading either.
+    let mut ev = gpu_events(Some(caps((5, 16), (5, 16))), Some(PCI));
+    ev.extend(link_ticks(&[0.0], 0.0));
+    let id = record_as(&mut store, "gpu.fp32", ev, true);
+    let h = store.link_health(id).unwrap().unwrap();
+    assert_eq!(h.not_recorded_reason, Some(NotRecordedReason::NoSamples));
+}
+
+#[test]
+fn not_recorded_reason_gpu_entry_without_a_pcie_key_predates_link_capture() {
+    let telemetry = |entry: Value| json!({"telemetry": [entry], "workload": {"kind": "gpu", "name": "RTX", "vulkan_index": 0, "pci_bus_id": PCI, "luid": null}});
+    let entry = json!({"provider": "nvml", "channel_prefix": "nvml.gpu0_", "name": "RTX", "pci_bus_id": PCI});
+    let t = link_target(&telemetry(entry.clone())).expect("gpu target");
+    assert_eq!(t.not_recorded, NotRecordedReason::BeforeLinkCapture);
+    let h = assess(&t, None, None, &[]);
+    assert_eq!(h.not_recorded_reason, Some(NotRecordedReason::BeforeLinkCapture));
+    assert!(h.summary_line().contains("(recorded before Stressbench captured the PCIe link)"));
+    // The key present as null is not "before link capture".
+    let mut with_null = entry;
+    with_null["pcie"] = Value::Null;
+    assert_eq!(link_target(&telemetry(with_null)).unwrap().not_recorded, NotRecordedReason::NoSamples);
+}
+
+#[test]
+fn not_recorded_reason_storage_old_run_and_unreadable_link() {
+    let mut store = Store::open_in_memory().unwrap();
+    let old = vec![storage_info(json!([{"disk": 1, "model": "A"}, {"disk": 2, "model": "B"}]))];
+    let id = record_as(&mut store, "storage.throughput", old, true);
+    let h = store.link_health(id).unwrap().unwrap();
+    assert_eq!(h.verdict, LinkVerdict::NotRecorded);
+    assert_eq!(h.not_recorded_reason, Some(NotRecordedReason::BeforeLinkCapture));
+    assert!(h.summary_line().contains("(recorded before Stressbench captured the PCIe link)"));
+    let unreadable = vec![storage_info(json!([{"disk": 1, "pcie": null}, {"disk": 2, "pcie": null}]))];
+    let id = record_as(&mut store, "storage.throughput", unreadable, true);
+    let h = store.link_health(id).unwrap().unwrap();
+    assert_eq!(h.not_recorded_reason, Some(NotRecordedReason::LinkUnreadable));
+    assert!(h.summary_line().contains("(the drive's PCIe link could not be read)"));
+    // A readable link whose iterations carry no link extras: capture was set up, nothing arrived.
+    let none = vec![storage_info(json!([{"disk": 1, "pcie": {"max_gen": 4, "max_width": 4}}])), iteration(0, &[])];
+    let id = record_as(&mut store, "storage.throughput", none, true);
+    let h = store.link_health(id).unwrap().unwrap();
+    assert_eq!(h.not_recorded_reason, Some(NotRecordedReason::NoSamples));
+}
+
+#[test]
+fn a_recorded_link_has_no_reason_or_drives_in_its_json() {
+    let mut store = Store::open_in_memory().unwrap();
+    let mut ev = gpu_events(Some(caps((5, 16), (5, 16))), Some(PCI));
+    ev.extend(link_ticks(&[5.0], 16.0));
+    let id = record_as(&mut store, "gpu.fp32", ev, true);
+    let h = store.link_health(id).unwrap().unwrap();
+    assert_eq!(h.not_recorded_reason, None);
+    let v = serde_json::to_value(&h).unwrap();
+    assert!(v.get("not_recorded_reason").is_none() && v.get("drives").is_none(), "{v}");
+    // A not-recorded one names the reason as a PascalCase string, like the verdict.
+    let id = record_as(&mut store, "gpu.fp32", vec![gpu_info(Some(PCI))], true);
+    let v = serde_json::to_value(store.link_health(id).unwrap().unwrap()).unwrap();
+    assert_eq!(v["verdict"], "NotRecorded");
+    assert_eq!(v["not_recorded_reason"], "NoSensorData");
+    assert!(v.get("drives").is_none());
+}
+
+/// Disk 1 can do Gen4 x4, disk 2 only Gen3 x4.
+fn two_drives() -> RunEvent {
+    storage_info(json!([
+        {"disk": 1, "model": "Fast", "pcie": {"max_gen": 4, "max_width": 4}},
+        {"disk": 2, "model": "Slow", "pcie": {"max_gen": 3, "max_width": 4}}
+    ]))
+}
+
+#[test]
+fn a_degraded_drive_is_not_hidden_behind_the_lowest_maximum() {
+    let mut store = Store::open_in_memory().unwrap();
+    let both = [
+        ("pcie_gen", 3.0),
+        ("pcie_width", 4.0),
+        ("pcie_gen_d1", 3.0),
+        ("pcie_width_d1", 4.0),
+        ("pcie_gen_d2", 3.0),
+        ("pcie_width_d2", 4.0),
+    ];
+    let id = record_as(&mut store, "storage.throughput", vec![two_drives(), iteration(0, &both)], true);
+    let h = store.link_health(id).unwrap().unwrap();
+    assert_eq!(h.verdict, LinkVerdict::BelowCapability);
+    assert_eq!(h.drives.len(), 2);
+    assert_eq!(h.drives[0].verdict, LinkVerdict::BelowCapability);
+    assert_eq!(h.drives[1].verdict, LinkVerdict::AtCapability);
+    assert_eq!((h.drives[0].disk, h.drives[0].model.as_str()), (Some(1), "Fast"));
+    assert_eq!((h.drives[0].loaded_gen, h.drives[0].loaded_width), (Some(3), Some(4)));
+    let w = h.warning().unwrap();
+    assert!(w.contains("PhysicalDrive1 (") && w.contains("Gen3 x4 vs Gen4 x4"), "{w}");
+    assert!(!w.contains("PhysicalDrive2"), "{w}");
+    // The caps stay the lowest maximum and the summary line is unchanged.
+    assert_eq!((h.caps.device_max_gen, h.caps.device_max_width), (Some(3), Some(4)));
+    assert_eq!(h.summary_line(), "PCIe link (2 NVMe drives): Gen3 x4 under load · drive max Gen3 x4");
+    let v = serde_json::to_value(&h).unwrap();
+    assert_eq!(v["drives"][0]["verdict"], "BelowCapability");
+    assert_eq!(v["drives"][0]["loaded_gen"], 3);
+    assert!(v.get("not_recorded_reason").is_none());
+}
+
+#[test]
+fn an_older_two_drive_run_with_only_aggregate_extras_keeps_todays_verdict() {
+    let mut store = Store::open_in_memory().unwrap();
+    let ev = vec![two_drives(), iteration(0, &[("pcie_gen", 3.0), ("pcie_width", 4.0)])];
+    let id = record_as(&mut store, "storage.throughput", ev, true);
+    let h = store.link_health(id).unwrap().unwrap();
+    assert_eq!(h.verdict, LinkVerdict::AtCapability);
+    assert!(h.drives.is_empty());
+    assert_eq!(h.warning(), None);
+    let v = serde_json::to_value(&h).unwrap();
+    assert!(v.get("drives").is_none());
+}
+
+#[test]
+fn per_drive_extras_in_some_iterations_only_take_the_max_of_the_present_values() {
+    let mut store = Store::open_in_memory().unwrap();
+    let ev = vec![
+        two_drives(),
+        iteration(0, &[("pcie_gen_d1", 2.0), ("pcie_gen", 2.0)]),
+        iteration(1, &[("nvme_temp_c", 40.0)]),
+        iteration(2, &[("pcie_gen_d1", 3.0), ("pcie_width_d2", 4.0)]),
+        iteration(3, &[("pcie_gen_d2", 3.0), ("pcie_width_d1", 2.0), ("pcie_width", 4.0)]),
+        // Not disk numbers: ignored, and `_` must not act as a wildcard.
+        iteration(4, &[("pcie_gen_dx", 9.0), ("pcie_gen_d", 9.0), ("pcieXgenXd1", 9.0), ("pcie_gen_d1x", 9.0)]),
+    ];
+    let id = record_as(&mut store, "storage.throughput", ev, true);
+    let h = store.link_health(id).unwrap().unwrap();
+    assert_eq!(h.drives.len(), 2);
+    assert_eq!((h.drives[0].loaded_gen, h.drives[0].loaded_width), (Some(3), Some(2)));
+    assert_eq!((h.drives[1].loaded_gen, h.drives[1].loaded_width), (Some(3), Some(4)));
+    assert_eq!(h.drives[0].verdict, LinkVerdict::BelowCapability);
+    assert_eq!(h.drives[1].verdict, LinkVerdict::AtCapability);
+    assert_eq!(h.verdict, LinkVerdict::BelowCapability);
+}
+
+#[test]
+fn a_single_drive_with_per_drive_extras_warns_with_todays_text() {
+    let mut store = Store::open_in_memory().unwrap();
+    let one = storage_info(json!([{"disk": 1, "model": "Fast", "pcie": {"max_gen": 4, "max_width": 4}}]));
+    let ev = vec![
+        one,
+        iteration(0, &[("pcie_gen", 3.0), ("pcie_width", 4.0), ("pcie_gen_d1", 3.0), ("pcie_width_d1", 4.0)]),
+    ];
+    let id = record_as(&mut store, "storage.throughput", ev, true);
+    let h = store.link_health(id).unwrap().unwrap();
+    assert_eq!(h.verdict, LinkVerdict::BelowCapability);
+    assert_eq!(
+        h.warning().unwrap(),
+        "NVMe link ran below the drive's capability under load: Gen3 x4 vs Gen4 x4 (the slot may be the limit)."
+    );
+}
+
+#[test]
+fn per_drive_mode_with_an_unknown_maximum_is_capability_unknown() {
+    let mut store = Store::open_in_memory().unwrap();
+    // Disk 1 reports no maximum but has readings; disk 2 (Gen3 x4) has no per-drive readings. The aggregate (Gen2 x2)
+    // would be Below the lowest maximum under the old cross-drive check.
+    let drives = storage_info(json!([
+        {"disk": 1, "model": "U", "pcie": {"max_gen": null, "max_width": null}},
+        {"disk": 2, "model": "V", "pcie": {"max_gen": 3, "max_width": 4}}
+    ]));
+    let ev = vec![
+        drives,
+        iteration(0, &[("pcie_gen", 2.0), ("pcie_width", 2.0), ("pcie_gen_d1", 4.0), ("pcie_width_d1", 4.0)]),
+    ];
+    let id = record_as(&mut store, "storage.throughput", ev, true);
+    let h = store.link_health(id).unwrap().unwrap();
+    assert_eq!(h.verdict, LinkVerdict::CapabilityUnknown);
+    assert_eq!(h.drives[0].verdict, LinkVerdict::CapabilityUnknown);
+    assert_eq!(h.drives[1].verdict, LinkVerdict::NotRecorded);
+    assert_eq!(h.warning(), None);
+}
+
+#[test]
+fn link_change_does_not_need_the_per_drive_extras() {
+    let mut store = Store::open_in_memory().unwrap();
+    let run = |store: &mut Store, g: f64| {
+        let extras = [("pcie_gen", g), ("pcie_width", 4.0), ("pcie_gen_d1", g), ("pcie_gen_d2", g)];
+        record_as(store, "storage.throughput", vec![two_drives(), iteration(0, &extras)], true)
+    };
+    let (a, b) = (run(&mut store, 4.0), run(&mut store, 3.0));
+    let c = store.link_change(&[a, b]).unwrap().expect("change");
+    assert_eq!(c.links, vec![("Gen4 x4".to_string(), vec![a]), ("Gen3 x4".to_string(), vec![b])]);
 }

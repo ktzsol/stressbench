@@ -7,8 +7,20 @@ use serde_json::Value;
 pub const PCIE_GEN_METRIC: &str = "pcie_gen";
 /// Storage iteration extra (worst drive), NVML channel suffix.
 pub const PCIE_WIDTH_METRIC: &str = "pcie_width";
+/// Prefixes of the per-drive storage extras "pcie_gen_d{disk}" / "pcie_width_d{disk}" (spanned volumes only).
+pub const PCIE_GEN_DRIVE_PREFIX: &str = "pcie_gen_d";
+pub const PCIE_WIDTH_DRIVE_PREFIX: &str = "pcie_width_d";
 /// gpu.pcie headline extras, in display order.
 pub const PCIE_RESULT_METRICS: [&str; 3] = ["result.h2d_gbs", "result.d2h_gbs", "result.bidir_gbs"];
+
+/// Disk number of a per-drive extra named `{prefix}{disk}` (digits only); None for any other name.
+pub fn drive_metric_disk(name: &str, prefix: &str) -> Option<u32> {
+    let s = name.strip_prefix(prefix)?;
+    if s.is_empty() || !s.bytes().all(|b| b.is_ascii_digit()) {
+        return None;
+    }
+    s.parse().ok()
+}
 
 /// The device a link verdict is about.
 #[derive(Debug, Clone, PartialEq, serde::Serialize)]
@@ -39,14 +51,6 @@ pub struct LinkCaps {
     pub device_max_width: Option<u32>,
 }
 
-/// Which device to judge and how.
-#[derive(Debug, Clone, PartialEq)]
-pub struct LinkTarget {
-    pub subject: LinkSubject,
-    pub source: LoadedSource,
-    pub caps: LinkCaps,
-}
-
 /// Outcome of comparing the loaded link with the capability.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize)]
 pub enum LinkVerdict {
@@ -54,6 +58,60 @@ pub enum LinkVerdict {
     BelowCapability,
     NotRecorded,
     CapabilityUnknown,
+}
+
+/// Why a run's link was not recorded (only set when the verdict is NotRecorded).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize)]
+pub enum NotRecordedReason {
+    /// GPU: the run has no NVML sensor devices at all (devices_json "telemetry" absent or empty).
+    NoSensorData,
+    /// GPU: sensor devices exist but none matched the stressed GPU.
+    NoMatchingSensor,
+    /// GPU: the matched telemetry entry has no "pcie" key. Storage: no drive entry has a "pcie" key.
+    /// The run predates link capture.
+    BeforeLinkCapture,
+    /// Storage: every drive's "pcie" is null (controller or link could not be read when the run started).
+    LinkUnreadable,
+    /// Capture was set up but no usable loaded reading arrived (no sample, or only 0/NaN values, which `norm` rejects).
+    NoSamples,
+}
+
+impl NotRecordedReason {
+    pub fn text(self) -> &'static str {
+        match self {
+            NotRecordedReason::NoSensorData => "no GPU sensor data: NVML unavailable or sensors off",
+            NotRecordedReason::NoMatchingSensor => "no NVML sensor matched this GPU",
+            NotRecordedReason::BeforeLinkCapture => "recorded before Stressbench captured the PCIe link",
+            NotRecordedReason::LinkUnreadable => "the drive's PCIe link could not be read",
+            NotRecordedReason::NoSamples => "no usable link reading under load",
+        }
+    }
+}
+
+/// One drive of a storage target (from devices_json workload.nvme.drives[]).
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize)]
+pub struct DriveLink {
+    pub disk: Option<u32>,
+    pub model: String,
+    pub max_gen: Option<u32>,
+    pub max_width: Option<u32>,
+    /// Filled by `assess_with_drives` from the per-drive loaded maxima; None in `link_target`.
+    pub loaded_gen: Option<u32>,
+    pub loaded_width: Option<u32>,
+    /// Per drive, same rules as the overall verdict; NotRecorded in `link_target`.
+    pub verdict: LinkVerdict,
+}
+
+/// Which device to judge and how.
+#[derive(Debug, Clone, PartialEq)]
+pub struct LinkTarget {
+    pub subject: LinkSubject,
+    pub source: LoadedSource,
+    pub caps: LinkCaps,
+    /// Storage: one entry per drive, in drives[] order. GPU: empty.
+    pub drives: Vec<DriveLink>,
+    /// The reason to report if nothing gets recorded (computed from devices_json only).
+    pub not_recorded: NotRecordedReason,
 }
 
 /// One gpu.pcie direction against the loaded link's theoretical rate.
@@ -77,7 +135,16 @@ pub struct LinkHealth {
     /// GPU: slot max known and below device max in gen or width.
     pub slot_limited: bool,
     pub throughput: Vec<LinkThroughput>,
+    /// Why nothing was recorded; Some only when the verdict is NotRecorded.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub not_recorded_reason: Option<NotRecordedReason>,
+    /// Storage runs that recorded per-drive links: each drive's verdict. Otherwise empty.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub drives: Vec<DriveLink>,
 }
+
+/// Per-drive loaded maxima: (disk, max gen, max width) from "pcie_gen_d{disk}" / "pcie_width_d{disk}".
+pub type DriveLoaded = (u32, Option<f64>, Option<f64>);
 
 fn u32_of(v: &Value) -> Option<u32> {
     v.as_u64().and_then(|x| u32::try_from(x).ok())
@@ -97,12 +164,18 @@ pub fn link_target(devices: &Value) -> Option<LinkTarget> {
         "gpu" => {
             let sg = stressed_gpu(devices)?;
             let name = if sg.name.trim().is_empty() { "GPU".to_string() } else { sg.name.trim().to_string() };
-            let (source, caps) = match &sg.telemetry_prefix {
+            let (source, caps, not_recorded) = match &sg.telemetry_prefix {
                 Some(p) => {
                     let entry = devices
                         .get("telemetry")
                         .and_then(Value::as_array)
                         .and_then(|a| a.iter().find(|d| d.get("channel_prefix").and_then(Value::as_str) == Some(p)));
+                    // A "pcie": null entry means the driver gave no capability while a loaded sample may still come;
+                    // only a missing key marks a run recorded before link capture.
+                    let not_recorded = match entry {
+                        Some(e) if e.get("pcie").is_none() => NotRecordedReason::BeforeLinkCapture,
+                        _ => NotRecordedReason::NoSamples,
+                    };
                     let caps = entry
                         .and_then(|e| e.get("pcie"))
                         .filter(|p| p.is_object())
@@ -120,11 +193,17 @@ pub fn link_target(devices: &Value) -> Option<LinkTarget> {
                             width_channel: format!("{p}{PCIE_WIDTH_METRIC}"),
                         },
                         caps,
+                        not_recorded,
                     )
                 }
-                None => (LoadedSource::Unavailable, LinkCaps::default()),
+                None => {
+                    let no_devices = devices.get("telemetry").and_then(Value::as_array).is_none_or(|a| a.is_empty());
+                    let reason =
+                        if no_devices { NotRecordedReason::NoSensorData } else { NotRecordedReason::NoMatchingSensor };
+                    (LoadedSource::Unavailable, LinkCaps::default(), reason)
+                }
             };
-            Some(LinkTarget { subject: LinkSubject::Gpu { name }, source, caps })
+            Some(LinkTarget { subject: LinkSubject::Gpu { name }, source, caps, drives: Vec::new(), not_recorded })
         }
         "storage" => {
             let empty = Vec::new();
@@ -144,7 +223,35 @@ pub fn link_target(devices: &Value) -> Option<LinkTarget> {
                 device_max_gen: min_of("max_gen"),
                 device_max_width: min_of("max_width"),
             };
-            Some(LinkTarget { subject: LinkSubject::Storage { drives: drives.len() }, source: LoadedSource::Extras, caps })
+            let drive_links = drives
+                .iter()
+                .map(|d| {
+                    let p = d.get("pcie");
+                    DriveLink {
+                        disk: d.get("disk").and_then(u32_of),
+                        model: d.get("model").and_then(Value::as_str).unwrap_or_default().to_string(),
+                        max_gen: p.and_then(|p| p.get("max_gen")).and_then(u32_of),
+                        max_width: p.and_then(|p| p.get("max_width")).and_then(u32_of),
+                        loaded_gen: None,
+                        loaded_width: None,
+                        verdict: LinkVerdict::NotRecorded,
+                    }
+                })
+                .collect();
+            let not_recorded = if drives.iter().all(|d| d.get("pcie").is_none()) {
+                NotRecordedReason::BeforeLinkCapture
+            } else if drives.iter().all(|d| !d.get("pcie").is_some_and(Value::is_object)) {
+                NotRecordedReason::LinkUnreadable
+            } else {
+                NotRecordedReason::NoSamples
+            };
+            Some(LinkTarget {
+                subject: LinkSubject::Storage { drives: drives.len() },
+                source: LoadedSource::Extras,
+                caps,
+                drives: drive_links,
+                not_recorded,
+            })
         }
         _ => None,
     }
@@ -155,32 +262,78 @@ fn norm(x: Option<f64>) -> Option<u32> {
     if x.is_finite() && x >= 1.0 { u32::try_from(x.round() as i64).ok() } else { None }
 }
 
+/// Verdict of one loaded link against a reference capability.
+fn verdict_of(lg: Option<u32>, lw: Option<u32>, ref_gen: Option<u32>, ref_width: Option<u32>) -> LinkVerdict {
+    if lg.is_none() && lw.is_none() {
+        return LinkVerdict::NotRecorded;
+    }
+    let mut compared = false;
+    let mut below = false;
+    for (l, r) in [(lg, ref_gen), (lw, ref_width)] {
+        if let (Some(l), Some(r)) = (l, r) {
+            compared = true;
+            below |= l < r;
+        }
+    }
+    if below {
+        LinkVerdict::BelowCapability
+    } else if compared {
+        LinkVerdict::AtCapability
+    } else {
+        LinkVerdict::CapabilityUnknown
+    }
+}
+
 /// Pure verdict. `loaded_*` are raw maxima from telemetry/extras; `means` are (metric name, mean GB/s) pairs.
 pub fn assess(target: &LinkTarget, loaded_gen: Option<f64>, loaded_width: Option<f64>, means: &[(String, f64)]) -> LinkHealth {
+    assess_with_drives(target, loaded_gen, loaded_width, means, &[])
+}
+
+/// `assess` plus per-drive judgement of a storage target: each drive's loaded link against its own maximum. Used only
+/// when `drives_loaded` has a reading for a drive of the target; otherwise (older runs, single aggregates, unknown
+/// disks) the verdict is the cross-drive check of `assess`.
+pub fn assess_with_drives(
+    target: &LinkTarget,
+    loaded_gen: Option<f64>,
+    loaded_width: Option<f64>,
+    means: &[(String, f64)],
+    drives_loaded: &[DriveLoaded],
+) -> LinkHealth {
     let lg = norm(loaded_gen);
     let lw = norm(loaded_width);
     let caps = target.caps;
     let ref_gen = caps.slot_max_gen.or(caps.device_max_gen);
     let ref_width = caps.slot_max_width.or(caps.device_max_width);
-    let verdict = if lg.is_none() && lw.is_none() {
-        LinkVerdict::NotRecorded
-    } else {
-        let mut compared = false;
-        let mut below = false;
-        for (l, r) in [(lg, ref_gen), (lw, ref_width)] {
-            if let (Some(l), Some(r)) = (l, r) {
-                compared = true;
-                below |= l < r;
+    let mut verdict = verdict_of(lg, lw, ref_gen, ref_width);
+    let mut drives = Vec::new();
+    let loaded_of = |disk: Option<u32>| {
+        let disk = disk?;
+        let (_, g, w) = drives_loaded.iter().find(|(d, ..)| *d == disk)?;
+        Some((norm(*g), norm(*w)))
+    };
+    let per_drive = matches!(target.subject, LinkSubject::Storage { .. })
+        && target.drives.iter().any(|d| matches!(loaded_of(d.disk), Some((g, w)) if g.is_some() || w.is_some()));
+    if per_drive {
+        drives = target.drives.clone();
+        for d in &mut drives {
+            if let Some((g, w)) = loaded_of(d.disk) {
+                d.loaded_gen = g;
+                d.loaded_width = w;
+                d.verdict = verdict_of(g, w, d.max_gen, d.max_width);
             }
         }
-        if below {
+        let any = |v: LinkVerdict| drives.iter().any(|d| d.verdict == v);
+        verdict = if any(LinkVerdict::BelowCapability) {
             LinkVerdict::BelowCapability
-        } else if compared {
+        } else if any(LinkVerdict::AtCapability) {
             LinkVerdict::AtCapability
-        } else {
+        } else if any(LinkVerdict::CapabilityUnknown) {
             LinkVerdict::CapabilityUnknown
-        }
-    };
+        } else {
+            LinkVerdict::NotRecorded
+        };
+    }
+    let not_recorded_reason = (verdict == LinkVerdict::NotRecorded).then_some(target.not_recorded);
     let is_gpu = matches!(target.subject, LinkSubject::Gpu { .. });
     let lt = |s: Option<u32>, d: Option<u32>| matches!((s, d), (Some(s), Some(d)) if s < d);
     let slot_limited =
@@ -197,7 +350,17 @@ pub fn assess(target: &LinkTarget, loaded_gen: Option<f64>, loaded_width: Option
             throughput.push(LinkThroughput { name, gbs: *gbs, theoretical_gbs: theoretical, pct });
         }
     }
-    LinkHealth { subject: target.subject.clone(), loaded_gen: lg, loaded_width: lw, caps, verdict, slot_limited, throughput }
+    LinkHealth {
+        subject: target.subject.clone(),
+        loaded_gen: lg,
+        loaded_width: lw,
+        caps,
+        verdict,
+        slot_limited,
+        throughput,
+        not_recorded_reason,
+        drives,
+    }
 }
 
 /// Approximate per-direction GB/s of one lane after line encoding.
@@ -241,7 +404,10 @@ impl LinkHealth {
     pub fn summary_line(&self) -> String {
         let label = self.label();
         let mut s = if self.verdict == LinkVerdict::NotRecorded {
-            format!("PCIe link{label}: not recorded under load")
+            match self.not_recorded_reason {
+                Some(r) => format!("PCIe link{label}: not recorded under load ({})", r.text()),
+                None => format!("PCIe link{label}: not recorded under load"),
+            }
         } else {
             format!("PCIe link{label}: {} under load", self.loaded())
         };
@@ -273,6 +439,7 @@ impl LinkHealth {
         }
         let loaded = self.loaded();
         let c = &self.caps;
+        let below = |d: &DriveLink| d.verdict == LinkVerdict::BelowCapability;
         Some(match self.subject {
             LinkSubject::Gpu { .. } if c.slot_max_gen.is_some() || c.slot_max_width.is_some() => format!(
                 "PCIe link ran below the slot's capability under load: {loaded} vs {}. Check card seating, the BIOS PCIe setting and any riser.",
@@ -282,6 +449,27 @@ impl LinkHealth {
                 "PCIe link ran below the GPU's capability under load: {loaded} vs {} (the slot may be the limit).",
                 link_text(c.device_max_gen, c.device_max_width)
             ),
+            LinkSubject::Storage { .. } if self.drives.len() >= 2 && self.drives.iter().any(below) => {
+                let list: Vec<String> = self
+                    .drives
+                    .iter()
+                    .enumerate()
+                    .filter(|(_, d)| below(d))
+                    .map(|(i, d)| {
+                        let who = d.disk.map_or_else(|| format!("drive {}", i + 1), |n| format!("PhysicalDrive{n}"));
+                        let model = if d.model.is_empty() { String::new() } else { format!(" ({})", d.model) };
+                        format!(
+                            "{who}{model} {} vs {}",
+                            link_text(d.loaded_gen, d.loaded_width),
+                            link_text(d.max_gen, d.max_width)
+                        )
+                    })
+                    .collect();
+                format!(
+                    "NVMe link ran below the drive's capability under load: {} (the slot may be the limit).",
+                    list.join("; ")
+                )
+            }
             LinkSubject::Storage { .. } => format!(
                 "NVMe link ran below the drive's capability under load: {loaded} vs {} (the slot may be the limit).",
                 link_text(c.device_max_gen, c.device_max_width)
@@ -399,14 +587,15 @@ pub fn link_change_of(items: &[LoadedLink]) -> Option<LinkChange> {
     Some(LinkChange { subject: first.subject.clone(), links })
 }
 
-/// Target plus normalised loaded gen / width.
-type LoadedParts = (LinkTarget, Option<u32>, Option<u32>);
+/// Target, normalised loaded gen / width, and (only when asked for) the per-drive loaded maxima.
+type LoadedParts = (LinkTarget, Option<u32>, Option<u32>, Vec<DriveLoaded>);
 
 pub(crate) const LINK_MAX_SQL: &str = "SELECT MAX(value) FROM telemetry WHERE run_id = ?1 AND channel = ?2";
 
 impl Store {
     /// devices_json -> link_target -> max gen/width (normalised), no means query. Ok(None) exactly when link_health would.
-    fn loaded_link(&self, id: RunId) -> Result<Option<LoadedParts>, StoreError> {
+    /// `with_drives` also reads the per-drive extras of a storage run (link_change does not need them).
+    fn loaded_link(&self, id: RunId, with_drives: bool) -> Result<Option<LoadedParts>, StoreError> {
         let Some(json) = self.run_devices_json(id)? else { return Ok(None) };
         let Ok(v) = serde_json::from_str::<Value>(&json) else { return Ok(None) };
         let Some(target) = link_target(&v) else { return Ok(None) };
@@ -417,6 +606,7 @@ impl Store {
                 |r| r.get::<_, Option<f64>>(0),
             )?)
         };
+        let mut drives_loaded: Vec<DriveLoaded> = Vec::new();
         let (gen_max, width_max) = match &target.source {
             LoadedSource::Telemetry { gen_channel, width_channel } => (max_channel(gen_channel)?, max_channel(width_channel)?),
             LoadedSource::Extras => {
@@ -438,11 +628,36 @@ impl Store {
                         w = val;
                     }
                 }
+                if with_drives {
+                    // GLOB, not LIKE: `_` is a LIKE wildcard. A suffix that is not a disk number is skipped.
+                    let mut stmt = self.conn.prepare(
+                        "SELECT json_extract(j.value, '$.name'), MAX(json_extract(j.value, '$.value')) \
+                         FROM iterations i, json_each(i.extra_json) j \
+                         WHERE i.run_id = ?1 AND i.extra_json IS NOT NULL \
+                         AND (json_extract(j.value, '$.name') GLOB ?2 OR json_extract(j.value, '$.name') GLOB ?3) \
+                         GROUP BY 1",
+                    )?;
+                    let gen_glob = format!("{PCIE_GEN_DRIVE_PREFIX}[0-9]*");
+                    let width_glob = format!("{PCIE_WIDTH_DRIVE_PREFIX}[0-9]*");
+                    let rows = stmt.query_map(params![id, gen_glob, width_glob], |r| {
+                        Ok((r.get::<_, String>(0)?, r.get::<_, Option<f64>>(1)?))
+                    })?;
+                    let mut by_disk: std::collections::BTreeMap<u32, (Option<f64>, Option<f64>)> = Default::default();
+                    for row in rows {
+                        let (name, val) = row?;
+                        if let Some(disk) = drive_metric_disk(&name, PCIE_GEN_DRIVE_PREFIX) {
+                            by_disk.entry(disk).or_default().0 = val;
+                        } else if let Some(disk) = drive_metric_disk(&name, PCIE_WIDTH_DRIVE_PREFIX) {
+                            by_disk.entry(disk).or_default().1 = val;
+                        }
+                    }
+                    drives_loaded = by_disk.into_iter().map(|(disk, (g, w))| (disk, g, w)).collect();
+                }
                 (g, w)
             }
             LoadedSource::Unavailable => (None, None),
         };
-        Ok(Some((target, norm(gen_max), norm(width_max))))
+        Ok(Some((target, norm(gen_max), norm(width_max), drives_loaded)))
     }
 
     /// loaded_link for each id (Ok(None) skipped) -> link_change_of. Err only on a store error.
@@ -452,7 +667,7 @@ impl Store {
         }
         let mut v = Vec::new();
         for &id in ids {
-            if let Some((t, g, w)) = self.loaded_link(id)? {
+            if let Some((t, g, w, _)) = self.loaded_link(id, false)? {
                 v.push(LoadedLink { run_id: id, subject: t.subject, pcie_gen: g, width: w });
             }
         }
@@ -461,7 +676,7 @@ impl Store {
 
     /// None when the run has no devices_json or `link_target` is None.
     pub fn link_health(&self, id: RunId) -> Result<Option<LinkHealth>, StoreError> {
-        let Some((target, g, w)) = self.loaded_link(id)? else { return Ok(None) };
+        let Some((target, g, w, drives_loaded)) = self.loaded_link(id, true)? else { return Ok(None) };
         let mut means = Vec::new();
         if matches!(target.subject, LinkSubject::Gpu { .. }) {
             let mut stmt = self.conn.prepare(
@@ -481,7 +696,7 @@ impl Store {
                 }
             }
         }
-        Ok(Some(assess(&target, g.map(f64::from), w.map(f64::from), &means)))
+        Ok(Some(assess_with_drives(&target, g.map(f64::from), w.map(f64::from), &means, &drives_loaded)))
     }
 }
 
@@ -490,7 +705,136 @@ mod tests {
     use super::*;
 
     fn target(caps: LinkCaps) -> LinkTarget {
-        LinkTarget { subject: LinkSubject::Gpu { name: "RTX".into() }, source: LoadedSource::Unavailable, caps }
+        LinkTarget {
+            subject: LinkSubject::Gpu { name: "RTX".into() },
+            source: LoadedSource::Unavailable,
+            caps,
+            drives: Vec::new(),
+            not_recorded: NotRecordedReason::NoSamples,
+        }
+    }
+
+    fn dl(disk: u32, model: &str, max: (u32, u32)) -> DriveLink {
+        DriveLink {
+            disk: Some(disk),
+            model: model.into(),
+            max_gen: Some(max.0),
+            max_width: Some(max.1),
+            loaded_gen: None,
+            loaded_width: None,
+            verdict: LinkVerdict::NotRecorded,
+        }
+    }
+
+    fn storage(drives: Vec<DriveLink>) -> LinkTarget {
+        let caps = LinkCaps {
+            device_max_gen: drives.iter().filter_map(|d| d.max_gen).min(),
+            device_max_width: drives.iter().filter_map(|d| d.max_width).min(),
+            ..LinkCaps::default()
+        };
+        LinkTarget {
+            subject: LinkSubject::Storage { drives: drives.len() },
+            source: LoadedSource::Extras,
+            caps,
+            drives,
+            not_recorded: NotRecordedReason::NoSamples,
+        }
+    }
+
+    #[test]
+    fn not_recorded_reason_texts() {
+        use NotRecordedReason::*;
+        assert_eq!(NoSensorData.text(), "no GPU sensor data: NVML unavailable or sensors off");
+        assert_eq!(NoMatchingSensor.text(), "no NVML sensor matched this GPU");
+        assert_eq!(BeforeLinkCapture.text(), "recorded before Stressbench captured the PCIe link");
+        assert_eq!(LinkUnreadable.text(), "the drive's PCIe link could not be read");
+        assert_eq!(NoSamples.text(), "no usable link reading under load");
+    }
+
+    #[test]
+    fn drive_metric_disk_parses_digits_only() {
+        assert_eq!(drive_metric_disk("pcie_gen_d12", PCIE_GEN_DRIVE_PREFIX), Some(12));
+        assert_eq!(drive_metric_disk("pcie_gen_d", PCIE_GEN_DRIVE_PREFIX), None);
+        assert_eq!(drive_metric_disk("pcie_gen_d1x", PCIE_GEN_DRIVE_PREFIX), None);
+        assert_eq!(drive_metric_disk("pcie_gen_d+1", PCIE_GEN_DRIVE_PREFIX), None);
+        assert_eq!(drive_metric_disk("pcie_width_d3", PCIE_GEN_DRIVE_PREFIX), None);
+        assert_eq!(drive_metric_disk("pcie_width_d3", PCIE_WIDTH_DRIVE_PREFIX), Some(3));
+    }
+
+    #[test]
+    fn unknown_disk_in_drives_loaded_falls_back_to_the_aggregate_verdict() {
+        let t = storage(vec![dl(1, "A", (4, 4)), dl(2, "B", (3, 4))]);
+        // Aggregate is the minimum (Gen3 x4) = the lowest maximum: At, as `assess` says; disk 9 is not a target drive.
+        let h = assess_with_drives(&t, Some(3.0), Some(4.0), &[], &[(9, Some(1.0), Some(1.0))]);
+        assert_eq!(h.verdict, LinkVerdict::AtCapability);
+        assert!(h.drives.is_empty());
+        assert_eq!(h, assess(&t, Some(3.0), Some(4.0), &[]));
+        // A matching disk whose values are all rejected by norm does not switch to per-drive mode either.
+        let h = assess_with_drives(&t, Some(3.0), Some(4.0), &[], &[(1, Some(0.0), Some(f64::NAN))]);
+        assert!(h.drives.is_empty());
+        assert_eq!(h.verdict, LinkVerdict::AtCapability);
+    }
+
+    #[test]
+    fn per_drive_judgement_names_the_hidden_drive() {
+        let t = storage(vec![dl(1, "Fast", (4, 4)), dl(2, "Slow", (3, 4))]);
+        let loaded = [(1, Some(3.0), Some(4.0)), (2, Some(3.0), Some(4.0))];
+        let h = assess_with_drives(&t, Some(3.0), Some(4.0), &[], &loaded);
+        assert_eq!(h.verdict, LinkVerdict::BelowCapability);
+        assert_eq!(h.drives[0].verdict, LinkVerdict::BelowCapability);
+        assert_eq!(h.drives[1].verdict, LinkVerdict::AtCapability);
+        assert_eq!((h.drives[0].loaded_gen, h.drives[0].loaded_width), (Some(3), Some(4)));
+        assert_eq!(
+            h.warning().unwrap(),
+            "NVMe link ran below the drive's capability under load: PhysicalDrive1 (Fast) Gen3 x4 vs Gen4 x4 (the slot may be the limit)."
+        );
+    }
+
+    #[test]
+    fn per_drive_warning_without_model_or_disk_and_with_two_below() {
+        let mut unnumbered = dl(0, "M", (4, 4));
+        unnumbered.disk = None;
+        let t = storage(vec![dl(5, "", (4, 8)), unnumbered]);
+        let mut h = assess_with_drives(&t, Some(3.0), Some(4.0), &[], &[(5, Some(3.0), Some(4.0))]);
+        // The second drive has no loaded entry (a drive without a disk number cannot match one): not listed.
+        assert_eq!(h.drives[1].verdict, LinkVerdict::NotRecorded);
+        assert_eq!(
+            h.warning().unwrap(),
+            "NVMe link ran below the drive's capability under load: PhysicalDrive5 Gen3 x4 vs Gen4 x8 (the slot may be the limit)."
+        );
+        // Both below, the unnumbered one named by position.
+        h.drives[1].verdict = LinkVerdict::BelowCapability;
+        h.drives[1].loaded_gen = Some(2);
+        h.drives[1].loaded_width = Some(4);
+        assert!(
+            h.warning().unwrap().contains(": PhysicalDrive5 Gen3 x4 vs Gen4 x8; drive 2 (M) Gen2 x4 vs Gen4 x4 (the slot"),
+            "{:?}",
+            h.warning()
+        );
+    }
+
+    #[test]
+    fn per_drive_unknown_maximum_is_capability_unknown_not_the_cross_drive_verdict() {
+        let mut unknown = dl(1, "U", (4, 4));
+        unknown.max_gen = None;
+        unknown.max_width = None;
+        let t = storage(vec![unknown, dl(2, "V", (3, 4))]);
+        // Aggregate Gen2 x2 would be Below by the old check; per drive only disk 1 has readings and no maximum.
+        let h = assess_with_drives(&t, Some(2.0), Some(2.0), &[], &[(1, Some(4.0), Some(4.0))]);
+        assert_eq!(h.verdict, LinkVerdict::CapabilityUnknown);
+        assert_eq!(h.drives[0].verdict, LinkVerdict::CapabilityUnknown);
+        assert_eq!(h.drives[1].verdict, LinkVerdict::NotRecorded);
+        assert_eq!(h.warning(), None);
+    }
+
+    #[test]
+    fn not_recorded_reason_only_when_not_recorded() {
+        let mut t = target(LinkCaps::default());
+        t.not_recorded = NotRecordedReason::NoMatchingSensor;
+        let h = assess(&t, None, None, &[]);
+        assert_eq!(h.not_recorded_reason, Some(NotRecordedReason::NoMatchingSensor));
+        assert!(h.summary_line().starts_with("PCIe link (RTX): not recorded under load (no NVML sensor matched this GPU)"));
+        assert_eq!(assess(&t, Some(4.0), Some(8.0), &[]).not_recorded_reason, None);
     }
 
     #[test]

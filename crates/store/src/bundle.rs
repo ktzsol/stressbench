@@ -8,6 +8,7 @@ use serde::Serialize;
 use serde_json::Value;
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
 
 /// `bundle_meta.format` of every bundle.
 pub const BUNDLE_FORMAT: &str = "stressbench-bundle";
@@ -534,7 +535,13 @@ pub fn read_bundle_info(path: &Path) -> Result<BundleInfo, StoreError> {
         Err(e) => return Err(bundle_err(format!("cannot read {}: {e}", path.display()))),
     }
     let conn = open_for_read(path)?;
-    info_from(&conn).map_err(|e| match e {
+    validate_bundle(&conn)
+}
+
+/// Validate an open bundle connection (format, quick_check, bundle and schema version) and list its runs; a SQLite
+/// error while reading it means a corrupt bundle.
+pub(crate) fn validate_bundle(conn: &Connection) -> Result<BundleInfo, StoreError> {
+    info_from(conn).map_err(|e| match e {
         StoreError::Sqlite(e) => corrupt(e),
         other => other,
     })
@@ -543,22 +550,37 @@ pub fn read_bundle_info(path: &Path) -> Result<BundleInfo, StoreError> {
 // ---------------------------------------------------------------------------------------------------------------
 // Export and import
 
-/// Writable temporary copy of a bundle, deleted on drop. Imports read from this copy so the user's file is never
-/// opened for writing (a read-only bundle must import, and no lock is taken on it).
-struct TempCopy(PathBuf);
+/// Writable temporary copy of a bundle, deleted on drop. Imports and `Store::open_bundle` read from this copy so the
+/// user's file is never opened for writing (a read-only bundle must open, and no lock is taken on it).
+pub(crate) struct TempCopy(PathBuf);
 
 impl TempCopy {
-    /// Copy `src` byte-for-byte (not `fs::copy`, which would carry a read-only attribute over) and migrate the copy
-    /// to the current schema when `migrate` is set.
-    fn new(src: &Path, migrate: bool) -> Result<Self, StoreError> {
+    /// Copy `src` byte-for-byte (not `fs::copy`, which would carry a read-only attribute over), together with a
+    /// `<src>-wal` sibling when one exists, and migrate the copy to the current schema when `migrate` is set.
+    pub(crate) fn new(src: &Path, migrate: bool) -> Result<Self, StoreError> {
+        static NEXT: AtomicU64 = AtomicU64::new(0);
         let nanos = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |d| d.as_nanos());
-        let path = std::env::temp_dir().join(format!("stressbench-import-{}-{nanos}.{BUNDLE_EXTENSION}", std::process::id()));
+        let n = NEXT.fetch_add(1, Ordering::Relaxed);
+        let path = std::env::temp_dir()
+            .join(format!("stressbench-import-{}-{nanos}-{n}.{BUNDLE_EXTENSION}", std::process::id()));
         let copy = Self(path);
         {
             let cerr = |e: std::io::Error| bundle_err(format!("cannot copy {}: {e}", src.display()));
             let mut from = std::fs::File::open(src).map_err(cerr)?;
             let mut to = std::fs::OpenOptions::new().write(true).create_new(true).open(&copy.0).map_err(cerr)?;
             std::io::copy(&mut from, &mut to).map_err(cerr)?;
+            let sibling = |p: &Path| {
+                let mut w = p.as_os_str().to_owned();
+                w.push("-wal");
+                PathBuf::from(w)
+            };
+            let wal = sibling(src);
+            if wal.exists() {
+                let mut from = std::fs::File::open(&wal).map_err(cerr)?;
+                let mut to =
+                    std::fs::OpenOptions::new().write(true).create_new(true).open(sibling(&copy.0)).map_err(cerr)?;
+                std::io::copy(&mut from, &mut to).map_err(cerr)?;
+            }
         }
         if migrate {
             let mut conn = Connection::open(&copy.0)?;
@@ -566,6 +588,12 @@ impl TempCopy {
             drop(conn);
         }
         Ok(copy)
+    }
+}
+
+impl TempCopy {
+    pub(crate) fn path(&self) -> &Path {
+        &self.0
     }
 }
 

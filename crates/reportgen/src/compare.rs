@@ -3,10 +3,18 @@
 use crate::doc::{Bar, Block};
 use crate::run::footer;
 use crate::Meta;
+use store::compare::CompareNote;
 use store::{BenchRegressionReport, RegressionReport};
 use store::compare::{CAVEAT, CompareReport, GROUP_COLUMNS, THERMAL_COLUMNS, THERMAL_COMPARE_NOTE, group_cells, thermal_cells};
 
-fn regression_blocks(reg: Result<&RegressionReport, &str>) -> Vec<Block> {
+/// The regression report's own notes (dropped runs, unmatched labels) as one list, leaving out the texts the page
+/// already shows from the compare report's notes (`shown`).
+fn new_notes(notes: &[CompareNote], shown: &[String]) -> Option<Block> {
+    let items: Vec<String> = notes.iter().map(ToString::to_string).filter(|t| !shown.contains(t)).collect();
+    (!items.is_empty()).then_some(Block::List(items))
+}
+
+fn regression_blocks(reg: Result<&RegressionReport, &str>, shown: &[String]) -> Vec<Block> {
     let heading = Block::Heading("Peak before regression (clock-normalised)".into());
     let r = match reg {
         Ok(r) => r,
@@ -33,6 +41,7 @@ fn regression_blocks(reg: Result<&RegressionReport, &str>) -> Vec<Block> {
     if !missing.is_empty() {
         b.push(Block::List(missing));
     }
+    b.extend(new_notes(&r.notes, shown));
     if let Some(m) = &r.mixed {
         b.push(Block::Warn(m.clone()));
     }
@@ -48,7 +57,7 @@ pub(crate) enum RegSection<'a> {
 }
 
 /// The per-headline regression section of a benchmark comparison: one table per headline score.
-fn bench_regression_blocks(reg: Result<&BenchRegressionReport, &str>) -> Vec<Block> {
+fn bench_regression_blocks(reg: Result<&BenchRegressionReport, &str>, shown: &[String]) -> Vec<Block> {
     let heading = Block::Heading("Peak before regression (headline scores)".into());
     let r = match reg {
         Ok(r) => r,
@@ -79,6 +88,7 @@ fn bench_regression_blocks(reg: Result<&BenchRegressionReport, &str>) -> Vec<Blo
     if r.headlines.iter().any(|h| h.progression.peak_before_regression.is_some()) {
         b.push(Block::Para("(peak) = peak before the first regression".into()));
     }
+    b.extend(new_notes(&r.notes, shown));
     if let Some(m) = &r.mixed {
         b.push(Block::Warn(m.clone()));
     }
@@ -92,8 +102,9 @@ pub(crate) fn compare_blocks(c: &CompareReport, reg: Option<RegSection>, meta: &
     if let Some(m) = &c.mixed {
         b.push(Block::Warn(m.clone()));
     }
-    if !c.notes.is_empty() {
-        b.push(Block::List(c.notes.iter().map(ToString::to_string).collect()));
+    let shown: Vec<String> = c.notes.iter().map(ToString::to_string).collect();
+    if !shown.is_empty() {
+        b.push(Block::List(shown.clone()));
     }
     b.push(Block::Table {
         head: GROUP_COLUMNS.iter().map(|h| (*h).to_string()).collect(),
@@ -181,10 +192,10 @@ pub(crate) fn compare_blocks(c: &CompareReport, reg: Option<RegSection>, meta: &
         b.push(Block::Para(THERMAL_COMPARE_NOTE.to_string()));
     }
     if let Some(reg) = reg {
-        b.extend(regression_blocks(reg));
+        b.extend(regression_blocks(reg, &shown));
     }
     if let Some(reg) = bench_reg {
-        b.extend(bench_regression_blocks(reg));
+        b.extend(bench_regression_blocks(reg, &shown));
     }
     b.push(footer(meta));
     (title, b)

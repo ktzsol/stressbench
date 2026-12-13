@@ -85,7 +85,7 @@ stressbench compare 3 4 7 9
 
 `compare` groups the selected runs by label and prints one row per group: the number of runs, the number of
 repeats `n`, verification errors, the `score`, the mean throughput, the 95% confidence interval as a percentage of the
-mean (`±CI95`), the coefficient of variation (`CV`), min, max, and the change against the baseline group.
+mean (`95% CI`), the coefficient of variation (`CV`), min, max, and the change against the baseline group.
 
 - With run ids, those runs are compared. Without them, `--workload`, `--label` and `--mode` select runs. Repeat
   `--label` to choose groups: the order of the flags is the order of the rows.
@@ -250,9 +250,9 @@ telemetry into baseline, load and cooldown.
   so idle-phase telemetry does not change them. The suite report's peak temperature may still include a reading from the
   cooldown; it is not clipped yet.
 - `soak` is not part of the configuration key for `compare`, `regress` and `track`, because it does not change throughput.
-- The CLI `telemetry summary (load phase)` covers the load only; the GUI charts show everything.
+- The CLI `sensors summary (load phase)` covers the load only; the GUI charts show everything.
 
-Without telemetry channels the phases record nothing, and the CLI and GUI warn. The run report shows a `Soak` configuration
+Without sensor channels the phases record nothing, and the CLI and GUI warn. The run report shows a `Soak` configuration
 row (`idle baseline`, `cooldown`) when the phases were set.
 
 ## Thermal analysis
@@ -300,9 +300,10 @@ cooldown phases.
 
 ### Comparing thermal results
 
-`compare`, `report compare` and the GUI Compare page show one thermal row per compared run and subject (baseline and
-steady temperature, rise, over ambient (when a room temperature was entered), time to steady, °C/W, cooldown) under
-the comparison table. Only runs recorded with a soak (an idle baseline or a cooldown) get a row. `vs baseline` is the change of °C/W against the mean °C/W of the baseline group's
+`compare`, `report compare` and the Compare page of the History tab show one thermal row per compared run and
+subject (baseline and steady temperature, rise, over ambient (when a room temperature was entered), time to steady,
+°C/W, cooldown) under the comparison table. Only runs recorded with a soak (an idle baseline or a cooldown) get a
+row. `vs baseline` is the change of °C/W against the mean °C/W of the baseline group's
 steady runs for the same subject; only runs with an idle baseline have a °C/W, and a run that did not reach steady state
 is marked `(not steady)`, gets no `vs baseline` and is left out of the baseline mean. Compare runs that started from the
 same idle state, fan profile and room temperature. The GUI table shows the steady temperature, rise, °C/W and
@@ -352,7 +353,7 @@ view them.
 For a run of a `gpu.*` or NVMe `storage.*` workload, or a `sys.*` run with a GPU role, Stressbench judges the PCIe link of the stressed device. Nothing is stored for it: the verdict is recomputed whenever you view the run, so older runs show it too wherever the data was recorded. It appears in the `run` summary, the run report and the GUI History detail.
 
 - **GPU.** The link seen under load (the highest generation and width the NVML telemetry reported during the run) is compared with the slot's best link (NVML, the lower of the GPU's and the host's capability). If the GPU supports more than the slot allows, a note says so.
-- **Storage.** The worst link seen across the drives during the iterations is compared with the drives' own maximum (the lowest maximum among the drives that report one). The slot's maximum is not known for NVMe, so a lower link may be a slot limit as well as a fault.
+- **Storage.** Each drive's link seen under load is compared with that drive's own maximum, and the run's verdict is the worst of the drive verdicts. Older runs that recorded only one link across all drives compare the worst link seen with the lowest maximum among the drives that report one. The slot's maximum is not known for NVMe, so a lower link may be a slot limit as well as a fault.
 - **Idle links drop speed.** Links save power by running slow at idle, so only the maximum seen under load counts, never the first sample.
 - **Below capability** is an informational warning. It never fails a run.
 - **"Not recorded" is not "ok".** When no link sample or capability was recorded the line says so, and no verdict is given.
@@ -503,7 +504,9 @@ has thermal results, the comparison report also contains a Thermal table.
 - Without `--out`, the report goes to a new file in `%LOCALAPPDATA%\Stressbench\reports` and its path is printed.
   File names are `run-<id>-<time>`, `suite-<id>-<time>` and `compare-<workload>-<time>`. `--out -` writes to standard output.
 - In the GUI, a run's detail page in History (click its run id or workload; "← Back" returns to the list) and the
-  Compare page have an **Export** menu (HTML, Markdown) that write into the same reports folder.
+  Compare page of the History tab have an **Export** menu (HTML, Markdown) that write into the same reports folder. An
+  exported run report lists the run's `result.*` values (for example the plateau and cliff of `storage.sustained`, or
+  the rates of `gpu.pcie`) per repeat in a Results section; suite reports do not.
 
 Reports contain the system information of the run (CPU model, GPUs, firmware strings). Check a report before you share
 it.

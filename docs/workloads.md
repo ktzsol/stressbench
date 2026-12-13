@@ -516,12 +516,12 @@ Failure modes:
 Limitations:
 
 - The run total of a `sys.*` run has no reference clock: the clock MHz and ops-per-MHz columns are omitted, and a drop
-  of the mixed total points to the per-role drift lines (History and the run report; the live view shows the run
-  total only). Per-role drift classifies a drop with the CPU role's effective clock (pinned runs only: it is the active
-  clock of the cores the CPU role's workers ran on) and the GPU role's NVML clock; the memory role has no reference
-  clock. A pinned `sys.*` run with a CPU role gets a per-core quality map of the CPU role's workers; cores used only
-  by the other roles show no iterations. When CPU-role workers share SMT siblings with another role's workers, the per-core
-  clock and power telemetry reflects both roles.
+  of the mixed total points to the per-role drift lines (History, the run report and the end of a stored CLI run, not
+  with `--no-store`; the live view shows the run total only). Per-role drift classifies a drop with the CPU role's
+  effective clock (pinned runs only: it is the active clock of the cores the CPU role's workers ran on) and the GPU
+  role's NVML clock; the memory role has no reference clock. A pinned `sys.*` run with a CPU role gets a per-core
+  quality map of the CPU role's workers; cores used only by the other roles show no iterations. When CPU-role workers
+  share SMT siblings with another role's workers, the per-core clock and power telemetry reflects both roles.
 - Compare and regression use the run total of all roles, so a change in one role is diluted by the others. The
   configuration key uses each role's resolved sub-parameters (an omitted sub-parameter equals its default set
   explicitly), the stressed GPU's identity (`gpu_device` itself is not compared) and the memory role's effective page
@@ -628,19 +628,22 @@ Writes a large test file that is NOT prefilled sequentially exactly ONCE, in win
 window), and records the MiB/s of every window to find the SLC-cache cliff: the first sustained drop (confirm
 consecutive windows) below drop_pct percent of the plateau, where the plateau is the maximum median of the last three
 windows, first set at the 3rd window, so caches smaller than three windows are missed (use a smaller window_mib).
-After the write pass the remaining iterations only read the file back, verifying everything (no further endurance
-use). The results are the result.* metrics of the latest iteration (plateau_mibs, cliff_detected, cliff_gib,
-post_cliff_mibs, write_pass_complete, first_pass_gib); the engine's headline MiB/s mixes write windows and read-back
-windows, so it is NOT the write speed. Use --repeats 1 or stress mode: each repeat re-creates the file, with a cache
-drained by the previous repeat. During the write pass verification re-reads only 1 in 64 blocks; full verification
-needs one complete read-back pass (for example --iterations = 2 x file_mib / window_mib). file_mib (default 65536 = 64
+When the whole file is written, one untimed check reads it all back and verifies every block (no further
+endurance use), and the workload ends there, even if a timed or stress run's time limit has not been reached. The
+headline MiB/s is the write speed of the windows written. The results are the result.* metrics of the latest
+iteration (plateau_mibs, cliff_detected, cliff_gib, post_cliff_mibs, write_pass_complete, first_pass_gib). A run
+stopped, or cut by its time limit or --iterations, before the file is fully written reports the speed of what it
+wrote, with write_pass_complete = 0 and without the full check. Use --repeats 1 or stress mode: each repeat
+re-creates the file, with a cache drained by the previous repeat. During the write pass verification re-reads only 1
+in 64 blocks; the final check re-reads all of them. file_mib (default 65536 = 64
 GiB) is written once per repeat and counts against drive endurance. Idle the drive first, since SLC caches recover
 when idle; dynamic SLC caches scale with free space, so a cliff may not appear within file_mib. Runs with one worker
 only (the drive's cache is shared). The file is created with SetFileValidData when the process is elevated
 (SeManageVolumePrivilege), which skips zeroing: not-yet-written ranges then hold stale disk contents. The workload
-never reads a block it did not write and the file is deleted on close, but after a crash or power loss it survives in
-the temp directory (user-ACL'd) with that stale data in its unwritten tail. result.valid_data_preset = 1 confirms the
-preset was applied; 0 means it was not (not elevated, or the file system refused), which can roughly halve the
+never reads a block it did not write and the file is deleted on close. After a crash or power loss it stays in the
+test directory (the temp directory by default, which is user-ACL'd) with that stale data in its unwritten tail
+until the next storage run in the same directory deletes it (a leftover that no running process holds open).
+result.valid_data_preset = 1 confirms the preset was applied; 0 means it was not (not elevated, or the file system refused), which can roughly halve the
 measured write speed, so plateau and cliff results are then not representative.
 
 Stresses: SSD write cache (SLC) · sustained writes · high drive heat.

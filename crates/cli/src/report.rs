@@ -1093,7 +1093,7 @@ pub enum ExportWhat {
     Repeats,
     /// One row per iteration (can be large).
     Iterations,
-    /// One row per telemetry reading (can be large).
+    /// One row per sensor reading (can be large).
     Telemetry,
 }
 
@@ -1470,7 +1470,7 @@ pub fn core_map_text(m: &store::CoreMap, ops_unit: &str) -> String {
         let _ = writeln!(out, "{t}");
     }
     if !m.has_req_clock {
-        out.push_str("stretch n/a: needs requested-clock telemetry (AMD Zen through PawnIO)\n");
+        out.push_str("stretch n/a: needs a requested-clock sensor (AMD Zen through PawnIO)\n");
     }
     let _ = writeln!(
         out,
@@ -2095,7 +2095,7 @@ mod tests {
         assert!(t.contains("a *"), "{t}");
         assert!(t.contains("Peak before regression: a ("), "{t}");
         assert!(t.contains("first regression: b — REGRESSION (clock held or rose)"), "{t}");
-        assert!(t.contains("run 3: no reference clock in 3/3 repeats (no clock telemetry channel)"), "{t}");
+        assert!(t.contains("run 3: no reference clock in 3/3 repeats (no clock sensor channel)"), "{t}");
         assert!(!t.contains("run 1:"));
         assert!(t.contains("score") && t.contains("10,000") && t.contains("100 FLOP/s"), "{t}");
         assert_eq!(t.matches(&store::score::reference_note()).count(), 1, "{t}");
@@ -2181,7 +2181,7 @@ mod tests {
         assert!(t.lines().next().unwrap().ends_with(" · interrupted"), "{t}");
         assert!(t.contains("suspect core 1: the run was interrupted while this core was loaded"), "{t}");
         assert!(t.contains("unattributed: verify 2 · workload 1 · hardware 4 (memory/uncore or no core)"), "{t}");
-        assert!(t.contains("stretch n/a: needs requested-clock telemetry"), "{t}");
+        assert!(t.contains("stretch n/a: needs a requested-clock sensor"), "{t}");
         assert!(t.contains("2 error events could not be read and are not counted"), "{t}");
         assert!(row_of(&t, "1").contains("suspect"), "{t}");
     }
@@ -2856,15 +2856,15 @@ mod tests {
         let want = "Benchmark bench.cpu — headline scores of 2 configs (drop ≥ 2 %)\n\
 \n\
 Single-thread\n\
-\x20 Config    n  score ± CI95  Δ score vs peak %  verdict\n\
-\x20 before *  3  10,120 ±0.5%                  —  baseline\n\
-\x20 after     3   9,700 ±0.5%              -4.15  regression\n\
+\x20 Config    n  score ± 95% CI  Δ score vs peak %  verdict\n\
+\x20 before *  3    10,120 ±0.5%                  —  baseline\n\
+\x20 after     3     9,700 ±0.5%              -4.15  regression\n\
 \x20 Peak before regression: before (10,120); first regression: after — regression\n\
 \n\
 Multi-thread\n\
-\x20 Config  n  score ± CI95  Δ score vs peak %  verdict\n\
-\x20 before  3  20,000 ±0.1%                  —  baseline\n\
-\x20 after   3  20,000 ±0.1%              +0.00  no significant change\n\
+\x20 Config  n  score ± 95% CI  Δ score vs peak %  verdict\n\
+\x20 before  3    20,000 ±0.1%                  —  baseline\n\
+\x20 after   3    20,000 ±0.1%              +0.00  no significant change\n\
 \x20 No regression detected; peak: before\n";
         let t = bench_regress_text(&r);
         assert_eq!(t, format!("{want}{}\n", store::score::reference_note()), "{t}");
@@ -2881,7 +2881,7 @@ Multi-thread\n\
         ]);
         let t = bench_regress_text(&r);
         let lines: Vec<&str> = t.lines().collect();
-        assert!(lines.contains(&"  b       0             —                  —  skipped (not supported)"), "{t}");
+        assert!(lines.contains(&"  b       0               —                  —  skipped (not supported)"), "{t}");
         assert_eq!(lines.iter().filter(|l| **l == "  No regression detected; peak: a").count(), 2, "{t}");
         assert!(lines.contains(&"  b       3  20,000 * ±0.1%              +0.00  no significant change"), "{t}");
         assert_eq!(t.matches(CAVEAT_LEGEND).count(), 1, "{t}");

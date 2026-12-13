@@ -288,6 +288,30 @@ fn raster_run_excludes_the_first_frame_of_each_batch_and_persists() {
     assert_eq!(db.store.frame_times(id).unwrap().as_ref(), Some(&f));
 }
 
+#[test]
+fn frame_times_cover_only_the_iterations_that_carry_a_histogram() {
+    let mut db = Db::new();
+    let plain = || vec![Metric { name: "m".into(), unit: "u".into(), value: 1.0 }];
+    let mixed = db.record(
+        started("gpu.raster"),
+        vec![],
+        vec![steady_batch(), plain(), steady_batch(), Vec::new(), steady_batch(), plain()],
+    );
+    let all = db.record(started("gpu.raster"), vec![], vec![steady_batch(), steady_batch(), steady_batch()]);
+    let f = db.store.frame_times(mixed).unwrap().expect("frame times");
+    assert_eq!(f.iterations, 3);
+    assert_eq!(f.stats.frames, 180 - 3);
+    assert!((f.stats.p50_ms - 0.32).abs() < 0.32 * 0.05, "{}", f.stats.p50_ms);
+    // Same frames, same statistics as the run that has a histogram in every iteration.
+    assert_eq!(Some(&f), db.store.frame_times(all).unwrap().as_ref());
+    // Persisted == scanned.
+    db.set_derived(mixed, None);
+    assert_eq!(db.store.frame_times(mixed).unwrap().as_ref(), Some(&f));
+    // A run where no iteration has one has no frame times.
+    let none = db.record(started("gpu.raster"), vec![], vec![plain(), Vec::new()]);
+    assert_eq!(db.store.frame_times(none).unwrap(), None);
+}
+
 fn check_fixtures(workload: &str, fixtures: &[&[(&str, f64)]; 3], resolvable: bool) {
     let verdict = |f: &FrameTimes, what: &str| {
         let s = &f.stats;

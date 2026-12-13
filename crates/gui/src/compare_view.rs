@@ -804,7 +804,7 @@ mod tests {
         assert_eq!(THERMAL_HEADERS.len(), store::compare::THERMAL_COLUMNS.len());
         assert_eq!(GROUP_SHOWN.len(), 8);
         assert!(GROUP_SHOWN.iter().all(|&j| j < GROUP_COLUMNS.len()));
-        assert_eq!(GROUP_COLUMNS[GROUP_SHOWN[6]], "±CI95");
+        assert_eq!(GROUP_COLUMNS[GROUP_SHOWN[6]], "95% CI");
         assert_eq!(GROUP_HEADERS[GROUP_SHOWN[6]], "95% CI");
         assert_eq!(GROUP_COLUMNS[GROUP_SHOWN[GROUP_SHOWN.len() - 1]], "vs baseline");
         assert_eq!(GROUP_COLUMNS[GROUP_SHOWN[5]], "mean");

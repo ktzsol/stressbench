@@ -248,7 +248,7 @@ struct RunArgs {
     /// Stop on first error (default: true in stress mode, false in bench mode).
     #[arg(long)]
     stop_on_error: Option<bool>,
-    /// Telemetry sampling interval.
+    /// Sensor sampling interval.
     #[arg(long, default_value = "500ms", value_parser = humantime::parse_duration)]
     telemetry_interval: Duration,
     /// Pin worker threads to cores.
@@ -315,7 +315,7 @@ struct SourceArgs {
     /// Directory holding the PawnIO module blobs.
     #[arg(long)]
     pawnio_modules: Option<PathBuf>,
-    /// Disable telemetry (same as --telemetry none).
+    /// Disable sensors (same as --telemetry none).
     #[arg(long)]
     no_telemetry: bool,
     /// Hardware error detection.
@@ -434,8 +434,17 @@ fn registry(plugins: &[PathBuf]) -> Result<(Registry, plugin_host::PluginReport)
     Ok((r, report))
 }
 
+/// Whether `--db` names a run bundle (`.sbrun`, any case).
+fn is_bundle_path(db: &Path) -> bool {
+    db.extension().is_some_and(|e| e.eq_ignore_ascii_case(store::BUNDLE_EXTENSION))
+}
+
 /// Open the store and mark runs left behind by dead processes as interrupted, noting each on stderr.
+/// A `.sbrun` bundle opens read-only through a private copy: nothing is swept or written, the file is untouched.
 pub(crate) fn open_store(db: &Path) -> Result<Store, store::StoreError> {
+    if is_bundle_path(db) {
+        return Store::open_bundle(db);
+    }
     let mut store = Store::open(db)?;
     let marked = match store.reconcile_interrupted(&store::OsProbe) {
         Ok(runs) => runs,
@@ -494,12 +503,46 @@ where
     })
 }
 
+/// The refusal text when `cmd` would record into `db` and `db` is a run bundle, which only opens read-only.
+/// `suite run` is refused even with `--no-store`: that flag is private to the suite module, and without a refusal the
+/// suite would record into the bundle's throw-away copy.
+fn bundle_db_refusal(cmd: &Cmd, db: &Path) -> Option<String> {
+    if !is_bundle_path(db) {
+        return None;
+    }
+    let what = match cmd {
+        Cmd::Run(a) if !a.no_store => "run",
+        Cmd::Bench(b) => {
+            let common = match b {
+                BenchCmd::Cpu(c) | BenchCmd::Memory(c) => c,
+                BenchCmd::Gpu(g) => &g.common,
+                BenchCmd::Storage(s) => &s.common,
+            };
+            if common.no_store {
+                return None;
+            }
+            "bench"
+        }
+        Cmd::Suite(suite_cmd::SuiteCmd::Run(_)) => "suite run",
+        Cmd::Bundle(bundle_cmd::BundleCmd::Import { .. }) => "bundle import",
+        _ => return None,
+    };
+    let path = db.display();
+    Some(format!(
+        "--db {path} is a run bundle (.sbrun), which opens read-only: {what} cannot write to it; \
+         import it into a database first with `stressbench bundle import {path}`"
+    ))
+}
+
 fn main() -> ExitCode {
     let cli = match parse_args(std::env::args_os()) {
         Ok(c) => c,
         Err(code) => return ExitCode::from(code),
     };
     let db = cli.db.unwrap_or_else(default_db);
+    if let Some(msg) = bundle_db_refusal(&cli.cmd, &db) {
+        return ExitCode::from(exit_value(Err(msg)));
+    }
     engine::panic_log::install(db.parent().map(|p| p.join("panic.log")));
     let res = match cli.cmd {
         Cmd::List { plugins } => cmd_list(&plugins),
@@ -863,7 +906,7 @@ fn open_cpu(modules: Option<&Path>, quiet: bool) -> Result<Box<dyn TelemetryProv
     let p = telemetry::cpu::open_cpu_provider(&resolve_module_dir(modules))
         .map_err(|e| CpuOpenFailure { msg: e.msg, hint: e.hint })?;
     if !quiet {
-        eprintln!("telemetry: {}", p.summary);
+        eprintln!("sensors: {}", p.summary);
     }
     Ok(p.provider)
 }
@@ -873,9 +916,9 @@ fn open_cpu(modules: Option<&Path>, quiet: bool) -> Result<Box<dyn TelemetryProv
 fn open_nvml(quiet: bool) -> Result<Box<dyn TelemetryProvider>, NvmlOpenError> {
     let p = NvmlProvider::open()?;
     if !quiet {
-        eprintln!("telemetry: nvml ({})", p.info().summary());
+        eprintln!("sensors: nvml ({})", p.info().summary());
         if let Some(s) = p.info().skipped_summary() {
-            eprintln!("telemetry: nvml skipped: {s}");
+            eprintln!("sensors: nvml skipped: {s}");
         }
     }
     Ok(Box::new(p))
@@ -887,7 +930,7 @@ fn cmd_sensors(modules: Option<&std::path::Path>, interval: Duration, count: u32
     match open_cpu(modules, false) {
         Ok(p) => providers.push(p),
         Err(e) => {
-            eprintln!("note: cpu telemetry unavailable: {e}");
+            eprintln!("note: cpu sensors unavailable: {e}");
             e.print_hint();
             errors.push(format!("cpu: {e}"));
         }
@@ -1699,7 +1742,7 @@ fn open_telemetry(
         TelemetryArg::None => {}
         TelemetryArg::Synthetic => {
             if !quiet {
-                eprintln!("telemetry: synthetic (fake data)");
+                eprintln!("sensors: synthetic (fake data)");
             }
             providers.push(Box::new(SyntheticProvider::new(seed, threads)));
         }
@@ -1710,7 +1753,7 @@ fn open_telemetry(
                 Ok(p) => providers.push(p),
                 Err(e) => {
                     if !quiet {
-                        eprintln!("telemetry: PawnIO unavailable ({e})");
+                        eprintln!("sensors: PawnIO unavailable ({e})");
                         e.print_hint();
                     }
                 }
@@ -1720,12 +1763,12 @@ fn open_telemetry(
                 Err(NvmlOpenError::NotInstalled) => {}
                 Err(e) => {
                     if !quiet {
-                        eprintln!("telemetry: NVML unavailable ({e})");
+                        eprintln!("sensors: NVML unavailable ({e})");
                     }
                 }
             }
             if providers.is_empty() && !quiet {
-                eprintln!("telemetry: running without telemetry");
+                eprintln!("sensors: running without sensors");
             }
         }
     }
@@ -1847,15 +1890,75 @@ fn print_run_end(ui: &Live, summary: &RunSummary, stored_id: Option<i64>, worklo
         Some((id, s)) if store::drift::needs_points(&d0) => s.repeat_points(*id).ok(),
         _ => None,
     };
-    // Thermal analysis of the stored run; --no-store runs have nothing to read.
-    let thermal = st.as_ref().and_then(|(id, s)| s.thermal(*id).ok().flatten());
-    // Frame-time analysis of an M6 scene run; an open failure or a read error prints nothing.
+    // Thermal analysis of the stored run, its sensors named in plain words from the run's channel list; --no-store
+    // runs have nothing to read.
+    let thermal = st.as_ref().and_then(|(id, s)| {
+        let subjects = s.thermal(*id).ok().flatten()?;
+        let channels_json = s.get_run(*id).ok().map(|d| d.channels_json);
+        Some(subjects.iter().map(|t| t.named(channels_json.as_deref())).collect::<Vec<_>>())
+    });
+    // Frame-time analysis of an M6 scene run; an open failure or a read error prints nothing. A run that never
+    // iterated has no frame times to miss.
     let frame_times: Option<String> = st.as_ref().and_then(|(id, s)| match s.frame_times(*id) {
         Ok(Some(f)) => Some(f.summary_line()),
-        Ok(None) if store::is_scene_workload(workload_id) => Some(store::FRAME_TIMES_UNAVAILABLE.to_string()),
+        Ok(None) => frame_times_missing(summary.iterations, workload_id),
         _ => None,
     });
-    ui.print_summary(summary, stored_id, workload_id, points.as_ref(), thermal.as_deref(), frame_times.as_deref());
+    // Within-run drift of each role of a composite (sys.*) run, from the stored per-role throughput.
+    let roles = st.as_ref().map(|(id, s)| role_drift_lines(summary, s, *id)).unwrap_or_default();
+    let extras = StoredExtras { thermal: thermal.as_deref(), frame_times: frame_times.as_deref(), role_drift: &roles };
+    ui.print_summary(summary, stored_id, workload_id, points.as_ref(), &extras);
+}
+
+/// What the end-of-run summary prints from the stored run, besides the run-level lines.
+struct StoredExtras<'a> {
+    /// Thermal subjects (sensors named in plain words).
+    thermal: Option<&'a [store::ThermalSubject]>,
+    /// The frame-time line of a scene run.
+    frame_times: Option<&'a str>,
+    /// Drift lines per role of a composite run.
+    role_drift: &'a [RoleLine],
+}
+
+/// "Frame times: not available" for a scene run that iterated but stored no frame times; None for other workloads and
+/// for a run with no iteration at all (nothing was rendered, so nothing is missing).
+fn frame_times_missing(iterations: u64, workload_id: &str) -> Option<String> {
+    (iterations > 0 && store::is_scene_workload(workload_id)).then(|| store::FRAME_TIMES_UNAVAILABLE.to_string())
+}
+
+/// The drift lines of one role of a composite run: the neutral summary line and/or the warning (both optional).
+#[derive(Debug, PartialEq)]
+struct RoleLine {
+    summary: Option<String>,
+    warning: Option<String>,
+}
+
+/// One `RoleLine` per role that has a line to print, in role order ("<role> role (<workload>): ..." texts).
+fn role_lines(ds: &[store::drift::RoleDrift], total_repeats: usize) -> Vec<RoleLine> {
+    ds.iter()
+        .map(|d| RoleLine {
+            summary: store::drift::role_drift_summary(d, total_repeats),
+            warning: store::drift::role_drift_warning(d),
+        })
+        .filter(|l| l.summary.is_some() || l.warning.is_some())
+        .collect()
+}
+
+/// Role drift lines of a stored composite run; no lines for other runs or when the store cannot be read. The per-role
+/// clock is loaded only when a confirmed drop of a cpu./gpu. role has to be classified.
+fn role_drift_lines(summary: &RunSummary, st: &Store, id: i64) -> Vec<RoleLine> {
+    let Ok(Some(roles)) = st.role_throughput(id) else { return Vec::new() };
+    if roles.is_empty() {
+        return Vec::new();
+    }
+    let params = analysis::drift::DriftParams::default();
+    let mut ds = store::drift::role_drifts(summary, &roles, None, &params);
+    if store::drift::role_needs_points(&ds)
+        && let Ok(Some(p)) = st.role_points(id)
+    {
+        ds = store::drift::role_drifts(summary, &roles, Some(&p), &params);
+    }
+    role_lines(&ds, summary.repeats.len())
 }
 
 #[derive(Default)]
@@ -1886,7 +1989,7 @@ struct Live {
     results: BTreeMap<(u32, u32), Vec<workload_api::Metric>>,
     /// First WorkloadInfo payload (input of the PCIe link health judgement).
     workload_info: Option<serde_json::Value>,
-    /// Max over the run of the storage `pcie_gen` / `pcie_width` iteration extras.
+    /// Max over the run of the storage `pcie_gen` / `pcie_width` iteration extras and their per-drive `_d{disk}` forms.
     extra_max: BTreeMap<String, f64>,
     /// (sum, count) of the gpu.pcie `result.*_gbs` iteration extras.
     result_acc: BTreeMap<String, (f64, u64)>,
@@ -1927,6 +2030,12 @@ fn core_suffix(id: &str) -> Option<&str> {
         return None;
     }
     rest[digits..].strip_prefix('_')
+}
+
+/// Disk number of a per-drive storage link extra ("pcie_gen_d{disk}" / "pcie_width_d{disk}").
+fn drive_extra(name: &str) -> Option<u32> {
+    use store::link_health::{PCIE_GEN_DRIVE_PREFIX, PCIE_WIDTH_DRIVE_PREFIX, drive_metric_disk};
+    drive_metric_disk(name, PCIE_GEN_DRIVE_PREFIX).or_else(|| drive_metric_disk(name, PCIE_WIDTH_DRIVE_PREFIX))
 }
 
 impl Live {
@@ -1980,14 +2089,14 @@ impl Live {
                     }
                     eprintln!("soak: {}", parts.join(", "));
                     if channels.is_empty() {
-                        eprintln!("warning: no telemetry channels; the soak phases record nothing");
+                        eprintln!("warning: no sensor channels; the soak phases record nothing");
                     }
                 }
             }
             RunEvent::SoakPhase { t_ns, phase, planned_ms } => {
                 let ms = |v: u64| humantime::format_duration(Duration::from_millis(v)).to_string();
                 match phase {
-                    SoakPhase::IdleBaseline => eprintln!("idle baseline {} (telemetry only)...", ms(*planned_ms)),
+                    SoakPhase::IdleBaseline => eprintln!("idle baseline {} (sensors only)...", ms(*planned_ms)),
                     SoakPhase::Load => {
                         self.in_load = true;
                         eprintln!("load...");
@@ -1995,7 +2104,7 @@ impl Live {
                     SoakPhase::Cooldown => {
                         self.in_load = false;
                         self.cooldown = Some((*t_ns, *planned_ms));
-                        eprintln!("cooldown {} (telemetry only)...", ms(*planned_ms));
+                        eprintln!("cooldown {} (sensors only)...", ms(*planned_ms));
                     }
                 }
             }
@@ -2021,7 +2130,7 @@ impl Live {
                             (Some(p), Some(by)) => format!("{} ({by})", p.trim_end_matches('_')),
                             _ => "not matched".to_string(),
                         };
-                        eprintln!("device: {} ({api} {idx}, PCI {pci}) · telemetry {tele}", g.name);
+                        eprintln!("device: {} ({api} {idx}, PCI {pci}) · sensors {tele}", g.name);
                     }
                 }
             }
@@ -2043,13 +2152,14 @@ impl Live {
                     eprintln!("{}", workloads_mem::fallback_note());
                     self.lp_noted = true;
                 }
-                let res: Vec<workload_api::Metric> =
-                    it.extra.iter().filter(|m| m.name.starts_with("result.")).cloned().collect();
-                if !res.is_empty() {
-                    self.results.insert((it.repeat, it.worker), res);
+                if it.extra.iter().any(|m| m.name.starts_with("result.")) {
+                    store::merge_iteration_results(self.results.entry((it.repeat, it.worker)).or_default(), &it.extra);
                 }
                 for m in it.extra.iter().filter(|m| m.value.is_finite()) {
-                    if m.name == store::link_health::PCIE_GEN_METRIC || m.name == store::link_health::PCIE_WIDTH_METRIC {
+                    if m.name == store::link_health::PCIE_GEN_METRIC
+                        || m.name == store::link_health::PCIE_WIDTH_METRIC
+                        || drive_extra(&m.name).is_some()
+                    {
                         let e = self.extra_max.entry(m.name.clone()).or_insert(m.value);
                         *e = e.max(m.value);
                     } else if store::link_health::PCIE_RESULT_METRICS.contains(&m.name.as_str()) {
@@ -2122,7 +2232,7 @@ impl Live {
             return;
         }
         let unit = |id: &str| self.units.get(id).map_or("", String::as_str);
-        println!("telemetry summary{}:", if self.soak { " (load phase)" } else { "" });
+        println!("sensors summary{}:", if self.soak { " (load phase)" } else { "" });
         // suffix -> (min of mins, sum of means, max of maxes, cores, unit)
         let mut agg: BTreeMap<&str, (f64, f64, f64, u32, &str)> = BTreeMap::new();
         for (id, s) in &self.stats {
@@ -2147,17 +2257,10 @@ impl Live {
     }
 
     fn print_results(&self) {
-        let repeats: std::collections::BTreeSet<u32> = self.results.keys().map(|k| k.0).collect();
-        for rep in repeats {
-            let workers: Vec<_> = self.results.iter().filter(|(k, _)| k.0 == rep).collect();
-            println!("results (repeat {}):", rep + 1);
-            for ((_, worker), metrics) in &workers {
-                let prefix = if workers.len() > 1 { format!("worker {worker} ") } else { String::new() };
-                for m in *metrics {
-                    let name = m.name.strip_prefix("result.").unwrap_or(&m.name);
-                    let unit = if m.unit.is_empty() { String::new() } else { format!(" {}", m.unit) };
-                    println!("  {prefix}{name} = {:.2}{unit}", m.value);
-                }
+        for r in store::results_from_latest(&self.results) {
+            println!("results (repeat {}):", r.repeat + 1);
+            for l in r.lines() {
+                println!("  {l}");
             }
         }
     }
@@ -2179,7 +2282,18 @@ impl Live {
         };
         let means: Vec<(String, f64)> =
             self.result_acc.iter().map(|(n, (sum, count))| (n.clone(), sum / *count as f64)).collect();
-        Some(store::link_health::assess(&target, g, w, &means))
+        let mut by_disk: BTreeMap<u32, (Option<f64>, Option<f64>)> = BTreeMap::new();
+        for (name, value) in &self.extra_max {
+            if let Some(disk) = store::link_health::drive_metric_disk(name, store::link_health::PCIE_GEN_DRIVE_PREFIX) {
+                by_disk.entry(disk).or_default().0 = Some(*value);
+            } else if let Some(disk) =
+                store::link_health::drive_metric_disk(name, store::link_health::PCIE_WIDTH_DRIVE_PREFIX)
+            {
+                by_disk.entry(disk).or_default().1 = Some(*value);
+            }
+        }
+        let drives_loaded: Vec<store::DriveLoaded> = by_disk.into_iter().map(|(d, (g, w))| (d, g, w)).collect();
+        Some(store::assess_with_drives(&target, g, w, &means, &drives_loaded))
     }
 
     /// Score of the finished run against its reference; None when the run's identity was not seen.
@@ -2204,8 +2318,7 @@ impl Live {
         stored: Option<i64>,
         workload_id: &str,
         points: Option<&store::RunPoints>,
-        thermal: Option<&[store::ThermalSubject]>,
-        frame_times: Option<&str>,
+        extras: &StoredExtras,
     ) {
         println!("status: {:?}", s.status);
         let score = self.score(s);
@@ -2254,6 +2367,15 @@ impl Live {
             if let Some(w) = store::drift::drift_warning(&d) {
                 println!("warning: {w}");
             }
+            // A composite run's roles each drift on their own; the run-level lines above are the summed total.
+            for l in extras.role_drift {
+                if let Some(line) = &l.summary {
+                    println!("  {line}");
+                }
+                if let Some(w) = &l.warning {
+                    println!("warning: {w}");
+                }
+            }
         }
         if let Some(h) = self.link_health() {
             println!("{}", h.summary_line());
@@ -2267,13 +2389,13 @@ impl Live {
                 println!("note: {n}");
             }
         }
-        for t in thermal.unwrap_or_default() {
+        for t in extras.thermal.unwrap_or_default() {
             println!("{}", t.summary_line());
             if let Some(w) = t.warning() {
                 println!("warning: {w}");
             }
         }
-        if let Some(l) = frame_times {
+        if let Some(l) = extras.frame_times {
             println!("{l}");
         }
         if !s.hw_sources.is_empty() {
@@ -3706,6 +3828,319 @@ mod tests {
     }
 
     #[test]
+    fn live_aggregates_partial_iteration_extras_over_the_iterations_that_have_them() {
+        use engine::{IterationRecord, RunEvent};
+        use workload_api::Metric;
+        let mut live = super::Live::default();
+        let m = |name: &str, value: f64| Metric { name: name.into(), unit: "x".into(), value };
+        // result.h2d_gbs in iterations 0 and 2 only, pcie_gen in 1 and 3, pcie_width in 3 only; nvme_* is not read.
+        let extras: Vec<Vec<Metric>> = vec![
+            vec![m("result.h2d_gbs", 40.0)],
+            vec![m("pcie_gen", 3.0), m("nvme_temp_c", 41.0)],
+            vec![m("result.h2d_gbs", 60.0), m("other", 1.0)],
+            vec![m("pcie_gen", 4.0), m("pcie_width", 2.0), m("result.h2d_gbs", f64::NAN)],
+            Vec::new(),
+        ];
+        for (i, extra) in extras.into_iter().enumerate() {
+            live.on_event(&RunEvent::Iteration(IterationRecord {
+                repeat: 0,
+                worker: 0,
+                index: i as u64,
+                t_start_ns: 0,
+                duration_ns: 1,
+                ops: 1,
+                bytes: 0,
+                extra,
+                lp: None,
+            }));
+        }
+        // Mean over the two finite values, not over the five iterations.
+        assert_eq!(live.result_acc.get("result.h2d_gbs"), Some(&(100.0, 2)));
+        // Maximum over the iterations that carry the metric.
+        assert_eq!(live.extra_max.get("pcie_gen"), Some(&4.0));
+        assert_eq!(live.extra_max.get("pcie_width"), Some(&2.0));
+        assert!(!live.extra_max.contains_key("nvme_temp_c"));
+        assert_eq!(live.iterations, 5);
+        // No device was announced, so there is no link verdict; printing the results must not panic either.
+        assert!(live.link_health().is_none());
+        live.print_results();
+    }
+
+    #[test]
+    fn live_results_follow_the_latest_iteration_and_match_the_old_text() {
+        use engine::{IterationRecord, RunEvent};
+        use workload_api::Metric;
+        let m = |name: &str, unit: &str, value: f64| Metric { name: name.into(), unit: unit.into(), value };
+        let mut live = super::Live::default();
+        let iterations = [
+            (0, vec![m("result.plateau_mibs", "MiB/s", 100.0), m("result.cliff_pct", "%", 5.0)]),
+            (0, vec![m("result.plateau_mibs", "MiB/s", 3120.5), m("nvme_temp_c", "C", 40.0)]),
+            (1, vec![m("result.nvme_temp_c", "C", 41.0)]),
+            // Worker 2: the cliff metrics appear between cliff_detected and write_pass_complete once a cliff exists.
+            (2, vec![m("result.plateau_mibs", "MiB/s", 1.0), m("result.cliff_detected", "", 0.0), m("result.write_pass_complete", "", 0.0)]),
+            (
+                2,
+                vec![
+                    m("result.plateau_mibs", "MiB/s", 2.0),
+                    m("result.cliff_detected", "", 1.0),
+                    m("result.cliff_gib", "GiB", 3.0),
+                    m("result.post_cliff_mibs", "MiB/s", 4.0),
+                    m("result.write_pass_complete", "", 0.0),
+                ],
+            ),
+        ];
+        for (index, (worker, extra)) in iterations.into_iter().enumerate() {
+            live.on_event(&RunEvent::Iteration(IterationRecord {
+                repeat: 0,
+                worker,
+                index: index as u64,
+                t_start_ns: index as u64,
+                duration_ns: 1,
+                ops: 1,
+                bytes: 0,
+                extra,
+                lp: None,
+            }));
+        }
+        let r = store::results_from_latest(&live.results);
+        assert_eq!(r.len(), 1);
+        assert_eq!(
+            r[0].lines(),
+            vec![
+                "worker 0 plateau_mibs = 3120.50 MiB/s",
+                "worker 0 cliff_pct = 5.00 %",
+                "worker 1 nvme_temp_c = 41.00 C",
+                "worker 2 plateau_mibs = 2.00 MiB/s",
+                "worker 2 cliff_detected = 1.00",
+                "worker 2 cliff_gib = 3.00 GiB",
+                "worker 2 post_cliff_mibs = 4.00 MiB/s",
+                "worker 2 write_pass_complete = 0.00"
+            ]
+        );
+        let mut one = std::collections::BTreeMap::new();
+        one.insert((0, 0), vec![m("result.plateau_mibs", "MiB/s", 3120.5), m("result.flag", "", 1.0)]);
+        let r = store::results_from_latest(&one);
+        let printed: Vec<String> = r[0].lines().iter().map(|l| format!("  {l}")).collect();
+        assert_eq!(printed, vec!["  plateau_mibs = 3120.50 MiB/s", "  flag = 1.00"]);
+    }
+
+    #[test]
+    fn live_storage_link_health_judges_each_drive_against_its_own_maximum() {
+        use engine::{IterationRecord, RunEvent};
+        use workload_api::Metric;
+        let drive = |disk: u32, gen_max: u32| {
+            serde_json::json!({"disk": disk, "model": format!("M{disk}"), "pcie": {"cur_gen": 4, "cur_width": 4, "max_gen": gen_max, "max_width": 4}})
+        };
+        let mut live = super::Live::default();
+        live.on_event(&RunEvent::WorkloadInfo {
+            repeat: 0,
+            worker: 0,
+            t_ns: 1,
+            info: serde_json::json!({"kind": "storage", "nvme": {"drives": [drive(1, 4), drive(2, 3)]}}),
+        });
+        let m = |name: &str, value: f64| Metric { name: name.into(), unit: "x".into(), value };
+        let iterations = [
+            vec![m("pcie_gen", 4.0), m("pcie_width", 4.0), m("pcie_gen_d1", 4.0), m("pcie_gen_d2", 4.0)],
+            vec![
+                m("pcie_gen", 3.0),
+                m("pcie_width", 4.0),
+                m("pcie_gen_d1", 3.0),
+                m("pcie_width_d1", 4.0),
+                m("pcie_gen_d2", 3.0),
+                m("pcie_width_d2", 4.0),
+                m("pcie_gen_dx", 9.0),
+                m("pcie_width_d", 9.0),
+            ],
+        ];
+        for (i, extra) in iterations.into_iter().enumerate() {
+            live.on_event(&RunEvent::Iteration(IterationRecord {
+                repeat: 0,
+                worker: 0,
+                index: i as u64,
+                t_start_ns: 0,
+                duration_ns: 1,
+                ops: 1,
+                bytes: 0,
+                extra,
+                lp: None,
+            }));
+        }
+        assert_eq!(live.extra_max.get("pcie_gen_d1"), Some(&4.0));
+        assert_eq!(live.extra_max.get("pcie_gen_d2"), Some(&4.0));
+        assert_eq!(live.extra_max.get("pcie_width_d1"), Some(&4.0));
+        assert!(!live.extra_max.contains_key("pcie_gen_dx") && !live.extra_max.contains_key("pcie_width_d"));
+        // The maximum over the run is judged, so each drive that reached its own maximum at any point is At.
+        let h = live.link_health().expect("link health");
+        assert_eq!(h.verdict, store::LinkVerdict::AtCapability);
+        assert_eq!(h.drives.len(), 2);
+
+        // A run where both drives only ever ran Gen3 x4: drive 1 (maximum Gen4 x4) is degraded.
+        let mut live = super::Live::default();
+        live.on_event(&RunEvent::WorkloadInfo {
+            repeat: 0,
+            worker: 0,
+            t_ns: 1,
+            info: serde_json::json!({"kind": "storage", "nvme": {"drives": [drive(1, 4), drive(2, 3)]}}),
+        });
+        live.on_event(&RunEvent::Iteration(IterationRecord {
+            repeat: 0,
+            worker: 0,
+            index: 0,
+            t_start_ns: 0,
+            duration_ns: 1,
+            ops: 1,
+            bytes: 0,
+            extra: vec![
+                m("pcie_gen", 3.0),
+                m("pcie_width", 4.0),
+                m("pcie_gen_d1", 3.0),
+                m("pcie_width_d1", 4.0),
+                m("pcie_gen_d2", 3.0),
+                m("pcie_width_d2", 4.0),
+            ],
+            lp: None,
+        }));
+        let h = live.link_health().expect("link health");
+        // The cross-drive check (Gen3 x4 against the lowest maximum Gen3 x4) would say At.
+        assert_eq!(h.verdict, store::LinkVerdict::BelowCapability);
+        assert_eq!(h.drives[0].verdict, store::LinkVerdict::BelowCapability);
+        assert_eq!(h.drives[1].verdict, store::LinkVerdict::AtCapability);
+        assert!(h.warning().unwrap().contains("PhysicalDrive1 (M1) Gen3 x4 vs Gen4 x4"), "{:?}", h.warning());
+    }
+
+    fn cli_cmd(args: &[&str]) -> Cmd {
+        let mut v = vec!["stressbench"];
+        v.extend_from_slice(args);
+        Cli::try_parse_from(v).unwrap_or_else(|e| panic!("{args:?}: {e}")).cmd
+    }
+
+    #[test]
+    fn a_bundle_db_refuses_commands_that_would_record_into_it() {
+        for db in ["x.sbrun", "X.SBRUN", "dir/run.SbRun"] {
+            let refuse = |what: &str, args: &[&str]| {
+                let mut v = vec!["--db", db];
+                v.extend_from_slice(args);
+                let msg = super::bundle_db_refusal(&cli_cmd(&v), std::path::Path::new(db)).unwrap_or_else(|| panic!("{args:?}"));
+                assert_eq!(
+                    msg,
+                    format!(
+                        "--db {db} is a run bundle (.sbrun), which opens read-only: {what} cannot write to it; \
+                         import it into a database first with `stressbench bundle import {db}`"
+                    )
+                );
+            };
+            refuse("run", &["run", "cpu.int"]);
+            refuse("bench", &["bench", "cpu"]);
+            refuse("bench", &["bench", "gpu", "--device", "1"]);
+            refuse("bench", &["bench", "storage"]);
+            refuse("suite run", &["suite", "run", "quick"]);
+            refuse("suite run", &["suite", "run", "quick", "--no-store"]);
+            refuse("bundle import", &["bundle", "import", "other.sbrun"]);
+            let free = |args: &[&str]| {
+                let mut v = vec!["--db", db];
+                v.extend_from_slice(args);
+                assert_eq!(super::bundle_db_refusal(&cli_cmd(&v), std::path::Path::new(db)), None, "{args:?}");
+            };
+            free(&["run", "cpu.int", "--no-store"]);
+            free(&["bench", "cpu", "--no-store"]);
+            free(&["bench", "memory", "--no-store"]);
+            free(&["bench", "gpu", "--no-store"]);
+            free(&["bench", "storage", "--no-store"]);
+            free(&["compare", "1", "2"]);
+            free(&["history"]);
+            free(&["bundle", "export", "1", "--out", "o.sbrun"]);
+            free(&["bundle", "info", "other.sbrun"]);
+        }
+        for db in ["x.db", "x.sbrun.db", "sbrun", "x.sbrunx", "noext"] {
+            let args = ["--db", db, "run", "cpu.int"];
+            assert_eq!(super::bundle_db_refusal(&cli_cmd(&args), std::path::Path::new(db)), None, "{db}");
+            let args = ["--db", db, "suite", "run", "quick"];
+            assert_eq!(super::bundle_db_refusal(&cli_cmd(&args), std::path::Path::new(db)), None, "{db}");
+        }
+    }
+
+    #[test]
+    fn open_store_on_a_bundle_leaves_the_file_untouched() {
+        use engine::{RepeatSummary, RunEvent, RunSpec, RunStatus, RunSummary};
+        use workload_api::{CONTRACT_VERSION, Descriptor, Mode, Requirements, WorkloadClass};
+        let dir = std::env::temp_dir().join(format!("stressbench-cli-bundle-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let (db, bundle) = (dir.join("a.db"), dir.join("a.sbrun"));
+        {
+            let mut a = store::Store::open(&db).unwrap();
+            let mut rec = a.recorder();
+            let id = rec
+                .record(&RunEvent::Started {
+                    run_id: uuid::Uuid::new_v4(),
+                    started_at: chrono::Utc::now(),
+                    spec: RunSpec::new("t.mem", Mode::Bench),
+                    descriptor: Descriptor {
+                        id: "t.mem".into(),
+                        version: "1".into(),
+                        class: WorkloadClass::Memory,
+                        name: "m".into(),
+                        description: "m".into(),
+                        stresses: Vec::new(),
+                        params_schema: serde_json::json!({"type": "object"}),
+                        default_params: serde_json::json!({}),
+                        ops_unit: "op".into(),
+                        requirements: Requirements::default(),
+                        contract_version: CONTRACT_VERSION,
+                    },
+                    resolved_params: serde_json::json!({}),
+                    threads: 1,
+                    channels: Vec::new(),
+                    system: engine::SystemInfo::default(),
+                    affinity: Vec::new(),
+                    cycle: Vec::new(),
+                })
+                .unwrap()
+                .unwrap();
+            rec.record(&RunEvent::Finished(RunSummary {
+                status: RunStatus::Completed,
+                wall_ns: 1,
+                iterations: 1,
+                errors: 0,
+                repeats: vec![RepeatSummary {
+                    repeat: 0,
+                    wall_ns: 1,
+                    busy_ns: 1,
+                    ops: 1,
+                    bytes: 0,
+                    ops_per_sec: 1.0,
+                    iterations: 1,
+                    errors: 0,
+                    parts: Vec::new(),
+                    skipped_parts: Vec::new(),
+                }],
+                failure: None,
+                hw_errors: 0,
+                hw_memory_errors: 0,
+                hw_sources: Vec::new(),
+                abort: None,
+                abandoned_workers: 0,
+            }))
+            .unwrap();
+            rec.finish().unwrap();
+            a.export_bundle(&[id], &bundle, store::BundleOptions::default()).unwrap();
+        }
+        let before = std::fs::read(&bundle).unwrap();
+        {
+            let s = super::open_store(&bundle).unwrap();
+            assert_eq!(s.list_runs(10).unwrap().len(), 1);
+        }
+        assert_eq!(std::fs::read(&bundle).unwrap(), before);
+        let names: Vec<String> =
+            std::fs::read_dir(&dir).unwrap().map(|e| e.unwrap().file_name().to_string_lossy().into_owned()).collect();
+        assert!(!names.iter().any(|n| n.starts_with("a.sbrun-")), "{names:?}");
+        // A missing bundle is an error and creates nothing.
+        let missing = dir.join("nope.sbrun");
+        assert!(super::open_store(&missing).is_err());
+        assert!(!missing.exists());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
     fn live_scores_the_run_it_saw_start() {
         use engine::{RepeatSummary, RunEvent, RunSpec, RunStatus, RunSummary};
         use workload_api::{CONTRACT_VERSION, Descriptor, Mode, Requirements, WorkloadClass};
@@ -3769,6 +4204,77 @@ mod tests {
         let marked = live.score(&bad).unwrap();
         assert!((marked.value().unwrap() - 10_000.0).abs() < 1e-6, "errors are a caveat, not a blocker");
         assert_eq!(marked.caveats(), [store::score::Caveat::Errors]);
+    }
+
+    #[test]
+    fn role_drift_lines_name_the_role_and_its_workload() {
+        use engine::{RepeatSummary, RunStatus, RunSummary};
+        let ys = [100.0, 100.5, 99.5, 100.0, 100.2];
+        let summary = RunSummary {
+            status: RunStatus::Completed,
+            wall_ns: 1,
+            iterations: 1,
+            errors: 0,
+            repeats: ys
+                .iter()
+                .enumerate()
+                .map(|(i, y)| RepeatSummary {
+                    repeat: i as u32,
+                    wall_ns: 1,
+                    busy_ns: 1,
+                    ops: 1,
+                    bytes: 0,
+                    ops_per_sec: *y,
+                    iterations: 1,
+                    errors: 0,
+                    parts: Vec::new(),
+                    skipped_parts: Vec::new(),
+                })
+                .collect(),
+            failure: None,
+            hw_errors: 0,
+            hw_memory_errors: 0,
+            hw_sources: Vec::new(),
+            abort: None,
+            abandoned_workers: 0,
+        };
+        let role = |name: &str, workload: &str, ops: &[f64]| store::RoleThroughput {
+            role: name.into(),
+            workload: workload.into(),
+            first_worker: 0,
+            workers: 1,
+            ops_unit: "op".into(),
+            repeats: ops
+                .iter()
+                .enumerate()
+                .map(|(i, o)| store::RoleRepeat { repeat: i as u32, ops_per_sec: *o, ops: 1, iterations: 1 })
+                .collect(),
+        };
+        let roles = [
+            role("cpu", "cpu.heat", &[100.0, 97.0, 96.0, 95.7, 95.6]),
+            role("mem", "mem.stability", &[100.0, 100.5, 99.5, 100.0, 100.2]),
+        ];
+        let ds = store::drift::role_drifts(&summary, &roles, None, &analysis::drift::DriftParams::default());
+        let lines = super::role_lines(&ds, summary.repeats.len());
+        assert_eq!(lines.len(), 2, "{lines:?}");
+        // The falling cpu role only warns; the steady mem role only has the neutral summary line.
+        assert_eq!(lines[0].summary, None);
+        let w = lines[0].warning.as_deref().expect("cpu warning");
+        assert!(w.starts_with("cpu role (cpu.heat): Throughput fell"), "{w}");
+        assert_eq!(lines[1].warning, None);
+        let l = lines[1].summary.as_deref().expect("mem summary");
+        assert!(l.starts_with("mem role (mem.stability): No drift across 5 repeats"), "{l}");
+        // No roles, no lines.
+        assert!(super::role_lines(&[], 5).is_empty());
+    }
+
+    #[test]
+    fn frame_times_missing_only_for_a_scene_run_that_iterated() {
+        let note = |iters, id| super::frame_times_missing(iters, id);
+        assert_eq!(note(3, "gpu.raster").as_deref(), Some(store::FRAME_TIMES_UNAVAILABLE));
+        assert_eq!(note(3, "gpu.ray").as_deref(), Some(store::FRAME_TIMES_UNAVAILABLE));
+        assert_eq!(note(0, "gpu.raster"), None);
+        assert_eq!(note(3, "cpu.heat"), None);
     }
 
     /// A `Live` that saw `Started` for `id` (unit `unit`) with the given resolved params.

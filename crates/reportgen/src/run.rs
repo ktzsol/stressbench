@@ -478,11 +478,19 @@ pub(crate) fn run_body(r: &RunReport, system: bool) -> Vec<Block> {
             b.push(Block::Para(n));
         }
     }
+    if !r.results.is_empty() {
+        b.push(Block::Heading("Results".into()));
+        for rep in &r.results {
+            b.push(Block::Para(rep.heading()));
+            b.push(Block::List(rep.lines()));
+        }
+    }
     if let Some(ts) = r.thermal.as_ref().filter(|ts| !ts.is_empty()) {
         b.push(Block::Heading("Thermal".into()));
         for t in ts {
             b.push(Block::Para(t.label.clone()));
-            b.push(Block::KeyValues(t.key_values()));
+            // The Sensor row names the sensors in plain words, not by channel id.
+            b.push(Block::KeyValues(t.named(Some(&r.detail.channels_json)).key_values()));
         }
         b.push(Block::Para(store::THERMAL_NOTE.into()));
         for w in ts.iter().filter_map(store::ThermalSubject::warning) {
@@ -614,7 +622,7 @@ fn core_quality_blocks(m: &store::CoreMap, ops_unit: &str) -> Vec<Block> {
     }
     if !m.has_req_clock {
         b.push(Block::Para(
-            "stretch n/a: needs requested-clock telemetry (AMD Zen through PawnIO)".into(),
+            "stretch n/a: needs a requested-clock sensor (AMD Zen through PawnIO)".into(),
         ));
     }
     b.push(Block::Para(format!(
@@ -784,15 +792,53 @@ mod tests {
             thermal: Some(vec![subject]),
             frame_times: None,
             frame_times_unavailable: false,
+            results: Vec::new(),
         };
         let md = crate::render_run(&r, crate::Format::Markdown, &crate::Meta::now());
         assert!(md.contains("## Thermal"), "{md}");
         assert!(md.contains("Thermal resistance"), "{md}");
         assert!(md.contains(store::THERMAL_NOTE), "{md}");
         assert!(md.contains("0.400 °C/W"), "{md}");
+        // Without the run's channel list the Sensor row keeps the ids; with it the sensors are named in plain words.
+        assert!(md.contains("amd.tctl / amd.package_power"), "{md}");
+        r.detail.channels_json = r#"[
+            {"id": "amd.tctl", "name": "Tctl", "unit": "C", "kind": "temperature_c"},
+            {"id": "amd.package_power", "name": "Package power", "unit": "W", "kind": "power_w"}
+        ]"#
+        .into();
+        let md = crate::render_run(&r, crate::Format::Markdown, &crate::Meta::now());
+        assert!(md.contains("CPU temperature / Package power"), "{md}");
+        assert!(!md.contains("amd.tctl"), "{md}");
         r.thermal = None;
         let md = crate::render_run(&r, crate::Format::Markdown, &crate::Meta::now());
         assert!(!md.contains("## Thermal"), "{md}");
+    }
+
+    #[test]
+    fn results_section_lists_the_result_values() {
+        let mut r = rated_run("storage.sustained", "{}", &[1.0, 2.0]);
+        let md = crate::render_run(&r, crate::Format::Markdown, &crate::Meta::now());
+        assert!(!md.contains("Results"), "{md}");
+        let value = |worker: u32, name: &str, value: f64, unit: &str| store::ResultValue {
+            worker,
+            name: name.into(),
+            value,
+            unit: unit.into(),
+        };
+        r.results = vec![
+            store::RepeatResults { repeat: 0, values: vec![value(0, "plateau_mibs", 3120.5, "MiB/s")] },
+            store::RepeatResults { repeat: 1, values: vec![value(0, "plateau_mibs", 3000.0, "MiB/s"), value(1, "cliff_pct", 4.0, "%")] },
+        ];
+        for format in [crate::Format::Markdown, crate::Format::Html] {
+            // Markdown escapes the underscores of the metric names.
+            let out = crate::render_run(&r, format, &crate::Meta::now()).replace('\\', "");
+            assert!(out.contains("Results"), "{out}");
+            assert!(out.contains("Repeat 1") && out.contains("Repeat 2"), "{out}");
+            assert!(out.contains("plateau_mibs = 3120.50 MiB/s"), "{out}");
+            assert!(out.contains("worker 1 cliff_pct = 4.00 %"), "{out}");
+        }
+        let md = crate::render_run(&r, crate::Format::Markdown, &crate::Meta::now());
+        assert!(md.contains("## Results"), "{md}");
     }
 
     #[test]
@@ -851,6 +897,7 @@ mod tests {
             thermal: None,
             frame_times: None,
             frame_times_unavailable: false,
+            results: Vec::new(),
         };
         let md = crate::render_run(&r, crate::Format::Markdown, &crate::Meta::now());
         assert!(md.contains("Score") && md.contains(&nd.detail()), "{md}");
@@ -915,6 +962,7 @@ mod tests {
             thermal: None,
             frame_times: Some(ft),
             frame_times_unavailable: false,
+            results: Vec::new(),
         };
         let md = crate::render_run(&r, crate::Format::Markdown, &crate::Meta::now());
         assert!(md.contains("## Frame times"), "{md}");
@@ -964,6 +1012,10 @@ mod tests {
         let want = store::core_suspect_text(&[0]).unwrap();
         let blocks = core_quality_blocks(&m, "ops");
         assert!(blocks.iter().any(|b| matches!(b, Block::Warn(t) if *t == want)), "{blocks:?}");
+        assert!(
+            blocks.iter().any(|b| matches!(b, Block::Para(t) if t.contains("needs a requested-clock sensor"))),
+            "{blocks:?}"
+        );
     }
 
     #[test]
@@ -1093,6 +1145,7 @@ mod tests {
             thermal: None,
             frame_times: None,
             frame_times_unavailable: false,
+            results: Vec::new(),
         }
     }
 

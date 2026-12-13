@@ -341,6 +341,8 @@ impl Store {
             let mut built: Vec<(Series, DateTime<Utc>)> = Vec::new();
             // Per-role series of composite runs; never part of the newest/overdue computation.
             let mut role_built: Vec<(Series, DateTime<Utc>)> = Vec::new();
+            // Workload version of each built series, in step with `built` / `role_built`.
+            let (mut versions, mut role_versions): (Vec<String>, Vec<String>) = (Vec::new(), Vec::new());
             for mut s in series {
                 s.sort_by_key(|i| (i.at, i.id));
                 // Before the expensive per-run loading.
@@ -348,6 +350,7 @@ impl Store {
                     s.drain(..s.len() - req.last);
                 }
                 built.push(self.build_series(&workload_id, &s, req, p));
+                versions.push(s[0].key.workload_version.clone());
                 if workload_id.starts_with("sys.") {
                     let mut groups: Vec<(String, Vec<Item>)> = Vec::new();
                     for it in &s {
@@ -386,9 +389,12 @@ impl Store {
                     }
                     for (_, g) in groups {
                         role_built.push(self.build_series(&workload_id, &g, req, p));
+                        role_versions.push(g[0].key.workload_version.clone());
                     }
                 }
             }
+            tag_versions(&mut built, &versions);
+            tag_versions(&mut role_built, &role_versions);
             // Only the newest series of a workload nags; older ones were orphaned by a hardware/config change.
             let mut newest = 0;
             for (i, (_, at)) in built.iter().enumerate() {
@@ -593,6 +599,18 @@ fn headline_trends(workload_id: &str, runs: &[SeriesRun], p: &LongParams) -> Vec
             HeadlineTrend { key, name, not_supported, metric, verdict: Some(verdict), left_out }
         })
         .collect()
+}
+
+/// A workload version change starts a new series; when series of one role differ in version, each one's config ends
+/// with its version (last, because the GUI reads the first ` · ` token as the mode). `versions[i]` belongs to `built[i]`.
+fn tag_versions(built: &mut [(Series, DateTime<Utc>)], versions: &[String]) {
+    let role_name = |s: &Series| s.role.as_ref().map(|r| r.role.clone());
+    let roles: Vec<Option<String>> = built.iter().map(|(s, _)| role_name(s)).collect();
+    for i in 0..built.len() {
+        if (0..built.len()).any(|j| roles[j] == roles[i] && versions[j] != versions[i]) {
+            built[i].0.config.push_str(&format!(" \u{b7} version {}", versions[i]));
+        }
+    }
 }
 
 /// Splits one workload's runs into buckets that share hardware and every configuration field except the

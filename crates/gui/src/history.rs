@@ -2213,6 +2213,8 @@ mod tests {
             verdict: LinkVerdict::AtCapability,
             slot_limited: true,
             throughput: vec![LinkThroughput { name: "h2d".into(), gbs: 20.0, theoretical_gbs: Some(31.5), pct: Some(63.5) }],
+            not_recorded_reason: None,
+            drives: Vec::new(),
         };
         let (line, hover) = link_lines(&h);
         assert_eq!(line, h.summary_line());

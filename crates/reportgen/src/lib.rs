@@ -75,6 +75,8 @@ pub struct RunReport {
     pub frame_times: Option<store::FrameTimes>,
     /// True iff the frame-time read returned Ok(None) for a finished M6 scene run (prints "not available").
     pub frame_times_unavailable: bool,
+    /// The run's `result.*` values per repeat; empty when it has none or on error.
+    pub results: Vec<store::RepeatResults>,
 }
 
 /// Loads a run. `get_run` and the summary are fatal on error; the repeat points are optional.
@@ -89,8 +91,11 @@ pub fn gather_run(store: &store::Store, id: RunId) -> Result<RunReport, store::S
     let thermal = store.thermal(id).ok().flatten();
     let ft = store.frame_times(id);
     let frame_times = ft.as_ref().ok().cloned().flatten();
-    let frame_times_unavailable =
-        matches!(ft, Ok(None)) && summary.is_some() && store::is_scene_workload(&detail.row.workload_id);
+    // A run that finished with no iteration recorded no frame times either: "not available" is for runs that ran.
+    let frame_times_unavailable = matches!(ft, Ok(None))
+        && summary.as_ref().is_some_and(|s| s.iterations > 0)
+        && store::is_scene_workload(&detail.row.workload_id);
+    let results = store.run_results(id).unwrap_or_default();
     Ok(RunReport {
         detail,
         summary,
@@ -102,6 +107,7 @@ pub fn gather_run(store: &store::Store, id: RunId) -> Result<RunReport, store::S
         thermal,
         frame_times,
         frame_times_unavailable,
+        results,
     })
 }
 
@@ -202,6 +208,7 @@ pub fn gather_suite(store: &store::Store, id: i64, with_runs: bool) -> Result<Su
                 thermal: None,
                 frame_times: None,
                 frame_times_unavailable: false,
+                results: Vec::new(),
             }),
             None => None,
         };
@@ -664,6 +671,44 @@ mod tests {
     }
 
     #[test]
+    fn regression_notes_are_listed_once_next_to_the_compare_notes() {
+        use store::compare::CompareNote;
+        let note = |l: &str| CompareNote::NoRunsForLabel(l.into());
+        let mut c = compare_report(None);
+        c.notes = vec![note("both")];
+        let mut reg = regression_report();
+        reg.notes = vec![note("both"), note("only-regression")];
+        let mut bench_c = compare_report(None);
+        bench_c.workload_id = "bench.gpu".into();
+        bench_c.notes = vec![note("both")];
+        bench_c.groups[0].headlines = vec![store::compare::HeadlineReport {
+            key: "compute".into(),
+            name: "Compute".into(),
+            score: Some(1.0),
+            caveats: Vec::new(),
+            not_supported: false,
+            vs_baseline: None,
+        }];
+        let mut bench_reg = bench_regression_report();
+        bench_reg.notes = vec![note("both"), note("only-regression")];
+        for fmt in [Format::Markdown, Format::Html] {
+            let outs = [
+                render_compare(&c, Some(Ok(&reg)), fmt, &meta()),
+                render_bench_compare(&bench_c, Some(Ok(&bench_reg)), fmt, &meta()),
+            ];
+            for out in outs {
+                assert_eq!(out.matches("no runs for label both").count(), 1, "{out}");
+                assert_eq!(out.matches("no runs for label only-regression").count(), 1, "{out}");
+                // The regression's own note comes after the regression heading.
+                assert!(out.find("only-regression") > out.find("Peak before regression"), "{out}");
+            }
+            // Without a regression section the page shows the compare notes only.
+            let out = render_compare(&c, None, fmt, &meta());
+            assert!(out.contains("no runs for label both") && !out.contains("only-regression"), "{out}");
+        }
+    }
+
+    #[test]
     fn compare_thermal_section_only_with_rows() {
         use analysis::thermal::{BaselineKind, ThermalFit};
         let mut c = compare_report(None);
@@ -796,6 +841,58 @@ mod tests {
         let html = render_run(&r, Format::Html, &meta());
         assert!(html.contains("Test CPU &lt;9000&gt;") && !html.contains("<9000>"));
         assert!(gather_run(&store, 99).is_err());
+    }
+
+    /// A finished gpu.raster run of `iterations` iterations in total, with no frame-time histogram recorded.
+    fn scene_store(iterations: u64) -> store::Store {
+        let mut store = store::Store::open_in_memory().unwrap();
+        let mut d = descriptor();
+        d.id = "gpu.raster".into();
+        d.class = WorkloadClass::Gpu;
+        let mut rec = store.recorder();
+        rec.record(&RunEvent::Started {
+            run_id: uuid::Uuid::new_v4(),
+            started_at: chrono::Utc::now(),
+            spec: RunSpec::new("gpu.raster", Mode::Bench),
+            descriptor: d,
+            resolved_params: serde_json::json!({}),
+            threads: 1,
+            channels: Vec::new(),
+            system: engine::SystemInfo::default(),
+            affinity: Vec::new(),
+            cycle: Vec::new(),
+        })
+        .unwrap();
+        let mut rep = repeat(0, 100.0);
+        rep.iterations = iterations;
+        rec.record(&RunEvent::Finished(RunSummary {
+            status: RunStatus::Completed,
+            wall_ns: 20,
+            iterations,
+            errors: 0,
+            repeats: vec![rep],
+            failure: None,
+            hw_errors: 0,
+            hw_memory_errors: 0,
+            hw_sources: Vec::new(),
+            abort: None,
+            abandoned_workers: 0,
+        }))
+        .unwrap();
+        rec.finish().unwrap();
+        store
+    }
+
+    #[test]
+    fn frame_times_not_available_only_for_a_scene_run_that_iterated() {
+        let none = gather_run(&scene_store(0), 1).unwrap();
+        assert!(none.frame_times.is_none() && !none.frame_times_unavailable);
+        let md = render_run(&none, Format::Markdown, &meta());
+        assert!(!md.contains("Frame times"), "{md}");
+        let ran = gather_run(&scene_store(4), 1).unwrap();
+        assert!(ran.frame_times.is_none() && ran.frame_times_unavailable);
+        let md = render_run(&ran, Format::Markdown, &meta());
+        assert!(md.contains("Frame times") && md.contains(store::FRAME_TIMES_UNAVAILABLE), "{md}");
     }
 
     /// A finished bench.memory run whose repeats list every part at the reference throughput except `skip`, which the

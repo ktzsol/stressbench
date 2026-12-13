@@ -94,8 +94,10 @@ pub struct OpenOpts {
     ///
     /// Security: SetFileValidData skips zeroing, so not-yet-written ranges hold stale disk contents. While the process
     /// runs only this FILE_SHARE_NONE handle sees them and the workload never reads a block it did not write;
-    /// DELETE_ON_CLOSE removes the file on any process exit, but after a BSOD or power loss the file survives in the
-    /// temp directory (user-ACL'd) with stale data in its unwritten tail.
+    /// DELETE_ON_CLOSE removes the file on any process exit, but after a BSOD or power loss the file survives in its
+    /// folder (the temp folder by default, user-ACL'd) with stale data in its unwritten tail until the next storage
+    /// run in that folder deletes it (workloads-storage sweeps leftover `stressbench-<pid>-<worker>.tmp` files before
+    /// creating its own).
     pub preset_valid_data: bool,
 }
 
