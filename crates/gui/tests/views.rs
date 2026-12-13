@@ -428,6 +428,7 @@ fn empty_views_render_one_line() {
     frame(&mut |ui| {
         track.ui(ui, &db, &mut days, &[]);
     });
+    assert!(track.wait(std::time::Duration::from_secs(10)), "the Track query did not finish");
     let report = track.result().expect("recomputed").as_ref().expect("an empty database is not an error");
     assert!(report.series.is_empty());
     assert!(gui::track_view::empty_text(report).starts_with("No runs labelled"));
@@ -566,6 +567,7 @@ fn track_controls_render() {
     frame(&mut |ui| {
         track.ui(ui, &fx.path, &mut days, &workloads);
     });
+    assert!(track.wait(std::time::Duration::from_secs(10)), "the Track query did not finish");
     frame_sized(egui::vec2(960.0, 600.0), &mut |ui| {
         track.ui(ui, &fx.path, &mut days, &workloads);
     });

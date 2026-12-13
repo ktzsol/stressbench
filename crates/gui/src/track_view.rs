@@ -196,6 +196,22 @@ pub struct TrackView {
     result: Option<Result<TrackReport, String>>,
     queried_max_age: f64,
     stale: bool,
+    /// The running background query, if any.
+    job: Option<TrackJob>,
+    /// Test-only pause inside the worker, so a test can observe the loading state.
+    #[cfg(test)]
+    pub(crate) delay: std::time::Duration,
+}
+
+/// A running Track query and the "Remind after" value it was started with.
+struct TrackJob {
+    handle: std::thread::JoinHandle<Result<TrackReport, String>>,
+    max_age: f64,
+}
+
+/// One Track query: the store read shared by the worker thread and the synchronous `recompute`.
+fn compute(db: &Path, req: &TrackRequest) -> Result<TrackReport, String> {
+    Store::open(db).and_then(|s| s.track(req, &TrackView::params())).map_err(|e| e.to_string())
 }
 
 impl Default for TrackView {
@@ -249,6 +265,9 @@ impl TrackView {
             result: None,
             queried_max_age: 0.0,
             stale: true,
+            job: None,
+            #[cfg(test)]
+            delay: std::time::Duration::ZERO,
         }
     }
 
@@ -285,12 +304,74 @@ impl TrackView {
         }
     }
 
-    /// Recomputes the report from the store.
+    /// Recomputes the report from the store, synchronously. Detaches a running background query so its older result
+    /// can never overwrite this one.
     pub fn recompute(&mut self, db: &Path, max_age_days: f64, now: DateTime<Utc>) {
+        self.job = None;
         self.stale = false;
         self.queried_max_age = max_age_days;
         let req = self.request(max_age_days, now);
-        self.result = Some(Store::open(db).and_then(|s| s.track(&req, &Self::params())).map_err(|e| e.to_string()));
+        self.result = Some(compute(db, &req));
+    }
+
+    /// Starts a background query from the current filters unless one is running. Clears `stale`.
+    fn start_job(&mut self, db: &Path, max_age_days: f64, now: DateTime<Utc>) {
+        if self.job.is_some() {
+            return;
+        }
+        self.stale = false;
+        let req = self.request(max_age_days, now);
+        let db = db.to_path_buf();
+        #[cfg(test)]
+        let delay = self.delay;
+        let spawned = std::thread::Builder::new().name("gui-track".into()).spawn(move || {
+            #[cfg(test)]
+            std::thread::sleep(delay);
+            compute(&db, &req)
+        });
+        match spawned {
+            Ok(handle) => self.job = Some(TrackJob { handle, max_age: max_age_days }),
+            Err(e) => {
+                self.queried_max_age = max_age_days;
+                self.result = Some(Err(format!("Track query failed to start: {e}")));
+            }
+        }
+    }
+
+    /// Applies a finished query; returns true when a result was applied. A result whose inputs changed while it ran
+    /// (stale set again) is dropped, so the next frame starts a fresh query.
+    pub fn poll(&mut self) -> bool {
+        if !self.job.as_ref().is_some_and(|j| j.handle.is_finished()) {
+            return false;
+        }
+        let Some(job) = self.job.take() else {
+            return false;
+        };
+        let r = job.handle.join().unwrap_or_else(|_| Err("Track query failed (internal error)".to_string()));
+        if self.stale {
+            return false;
+        }
+        self.result = Some(r);
+        self.queried_max_age = job.max_age;
+        true
+    }
+
+    /// A query is running.
+    pub fn is_loading(&self) -> bool {
+        self.job.is_some()
+    }
+
+    /// Blocks up to `timeout` for the running query (tests and headless callers); true when it finished and was polled.
+    pub fn wait(&mut self, timeout: std::time::Duration) -> bool {
+        let t0 = std::time::Instant::now();
+        while self.job.as_ref().is_some_and(|j| !j.handle.is_finished()) {
+            if t0.elapsed() >= timeout {
+                return false;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(5));
+        }
+        self.poll();
+        self.job.is_none()
     }
 
     /// Draws the tab. The nav reminder is never written here; only a committed "Remind after" is reported.
@@ -302,8 +383,12 @@ impl TrackView {
         workloads: &[(String, String)],
     ) -> TrackAction {
         let mut action = TrackAction::default();
-        if self.stale {
-            self.recompute(db, *max_age_days, Utc::now());
+        self.poll();
+        if self.stale && self.job.is_none() {
+            self.start_job(db, *max_age_days, Utc::now());
+        }
+        if self.job.is_some() {
+            ui.ctx().request_repaint_after(std::time::Duration::from_millis(100));
         }
         ui.horizontal_wrapped(|ui| {
             ui.label("Label");
@@ -343,8 +428,13 @@ impl TrackView {
             }
         });
         ui.separator();
+        let loading = self.job.is_some();
         egui::ScrollArea::vertical().id_salt("track-scroll").show(ui, |ui| match &self.result {
-            None => {}
+            None => {
+                if loading {
+                    ui.weak("Loading\u{2026}");
+                }
+            }
             Some(Err(e)) => {
                 ui.colored_label(theme::error(ui), e);
             }
@@ -672,7 +762,7 @@ fn chart(ui: &mut egui::Ui, se: &Series, sid: egui::Id) {
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
     use analysis::drift::{DriftVerdict, Trend};
     use analysis::longitudinal::{Point, analyze};
@@ -1179,7 +1269,7 @@ mod tests {
 
     /// Records a finished `bench.memory` run labelled `label` that started at `at`, every part at `rate` times its
     /// reference throughput.
-    fn record_bench_memory(db: &Path, label: &str, at: DateTime<Utc>, rate: f64) {
+    pub(crate) fn record_bench_memory(db: &Path, label: &str, at: DateTime<Utc>, rate: f64) {
         use engine::{PartSummary, RepeatSummary, RunEvent, RunSpec, RunStatus};
         use serde_json::json;
         let def = analysis::bench::bench_def("bench.memory").unwrap();
@@ -1311,5 +1401,60 @@ mod tests {
         let header = format!("Memory \u{b7} Bench \u{2014} {}", falling.join("; "));
         assert!(lines.contains(&header), "{header} not in {lines:?}");
         assert!(lines.iter().any(|l| l.starts_with("4 runs \u{b7} ")), "{lines:?}");
+    }
+
+    fn remove_db(db: &Path) {
+        for ext in ["", "-wal", "-shm"] {
+            let mut p = db.to_path_buf().into_os_string();
+            p.push(ext);
+            let _ = std::fs::remove_file(p);
+        }
+    }
+
+    /// The query runs on a worker: starting it returns at once, the old state stays until it lands, and the report
+    /// is the one the synchronous path computes.
+    #[test]
+    fn track_query_runs_off_the_ui_thread() {
+        let db = std::env::temp_dir().join(format!("sb-track-job-{}.db", uuid::Uuid::new_v4()));
+        let now = Utc::now();
+        for (days, rate) in [(14, 1.0), (7, 0.95), (1, 0.90)] {
+            record_bench_memory(&db, DEFAULT_TRACK_LABEL, now - chrono::Duration::days(days), rate);
+        }
+        let mut view = TrackView::new();
+        view.delay = std::time::Duration::from_secs(2);
+        let t0 = std::time::Instant::now();
+        view.start_job(&db, 7.0, now);
+        let started_in = t0.elapsed();
+        let loading = view.is_loading();
+        let polled_early = view.poll();
+        let finished = view.wait(std::time::Duration::from_secs(10));
+        let mut sync = TrackView::new();
+        sync.recompute(&db, 7.0, now);
+        let (async_result, sync_result) = (format!("{:?}", view.result()), format!("{:?}", sync.result()));
+        let still_loading = view.is_loading();
+        remove_db(&db);
+        assert!(started_in < std::time::Duration::from_millis(500), "{started_in:?}");
+        assert!(loading);
+        assert!(!polled_early);
+        assert!(finished);
+        assert!(!still_loading);
+        assert!(matches!(view.result(), Some(Ok(_))), "{async_result}");
+        assert_eq!(async_result, sync_result);
+    }
+
+    /// A result computed for filters that changed while it ran is dropped (the next frame queries again).
+    #[test]
+    fn a_track_result_whose_filters_changed_is_dropped() {
+        let db = std::env::temp_dir().join(format!("sb-track-drop-{}.db", uuid::Uuid::new_v4()));
+        record_bench_memory(&db, DEFAULT_TRACK_LABEL, Utc::now() - chrono::Duration::days(1), 1.0);
+        let mut view = TrackView::new();
+        view.delay = std::time::Duration::from_millis(300);
+        view.start_job(&db, 7.0, Utc::now());
+        view.mark_stale();
+        let finished = view.wait(std::time::Duration::from_secs(10));
+        remove_db(&db);
+        assert!(finished);
+        assert!(view.result().is_none());
+        assert!(view.is_stale());
     }
 }

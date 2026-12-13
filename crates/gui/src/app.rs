@@ -220,6 +220,10 @@ pub struct GuiApp {
     track_reminder: Option<String>,
     reminder_dismissed: bool,
     reminder_checked: bool,
+    /// The running reminder query (on a worker thread) and the "Remind after" days it was started with.
+    reminder_job: Option<(std::thread::JoinHandle<Option<String>>, f64)>,
+    /// The reminder was asked for again while a query ran; recompute when it lands.
+    reminder_dirty: bool,
     /// Drive letters offered by the "Drive to test" picker; None until the first storage form is shown.
     volumes: Option<Vec<platform::VolumeEntry>>,
     /// "Other folder…" of the drive picker ticked (never persisted); a folder that is no drive also shows it.
@@ -557,6 +561,8 @@ impl GuiApp {
             track_reminder: None,
             reminder_dismissed: false,
             reminder_checked: false,
+            reminder_job: None,
+            reminder_dirty: false,
             volumes: None,
             other_folder: false,
             was_running: false,
@@ -917,19 +923,59 @@ impl GuiApp {
         }
     }
 
-    /// Recomputes the nav-bar "baseline overdue" reminder (default label only). No-op without a settings path (smoke
-    /// and test apps) and after the user dismissed it.
+    /// Recomputes the nav-bar "baseline overdue" reminder (default label only) on a worker thread; `poll_reminder`
+    /// applies it. No-op without a settings path (smoke and test apps) and after the user dismissed it. Asked again
+    /// while a query runs, it recomputes once that one lands.
     fn refresh_reminder(&mut self) {
         if self.settings_path.is_none() || self.reminder_dismissed {
             return;
         }
-        self.track_reminder = track_view::overdue_check(
-            &self.db_path,
-            store::DEFAULT_TRACK_LABEL,
-            self.track_reminder_days,
-            chrono::Utc::now(),
-            &workload_names(&self.descriptors, &self.plugin_labels),
-        );
+        if self.reminder_job.is_some() {
+            self.reminder_dirty = true;
+            return;
+        }
+        let db = self.db_path.clone();
+        let days = self.track_reminder_days;
+        let workloads = workload_names(&self.descriptors, &self.plugin_labels);
+        let now = chrono::Utc::now();
+        // Best-effort hint: a failed spawn leaves the reminder as it was.
+        if let Ok(h) = std::thread::Builder::new().name("gui-reminder".into()).spawn(move || {
+            track_view::overdue_check(&db, store::DEFAULT_TRACK_LABEL, days, now, &workloads)
+        }) {
+            self.reminder_job = Some((h, days));
+        }
+    }
+
+    /// Applies a finished reminder query unless the reminder was dismissed or its days changed meanwhile, then reruns
+    /// it when it was asked for again. True while a query still runs.
+    fn poll_reminder(&mut self) -> bool {
+        if !self.reminder_job.as_ref().is_some_and(|(h, _)| h.is_finished()) {
+            return self.reminder_job.is_some();
+        }
+        if let Some((h, days_used)) = self.reminder_job.take() {
+            let r = h.join().unwrap_or(None);
+            if !self.reminder_dismissed && self.settings_path.is_some() && days_used == self.track_reminder_days {
+                self.track_reminder = r;
+            }
+        }
+        if self.reminder_dirty {
+            self.reminder_dirty = false;
+            self.refresh_reminder();
+        }
+        self.reminder_job.is_some()
+    }
+
+    /// Waits until the running reminder query has finished and been applied (tests); false on timeout.
+    #[cfg(test)]
+    fn wait_reminder(&mut self, timeout: Duration) -> bool {
+        let t0 = Instant::now();
+        while self.reminder_job.as_ref().is_some_and(|(h, _)| !h.is_finished()) {
+            if t0.elapsed() >= timeout {
+                return false;
+            }
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        true
     }
 
     /// Debounced save of changed settings (no-op without a settings path).
@@ -2041,6 +2087,7 @@ impl eframe::App for GuiApp {
             self.reminder_checked = true;
             self.refresh_reminder();
         }
+        self.poll_reminder();
         let suite_steps = if self.ctrl.is_suite_running() {
             self.ctrl.suite_progress().map_or(0, |p| lock_suite(&p).steps.len())
         } else {
@@ -2064,6 +2111,10 @@ impl eframe::App for GuiApp {
         self.handle_drops(ui.ctx());
         egui::Panel::top("nav").show(ui, |ui| self.nav_bar(ui));
         self.page(ui);
+        // Jobs started during this frame (`logic` ran before it) keep frames coming until they are applied.
+        if self.reminder_job.is_some() {
+            ui.ctx().request_repaint_after(Duration::from_millis(100));
+        }
     }
 
     fn on_exit(&mut self, _gl: Option<&eframe::glow::Context>) {
@@ -3652,6 +3703,61 @@ mod tests {
 
     fn temp_settings_path() -> std::path::PathBuf {
         std::env::temp_dir().join(format!("sb-gui-settings-{}.json", uuid::Uuid::new_v4()))
+    }
+
+    /// An app whose store holds one overdue baseline benchmark run (30 days old) and a reminder after 7 days. The
+    /// settings path is only set (never written) so the reminder is active.
+    fn app_with_an_overdue_baseline() -> GuiApp {
+        let mut a = app();
+        a.db_path = temp_db();
+        crate::track_view::tests::record_bench_memory(
+            &a.db_path,
+            store::DEFAULT_TRACK_LABEL,
+            chrono::Utc::now() - chrono::Duration::days(30),
+            1.0,
+        );
+        a.settings_path = Some(temp_settings_path());
+        a.track_reminder_days = 7.0;
+        a
+    }
+
+    #[test]
+    fn the_overdue_reminder_is_computed_off_the_ui_thread() {
+        let mut a = app_with_an_overdue_baseline();
+        a.refresh_reminder();
+        let running = a.reminder_job.is_some();
+        let waited = a.wait_reminder(std::time::Duration::from_secs(10));
+        let still_running = a.poll_reminder();
+        let expected = crate::track_view::overdue_check(
+            &a.db_path,
+            store::DEFAULT_TRACK_LABEL,
+            7.0,
+            chrono::Utc::now(),
+            &workload_names(&a.descriptors, &a.plugin_labels),
+        );
+        let applied = a.track_reminder.clone();
+        remove_db(&a.db_path);
+        a.ctrl.shutdown();
+        assert!(running);
+        assert!(waited && !still_running);
+        assert!(expected.is_some(), "the fixture must be overdue");
+        assert_eq!(applied, expected);
+    }
+
+    #[test]
+    fn a_dismissed_reminder_stays_dismissed_when_its_job_lands() {
+        let mut a = app_with_an_overdue_baseline();
+        a.refresh_reminder();
+        let running = a.reminder_job.is_some();
+        a.reminder_dismissed = true;
+        a.track_reminder = None;
+        let waited = a.wait_reminder(std::time::Duration::from_secs(10));
+        a.poll_reminder();
+        let shown = a.track_reminder.clone();
+        remove_db(&a.db_path);
+        a.ctrl.shutdown();
+        assert!(running && waited);
+        assert_eq!(shown, None);
     }
 
     #[test]
