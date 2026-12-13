@@ -478,6 +478,13 @@ pub(crate) fn run_body(r: &RunReport, system: bool) -> Vec<Block> {
             b.push(Block::Para(n));
         }
     }
+    if !r.results.is_empty() {
+        b.push(Block::Heading("Results".into()));
+        for rep in &r.results {
+            b.push(Block::Para(rep.heading()));
+            b.push(Block::List(rep.lines()));
+        }
+    }
     if let Some(ts) = r.thermal.as_ref().filter(|ts| !ts.is_empty()) {
         b.push(Block::Heading("Thermal".into()));
         for t in ts {
@@ -784,6 +791,7 @@ mod tests {
             thermal: Some(vec![subject]),
             frame_times: None,
             frame_times_unavailable: false,
+            results: Vec::new(),
         };
         let md = crate::render_run(&r, crate::Format::Markdown, &crate::Meta::now());
         assert!(md.contains("## Thermal"), "{md}");
@@ -793,6 +801,33 @@ mod tests {
         r.thermal = None;
         let md = crate::render_run(&r, crate::Format::Markdown, &crate::Meta::now());
         assert!(!md.contains("## Thermal"), "{md}");
+    }
+
+    #[test]
+    fn results_section_lists_the_result_values() {
+        let mut r = rated_run("storage.sustained", "{}", &[1.0, 2.0]);
+        let md = crate::render_run(&r, crate::Format::Markdown, &crate::Meta::now());
+        assert!(!md.contains("Results"), "{md}");
+        let value = |worker: u32, name: &str, value: f64, unit: &str| store::ResultValue {
+            worker,
+            name: name.into(),
+            value,
+            unit: unit.into(),
+        };
+        r.results = vec![
+            store::RepeatResults { repeat: 0, values: vec![value(0, "plateau_mibs", 3120.5, "MiB/s")] },
+            store::RepeatResults { repeat: 1, values: vec![value(0, "plateau_mibs", 3000.0, "MiB/s"), value(1, "cliff_pct", 4.0, "%")] },
+        ];
+        for format in [crate::Format::Markdown, crate::Format::Html] {
+            // Markdown escapes the underscores of the metric names.
+            let out = crate::render_run(&r, format, &crate::Meta::now()).replace('\\', "");
+            assert!(out.contains("Results"), "{out}");
+            assert!(out.contains("Repeat 1") && out.contains("Repeat 2"), "{out}");
+            assert!(out.contains("plateau_mibs = 3120.50 MiB/s"), "{out}");
+            assert!(out.contains("worker 1 cliff_pct = 4.00 %"), "{out}");
+        }
+        let md = crate::render_run(&r, crate::Format::Markdown, &crate::Meta::now());
+        assert!(md.contains("## Results"), "{md}");
     }
 
     #[test]
@@ -851,6 +886,7 @@ mod tests {
             thermal: None,
             frame_times: None,
             frame_times_unavailable: false,
+            results: Vec::new(),
         };
         let md = crate::render_run(&r, crate::Format::Markdown, &crate::Meta::now());
         assert!(md.contains("Score") && md.contains(&nd.detail()), "{md}");
@@ -915,6 +951,7 @@ mod tests {
             thermal: None,
             frame_times: Some(ft),
             frame_times_unavailable: false,
+            results: Vec::new(),
         };
         let md = crate::render_run(&r, crate::Format::Markdown, &crate::Meta::now());
         assert!(md.contains("## Frame times"), "{md}");
@@ -1093,6 +1130,7 @@ mod tests {
             thermal: None,
             frame_times: None,
             frame_times_unavailable: false,
+            results: Vec::new(),
         }
     }
 

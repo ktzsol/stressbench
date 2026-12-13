@@ -75,6 +75,8 @@ pub struct RunReport {
     pub frame_times: Option<store::FrameTimes>,
     /// True iff the frame-time read returned Ok(None) for a finished M6 scene run (prints "not available").
     pub frame_times_unavailable: bool,
+    /// The run's `result.*` values per repeat; empty when it has none or on error.
+    pub results: Vec<store::RepeatResults>,
 }
 
 /// Loads a run. `get_run` and the summary are fatal on error; the repeat points are optional.
@@ -91,6 +93,7 @@ pub fn gather_run(store: &store::Store, id: RunId) -> Result<RunReport, store::S
     let frame_times = ft.as_ref().ok().cloned().flatten();
     let frame_times_unavailable =
         matches!(ft, Ok(None)) && summary.is_some() && store::is_scene_workload(&detail.row.workload_id);
+    let results = store.run_results(id).unwrap_or_default();
     Ok(RunReport {
         detail,
         summary,
@@ -102,6 +105,7 @@ pub fn gather_run(store: &store::Store, id: RunId) -> Result<RunReport, store::S
         thermal,
         frame_times,
         frame_times_unavailable,
+        results,
     })
 }
 
@@ -202,6 +206,7 @@ pub fn gather_suite(store: &store::Store, id: i64, with_runs: bool) -> Result<Su
                 thermal: None,
                 frame_times: None,
                 frame_times_unavailable: false,
+                results: Vec::new(),
             }),
             None => None,
         };

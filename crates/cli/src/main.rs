@@ -2092,10 +2092,8 @@ impl Live {
                     eprintln!("{}", workloads_mem::fallback_note());
                     self.lp_noted = true;
                 }
-                let res: Vec<workload_api::Metric> =
-                    it.extra.iter().filter(|m| m.name.starts_with("result.")).cloned().collect();
-                if !res.is_empty() {
-                    self.results.insert((it.repeat, it.worker), res);
+                if it.extra.iter().any(|m| m.name.starts_with("result.")) {
+                    store::merge_iteration_results(self.results.entry((it.repeat, it.worker)).or_default(), &it.extra);
                 }
                 for m in it.extra.iter().filter(|m| m.value.is_finite()) {
                     if m.name == store::link_health::PCIE_GEN_METRIC
@@ -2199,17 +2197,10 @@ impl Live {
     }
 
     fn print_results(&self) {
-        let repeats: std::collections::BTreeSet<u32> = self.results.keys().map(|k| k.0).collect();
-        for rep in repeats {
-            let workers: Vec<_> = self.results.iter().filter(|(k, _)| k.0 == rep).collect();
-            println!("results (repeat {}):", rep + 1);
-            for ((_, worker), metrics) in &workers {
-                let prefix = if workers.len() > 1 { format!("worker {worker} ") } else { String::new() };
-                for m in *metrics {
-                    let name = m.name.strip_prefix("result.").unwrap_or(&m.name);
-                    let unit = if m.unit.is_empty() { String::new() } else { format!(" {}", m.unit) };
-                    println!("  {prefix}{name} = {:.2}{unit}", m.value);
-                }
+        for r in store::results_from_latest(&self.results) {
+            println!("results (repeat {}):", r.repeat + 1);
+            for l in r.lines() {
+                println!("  {l}");
             }
         }
     }
@@ -3805,6 +3796,64 @@ mod tests {
         // No device was announced, so there is no link verdict; printing the results must not panic either.
         assert!(live.link_health().is_none());
         live.print_results();
+    }
+
+    #[test]
+    fn live_results_follow_the_latest_iteration_and_match_the_old_text() {
+        use engine::{IterationRecord, RunEvent};
+        use workload_api::Metric;
+        let m = |name: &str, unit: &str, value: f64| Metric { name: name.into(), unit: unit.into(), value };
+        let mut live = super::Live::default();
+        let iterations = [
+            (0, vec![m("result.plateau_mibs", "MiB/s", 100.0), m("result.cliff_pct", "%", 5.0)]),
+            (0, vec![m("result.plateau_mibs", "MiB/s", 3120.5), m("nvme_temp_c", "C", 40.0)]),
+            (1, vec![m("result.nvme_temp_c", "C", 41.0)]),
+            // Worker 2: the cliff metrics appear between cliff_detected and write_pass_complete once a cliff exists.
+            (2, vec![m("result.plateau_mibs", "MiB/s", 1.0), m("result.cliff_detected", "", 0.0), m("result.write_pass_complete", "", 0.0)]),
+            (
+                2,
+                vec![
+                    m("result.plateau_mibs", "MiB/s", 2.0),
+                    m("result.cliff_detected", "", 1.0),
+                    m("result.cliff_gib", "GiB", 3.0),
+                    m("result.post_cliff_mibs", "MiB/s", 4.0),
+                    m("result.write_pass_complete", "", 0.0),
+                ],
+            ),
+        ];
+        for (index, (worker, extra)) in iterations.into_iter().enumerate() {
+            live.on_event(&RunEvent::Iteration(IterationRecord {
+                repeat: 0,
+                worker,
+                index: index as u64,
+                t_start_ns: index as u64,
+                duration_ns: 1,
+                ops: 1,
+                bytes: 0,
+                extra,
+                lp: None,
+            }));
+        }
+        let r = store::results_from_latest(&live.results);
+        assert_eq!(r.len(), 1);
+        assert_eq!(
+            r[0].lines(),
+            vec![
+                "worker 0 plateau_mibs = 3120.50 MiB/s",
+                "worker 0 cliff_pct = 5.00 %",
+                "worker 1 nvme_temp_c = 41.00 C",
+                "worker 2 plateau_mibs = 2.00 MiB/s",
+                "worker 2 cliff_detected = 1.00",
+                "worker 2 cliff_gib = 3.00 GiB",
+                "worker 2 post_cliff_mibs = 4.00 MiB/s",
+                "worker 2 write_pass_complete = 0.00"
+            ]
+        );
+        let mut one = std::collections::BTreeMap::new();
+        one.insert((0, 0), vec![m("result.plateau_mibs", "MiB/s", 3120.5), m("result.flag", "", 1.0)]);
+        let r = store::results_from_latest(&one);
+        let printed: Vec<String> = r[0].lines().iter().map(|l| format!("  {l}")).collect();
+        assert_eq!(printed, vec!["  plateau_mibs = 3120.50 MiB/s", "  flag = 1.00"]);
     }
 
     #[test]

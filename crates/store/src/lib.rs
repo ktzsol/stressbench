@@ -18,6 +18,8 @@ mod longitudinal;
 mod max_temp;
 pub use max_temp::MaxTemp;
 mod regression;
+mod results;
+pub use results::{RepeatResults, ResultValue, merge_iteration_results, results_from_latest};
 mod roles;
 pub mod score;
 mod suites;
