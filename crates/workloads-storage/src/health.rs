@@ -191,9 +191,12 @@ impl HealthMon {
         }
         // Worst link of a spanned volume: the minimum loaded generation / width over the drives that answered.
         let (mut min_gen, mut min_width): (Option<u32>, Option<u32>) = (None, None);
+        // Each answering drive's own loaded link (disk, gen, width), for the per-drive extras.
+        let mut per_drive: Vec<(u32, Option<u32>, Option<u32>)> = Vec::new();
         if let Some(q) = self.link_query.as_mut() {
             for d in &self.drives {
                 let Some(l) = d.controller.as_deref().and_then(&mut *q) else { continue };
+                per_drive.push((d.index, l.cur_gen, l.cur_width));
                 min_gen = l.cur_gen.map_or(min_gen, |g| Some(min_gen.map_or(g, |m| m.min(g))));
                 min_width = l.cur_width.map_or(min_width, |w| Some(min_width.map_or(w, |m| m.min(w))));
             }
@@ -215,6 +218,18 @@ impl HealthMon {
         }
         if let Some(w) = min_width {
             self.cached.push(metric("pcie_width", "lanes", f64::from(w)));
+        }
+        // A spanned volume also gets each drive's own link, so a degraded drive is not hidden behind the minimum.
+        // One monitored drive is fully described by pcie_gen / pcie_width.
+        if self.drives.len() >= 2 {
+            for (disk, cur_gen, cur_width) in per_drive {
+                if let Some(g) = cur_gen {
+                    self.cached.push(metric(&format!("pcie_gen_d{disk}"), "", f64::from(g)));
+                }
+                if let Some(w) = cur_width {
+                    self.cached.push(metric(&format!("pcie_width_d{disk}"), "lanes", f64::from(w)));
+                }
+            }
         }
         self.cached.clone()
     }
@@ -405,6 +420,49 @@ mod tests {
         assert_eq!(*lc.lock().unwrap(), 2);
         assert_eq!(a.len(), b.len());
         assert!(a.iter().zip(&b).all(|(x, y)| x.name == y.name && x.value == y.value));
+    }
+
+    fn ctrls(n: usize) -> Vec<(Option<String>, Option<LinkState>)> {
+        (0..n).map(|i| (Some(format!("PCI\\{i}")), None)).collect()
+    }
+
+    #[test]
+    fn pcie_per_drive_extras_follow_the_aggregate_and_are_throttled() {
+        let (m, _, _) = mon(vec![h(Some(40.0), 0, 0), h(Some(40.0), 0, 0)], Duration::from_secs(3600));
+        let lc = Arc::new(Mutex::new(0u32));
+        let mut m = m.with_links(ctrls(2), link_fake(vec![Some(link(4, 4)), Some(link(3, 4))], &lc));
+        let a = m.sample();
+        assert_eq!((val(&a, "pcie_gen"), val(&a, "pcie_width")), (Some(3.0), Some(4.0)));
+        assert_eq!((val(&a, "pcie_gen_d0"), val(&a, "pcie_gen_d1")), (Some(4.0), Some(3.0)));
+        assert_eq!((val(&a, "pcie_width_d0"), val(&a, "pcie_width_d1")), (Some(4.0), Some(4.0)));
+        assert_eq!(a.iter().find(|x| x.name == "pcie_width_d1").unwrap().unit, "lanes");
+        let names: Vec<&str> = a.iter().map(|x| x.name.as_str()).collect();
+        let pos = |n: &str| names.iter().position(|x| *x == n).unwrap();
+        assert!(pos("pcie_width") < pos("pcie_gen_d0") && pos("pcie_gen_d0") < pos("pcie_gen_d1"), "{names:?}");
+        let b = m.sample();
+        assert_eq!(*lc.lock().unwrap(), 2);
+        assert_eq!(a.len(), b.len());
+    }
+
+    #[test]
+    fn pcie_per_drive_extras_skip_a_drive_whose_query_returned_none() {
+        let (m, _, _) = mon(vec![h(Some(40.0), 0, 0), h(Some(40.0), 0, 0)], Duration::ZERO);
+        let lc = Arc::new(Mutex::new(0u32));
+        let mut m = m.with_links(ctrls(2), link_fake(vec![None, Some(link(3, 2))], &lc));
+        let a = m.sample();
+        assert_eq!((val(&a, "pcie_gen_d0"), val(&a, "pcie_width_d0")), (None, None));
+        assert_eq!((val(&a, "pcie_gen_d1"), val(&a, "pcie_width_d1")), (Some(3.0), Some(2.0)));
+        assert_eq!((val(&a, "pcie_gen"), val(&a, "pcie_width")), (Some(3.0), Some(2.0)));
+    }
+
+    #[test]
+    fn pcie_single_drive_emits_no_per_drive_extras() {
+        let (m, _, _) = mon(vec![h(Some(40.0), 0, 0)], Duration::ZERO);
+        let lc = Arc::new(Mutex::new(0u32));
+        let mut m = m.with_links(ctrls(1), link_fake(vec![Some(link(4, 4))], &lc));
+        let a = m.sample();
+        assert_eq!(val(&a, "pcie_gen"), Some(4.0));
+        assert!(a.iter().all(|x| !x.name.contains("_d0")), "{:?}", a.iter().map(|x| &x.name).collect::<Vec<_>>());
     }
 
     #[test]

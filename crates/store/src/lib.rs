@@ -32,7 +32,10 @@ pub use crash::{
     PostMortemEvent,
 };
 pub use suites::{NewSuite, SuiteId, SuiteRow};
-pub use link_health::{LinkCaps, LinkHealth, LinkSubject, LinkThroughput, LinkVerdict};
+pub use link_health::{
+    DriveLink, DriveLoaded, LinkCaps, LinkHealth, LinkSubject, LinkThroughput, LinkVerdict, NotRecordedReason,
+    PCIE_GEN_DRIVE_PREFIX, PCIE_WIDTH_DRIVE_PREFIX, assess_with_drives,
+};
 pub use devices::{RoleInfo, StressedGpu, is_gpu_workload, roles_of, roles_of_json, stressed_gpu, stressed_gpu_json};
 pub use roles::{RolePoints, RoleRepeat, RoleThroughput};
 pub use longitudinal::{

@@ -1929,7 +1929,7 @@ struct Live {
     results: BTreeMap<(u32, u32), Vec<workload_api::Metric>>,
     /// First WorkloadInfo payload (input of the PCIe link health judgement).
     workload_info: Option<serde_json::Value>,
-    /// Max over the run of the storage `pcie_gen` / `pcie_width` iteration extras.
+    /// Max over the run of the storage `pcie_gen` / `pcie_width` iteration extras and their per-drive `_d{disk}` forms.
     extra_max: BTreeMap<String, f64>,
     /// (sum, count) of the gpu.pcie `result.*_gbs` iteration extras.
     result_acc: BTreeMap<String, (f64, u64)>,
@@ -1970,6 +1970,12 @@ fn core_suffix(id: &str) -> Option<&str> {
         return None;
     }
     rest[digits..].strip_prefix('_')
+}
+
+/// Disk number of a per-drive storage link extra ("pcie_gen_d{disk}" / "pcie_width_d{disk}").
+fn drive_extra(name: &str) -> Option<u32> {
+    use store::link_health::{PCIE_GEN_DRIVE_PREFIX, PCIE_WIDTH_DRIVE_PREFIX, drive_metric_disk};
+    drive_metric_disk(name, PCIE_GEN_DRIVE_PREFIX).or_else(|| drive_metric_disk(name, PCIE_WIDTH_DRIVE_PREFIX))
 }
 
 impl Live {
@@ -2092,7 +2098,10 @@ impl Live {
                     self.results.insert((it.repeat, it.worker), res);
                 }
                 for m in it.extra.iter().filter(|m| m.value.is_finite()) {
-                    if m.name == store::link_health::PCIE_GEN_METRIC || m.name == store::link_health::PCIE_WIDTH_METRIC {
+                    if m.name == store::link_health::PCIE_GEN_METRIC
+                        || m.name == store::link_health::PCIE_WIDTH_METRIC
+                        || drive_extra(&m.name).is_some()
+                    {
                         let e = self.extra_max.entry(m.name.clone()).or_insert(m.value);
                         *e = e.max(m.value);
                     } else if store::link_health::PCIE_RESULT_METRICS.contains(&m.name.as_str()) {
@@ -2222,7 +2231,18 @@ impl Live {
         };
         let means: Vec<(String, f64)> =
             self.result_acc.iter().map(|(n, (sum, count))| (n.clone(), sum / *count as f64)).collect();
-        Some(store::link_health::assess(&target, g, w, &means))
+        let mut by_disk: BTreeMap<u32, (Option<f64>, Option<f64>)> = BTreeMap::new();
+        for (name, value) in &self.extra_max {
+            if let Some(disk) = store::link_health::drive_metric_disk(name, store::link_health::PCIE_GEN_DRIVE_PREFIX) {
+                by_disk.entry(disk).or_default().0 = Some(*value);
+            } else if let Some(disk) =
+                store::link_health::drive_metric_disk(name, store::link_health::PCIE_WIDTH_DRIVE_PREFIX)
+            {
+                by_disk.entry(disk).or_default().1 = Some(*value);
+            }
+        }
+        let drives_loaded: Vec<store::DriveLoaded> = by_disk.into_iter().map(|(d, (g, w))| (d, g, w)).collect();
+        Some(store::assess_with_drives(&target, g, w, &means, &drives_loaded))
     }
 
     /// Score of the finished run against its reference; None when the run's identity was not seen.
@@ -3785,6 +3805,90 @@ mod tests {
         // No device was announced, so there is no link verdict; printing the results must not panic either.
         assert!(live.link_health().is_none());
         live.print_results();
+    }
+
+    #[test]
+    fn live_storage_link_health_judges_each_drive_against_its_own_maximum() {
+        use engine::{IterationRecord, RunEvent};
+        use workload_api::Metric;
+        let drive = |disk: u32, gen_max: u32| {
+            serde_json::json!({"disk": disk, "model": format!("M{disk}"), "pcie": {"cur_gen": 4, "cur_width": 4, "max_gen": gen_max, "max_width": 4}})
+        };
+        let mut live = super::Live::default();
+        live.on_event(&RunEvent::WorkloadInfo {
+            repeat: 0,
+            worker: 0,
+            t_ns: 1,
+            info: serde_json::json!({"kind": "storage", "nvme": {"drives": [drive(1, 4), drive(2, 3)]}}),
+        });
+        let m = |name: &str, value: f64| Metric { name: name.into(), unit: "x".into(), value };
+        let iterations = [
+            vec![m("pcie_gen", 4.0), m("pcie_width", 4.0), m("pcie_gen_d1", 4.0), m("pcie_gen_d2", 4.0)],
+            vec![
+                m("pcie_gen", 3.0),
+                m("pcie_width", 4.0),
+                m("pcie_gen_d1", 3.0),
+                m("pcie_width_d1", 4.0),
+                m("pcie_gen_d2", 3.0),
+                m("pcie_width_d2", 4.0),
+                m("pcie_gen_dx", 9.0),
+                m("pcie_width_d", 9.0),
+            ],
+        ];
+        for (i, extra) in iterations.into_iter().enumerate() {
+            live.on_event(&RunEvent::Iteration(IterationRecord {
+                repeat: 0,
+                worker: 0,
+                index: i as u64,
+                t_start_ns: 0,
+                duration_ns: 1,
+                ops: 1,
+                bytes: 0,
+                extra,
+                lp: None,
+            }));
+        }
+        assert_eq!(live.extra_max.get("pcie_gen_d1"), Some(&4.0));
+        assert_eq!(live.extra_max.get("pcie_gen_d2"), Some(&4.0));
+        assert_eq!(live.extra_max.get("pcie_width_d1"), Some(&4.0));
+        assert!(!live.extra_max.contains_key("pcie_gen_dx") && !live.extra_max.contains_key("pcie_width_d"));
+        // The maximum over the run is judged, so each drive that reached its own maximum at any point is At.
+        let h = live.link_health().expect("link health");
+        assert_eq!(h.verdict, store::LinkVerdict::AtCapability);
+        assert_eq!(h.drives.len(), 2);
+
+        // A run where both drives only ever ran Gen3 x4: drive 1 (maximum Gen4 x4) is degraded.
+        let mut live = super::Live::default();
+        live.on_event(&RunEvent::WorkloadInfo {
+            repeat: 0,
+            worker: 0,
+            t_ns: 1,
+            info: serde_json::json!({"kind": "storage", "nvme": {"drives": [drive(1, 4), drive(2, 3)]}}),
+        });
+        live.on_event(&RunEvent::Iteration(IterationRecord {
+            repeat: 0,
+            worker: 0,
+            index: 0,
+            t_start_ns: 0,
+            duration_ns: 1,
+            ops: 1,
+            bytes: 0,
+            extra: vec![
+                m("pcie_gen", 3.0),
+                m("pcie_width", 4.0),
+                m("pcie_gen_d1", 3.0),
+                m("pcie_width_d1", 4.0),
+                m("pcie_gen_d2", 3.0),
+                m("pcie_width_d2", 4.0),
+            ],
+            lp: None,
+        }));
+        let h = live.link_health().expect("link health");
+        // The cross-drive check (Gen3 x4 against the lowest maximum Gen3 x4) would say At.
+        assert_eq!(h.verdict, store::LinkVerdict::BelowCapability);
+        assert_eq!(h.drives[0].verdict, store::LinkVerdict::BelowCapability);
+        assert_eq!(h.drives[1].verdict, store::LinkVerdict::AtCapability);
+        assert!(h.warning().unwrap().contains("PhysicalDrive1 (M1) Gen3 x4 vs Gen4 x4"), "{:?}", h.warning());
     }
 
     fn cli_cmd(args: &[&str]) -> Cmd {
