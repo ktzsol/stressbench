@@ -26,14 +26,21 @@ form one group shown as `(unlabelled)`.
 ### Throughput numbers
 
 Every workload reports throughput in its own unit (`ops_unit` in `stressbench describe`): for example `flop`, `MiB`,
-`loads`, `ray` or `IO`. `history` and `compare` show it as ops per second. These values:
+`loads`, `ray` or `IO`. `history` and `compare` show the throughput of a workload run as ops per second (a benchmark
+shows its scores instead). These values:
 
 - are comparable between runs of the same workload with the same parameters on the same machine,
 - are not comparable between different workloads, and
 - are not comparable with Cinebench, 3DMark or any other tool.
 
-A run has one throughput value per repeat. `--mode stress` runs one repeat by default and `--mode bench` runs three
-(`--repeats` changes either). The run's reported mean is the mean of its repeats.
+A run has one throughput value per repeat. `--mode stress` runs one repeat (it ignores `--repeats`) and `--mode bench`
+runs three by default (`--repeats` changes that). The run's reported mean is the mean of its repeats.
+
+Next to the throughput, `history`, `compare` and `regress` show a **score**: the run's mean throughput divided by the
+frozen throughput of a reference system for the same workload, version and variant, times 10,000. Twice the throughput
+gives twice the score, and 10,000 is the reference system at default settings. A run with errors, one that did not
+finish and one with non-default settings are still scored and marked `*`. The score is `—` for a workload without a
+reference, such as a plugin. For a benchmark, see "How a benchmark is scored" in [benchmarks.md](benchmarks.md).
 
 ### Derived FPS (GPU Raster and GPU Ray)
 
@@ -58,9 +65,10 @@ stressbench history --workload cpu.heat --label A --limit 50
 stressbench show 12
 ```
 
-`history` prints one line per run: id, start time, workload, mode, status, mean ops/s (with a 95% interval when the run
-has at least two repeats, plus a derived `N FPS` for GPU Raster and GPU Ray runs, explained by a legend line under the
-list), errors and label. `--json` prints JSON (without the FPS). `show <id>` prints the whole run as JSON: spec,
+`history` prints one line per run: id, start time, workload, mode, status, `score <N>`, mean ops/s (with a 95% interval
+when the run has at least two repeats, plus a derived `N FPS` for GPU Raster and GPU Ray runs, explained by a legend line
+under the list), errors and label. For a benchmark the line has the headline scores in place of the score and the rate.
+`--json` prints JSON (without the FPS). `show <id>` prints the whole run as JSON: spec,
 resolved parameters, system information, per-repeat summary, `ops_per_sec` statistics, the counts of events,
 iterations and telemetry readings, and a `crash` object (null unless the run was interrupted). The JSON contains
 hardware identifiers of the machine (CPU model, GPU names, firmware and board strings), so look at it before you
@@ -75,8 +83,8 @@ stressbench compare 3 4 7 9
 ```
 
 `compare` groups the selected runs by label and prints one row per group: the number of runs, the number of
-repeats `n`, verification errors, the mean throughput, the 95% confidence interval as a percentage of the mean
-(`±CI95`), the coefficient of variation (`CV`), min, max, and the change against the baseline group.
+repeats `n`, verification errors, the `score`, the mean throughput, the 95% confidence interval as a percentage of the
+mean (`±CI95`), the coefficient of variation (`CV`), min, max, and the change against the baseline group.
 
 - With run ids, those runs are compared. Without them, `--workload`, `--label` and `--mode` select runs. Repeat
   `--label` to choose groups: the order of the flags is the order of the rows.
@@ -127,8 +135,9 @@ stressbench regress --workload cpu.heat --label 4000 --label 4200 --label 4400
 ```
 
 `regress` walks the labelled configurations in order and compares each with the best result so far (the running
-peak). Its table has one row per configuration: the label, `n` (repeats), mean throughput with a 95% interval, the
-reference clock, throughput per MHz, the change in throughput and in clock against the peak, and a verdict.
+peak). Its table has one row per configuration: the label, `n` (repeats), the `score`, mean throughput with a 95%
+interval, the reference clock, throughput per MHz, the change in throughput and in clock against the peak, and a
+verdict.
 
 - **Order.** The order of the `--label` flags is the progression order. Without `--label`, groups are ordered by the
   first run id of each label.
@@ -219,8 +228,9 @@ first repeat and a cooldown after the last. Telemetry and hardware-error polling
 keeps counting, but no worker exists, so no iterations are recorded. Each phase is 1 ms to 1 h.
 
 In the GUI, tick **Soak phases** in the run setup and set the idle baseline and cooldown in seconds; the built-in
-`thermal-soak` suite sets both for each step. The optional **Room temperature** field (under Label, for single runs and
-suites) records the room temperature you measured; see the thermal analysis below.
+`thermal-soak` suite sets both for each step. The optional **Room temperature** setting (a checkbox
+and a value in the collapsed **Advanced** section of the run setup, for single runs and suites) records the room
+temperature you measured; see the thermal analysis below.
 
 The start of each phase is stored as a `soak_phase` event (`idle_baseline`, `load`, `cooldown`) with its time since run start
 and the planned length. It is not an error and counts as nothing. The thermal analysis (below) uses these markers to split a run's

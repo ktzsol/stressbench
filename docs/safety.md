@@ -85,6 +85,18 @@ for temperature and power. The other limits (hardware error count, iteration sta
 `--abort-channel`) are CLI only, and the GUI always uses the automatic sensor and hardware error sources. The settings
 are kept in `gui-settings.json`.
 
+### Benchmarks
+
+`stressbench bench` and the GUI Bench page take no abort limits and no `--stop-on-error`: a benchmark has fixed settings,
+and in bench mode a run does not stop at the first verification error by default. A benchmark loads the hardware at
+full load for several minutes (about 3 to 4.5 minutes, depending on the benchmark; see [benchmarks.md](benchmarks.md)),
+and nothing stops it on a temperature or power reading. Watch the temperatures yourself, or first run a stress test
+with abort limits on the same machine.
+
+`bench storage` writes test files to the folder you choose (`--dir`, or the drive you pick on the Bench page; the temp
+folder by default), like the storage workloads. It removes them afterwards, and a crash can leave one behind. See
+"Storage workloads" below for the free space and endurance notes.
+
 ## Hardware error detection
 
 During a run Stressbench watches for hardware errors from two sources. `--hw-errors` chooses them: `auto` (both, each
