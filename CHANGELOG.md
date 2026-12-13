@@ -3,27 +3,111 @@
 All notable changes to Stressbench are documented here. The format follows Keep a Changelog
 (https://keepachangelog.com/en/1.1.0/) and the project uses Semantic Versioning.
 
-## [Unreleased]
+## [0.3.0] - 2026-12-13
+
+### Upgrading from 0.2.x
+
+- No workload id was renamed or removed. `cpu.memory` is new (16 workloads), and there are four new benchmarks
+  (`bench.cpu`, `bench.memory`, `bench.gpu`, `bench.storage`). Saved suites and scripts need no change.
+- Scores are comparable with 0.2.0: every 0.2.0 reference is unchanged. One exception: `cpu.clock` started from the
+  app ran on Core cycle in 0.2.0 and now runs on all cores, so do not compare app-started `cpu.clock` runs across the
+  two versions. The CLI default (`--pin none`, all cores) is unchanged.
+- The database schema (version 10) and the `.sbrun` bundle format are unchanged: a 0.2.0 database opens without an
+  upgrade step.
+- Scripts: bad command-line arguments now exit 1 (was 2), and `stressbench suite list` has a new Title column after
+  the id, which shifts the later columns (`suite list --json` only gains a `title` key).
+- App settings load unchanged. Settings the app no longer offers (mode, repeats, sensor and hardware-error sources,
+  module folder, hardware-error, stall and sustain abort limits) are ignored and dropped on the next save; use the CLI
+  flags for them. A saved bench-mode setup opens as a Stress run.
 
 ### Added
 
-- Benchmarks (`bench.*`) now work with `regress`, `track` and the GUI Compare and Track pages: one regression verdict
-  and one trend per headline score (never from the summed throughput or the overall score). The exported compare
-  reports (`report compare` and the GUI Compare export) carry the per-headline verdicts too.
+- **Four fixed benchmarks: `bench.cpu`, `bench.memory`, `bench.gpu` and `bench.storage`.** Each runs a fixed mix of
+  built-in workloads, one part after the other (20 s per part, three repeats), with nothing to tune. Run one with
+  `stressbench bench <cpu|memory|gpu|storage>` or from the new Bench page in the app. Headlines: CPU Single-thread and
+  Multi-thread; Memory Bandwidth and Latency; GPU Compute, Raster and Ray tracing; Storage Sequential and Random.
+  See docs/benchmarks.md.
+- Benchmark scoring: a part scores its mean throughput against a frozen reference (x 10,000), a headline is the
+  geometric mean of its parts (averaged over the three repeats), and the overall score is the geometric mean of the
+  headlines, only when every part ran. Summed throughput is never shown (`null` in JSON, empty in CSV).
+- A part the hardware cannot run reads "not supported", as does its headline; the other headlines are scored, there is
+  no overall score, and the run still ends Completed (exit code 0). A part that fails its check ends the run
+  "Completed with errors" (exit code 2) with the scores marked `*`. Any other failure of a part fails the run (exit
+  code 3), and so does reaching the time limit with parts unfinished: the message names those parts, and the parts
+  that ran keep their scores, marked `*`.
+- `bench.cpu` and `bench.memory` check the RAM before the first part and fail at once when it is short, naming the
+  RAM needed, the 75% limit and the RAM installed.
+- `stressbench bench` takes `--label`, `--no-store`, `--telemetry`, `--no-telemetry`, `--pawnio-modules`,
+  `--hw-errors`, `--device` (`bench gpu`) and `--dir` (`bench storage`; a redacted bundle leaves that folder out).
+  `list` shows the benchmarks as their own group, `describe bench.<x>` lists its parts and headlines, and
+  `history --json` and `compare --json` carry the headline scores. `stressbench run bench.<x>` points to
+  `stressbench bench <x>`.
+- Benchmarks work with `regress`, `track` and the app's Compare and Track pages: one regression verdict and one trend
+  per headline score (never from the summed throughput or the overall score). A label is scored only when every one
+  of its runs has a score; otherwise it reads "no score (<reason>)" (`regress --json`: `no_score`). The exported
+  compare reports carry the per-headline verdicts, the exported run report lists the caveats of the headline scores,
+  and the overdue-baseline reminder names the benchmark.
+- App: a Bench page with an optional label; History shows a benchmark's headline scores without hovering.
+  `stressbench-gui --smoke bench.<x>` runs a benchmark through the Bench page.
 - `cpu.memory` (CPU + Memory): an application-style workload that loads the cores and RAM together and checks every
-  step; listed under System in the GUI. Its runs are scored against a reference measured on the reference system.
+  step; listed under System in the app. Its runs are scored against a reference measured on the reference system.
+- App History: a run's details open on their own page with a "← Back" button (click the run id or the workload); the
+  page has an "Errors: N" line.
+- Built-in suites have titles: Quick, Overnight, Transitions and Thermal, shown in the app, CLI messages and suite
+  reports. Their ids (`quick-check` and so on) and the `thermal-soak` label are unchanged. `suite list` shows the
+  titles in a new Title column; `suite list --json` has a `title` key.
+- The app's "Import bundle" notes that dropped files only arrive from an Explorer window running as administrator.
+- `dev.cmd` in a source checkout builds it and opens the app in one step.
 
 ### Changed
 
-- GUI run setup: workload category tabs with Suites as a tab; each workload shows only the options that matter (core
-  selection in Options, no core pinning for non-CPU workloads, `storage.sustained` amount in GiB); duration chips with
-  Custom; "Save run to history" and the drive folder moved under Advanced and "Other folder…".
-- The GUI now always uses the automatic sensor and hardware-error sources and the default PawnIO module folder, and
+- The app's Run page is now two pages, Stress and Bench, which pick the hardware from the same row of tiles (the
+  chosen tile highlighted); on Stress the row also has a Suites tile. Stress runs the workloads and suites in stress
+  mode only (duration chips 1 min to 12 h plus Custom; no Mode or Repeats); a bench-mode run of a single workload is
+  CLI only (`--mode bench`).
+- Suites started from the app always run in stress mode; `stressbench suite run` still honours `mode` and `repeats`.
+  Benchmarks cannot be suite steps.
+- `cpu.clock` started from the app runs on all cores by default (Core cycle stays an option under Cores).
+- Stress page setup: each workload shows only the options that matter (core selection in Options, no core pinning
+  for non-CPU workloads, `storage.sustained` amount in GiB); "Save run to history" and the drive folder moved under
+  Advanced and "Other folder…".
+- The app now always uses the automatic sensor and hardware-error sources and the default PawnIO module folder, and
   offers only temperature and power abort limits. The other sources and limits (`--telemetry`, `--hw-errors`,
   `--pawnio-modules`, `--abort-hw-errors`, `--abort-stall`, `--abort-sustain`, `--abort-channel`) remain in the CLI.
-- GUI results: Compare is part of History; one Export menu; shorter run details, failure line and thermal lines; fewer
+- App results: Compare is part of History; one Export menu; shorter run details, failure line and thermal lines; fewer
   columns in History, Compare and Track (Track uses the default window and thresholds).
-- GUI text cut to labels, values and warnings throughout.
+- App text cut to labels, values and warnings throughout; workload descriptions (app tooltips and
+  `stressbench describe`) are one sentence each.
+- Starting a run, a benchmark or a suite no longer freezes the app window while the sensors and the history database
+  open. Importing a bundle runs in the background ("Importing…"); a second import during one is refused.
+- Pressing Stop while a run is still starting cancels it before it begins, without an error.
+- The overdue-baseline reminder in the nav bar shows up to 60 characters.
+- App settings: one unreadable setting falls back to its default without resetting the others; an unreadable
+  settings file is kept as `gui-settings.json.bad`.
+- The executables link the C runtime statically, so they no longer need the Visual C++ redistributable.
+- Documentation corrected: exit code 4 (only from `run` and `suite run`), `--threads 0` per workload type, `--repeats`
+  ignored in stress mode, the `suite` command, score columns in `history`, `compare` and `regress`, Room temperature
+  under Advanced, Direct3D 12 as `api=d3d12`, the safety note for benchmarks, redaction of device information and the
+  building notes.
+
+### Removed
+
+- The built-in `baseline` suite is no longer listed in the app; use the Bench page. It stays in the CLI
+  (`stressbench suite run baseline`), and earlier `baseline` runs stay in History and Track.
+- The light theme: the app is dark only. The theme buttons in the nav bar and following the Windows theme are gone; a
+  theme value left in `gui-settings.json` is ignored.
+
+### Fixed
+
+- Live charts no longer show only `0` on the y axis for some value ranges (CPU + Memory records/s, %, °C and voltage
+  charts); every live chart now has at least three labelled gridlines.
+- Bad command-line arguments exit 1, as documented, instead of 2; `--help` and `--version` exit 0.
+- Markdown exports escape run labels, titles, notes and table cells.
+- A GPU hang while `gpu.pcie` prepares ends in a clean error instead of a possible driver or process crash.
+- A GPU that faults or runs out of memory while its device is created fails the run instead of reading "not
+  supported"; with `device=-1`, Direct3D 12 no longer moves on to the next adapter after such a fault.
+- `stressbench spd --port N` puts the PIIX4 SMBus port back on Ctrl+C, Ctrl+Break, window close, logoff and shutdown.
+- A malformed plugin table is rejected before the host reads past what the plugin declares.
 
 ## [0.2.0] - 2026-12-10
 
@@ -229,6 +313,7 @@ First public release.
 - Scores are not comparable with Cinebench, 3DMark or other tools. Compare only runs made with Stressbench on the
   same options.
 
+[0.3.0]: https://github.com/ktzsol/stressbench/releases/tag/v0.3.0
 [0.2.0]: https://github.com/ktzsol/stressbench/releases/tag/v0.2.0
 [0.1.1]: https://github.com/ktzsol/stressbench/releases/tag/v0.1.1
 [0.1.0]: https://github.com/ktzsol/stressbench/releases/tag/v0.1.0
