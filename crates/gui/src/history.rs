@@ -665,9 +665,19 @@ pub struct HistoryView {
     import_results: Vec<Result<String, String>>,
     /// A run is in progress.
     import_blocked: bool,
+    /// The worker of the import in progress; it hands back one outcome line per path.
+    import_job: Option<std::thread::JoinHandle<Vec<Result<String, String>>>>,
+    /// The import in progress came from the paste box (a lone success then clears the box).
+    import_from_box: bool,
+    /// Why a second import was refused while one runs; cleared when the running one is applied.
+    import_refusal: Option<String>,
+    /// Slept at the top of the import worker, to prove the import runs off the calling thread.
+    #[cfg(test)]
+    pub(crate) import_delay: std::time::Duration,
 }
 
 const IMPORT_BLOCKED: &str = "Can't import during a run.";
+const IMPORT_RUNNING: &str = "An import is already running.";
 
 /// Drag and drop from a non-elevated Explorer cannot reach the elevated app.
 const DROP_HINT: &str = "Files dropped from Explorer reach the app only when Explorer also runs as administrator.";
@@ -702,6 +712,11 @@ impl HistoryView {
             import_path: String::new(),
             import_results: Vec::new(),
             import_blocked: false,
+            import_job: None,
+            import_from_box: false,
+            import_refusal: None,
+            #[cfg(test)]
+            import_delay: std::time::Duration::ZERO,
         }
     }
 
@@ -797,6 +812,52 @@ impl HistoryView {
     /// Outcome lines of the last import action.
     pub fn import_results(&self) -> &[Result<String, String>] {
         &self.import_results
+    }
+
+    /// Whether an import is running on its worker thread.
+    pub fn is_importing(&self) -> bool {
+        self.import_job.is_some()
+    }
+
+    /// Why the last import request was refused while another one ran (cleared when that one is applied).
+    pub fn import_refusal(&self) -> Option<&str> {
+        self.import_refusal.as_deref()
+    }
+
+    /// Applies the results of a finished import: the outcome lines, a stale list after any success and the paste box
+    /// cleared after a lone success from it. True on the call that applied them; the app calls it every frame.
+    pub fn poll_import(&mut self) -> bool {
+        if !self.import_job.as_ref().is_some_and(std::thread::JoinHandle::is_finished) {
+            return false;
+        }
+        let Some(job) = self.import_job.take() else {
+            return false;
+        };
+        self.import_results = job.join().unwrap_or_else(|_| vec![Err("Import failed (internal error)".to_string())]);
+        self.import_refusal = None;
+        if self.import_results.iter().any(Result::is_ok) {
+            self.stale = true;
+        }
+        if self.import_from_box && matches!(self.import_results.as_slice(), [Ok(_)]) {
+            self.import_path.clear();
+        }
+        true
+    }
+
+    /// Waits (polling every few milliseconds) until a running import has been applied; true at once when none runs,
+    /// false when `timeout` passes first. For tests and callers that must see the result.
+    pub fn wait_import(&mut self, timeout: std::time::Duration) -> bool {
+        let t0 = std::time::Instant::now();
+        while self.import_job.is_some() {
+            if self.poll_import() {
+                return true;
+            }
+            if t0.elapsed() >= timeout {
+                return false;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(5));
+        }
+        true
     }
 
     /// The rows of the last successful refresh, most recent first.
@@ -1254,22 +1315,52 @@ impl HistoryView {
         self.bundle_result = Some(bundles::save_bundle_in(db, &self.bundles_dir, ids));
     }
 
-    /// Imports each path in order; replaces `import_results` with one line per path. Goes back to the run list, where
-    /// the result lines are.
+    /// Imports each path in order on a worker thread; `poll_import` replaces `import_results` with one line per path
+    /// when it is done. Goes back to the run list, where the result lines are. Refused at once during a run (the
+    /// result line says so) and while another import runs (`import_refusal`; that one keeps running).
     pub fn import_paths(&mut self, db: &Path, paths: &[PathBuf]) {
+        self.start_import(db, paths, false);
+    }
+
+    /// `import_paths`; `from_box` marks a paste-box import (a lone success then clears the box).
+    fn start_import(&mut self, db: &Path, paths: &[PathBuf], from_box: bool) {
         self.page = HistoryPage::List;
         if self.import_blocked {
             self.import_results = vec![Err(IMPORT_BLOCKED.to_string())];
             return;
         }
-        self.import_results = paths.iter().map(|p| bundles::import_into(db, p)).collect();
-        if self.import_results.iter().any(Result::is_ok) {
-            self.stale = true;
+        if self.import_job.is_some() {
+            self.import_refusal = Some(IMPORT_RUNNING.to_string());
+            return;
+        }
+        let (db, paths) = (db.to_path_buf(), paths.to_vec());
+        #[cfg(test)]
+        let delay = self.import_delay;
+        let spawned = std::thread::Builder::new().name("gui-import".into()).spawn(move || {
+            #[cfg(test)]
+            std::thread::sleep(delay);
+            paths.iter().map(|p| bundles::import_into(&db, p)).collect()
+        });
+        match spawned {
+            Ok(job) => {
+                self.import_job = Some(job);
+                self.import_from_box = from_box;
+                self.import_results.clear();
+                self.import_refusal = None;
+            }
+            Err(e) => self.import_results = vec![Err(format!("Cannot start the import: {e}"))],
         }
     }
 
     /// Draws the import results line(s) and the collapsed "Import bundle" section.
     fn import_section(&mut self, ui: &mut egui::Ui, db: &Path) {
+        let importing = self.is_importing();
+        if importing {
+            ui.weak("Importing\u{2026}");
+            if let Some(why) = &self.import_refusal {
+                ui.colored_label(theme::warn(ui), why);
+            }
+        }
         for r in &self.import_results {
             match r {
                 Ok(t) => {
@@ -1281,7 +1372,6 @@ impl HistoryView {
             }
         }
         let mut import: Option<Vec<PathBuf>> = None;
-        let mut clear_path = false;
         let blocked = self.import_blocked;
         egui::CollapsingHeader::new("Import bundle").id_salt("history-import").default_open(false).show(ui, |ui| {
             ui.horizontal_wrapped(|ui| {
@@ -1289,14 +1379,13 @@ impl HistoryView {
                     egui::TextEdit::singleline(&mut self.import_path).desired_width(420.0).hint_text("Paste a .sbrun path"),
                 );
                 let parsed = bundles::parse_pasted_path(&self.import_path);
-                let enabled = !blocked && parsed.is_some();
+                let enabled = !blocked && !importing && parsed.is_some();
                 let enter = r.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter));
                 if (ui.add_enabled(enabled, egui::Button::new("Import")).clicked() || enter)
                     && enabled
                     && let Some(p) = parsed
                 {
                     import = Some(vec![p]);
-                    clear_path = true;
                 }
                 if ui.button("Open bundles folder").clicked() {
                     let _ = std::fs::create_dir_all(&self.bundles_dir);
@@ -1309,10 +1398,7 @@ impl HistoryView {
             }
         });
         if let Some(paths) = import {
-            self.import_paths(db, &paths);
-            if clear_path && matches!(self.import_results.as_slice(), [Ok(_)]) {
-                self.import_path.clear();
-            }
+            self.start_import(db, &paths, true);
         }
     }
 }
@@ -1320,6 +1406,7 @@ impl HistoryView {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::time::Duration;
 
     fn row(samples: &[f64]) -> RunRow {
         RunRow {
@@ -2214,8 +2301,56 @@ mod tests {
         let mut h = HistoryView::new();
         h.stale = false;
         h.import_paths(Path::new("nonexistent-dir/none.db"), &[PathBuf::from("x.txt")]);
+        assert!(h.wait_import(Duration::from_secs(10)));
+        assert!(h.import_results()[0].is_err());
         assert!(!h.is_stale(), "a failed import changes nothing");
         h.mark_stale();
         assert!(h.is_stale());
+    }
+
+    #[test]
+    fn import_returns_before_the_worker_finishes() {
+        let mut h = HistoryView::new();
+        h.import_delay = Duration::from_secs(2);
+        let db = Path::new("nonexistent-dir/none.db");
+        let t0 = std::time::Instant::now();
+        h.import_paths(db, &[PathBuf::from("x.txt")]);
+        assert!(t0.elapsed() < Duration::from_millis(500), "import_paths took {:?}", t0.elapsed());
+        assert!(h.is_importing());
+        assert!(h.import_results().is_empty());
+        assert!(!h.poll_import(), "the worker is still sleeping");
+        // A second request is refused at once; the running import keeps going.
+        h.import_paths(db, &[PathBuf::from("y.txt")]);
+        assert_eq!(h.import_refusal(), Some("An import is already running."));
+        assert!(h.is_importing());
+        assert!(h.wait_import(Duration::from_secs(10)));
+        assert!(!h.is_importing());
+        assert_eq!(h.import_refusal(), None);
+        assert_eq!(h.import_results().len(), 1, "only the first import's outcome");
+        assert!(h.import_results()[0].as_ref().unwrap_err().contains("x.txt"));
+        // Nothing is pending after a refusal for a run either: wait_import returns at once.
+        h.set_import_blocked(true);
+        h.import_paths(db, &[PathBuf::from("x.txt")]);
+        assert_eq!(h.import_results(), [Err(IMPORT_BLOCKED.to_string())]);
+        assert!(!h.is_importing());
+        let t0 = std::time::Instant::now();
+        assert!(h.wait_import(Duration::from_secs(10)));
+        assert!(t0.elapsed() < Duration::from_millis(500));
+    }
+
+    #[test]
+    fn a_lone_pasted_success_clears_the_box_but_a_dropped_one_does_not() {
+        let mut h = HistoryView::new();
+        h.import_path = "x.sbrun".into();
+        h.import_job = Some(std::thread::spawn(|| vec![Ok("x: imported 1 run as #1".to_string())]));
+        h.import_from_box = true;
+        assert!(h.wait_import(Duration::from_secs(10)));
+        assert!(h.import_path.is_empty());
+        assert!(h.is_stale());
+        h.import_path = "x.sbrun".into();
+        h.import_job = Some(std::thread::spawn(|| vec![Ok("x: imported 1 run as #2".to_string())]));
+        h.import_from_box = false;
+        assert!(h.wait_import(Duration::from_secs(10)));
+        assert_eq!(h.import_path, "x.sbrun");
     }
 }

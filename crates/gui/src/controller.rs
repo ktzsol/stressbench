@@ -2,12 +2,11 @@
 //! so the UI never has to (a minimized window cannot let the unbounded channel grow). A suite runs on its own driver
 //! thread (see `suite_run`) that drives one run per step through the same helpers.
 use crate::live::{LiveRun, LiveStatus, StoreStatus};
-use crate::suite_run::{
-    Driver, DriverState, SharedSuite, SuiteCancel, SuiteProgress, finish_failed, lock_suite, panic_text, step_title,
-};
+use crate::suite_run::{Driver, SharedSuite, SuiteCancel, SuiteProgress, lock_suite, panic_text, step_title};
 use engine::{Engine, Registry, RunEvent, RunHandle, RunSpec};
 use crossbeam_channel::Receiver;
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard};
 use std::thread::JoinHandle;
 use store::{Recorder, Store};
@@ -77,6 +76,29 @@ pub fn default_db_path() -> PathBuf {
 /// Live state shared between the pump thread and the UI.
 pub type SharedLive = Arc<Mutex<LiveRun>>;
 
+/// Why an asynchronous start produced no run.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) enum StartFailure {
+    /// Stop (or shutdown) came before the run was committed: nothing was started and there is no error to show.
+    Cancelled,
+    /// The start failed; the text is what the blocking start returns.
+    Error(String),
+}
+
+/// A run the starter thread has started: the engine handle and its event pump.
+struct Opened {
+    handle: RunHandle,
+    pump: JoinHandle<()>,
+}
+
+/// A single run whose sources, store and engine are being set up on the starter thread.
+struct Starting {
+    thread: JoinHandle<Result<Opened, StartFailure>>,
+    cancel: Arc<AtomicBool>,
+    /// The live state the pump fills once the run is up; seeded at the click so the monitor can show "Starting...".
+    live: SharedLive,
+}
+
 /// Starts, stops and observes runs.
 pub struct RunController {
     engine: Arc<Engine>,
@@ -85,13 +107,20 @@ pub struct RunController {
     live: Option<SharedLive>,
     suite: Option<ActiveSuite>,
     last_suite: Option<SharedSuite>,
+    starting: Option<Starting>,
+    start_error: Option<String>,
+    /// Slept at the top of the starter thread and of the suite driver, to prove the work runs off the caller.
+    #[cfg(test)]
+    start_delay: std::time::Duration,
 }
 
 /// A suite whose driver thread has not been reaped yet.
 struct ActiveSuite {
-    thread: JoinHandle<()>,
+    thread: JoinHandle<Result<(), StartFailure>>,
     cancel: Arc<SuiteCancel>,
     progress: SharedSuite,
+    /// Set by the driver thread once the suite has opened (sources, abort limits, store), before the first step.
+    opened: Arc<AtomicBool>,
 }
 
 /// Locks the live state, recovering from poisoning.
@@ -426,6 +455,58 @@ pub(crate) fn pump_events(rx: &Receiver<RunEvent>, mut rec: Option<Recorder<'_>>
     stored_id
 }
 
+/// The starter thread body: sources, store and engine for one run, then the event pump. `cancel` is checked between
+/// the steps that have side effects (a cancelled start opens no store and starts no run). Same order and error texts
+/// as the blocking start always had.
+fn start_worker(
+    engine: &Engine,
+    spec: RunSpec,
+    opts: &RunOptions,
+    live: &SharedLive,
+    cancel: &AtomicBool,
+) -> Result<Opened, StartFailure> {
+    let cancelled = || cancel.load(Ordering::SeqCst);
+    let mut notes: Vec<String> = Vec::new();
+    let Sources { providers, hw, lp_noted } =
+        open_sources(engine, &spec, opts, &mut notes).map_err(StartFailure::Error)?;
+    if cancelled() {
+        return Err(StartFailure::Cancelled);
+    }
+    let store: Option<Store> = opts.store_path.as_deref().and_then(|path| open_store(path, &mut notes));
+    if cancelled() {
+        return Err(StartFailure::Cancelled);
+    }
+    let store_status = if store.is_some() { StoreStatus::Pending } else { StoreStatus::Off };
+    let handle = engine.start_with(spec, providers, hw).map_err(|e| StartFailure::Error(e.to_string()))?;
+    {
+        let mut l = lock_live(live);
+        l.notes = notes;
+        l.lp_noted = lp_noted;
+        l.store = store_status;
+    }
+    let rx = handle.events().clone();
+    let pump_live = Arc::clone(live);
+    let pump = std::thread::Builder::new().name("gui-event-pump".into()).spawn(move || {
+        let mut store = store;
+        let rec = store.as_mut().map(Store::recorder);
+        pump_events(&rx, rec, &pump_live);
+    });
+    match pump {
+        Ok(pump) => {
+            if cancelled() {
+                handle.cancel();
+            }
+            Ok(Opened { handle, pump })
+        }
+        Err(e) => {
+            handle.cancel();
+            // Off the UI thread here, so the coordinator is joined right away.
+            drop(handle.join());
+            Err(StartFailure::Error(format!("Cannot start the event pump: {e}")))
+        }
+    }
+}
+
 impl RunController {
     /// Controller over `registry`.
     pub fn new(registry: Registry) -> Self {
@@ -436,6 +517,10 @@ impl RunController {
             live: None,
             suite: None,
             last_suite: None,
+            starting: None,
+            start_error: None,
+            #[cfg(test)]
+            start_delay: std::time::Duration::ZERO,
         }
     }
 
@@ -444,9 +529,20 @@ impl RunController {
         self.engine.registry().list()
     }
 
-    /// True from `start` until the run has been reaped by `poll`/`shutdown`; also while a suite is running.
+    /// True from `start` until the run has been reaped by `poll`/`shutdown`; also while a suite is running and while
+    /// a run is still being set up by `start_async`.
     pub fn is_running(&self) -> bool {
-        self.handle.is_some() || self.suite.is_some()
+        self.handle.is_some() || self.suite.is_some() || self.starting.is_some()
+    }
+
+    /// True while a single run started by `start_async` is still being set up (sources, store, engine).
+    pub fn is_starting(&self) -> bool {
+        self.starting.is_some()
+    }
+
+    /// The error of the last asynchronous start that failed, once (cleared by the next start).
+    pub fn take_start_error(&mut self) -> Option<String> {
+        self.start_error.take()
     }
 
     /// True while a suite driver thread is alive (until reaped by `poll`/`shutdown`).
@@ -455,16 +551,23 @@ impl RunController {
     }
 
     /// Live state of the current or last run; while a suite is active or was the last thing run, that of its current
-    /// (or last) step.
+    /// (or last) step. While a single run is being set up, its seeded live state.
     pub fn live(&self) -> Option<SharedLive> {
+        if let Some(s) = &self.starting {
+            return Some(Arc::clone(&s.live));
+        }
         match self.suite_progress() {
             Some(p) => lock_suite(&p).live.clone(),
             None => self.live.clone(),
         }
     }
 
-    /// Progress of the active suite, else of the last finished suite (cleared by `start_with` / `start_suite`).
+    /// Progress of the active suite, else of the last finished suite (replaced when the next run or suite has
+    /// started). None while a single run is being set up, so an old suite does not own the monitor.
     pub fn suite_progress(&self) -> Option<SharedSuite> {
+        if self.starting.is_some() {
+            return None;
+        }
         match &self.suite {
             Some(a) => Some(Arc::clone(&a.progress)),
             None => self.last_suite.clone(),
@@ -481,52 +584,73 @@ impl RunController {
         self.start_with(spec, &RunOptions::default())
     }
 
-    /// Starts a run with the sources and persistence in `opts`. Explicit-choice source failures
-    /// return `Err` before the engine starts and before the store opens; Auto failures become notes.
+    /// Starts a run with the sources and persistence in `opts` and returns once it is up (blocking: the sources, the
+    /// store and the engine are set up before it returns). Explicit-choice source failures return `Err` before the
+    /// engine starts and before the store opens; Auto failures become notes. The GUI uses `start_async`.
     pub fn start_with(&mut self, spec: RunSpec, opts: &RunOptions) -> Result<(), String> {
+        self.start_async(spec, opts)?;
+        let Some(s) = self.starting.take() else {
+            return Err("Start cancelled".into());
+        };
+        self.finish_start(s).map_err(|f| match f {
+            StartFailure::Cancelled => "Start cancelled".to_string(),
+            StartFailure::Error(e) => e,
+        })
+    }
+
+    /// Starts a run like `start_with` but sets it up on a starter thread, so the caller never waits for the sensors,
+    /// the store or the engine. `Err` only for what is known at once: a run is already active or the thread cannot
+    /// be spawned. A failure of the setup itself arrives later through `take_start_error` (after `poll`), and
+    /// the previous run's monitor stays as it was. Until `poll` has picked the run up, `is_running`/`is_starting` hold
+    /// and `live` is a seeded state naming the workload.
+    pub fn start_async(&mut self, spec: RunSpec, opts: &RunOptions) -> Result<(), String> {
+        self.start_error = None;
         if self.is_running() {
             return Err("a run is already active".into());
         }
-        let mut notes: Vec<String> = Vec::new();
-        let Sources { providers, hw, lp_noted } = open_sources(&self.engine, &spec, opts, &mut notes)?;
-        let store: Option<Store> = opts.store_path.as_deref().and_then(|path| open_store(path, &mut notes));
-        let store_status = if store.is_some() { StoreStatus::Pending } else { StoreStatus::Off };
-
-        let workload_id = spec.workload_id.clone();
-        let handle = self
-            .engine
-            .start_with(spec, providers, hw)
-            .map_err(|e| e.to_string())?;
-        let mut initial = LiveRun::new();
+        let mut seeded = LiveRun::new();
         // The run's first event names it; until then the id is the spec's (the pages decide who owns the run by it).
-        initial.workload_id = workload_id;
-        initial.notes = notes;
-        initial.lp_noted = lp_noted;
-        initial.store = store_status;
-        let live: SharedLive = Arc::new(Mutex::new(initial));
-        let rx = handle.events().clone();
-        let pump_live = Arc::clone(&live);
-        let pump = std::thread::Builder::new()
-            .name("gui-event-pump".into())
-            .spawn(move || {
-                let mut store = store;
-                let rec = store.as_mut().map(Store::recorder);
-                pump_events(&rx, rec, &pump_live);
-            });
-        let pump = match pump {
-            Ok(p) => p,
-            Err(e) => {
-                handle.cancel();
-                // The coordinator is already running; reap it off-thread so the UI does not block.
-                std::thread::spawn(move || drop(handle.join()));
-                return Err(format!("Cannot start the event pump: {e}"));
+        seeded.workload_id = spec.workload_id.clone();
+        seeded.store = if opts.store_path.is_some() { StoreStatus::Pending } else { StoreStatus::Off };
+        let live: SharedLive = Arc::new(Mutex::new(seeded));
+        let cancel = Arc::new(AtomicBool::new(false));
+        let engine = Arc::clone(&self.engine);
+        let opts = opts.clone();
+        let (t_live, t_cancel) = (Arc::clone(&live), Arc::clone(&cancel));
+        #[cfg(test)]
+        let delay = self.start_delay;
+        let spawned = std::thread::Builder::new().name("gui-start".into()).spawn(move || {
+            #[cfg(test)]
+            std::thread::sleep(delay);
+            start_worker(&engine, spec, &opts, &t_live, &t_cancel)
+        });
+        match spawned {
+            Ok(thread) => {
+                self.starting = Some(Starting { thread, cancel, live });
+                Ok(())
             }
-        };
-        self.handle = Some(handle);
-        self.pump = Some(pump);
-        self.live = Some(live);
-        self.last_suite = None;
-        Ok(())
+            Err(e) => Err(format!("Cannot start the run: {e}")),
+        }
+    }
+
+    /// Joins a finished starter and commits its run: the handle, the pump and the live state become the controller's.
+    /// A stop that came while the starter was still working cancels the run at once.
+    fn finish_start(&mut self, s: Starting) -> Result<(), StartFailure> {
+        let Starting { thread, cancel, live } = s;
+        match thread.join() {
+            Ok(Ok(o)) => {
+                if cancel.load(Ordering::SeqCst) {
+                    o.handle.cancel();
+                }
+                self.handle = Some(o.handle);
+                self.pump = Some(o.pump);
+                self.live = Some(live);
+                self.last_suite = None;
+                Ok(())
+            }
+            Ok(Err(f)) => Err(f),
+            Err(_) => Err(StartFailure::Error("start failed: internal error".into())),
+        }
     }
 
     /// Runs `def` unattended on a driver thread with the semantics of `stressbench suite run`: pre-flight of every
@@ -535,7 +659,7 @@ impl RunController {
     /// run; `ambient_c` is the room temperature recorded in every run's spec; `overlay` is merged over each step's
     /// abort limits like the CLI `--abort-*` flags. Returns `Err` (nothing stored, no suite row) when a run or suite
     /// is active, a step is invalid, an abort limit of a runnable step cannot be resolved or an explicitly chosen
-    /// source fails.
+    /// source fails. Blocking: it returns once the driver has opened the suite (or failed to).
     pub fn start_suite(
         &mut self,
         def: suite::SuiteDef,
@@ -544,6 +668,38 @@ impl RunController {
         overlay: Option<suite::AbortDef>,
         opts: &RunOptions,
     ) -> Result<(), String> {
+        self.start_suite_async(def, label, ambient_c, overlay, opts)?;
+        loop {
+            let Some(a) = &self.suite else {
+                return Ok(());
+            };
+            if a.opened.load(Ordering::SeqCst) {
+                return Ok(());
+            }
+            if a.thread.is_finished() {
+                if let Some(a) = self.suite.take() {
+                    self.reap_suite(a);
+                }
+                return self.start_error.take().map_or(Ok(()), Err);
+            }
+            std::thread::sleep(std::time::Duration::from_millis(5));
+        }
+    }
+
+    /// Starts a suite like `start_suite`, but the driver thread opens it (first-step sensors, abort limits, store and
+    /// suite row), so the caller never waits for that. `Err` only for what is known at once: a run or suite is
+    /// active, a step is invalid or the thread cannot be spawned. An opening failure arrives later through
+    /// `take_start_error` (after `poll`) with the text `start_suite` returns, leaving no suite row and the previous
+    /// monitor as it was. Until it is reaped, `suite_progress` is the new suite's (with no live step yet).
+    pub fn start_suite_async(
+        &mut self,
+        def: suite::SuiteDef,
+        label: Option<String>,
+        ambient_c: Option<f64>,
+        overlay: Option<suite::AbortDef>,
+        opts: &RunOptions,
+    ) -> Result<(), String> {
+        self.start_error = None;
         if self.is_running() {
             return Err("a run is already active".into());
         }
@@ -563,127 +719,81 @@ impl RunController {
             return Err(invalid.join("\n"));
         }
 
-        // Sources are opened once for the first runnable step and reused by it.
-        let mut notes: Vec<String> = Vec::new();
-        let first = match checks.iter().position(|c| *c == suite::StepCheck::Ok) {
-            Some(j) => Some(open_sources(&self.engine, &def.run_spec(j, None), opts, &mut notes)?),
-            None => None,
-        };
-        let first_notes = notes.clone();
-        let (channels, pre_ids, pre_hw) = match &first {
-            Some(s) => (
-                s.providers.iter().flat_map(|p| p.channels()).collect::<Vec<_>>(),
-                suite::channel_ids(&s.providers),
-                !s.hw.is_empty(),
-            ),
-            None => (Vec::new(), Vec::new(), false),
-        };
-        let mut limits: Vec<Option<engine::AbortLimits>> = vec![None; n];
-        let mut bad: Vec<String> = Vec::new();
-        for i in 0..n {
-            if checks[i] != suite::StepCheck::Ok {
-                continue;
-            }
-            match def.effective_abort_detail(i, overlay.as_ref()).resolve(&channels, pre_hw) {
-                Ok((l, warns)) => {
-                    limits[i] = Some(l);
-                    notes.extend(warns.into_iter().map(|w| format!("Step {}: {w}", i + 1)));
-                }
-                Err(m) => bad.push(format!("Step {} ({}): abort limits: {m}", i + 1, title(i))),
-            }
-        }
-        if !bad.is_empty() {
-            return Err(bad.join("\n"));
-        }
-
-        // Store: a suite row first; without it no run of the suite is stored.
-        let mut store = opts.store_path.as_deref().and_then(|path| open_store(path, &mut notes));
-        let suite_id = match store.as_mut() {
-            Some(s) => {
-                let new = store::NewSuite {
-                    uuid: uuid::Uuid::new_v4().to_string(),
-                    name: def.name.clone(),
-                    label: label.clone().or_else(|| def.label.clone()),
-                    definition_json: def.to_json(),
-                    planned_steps: planned,
-                };
-                match s.begin_suite(&new) {
-                    Ok(id) => Some(id),
-                    Err(e) => {
-                        notes.push(format!("store disabled: {e}"));
-                        None
-                    }
-                }
-            }
-            None => None,
-        };
-        if suite_id.is_none() {
-            store = None;
-        }
-
         let progress: SharedSuite = Arc::new(Mutex::new(SuiteProgress {
             name: def.name.clone(),
-            suite_id,
             planned,
             titles: (0..n).map(title).collect(),
             checks: checks.clone(),
-            notes,
             ..SuiteProgress::default()
         }));
         let cancel = Arc::new(SuiteCancel::default());
-        let driver = Driver {
+        let opened = Arc::new(AtomicBool::new(false));
+        let mut driver = Driver {
             engine: Arc::clone(&self.engine),
             def,
             checks,
-            limits,
+            limits: vec![None; n],
             label,
             ambient_c,
             opts: opts.clone(),
-            pre_ids,
-            pre_hw,
-            suite_id,
+            pre_ids: Vec::new(),
+            pre_hw: false,
+            suite_id: None,
             cancel: Arc::clone(&cancel),
             progress: Arc::clone(&progress),
         };
-        // The driver's inputs stay reachable until the thread takes them, so a failed spawn can still finish the row.
-        let slot = Arc::new(Mutex::new(Some((driver, DriverState { first: first.map(|s| (s, first_notes)), store }))));
-        let thread_slot = Arc::clone(&slot);
+        let thread_opened = Arc::clone(&opened);
+        #[cfg(test)]
+        let delay = self.start_delay;
         let spawned = std::thread::Builder::new().name("gui-suite-driver".into()).spawn(move || {
-            let taken = thread_slot.lock().unwrap_or_else(std::sync::PoisonError::into_inner).take();
-            if let Some((d, mut st)) = taken {
-                crate::suite_run::drive(&d, &mut st);
-            }
+            #[cfg(test)]
+            std::thread::sleep(delay);
+            let mut st = crate::suite_run::open_suite(&mut driver, overlay.as_ref())?;
+            thread_opened.store(true, Ordering::SeqCst);
+            crate::suite_run::drive(&driver, &mut st);
+            Ok(())
         });
         match spawned {
             Ok(thread) => {
-                self.live = None;
-                self.last_suite = None;
-                self.suite = Some(ActiveSuite { thread, cancel, progress });
+                self.suite = Some(ActiveSuite { thread, cancel, progress, opened });
                 Ok(())
             }
-            Err(e) => {
-                let taken = slot.lock().unwrap_or_else(std::sync::PoisonError::into_inner).take();
-                if let Some((d, mut st)) = taken {
-                    finish_failed(&mut st.store, d.suite_id, &[], 0.0);
-                }
-                Err(format!("Cannot start the suite: {e}"))
-            }
+            Err(e) => Err(format!("Cannot start the suite: {e}")),
         }
     }
 
-    /// Joins a finished (or cancelled) suite driver and keeps its progress as the last suite.
+    /// Joins a finished (or cancelled) suite driver. A suite that ran keeps its progress as the last suite; one that
+    /// failed to open leaves the last suite and live state as they were and reports its error through
+    /// `take_start_error`.
     fn reap_suite(&mut self, a: ActiveSuite) {
-        if let Err(p) = a.thread.join() {
-            let mut g = lock_suite(&a.progress);
-            if g.error.is_none() {
-                g.error = Some(format!("Suite stopped by an internal error: {}", panic_text(&*p)));
+        match a.thread.join() {
+            Ok(Ok(())) => {
+                self.live = None;
+                self.last_suite = Some(a.progress);
+            }
+            Ok(Err(StartFailure::Error(e))) => self.start_error = Some(e),
+            Ok(Err(StartFailure::Cancelled)) => {}
+            Err(p) => {
+                {
+                    let mut g = lock_suite(&a.progress);
+                    if g.error.is_none() {
+                        g.error = Some(format!("Suite stopped by an internal error: {}", panic_text(&*p)));
+                    }
+                }
+                self.live = None;
+                self.last_suite = Some(a.progress);
             }
         }
-        self.last_suite = Some(a.progress);
     }
 
-    /// Housekeeping: reaps the run once the pump has finished. Never drains events.
+    /// Housekeeping: picks up a finished starter and reaps the run once the pump has finished. Never drains events.
     pub fn poll(&mut self) {
+        if self.starting.as_ref().is_some_and(|s| s.thread.is_finished())
+            && let Some(s) = self.starting.take()
+            && let Err(StartFailure::Error(e)) = self.finish_start(s)
+        {
+            self.start_error = Some(e);
+        }
         if self.suite.as_ref().is_some_and(|a| a.thread.is_finished())
             && let Some(a) = self.suite.take()
         {
@@ -714,8 +824,12 @@ impl RunController {
         }
     }
 
-    /// Requests cancellation of the active run; a suite stops after cancelling its current step.
+    /// Requests cancellation of the active run; a suite stops after cancelling its current step. A run still being
+    /// set up is dropped before it starts (or cancelled right after).
     pub fn stop(&self) {
+        if let Some(s) = &self.starting {
+            s.cancel.store(true, Ordering::SeqCst);
+        }
         if let Some(h) = &self.handle {
             h.cancel();
         }
@@ -726,6 +840,18 @@ impl RunController {
 
     /// Cancels and blocks until the run (or suite) and the pump have finished.
     pub fn shutdown(&mut self) {
+        if let Some(s) = self.starting.take() {
+            s.cancel.store(true, Ordering::SeqCst);
+            if let Ok(Ok(o)) = s.thread.join() {
+                o.handle.cancel();
+                let _ = o.pump.join();
+                let summary = o.handle.join();
+                let mut g = lock_live(&s.live);
+                if matches!(g.status, LiveStatus::Running) {
+                    g.apply(&RunEvent::Finished(summary));
+                }
+            }
+        }
         if let Some(a) = self.suite.take() {
             a.cancel.press();
             self.reap_suite(a);
@@ -791,5 +917,203 @@ mod plugin_startup_tests {
         assert!(st.notices[0].contains("not loaded"), "{:?}", st.notices);
         assert_eq!(ids(&st.registry), ids(&default_registry().unwrap()));
         assert!(st.labels.is_empty());
+    }
+}
+
+#[cfg(test)]
+mod async_start_tests {
+    use super::*;
+    use std::time::{Duration, Instant};
+    use workload_api::Mode;
+
+    fn controller() -> RunController {
+        RunController::new(default_registry().unwrap())
+    }
+
+    fn spec(secs: u64) -> RunSpec {
+        let mut s = RunSpec::new("cpu.clock", Mode::Stress);
+        s.duration = Duration::from_secs(secs);
+        s.threads = 2;
+        s.params = serde_json::json!({"method": "mix", "mix_steps": 100000});
+        s.telemetry_interval = Duration::from_millis(100);
+        s
+    }
+
+    fn wait_idle(ctrl: &mut RunController) {
+        let t0 = Instant::now();
+        while ctrl.is_running() {
+            assert!(t0.elapsed() < Duration::from_secs(30), "the controller did not become idle");
+            ctrl.poll();
+            std::thread::sleep(Duration::from_millis(10));
+        }
+    }
+
+    fn failing_opts() -> RunOptions {
+        let bad = std::env::temp_dir().join(format!("sb-no-such-{}", uuid::Uuid::new_v4()));
+        RunOptions {
+            telemetry: TelemetryChoice::Pawnio,
+            hw_errors: HwErrorsChoice::None,
+            store_path: None,
+            module_dir: Some(bad),
+        }
+    }
+
+    fn suite_of(steps: &[&str]) -> suite::SuiteDef {
+        let text = format!(r#"{{"name": "async-test", "description": "t", "steps": [{}]}}"#, steps.join(","));
+        suite::SuiteDef::from_json(&text, "test").expect("suite json")
+    }
+
+    const CPU_STEP: &str = r#"{"workload": "cpu.clock", "mode": "stress", "duration": "1s", "threads": 2,
+        "params": {"method": "mix", "mix_steps": 100000}, "telemetry_interval": "100ms"}"#;
+
+    fn drop_db(path: &Path) {
+        for ext in ["", "-wal", "-shm"] {
+            let mut p = path.to_path_buf().into_os_string();
+            p.push(ext);
+            let _ = std::fs::remove_file(p);
+        }
+    }
+
+    #[test]
+    fn start_async_returns_before_the_starter_finishes() {
+        let mut ctrl = controller();
+        ctrl.start_delay = Duration::from_secs(2);
+        let t0 = Instant::now();
+        ctrl.start_async(spec(1), &RunOptions::default()).unwrap();
+        assert!(t0.elapsed() < Duration::from_millis(500), "start_async took {:?}", t0.elapsed());
+        assert!(ctrl.is_running() && ctrl.is_starting());
+        let live = ctrl.live().expect("a seeded live state");
+        assert_eq!(lock_live(&live).workload_id, "cpu.clock");
+        assert!(ctrl.suite_progress().is_none());
+        // A second start is refused at once, with the usual text, while the first one is being set up.
+        assert_eq!(ctrl.start_async(spec(1), &RunOptions::default()).unwrap_err(), "a run is already active");
+        wait_idle(&mut ctrl);
+        assert_eq!(ctrl.take_start_error(), None);
+        let live = ctrl.live().expect("the run's live state");
+        let g = lock_live(&live);
+        assert!(matches!(&g.status, LiveStatus::Finished(s) if s.status == engine::RunStatus::Completed));
+        assert!(g.notes.iter().any(|n| n.starts_with("telemetry:")), "{:?}", g.notes);
+    }
+
+    #[test]
+    fn a_failed_async_start_reports_through_take_start_error() {
+        let opts = failing_opts();
+        let expected = controller().start_with(spec(1), &opts).unwrap_err();
+        assert!(expected.contains("PawnIO"), "{expected}");
+        let mut ctrl = controller();
+        ctrl.start_async(spec(1), &opts).unwrap();
+        wait_idle(&mut ctrl);
+        assert_eq!(ctrl.take_start_error(), Some(expected));
+        assert_eq!(ctrl.take_start_error(), None, "the error is taken once");
+        assert!(ctrl.live().is_none(), "no run and no monitor");
+    }
+
+    #[test]
+    fn a_failed_start_keeps_the_previous_monitor() {
+        let mut ctrl = controller();
+        ctrl.start(spec(1)).unwrap();
+        wait_idle(&mut ctrl);
+        let before = ctrl.live().expect("the first run");
+        ctrl.start_async(spec(1), &failing_opts()).unwrap();
+        wait_idle(&mut ctrl);
+        assert!(ctrl.take_start_error().is_some());
+        assert!(Arc::ptr_eq(&before, &ctrl.live().expect("the first run is still shown")));
+    }
+
+    #[test]
+    fn stop_while_starting_leaves_no_error() {
+        let mut ctrl = controller();
+        ctrl.start_delay = Duration::from_secs(1);
+        ctrl.start_async(spec(30), &RunOptions::default()).unwrap();
+        ctrl.stop();
+        wait_idle(&mut ctrl);
+        assert_eq!(ctrl.take_start_error(), None);
+        assert!(ctrl.live().is_none(), "the cancelled start left no run");
+    }
+
+    #[test]
+    fn shutdown_while_starting_returns() {
+        let mut ctrl = controller();
+        ctrl.start_delay = Duration::from_millis(500);
+        ctrl.start_async(spec(30), &RunOptions::default()).unwrap();
+        let t0 = Instant::now();
+        ctrl.shutdown();
+        assert!(t0.elapsed() < Duration::from_secs(20), "shutdown took {:?}", t0.elapsed());
+        assert!(!ctrl.is_running() && !ctrl.is_starting());
+    }
+
+    #[test]
+    fn start_suite_async_returns_before_the_opening_finishes() {
+        let mut ctrl = controller();
+        ctrl.start_delay = Duration::from_secs(2);
+        let t0 = Instant::now();
+        ctrl.start_suite_async(suite_of(&[CPU_STEP]), None, None, None, &RunOptions::default()).unwrap();
+        assert!(t0.elapsed() < Duration::from_millis(500), "start_suite_async took {:?}", t0.elapsed());
+        assert!(ctrl.is_running() && ctrl.is_suite_running());
+        // The new suite is shown at once, with no step live yet.
+        let p = ctrl.suite_progress().expect("the new suite's progress");
+        assert_eq!(lock_suite(&p).planned, 1);
+        assert!(ctrl.live().is_none());
+        wait_idle(&mut ctrl);
+        assert_eq!(ctrl.take_start_error(), None);
+        let p = ctrl.suite_progress().expect("the finished suite");
+        assert_eq!(lock_suite(&p).steps.len(), 1);
+        assert!(lock_suite(&p).summary.is_some());
+    }
+
+    #[test]
+    fn a_suite_whose_first_source_fails_reports_through_take_start_error() {
+        let opts = failing_opts();
+        let expected = controller().start_suite(suite_of(&[CPU_STEP]), None, None, None, &opts).unwrap_err();
+        assert!(expected.contains("PawnIO"), "{expected}");
+        let mut ctrl = controller();
+        ctrl.start_suite_async(suite_of(&[CPU_STEP]), None, None, None, &opts).unwrap();
+        wait_idle(&mut ctrl);
+        assert_eq!(ctrl.take_start_error(), Some(expected));
+        assert!(ctrl.suite_progress().is_none(), "no suite is kept");
+        assert!(ctrl.live().is_none());
+    }
+
+    /// An abort limit that names a channel the step's telemetry lacks (no telemetry at all): the blocking start
+    /// returns "Step 1 (...): abort limits: ..."; the async start delivers the same text and leaves no suite row.
+    #[test]
+    fn an_unresolvable_abort_limit_reports_through_take_start_error_and_stores_nothing() {
+        let db = std::env::temp_dir().join(format!("sb-gui-async-{}.db", uuid::Uuid::new_v4()));
+        let opts = RunOptions {
+            telemetry: TelemetryChoice::None,
+            hw_errors: HwErrorsChoice::None,
+            store_path: Some(db.clone()),
+            module_dir: None,
+        };
+        let overlay = || Some(suite::AbortDef { temp_c: Some(90.0), ..Default::default() });
+        let expected = controller().start_suite(suite_of(&[CPU_STEP]), None, None, overlay(), &opts).unwrap_err();
+        assert!(expected.starts_with("Step 1 (") && expected.contains("abort limits: "), "{expected}");
+        let mut ctrl = controller();
+        ctrl.start_suite_async(suite_of(&[CPU_STEP]), None, None, overlay(), &opts).unwrap();
+        wait_idle(&mut ctrl);
+        assert_eq!(ctrl.take_start_error(), Some(expected));
+        assert!(ctrl.suite_progress().is_none());
+        assert!(ctrl.live().is_none());
+        if db.exists() {
+            assert!(Store::open(&db).unwrap().list_suites(10).unwrap().is_empty(), "a suite row was written");
+        }
+        drop_db(&db);
+    }
+
+    #[test]
+    fn stop_while_a_suite_opens_leaves_no_suite_row_and_no_error() {
+        let db = std::env::temp_dir().join(format!("sb-gui-async-{}.db", uuid::Uuid::new_v4()));
+        let opts = RunOptions { store_path: Some(db.clone()), ..RunOptions::default() };
+        let mut ctrl = controller();
+        ctrl.start_delay = Duration::from_millis(500);
+        ctrl.start_suite_async(suite_of(&[CPU_STEP]), None, None, None, &opts).unwrap();
+        ctrl.stop();
+        wait_idle(&mut ctrl);
+        assert_eq!(ctrl.take_start_error(), None);
+        assert!(ctrl.suite_progress().is_none());
+        if db.exists() {
+            assert!(Store::open(&db).unwrap().list_suites(10).unwrap().is_empty(), "a suite row was written");
+        }
+        drop_db(&db);
     }
 }

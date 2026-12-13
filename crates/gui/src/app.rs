@@ -37,6 +37,8 @@ const SETTINGS_ERROR_CHARS: usize = 60;
 const REMINDER_CHARS: usize = 60;
 /// Heading of the benchmarks in the History workload filter.
 const BENCH_GROUP: &str = "Benchmarks";
+/// Why Start is disabled while a bundle import runs (the import and a run would both write the database).
+const IMPORTING: &str = "Importing a bundle\u{2026}";
 const STARTUP_NOTICE_CHARS: usize = 60;
 
 /// `s` cut to at most `max_chars` characters, ending in "…" when cut; never splits a character.
@@ -761,6 +763,9 @@ impl GuiApp {
         if self.ctrl.is_running() {
             return Some("Run in progress".into());
         }
+        if self.history.is_importing() {
+            return Some(IMPORTING.into());
+        }
         if self.suites.get(self.selected_suite).is_none() {
             return Some("No suite selected".into());
         }
@@ -809,6 +814,9 @@ impl GuiApp {
                 "A stress run is in progress (Stress page)".to_string()
             });
         }
+        if self.history.is_importing() {
+            return Some(IMPORTING.to_string());
+        }
         let id = self.bench.def().id;
         if !self.descriptors.iter().any(|d| d.id == id) {
             return Some("Not available on this system".to_string());
@@ -827,6 +835,9 @@ impl GuiApp {
         }
         if self.ctrl.is_running() {
             return Some("Run in progress".into());
+        }
+        if self.history.is_importing() {
+            return Some(IMPORTING.into());
         }
         let Some(d) = self.descriptors.get(self.selected) else {
             return Some("No workload selected".into());
@@ -908,11 +919,22 @@ impl GuiApp {
         }
     }
 
+    /// Starts a run without waiting for it: the sensors, the store and the engine are set up on a starter thread and
+    /// `logic` picks up a failure (`take_start_error`). `last_error` holds what is known at once.
     fn start_run(&mut self, spec: RunSpec, opts: RunOptions) {
+        self.begin_run(spec, opts, false);
+    }
+
+    /// `start_run`, blocking until the run is up or has failed when `blocking` (the smoke test).
+    fn begin_run(&mut self, spec: RunSpec, opts: RunOptions, blocking: bool) {
         self.suite_export_result = None;
         self.suite_export = None;
         let is_bench = analysis::bench::is_benchmark(&spec.workload_id);
-        self.last_error = self.ctrl.start_with(spec, &opts).err();
+        self.last_error = if blocking {
+            self.ctrl.start_with(spec, &opts).err()
+        } else {
+            self.ctrl.start_async(spec, &opts).err()
+        };
         self.last_error_page = if is_bench { View::Bench } else { View::Stress };
     }
 
@@ -1105,7 +1127,7 @@ impl GuiApp {
                 };
                 spec
             };
-            self.start_run(spec, RunOptions::default());
+            self.begin_run(spec, RunOptions::default(), true);
             if let Some(e) = self.last_error.clone() {
                 Self::smoke_fail(sm, ctx, &format!("start failed: {e}"));
                 return;
@@ -1300,7 +1322,7 @@ impl GuiApp {
                         let opts = self.run_options();
                         self.suite_export_result = None;
                         self.suite_export = None;
-                        self.last_error = self.ctrl.start_suite(def, label, ambient_c, overlay, &opts).err();
+                        self.last_error = self.ctrl.start_suite_async(def, label, ambient_c, overlay, &opts).err();
                         self.last_error_page = View::Stress;
                     }
                 } else if let Some(spec) = self.build_spec() {
@@ -1972,9 +1994,15 @@ impl eframe::App for GuiApp {
     fn logic(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
         self.theme = theme::current(ctx);
         self.persist_settings(ctx);
-        self.ctrl.poll();
+        self.poll_controller();
         let running = self.ctrl.is_running();
         if running {
+            ctx.request_repaint_after(Duration::from_millis(100));
+        }
+        if self.history.poll_import() {
+            self.refresh_reminder();
+        }
+        if self.history.is_importing() {
             ctx.request_repaint_after(Duration::from_millis(100));
         }
         if !self.reminder_checked {
@@ -2001,12 +2029,7 @@ impl eframe::App for GuiApp {
     }
 
     fn ui(&mut self, ui: &mut egui::Ui, _frame: &mut eframe::Frame) {
-        let dropped = crate::bundles::dropped_paths(ui.ctx());
-        if !dropped.is_empty() {
-            self.history.import_paths(&self.db_path, &dropped);
-            self.view = View::History;
-            self.refresh_reminder();
-        }
+        self.handle_drops(ui.ctx());
         egui::Panel::top("nav").show(ui, |ui| self.nav_bar(ui));
         self.page(ui);
     }
@@ -2023,6 +2046,25 @@ impl eframe::App for GuiApp {
 }
 
 impl GuiApp {
+    /// Reaps the controller's finished work; the error of a start that failed on its starter thread becomes the last
+    /// start error (it was shown under the page that asked, `last_error_page` is set at the click).
+    fn poll_controller(&mut self) {
+        self.ctrl.poll();
+        if let Some(e) = self.ctrl.take_start_error() {
+            self.last_error = Some(e);
+        }
+    }
+
+    /// Imports the files dropped on the window this frame (on a worker thread; `logic` applies the result) and shows
+    /// the History page, where the result lines are.
+    fn handle_drops(&mut self, ctx: &egui::Context) {
+        let dropped = crate::bundles::dropped_paths(ctx);
+        if !dropped.is_empty() {
+            self.history.import_paths(&self.db_path, &dropped);
+            self.view = View::History;
+        }
+    }
+
     /// The page of the current tab, below the nav bar.
     fn page(&mut self, ui: &mut egui::Ui) {
         match self.view {
@@ -3117,6 +3159,161 @@ mod tests {
         assert!(stress.iter().any(|l| l.contains(&cause)), "{cause} in {stress:?}");
         assert!(!bench.iter().any(|l| l.contains(&cause)), "{cause} in {bench:?}");
         stop_and_wait(&mut a);
+    }
+
+    #[test]
+    fn an_async_start_error_lands_under_its_page() {
+        let mut a = app();
+        let spec = bench_spec_of(&a, "bench.cpu");
+        let bad = std::env::temp_dir().join(format!("sb-no-such-{}", uuid::Uuid::new_v4()));
+        let opts = RunOptions {
+            telemetry: TelemetryChoice::Pawnio,
+            hw_errors: HwErrorsChoice::None,
+            store_path: None,
+            module_dir: Some(bad),
+        };
+        a.start_run(spec, opts);
+        // Nothing is known yet: the sensors are opened off this thread, and the benchmark owns the monitor.
+        assert_eq!(a.last_error, None);
+        assert!(a.ctrl.is_running() && a.live_is_benchmark());
+        let t0 = Instant::now();
+        while a.ctrl.is_running() {
+            assert!(t0.elapsed() < std::time::Duration::from_secs(30), "the start did not finish");
+            a.poll_controller();
+            std::thread::sleep(std::time::Duration::from_millis(10));
+        }
+        let err = a.last_error.clone().expect("the start failed");
+        assert!(err.contains("PawnIO"), "{err}");
+        assert!(a.last_error_page == View::Bench);
+        assert!(a.ctrl.live().is_none(), "no monitor for a run that never started");
+        let cause = super::error_lines(&err).0;
+        let bench = page_text(1400.0, |ui| a.bench_view(ui));
+        let stress = page_text(1400.0, |ui| a.stress_view(ui));
+        assert!(bench.iter().any(|l| l.contains(&cause)), "{cause} in {bench:?}");
+        assert!(!stress.iter().any(|l| l.contains(&cause)), "{cause} in {stress:?}");
+        a.ctrl.shutdown();
+    }
+
+    #[test]
+    fn start_is_blocked_while_importing() {
+        let mut a = app();
+        let db = std::env::temp_dir().join(format!("sb-gui-app-{}.db", uuid::Uuid::new_v4()));
+        a.db_path = db.clone();
+        a.history.import_delay = std::time::Duration::from_secs(2);
+        a.history.import_paths(&db, &[std::env::temp_dir().join("x.txt")]);
+        assert!(a.history.is_importing());
+        let want = Some("Importing a bundle\u{2026}".to_string());
+        assert_eq!(a.start_blocker(), want);
+        assert_eq!(a.bench_blocker(), want);
+        a.run_kind = RunKind::Suite;
+        assert_eq!(a.start_blocker(), want);
+        assert_eq!(a.suite_blocker(), want);
+        a.run_kind = RunKind::Workload;
+        assert!(a.history.wait_import(std::time::Duration::from_secs(10)));
+        assert_eq!(a.start_blocker(), None);
+        assert_eq!(a.bench_blocker(), None);
+        a.run_kind = RunKind::Suite;
+        a.ensure_suite_checks();
+        assert_eq!(a.suite_blocker(), None);
+        a.ctrl.shutdown();
+    }
+
+    #[derive(Debug)]
+    struct FakeDrop(std::path::PathBuf);
+
+    impl egui::DroppedFile for FakeDrop {
+        fn path(&self) -> &std::path::Path {
+            &self.0
+        }
+
+        fn bytes(&self) -> Result<Vec<u8>, String> {
+            std::fs::read(&self.0).map_err(|e| e.to_string())
+        }
+    }
+
+    fn drop_on(a: &mut GuiApp, path: &std::path::Path) {
+        let ctx = egui::Context::default();
+        let input = egui::RawInput {
+            dropped_files: vec![std::sync::Arc::new(FakeDrop(path.to_path_buf()))],
+            screen_rect: Some(egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(800.0, 600.0))),
+            ..Default::default()
+        };
+        ctx.run_ui(input, |ui| a.handle_drops(ui.ctx())).drop_without_applying_deltas();
+    }
+
+    fn temp_db() -> std::path::PathBuf {
+        std::env::temp_dir().join(format!("sb-gui-app-{}.db", uuid::Uuid::new_v4()))
+    }
+
+    fn remove_db(path: &std::path::Path) {
+        for ext in ["", "-wal", "-shm"] {
+            let mut p = path.to_path_buf().into_os_string();
+            p.push(ext);
+            let _ = std::fs::remove_file(p);
+        }
+    }
+
+    #[test]
+    fn a_dropped_bundle_is_imported_through_the_app() {
+        // One short stored run, exported as a bundle.
+        let src = temp_db();
+        let mut ctrl = RunController::new(default_registry().unwrap());
+        let opts = RunOptions {
+            telemetry: TelemetryChoice::Synthetic,
+            hw_errors: HwErrorsChoice::None,
+            store_path: Some(src.clone()),
+            module_dir: None,
+        };
+        let mut spec = engine::RunSpec::new("cpu.clock", workload_api::Mode::Stress);
+        spec.duration = std::time::Duration::from_secs(1);
+        spec.threads = 2;
+        spec.params = serde_json::json!({"method": "mix", "mix_steps": 100000});
+        spec.telemetry_interval = std::time::Duration::from_millis(100);
+        ctrl.start_with(spec, &opts).unwrap();
+        let t0 = Instant::now();
+        while ctrl.is_running() {
+            assert!(t0.elapsed() < std::time::Duration::from_secs(30), "the run did not finish");
+            ctrl.poll();
+            std::thread::sleep(std::time::Duration::from_millis(20));
+        }
+        let live = ctrl.live().unwrap();
+        let crate::live::StoreStatus::Stored(id) = crate::controller::lock_live(&live).store.clone() else {
+            panic!("the run was not stored")
+        };
+        let bundles = std::env::temp_dir().join(format!("sb-gui-app-bundles-{}", uuid::Uuid::new_v4()));
+        let mut h = crate::history::HistoryView::new();
+        h.set_bundles_dir(bundles.clone());
+        h.save_bundle(&src, &[id]);
+        let bundle = h.bundle_result().cloned().unwrap().unwrap();
+
+        // Dropped on the app: the History page opens and the worker imports into the app's database.
+        let mut a = app();
+        a.db_path = temp_db();
+        assert!(a.view == View::Stress);
+        drop_on(&mut a, &bundle);
+        assert!(a.view == View::History);
+        assert!(a.history.wait_import(std::time::Duration::from_secs(10)), "the import did not finish");
+        let ok = a.history.import_results()[0].clone().unwrap();
+        assert!(ok.contains("imported 1 run"), "{ok}");
+        assert!(a.history.is_stale());
+
+        // A run in progress refuses the drop at once, and nothing is imported.
+        let mut spec = engine::RunSpec::new("cpu.clock", workload_api::Mode::Stress);
+        spec.duration = std::time::Duration::from_secs(60);
+        spec.threads = 1;
+        spec.params = serde_json::json!({"method": "mix", "mix_steps": 100000});
+        a.ctrl.start_with(spec, &RunOptions::default()).unwrap();
+        a.history.set_import_blocked(a.ctrl.is_running());
+        a.view = View::Stress;
+        drop_on(&mut a, &bundle);
+        assert!(a.view == View::History);
+        assert!(!a.history.is_importing());
+        let results = a.history.import_results();
+        assert!(matches!(results, [Err(e)] if e == "Can't import during a run."), "{results:?}");
+        a.ctrl.shutdown();
+        remove_db(&src);
+        remove_db(&a.db_path);
+        let _ = std::fs::remove_dir_all(&bundles);
     }
 
     #[test]

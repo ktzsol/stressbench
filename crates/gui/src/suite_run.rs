@@ -1,7 +1,9 @@
 //! Unattended suite runs for the Stress page: the shared progress state, the cancel plumbing and the driver thread
 //! body. The sequencing is `suite::drive_steps` (shared with `stressbench suite run`); every step is a stored run
 //! linked to the suite, driven on the suite thread so the UI never blocks on a step.
-use crate::controller::{RunOptions, SharedLive, Sources, TelemetryChoice, lock_live, open_sources, pump_events};
+use crate::controller::{
+    RunOptions, SharedLive, Sources, StartFailure, TelemetryChoice, lock_live, open_sources, open_store, pump_events,
+};
 use crate::live::{LiveRun, LiveStatus, StoreStatus};
 use engine::{AbortLimits, Engine, RunEvent, RunStatus};
 use std::any::Any;
@@ -170,6 +172,90 @@ pub(crate) struct DriverState {
     pub first: Option<(Sources, Vec<String>)>,
     /// Open only while the suite row exists (no suite row => no step runs are stored).
     pub store: Option<Store>,
+}
+
+/// Opens a suite on the driver thread, before its first step: the first runnable step's sources, the abort limits
+/// of every runnable step and the store with its suite row (without the row no run of the suite is stored). Fills
+/// `d.limits`, `d.pre_ids`, `d.pre_hw`, `d.suite_id` and the progress notes and suite id; the returned state holds the
+/// opened sources and store for `drive`. `overlay` is merged over each step's abort limits. An explicit-choice source
+/// failure or an unresolvable abort limit is an `Error` (the same text the blocking start returns); a stop that comes
+/// before the suite row is written is `Cancelled` and leaves no row.
+pub(crate) fn open_suite(d: &mut Driver, overlay: Option<&suite::AbortDef>) -> Result<DriverState, StartFailure> {
+    let n = d.def.steps.len();
+    let planned = u32::try_from(n).unwrap_or(u32::MAX);
+    // Sources are opened once for the first runnable step and reused by it.
+    let mut notes: Vec<String> = Vec::new();
+    let first = match d.checks.iter().position(|c| *c == StepCheck::Ok) {
+        Some(j) => Some(
+            open_sources(&d.engine, &d.def.run_spec(j, None), &d.opts, &mut notes).map_err(StartFailure::Error)?,
+        ),
+        None => None,
+    };
+    let first_notes = notes.clone();
+    let (channels, pre_ids, pre_hw) = match &first {
+        Some(s) => (
+            s.providers.iter().flat_map(|p| p.channels()).collect::<Vec<_>>(),
+            suite::channel_ids(&s.providers),
+            !s.hw.is_empty(),
+        ),
+        None => (Vec::new(), Vec::new(), false),
+    };
+    let mut limits: Vec<Option<AbortLimits>> = vec![None; n];
+    let mut bad: Vec<String> = Vec::new();
+    for (i, slot) in limits.iter_mut().enumerate() {
+        if d.checks[i] != StepCheck::Ok {
+            continue;
+        }
+        match d.def.effective_abort_detail(i, overlay).resolve(&channels, pre_hw) {
+            Ok((l, warns)) => {
+                *slot = Some(l);
+                notes.extend(warns.into_iter().map(|w| format!("Step {}: {w}", i + 1)));
+            }
+            Err(m) => bad.push(format!("Step {} ({}): abort limits: {m}", i + 1, step_title(&d.def.steps[i]))),
+        }
+    }
+    if !bad.is_empty() {
+        return Err(StartFailure::Error(bad.join("\n")));
+    }
+    if d.cancel.is_pressed() {
+        return Err(StartFailure::Cancelled);
+    }
+
+    // Store: a suite row first; without it no run of the suite is stored.
+    let mut store = d.opts.store_path.as_deref().and_then(|path| open_store(path, &mut notes));
+    let suite_id = match store.as_mut() {
+        Some(s) => {
+            let new = store::NewSuite {
+                uuid: uuid::Uuid::new_v4().to_string(),
+                name: d.def.name.clone(),
+                label: d.label.clone().or_else(|| d.def.label.clone()),
+                definition_json: d.def.to_json(),
+                planned_steps: planned,
+            };
+            match s.begin_suite(&new) {
+                Ok(id) => Some(id),
+                Err(e) => {
+                    notes.push(format!("store disabled: {e}"));
+                    None
+                }
+            }
+        }
+        None => None,
+    };
+    if suite_id.is_none() {
+        store = None;
+    }
+
+    d.limits = limits;
+    d.pre_ids = pre_ids;
+    d.pre_hw = pre_hw;
+    d.suite_id = suite_id;
+    {
+        let mut p = lock_suite(&d.progress);
+        p.suite_id = suite_id;
+        p.notes = notes;
+    }
+    Ok(DriverState { first: first.map(|s| (s, first_notes)), store })
 }
 
 /// Finishes the stored suite as Failed with the steps known so far (best effort).
