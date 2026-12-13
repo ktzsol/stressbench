@@ -202,6 +202,8 @@ struct Detail {
     /// Frame-time line of an M6 scene run (or the "not available" line).
     frame_times: Option<String>,
     repeats: Vec<RepeatSummary>,
+    /// `result.*` values per repeat (store text); filled by `poll_results` once the worker finishes, empty until then.
+    results: Vec<store::RepeatResults>,
     /// Run score (shown above the stats).
     score: store::score::RunScore,
     /// Headline scores and per-part results of a benchmark run (shown in place of the score line).
@@ -446,6 +448,7 @@ fn load_detail(db: &Path, id: i64) -> Result<Detail, store::StoreError> {
         thermal,
         frame_times,
         repeats,
+        results: Vec::new(),
         score: r.score.clone(),
         bench: store::score::part_scores_json(&r.workload_id, &r.workload_version, d.summary_json.as_deref())
             .map(|parts| (r.headlines.clone(), parts)),
@@ -682,10 +685,15 @@ pub struct HistoryView {
     import_from_box: bool,
     /// Why a second import was refused while one runs; cleared when the running one is applied.
     import_refusal: Option<String>,
+    /// Worker reading the open detail's result values: (run id, handle). Replaced when another detail is opened.
+    results_job: Option<(i64, ResultsHandle)>,
     /// Slept at the top of the import worker, to prove the import runs off the calling thread.
     #[cfg(test)]
     pub(crate) import_delay: std::time::Duration,
 }
+
+/// The worker that reads one run's `result.*` values.
+type ResultsHandle = std::thread::JoinHandle<Result<Vec<store::RepeatResults>, String>>;
 
 const IMPORT_BLOCKED: &str = "Can't import during a run.";
 const IMPORT_RUNNING: &str = "An import is already running.";
@@ -726,6 +734,7 @@ impl HistoryView {
             import_job: None,
             import_from_box: false,
             import_refusal: None,
+            results_job: None,
             #[cfg(test)]
             import_delay: std::time::Duration::ZERO,
         }
@@ -871,6 +880,46 @@ impl HistoryView {
         true
     }
 
+    /// Whether a results read is running.
+    pub fn is_loading_results(&self) -> bool {
+        self.results_job.is_some()
+    }
+
+    /// Applies a finished results read to the open detail (only when its run id matches). True on the call that
+    /// applied it; the app calls it every frame.
+    pub fn poll_results(&mut self) -> bool {
+        if !self.results_job.as_ref().is_some_and(|(_, h)| h.is_finished()) {
+            return false;
+        }
+        let Some((id, handle)) = self.results_job.take() else {
+            return false;
+        };
+        let outcome = handle.join().unwrap_or_else(|_| Err("internal error".to_string()));
+        if let Some((_, d)) = self.detail.as_mut().filter(|(did, _)| *did == id) {
+            match outcome {
+                Ok(v) => d.results = v,
+                Err(e) => d.warnings.push(format!("Results unavailable: {e}")),
+            }
+        }
+        true
+    }
+
+    /// Polls every few milliseconds until the running read is applied (true at once when none runs); false when
+    /// `timeout` passes first. For tests.
+    pub fn wait_results(&mut self, timeout: std::time::Duration) -> bool {
+        let t0 = std::time::Instant::now();
+        while self.results_job.is_some() {
+            if self.poll_results() {
+                return true;
+            }
+            if t0.elapsed() >= timeout {
+                return false;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(5));
+        }
+        true
+    }
+
     /// The rows of the last successful refresh, most recent first.
     pub fn rows(&self) -> &[RunRow] {
         &self.rows
@@ -920,6 +969,13 @@ impl HistoryView {
         match load_detail(db, id) {
             Ok(d) => {
                 self.detail = Some((id, d));
+                let db = db.to_path_buf();
+                self.results_job = Some((
+                    id,
+                    std::thread::spawn(move || {
+                        Store::open(&db).and_then(|s| s.run_results(id)).map_err(|e| e.to_string())
+                    }),
+                ));
                 self.export_result = None;
                 self.error = None;
                 self.page = HistoryPage::Detail;
@@ -1163,6 +1219,17 @@ impl HistoryView {
                     ui.end_row();
                 }
             });
+        }
+        if !d.results.is_empty() {
+            ui.weak("Results");
+            for rep in &d.results {
+                ui.label(rep.heading());
+                ui.indent(("history-results", rep.repeat), |ui| {
+                    for l in rep.lines() {
+                        ui.label(l);
+                    }
+                });
+            }
         }
         if let Some((head, rows)) = &d.roles {
             ui.weak("Per role");
@@ -1961,6 +2028,7 @@ mod tests {
             h.texts.iter().find(|t| t.id == bench).expect("row").ops.clone(),
             h.texts.iter().find(|t| t.id == plain).expect("row").ops.clone(),
         );
+        assert!(h.wait_results(Duration::from_secs(10)));
         let _ = std::fs::remove_file(&db);
         let rates: Vec<String> = falling_repeats("cpu.mock").iter().map(|r| fmt_rate(r.ops_per_sec, "ops")).collect();
         assert_eq!(rates.len(), 5);
@@ -2048,6 +2116,21 @@ mod tests {
         hw_sources: &[&str],
         repeats: Vec<engine::RepeatSummary>,
     ) -> i64 {
+        record_mode_iterations(db, workload, mode, pinning, ended, hw_sources, repeats, Vec::new())
+    }
+
+    /// Like `record_mode`, with the iterations recorded between the start and the end of the run.
+    #[allow(clippy::too_many_arguments)]
+    fn record_mode_iterations(
+        db: &Path,
+        workload: &str,
+        mode: Mode,
+        pinning: engine::Pinning,
+        ended: Option<Ended>,
+        hw_sources: &[&str],
+        repeats: Vec<engine::RepeatSummary>,
+        iterations: Vec<engine::IterationRecord>,
+    ) -> i64 {
         use engine::{RunEvent, RunSpec, RunSummary};
         use serde_json::json;
         let mut store = Store::open(db).unwrap();
@@ -2084,6 +2167,9 @@ mod tests {
             })
             .unwrap()
             .unwrap();
+        for it in iterations {
+            rec.record(&RunEvent::Iteration(it)).unwrap();
+        }
         if let Some(e) = ended {
             rec.record(&RunEvent::Finished(RunSummary {
                 status: e.status,
@@ -2448,6 +2534,7 @@ mod tests {
         let lines = page_lines(&mut h, &db);
         assert!(has(&lines, "Started") && has(&lines, "Compare (0)"), "{lines:?}");
         assert!(!has(&lines, BACK) && !has(&lines, "Errors: 0"), "{lines:?}");
+        assert!(h.wait_results(Duration::from_secs(10)));
         let _ = std::fs::remove_file(&db);
     }
 
@@ -2469,6 +2556,7 @@ mod tests {
         }
         assert!(lines.iter().any(|l| l.starts_with(&format!("Run #{id} "))), "{lines:?}");
         assert!(!has(&lines, "Started"), "{lines:?}");
+        assert!(h.wait_results(Duration::from_secs(10)));
         let _ = std::fs::remove_file(&db);
     }
 
@@ -2488,6 +2576,7 @@ mod tests {
         assert!(has(&lines, "Errors: 3"), "{lines:?}");
         let header = lines.iter().find(|l| l.starts_with(&format!("Run #{id} "))).expect("the run header");
         assert!(header.ends_with("Failed"), "{header}");
+        assert!(h.wait_results(Duration::from_secs(10)));
         let _ = std::fs::remove_file(&db);
     }
 
@@ -2500,6 +2589,7 @@ mod tests {
         let lines = page_lines(&mut h, &db);
         assert!(has(&lines, BACK), "{lines:?}");
         assert!(!lines.iter().any(|l| l.starts_with("Errors:")), "{lines:?}");
+        assert!(h.wait_results(Duration::from_secs(10)));
         let _ = std::fs::remove_file(&db);
     }
 
@@ -2529,6 +2619,7 @@ mod tests {
             let lines: Vec<String> = page_frame(&ctx, &mut h, &db, Vec::new()).into_iter().map(|(t, _)| t).collect();
             assert!(has(&lines, BACK), "{lines:?}");
             assert_ne!(first, second);
+            assert!(h.wait_results(Duration::from_secs(10)));
         }
         let _ = std::fs::remove_file(&db);
     }
@@ -2555,6 +2646,7 @@ mod tests {
         let after = page_frame(&ctx, &mut h, &db, vec![press(false)]);
         assert_eq!(h.page(), HistoryPage::List);
         assert!(after.iter().any(|(t, _)| t == "Started"), "the list is drawn in the same frame");
+        assert!(h.wait_results(Duration::from_secs(10)));
         let _ = std::fs::remove_file(&db);
     }
 
@@ -2589,6 +2681,7 @@ mod tests {
         let lines = page_lines(&mut h, &db);
         assert!(!lines.iter().any(|l| l.contains("no folder")), "{lines:?}");
         assert_eq!(h.page(), HistoryPage::Detail);
+        assert!(h.wait_results(Duration::from_secs(10)));
         let _ = std::fs::remove_dir_all(&dir);
         let _ = std::fs::remove_file(&db);
     }
@@ -2649,5 +2742,109 @@ mod tests {
         h.import_from_box = false;
         assert!(h.wait_import(Duration::from_secs(10)));
         assert_eq!(h.import_path, "x.sbrun");
+    }
+
+    /// Iterations of repeats 0 and 1 (worker 0) with `result.*` extras scaled by `base`, plus a non-result metric.
+    fn result_iterations(base: f64) -> Vec<engine::IterationRecord> {
+        let m = |name: &str, value: f64, unit: &str| workload_api::Metric {
+            name: name.into(),
+            unit: unit.into(),
+            value,
+        };
+        (0..2u32)
+            .map(|repeat| engine::IterationRecord {
+                repeat,
+                worker: 0,
+                index: 0,
+                t_start_ns: 0,
+                duration_ns: 1,
+                ops: 1,
+                bytes: 0,
+                extra: vec![
+                    m("result.plateau_mibs", base + f64::from(repeat), "MiB/s"),
+                    m("result.cliff_pct", 12.5, "%"),
+                    m("large_pages", 1.0, ""),
+                ],
+                lp: None,
+            })
+            .collect()
+    }
+
+    fn record_with_results(db: &Path, base: f64) -> i64 {
+        let ended = Some(Ended { status: engine::RunStatus::Completed, errors: 0, failure: None });
+        let it = result_iterations(base);
+        record_mode_iterations(db, "cpu.mock", Mode::Stress, engine::Pinning::None, ended, &[], Vec::new(), it)
+    }
+
+    #[test]
+    fn run_detail_shows_result_values_per_repeat() {
+        let db = temp_db();
+        let id = record_with_results(&db, 3000.0);
+        // load_detail is synchronous and never reads the results.
+        assert!(load_detail(&db, id).unwrap().results.is_empty());
+        let mut h = HistoryView::new();
+        h.open_detail(&db, id);
+        assert!(h.wait_results(Duration::from_secs(10)));
+        assert!(!h.is_loading_results());
+        let expected = Store::open(&db).unwrap().run_results(id).unwrap();
+        assert_eq!(expected.len(), 2);
+        let d = &h.detail.as_ref().expect("detail").1;
+        assert_eq!(d.results, expected);
+        let lines = detail_lines(&h);
+        assert!(has(&lines, "Results"), "{lines:?}");
+        for rep in &expected {
+            assert!(has(&lines, &rep.heading()), "{lines:?}");
+            for l in rep.lines() {
+                assert!(has(&lines, &l), "{l} in {lines:?}");
+            }
+        }
+        assert!(has(&lines, "Repeat 1") && has(&lines, "Repeat 2"), "{lines:?}");
+        assert!(has(&lines, "plateau_mibs = 3000.00 MiB/s"), "{lines:?}");
+        assert!(has(&lines, "cliff_pct = 12.50 %"), "{lines:?}");
+        assert!(!lines.iter().any(|l| l.contains("large_pages")), "{lines:?}");
+        let _ = std::fs::remove_file(&db);
+    }
+
+    #[test]
+    fn run_detail_without_results_shows_no_results_heading() {
+        let db = temp_db();
+        let id = record_mode(&db, "cpu.mock", Mode::Stress, engine::Pinning::None, completed(), &[], Vec::new());
+        let mut h = HistoryView::new();
+        h.open_detail(&db, id);
+        assert!(h.wait_results(Duration::from_secs(10)));
+        let d = &h.detail.as_ref().expect("detail").1;
+        assert!(d.results.is_empty());
+        assert!(!d.warnings.iter().any(|w| w.starts_with("Results unavailable")), "{:?}", d.warnings);
+        let lines = detail_lines(&h);
+        assert!(!has(&lines, "Results"), "{lines:?}");
+        let _ = std::fs::remove_file(&db);
+    }
+
+    #[test]
+    fn stale_results_job_is_ignored() {
+        let db = temp_db();
+        let a = record_with_results(&db, 1000.0);
+        let b = record_with_results(&db, 2000.0);
+        let mut h = HistoryView::new();
+        h.open_detail(&db, a);
+        h.open_detail(&db, b);
+        assert!(h.wait_results(Duration::from_secs(10)));
+        let expected_b = Store::open(&db).unwrap().run_results(b).unwrap();
+        let (did, d) = h.detail.as_ref().expect("detail");
+        assert_eq!(*did, b);
+        assert_eq!(d.results, expected_b);
+        assert_eq!(d.results[0].values[0].value, 2000.0);
+        // A finished job of another run is taken and reported, but changes nothing.
+        h.results_job = Some((a, std::thread::spawn(|| Ok(Vec::new()))));
+        assert!(h.wait_results(Duration::from_secs(10)));
+        assert!(!h.is_loading_results());
+        assert_eq!(h.detail.as_ref().expect("detail").1.results, expected_b);
+        // A failed read of the open run is a warning, not a panic.
+        h.results_job = Some((b, std::thread::spawn(|| Err("boom".to_string()))));
+        assert!(h.wait_results(Duration::from_secs(10)));
+        let d = &h.detail.as_ref().expect("detail").1;
+        assert!(d.warnings.iter().any(|w| w == "Results unavailable: boom"), "{:?}", d.warnings);
+        assert_eq!(d.results, expected_b);
+        let _ = std::fs::remove_file(&db);
     }
 }

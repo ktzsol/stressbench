@@ -2157,6 +2157,10 @@ impl eframe::App for GuiApp {
         if self.history.is_importing() {
             ctx.request_repaint_after(Duration::from_millis(100));
         }
+        self.history.poll_results();
+        if self.history.is_loading_results() {
+            ctx.request_repaint_after(Duration::from_millis(100));
+        }
         if !self.reminder_checked {
             self.reminder_checked = true;
             self.refresh_reminder();

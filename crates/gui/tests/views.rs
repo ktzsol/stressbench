@@ -514,6 +514,7 @@ fn history_detail_renders() {
     h.show_list();
     assert_eq!(h.page(), HistoryPage::List);
     assert_eq!(h.detail_id(), Some(fx.a1), "the last opened run stays selected in the list");
+    assert!(h.wait_results(Duration::from_secs(10)));
     remove_db(&fx.path);
 }
 
