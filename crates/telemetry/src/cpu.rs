@@ -144,6 +144,7 @@ mod tests {
             base_mhz: base,
             tjmax_c: if temp { Some(100.0) } else { None },
             core_temp: temp,
+            temp_cores: if temp { cores } else { 0 },
             package_temp: false,
             energy_unit_j: Some(1.0),
             package_power: true,
