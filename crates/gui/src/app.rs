@@ -32,7 +32,9 @@ const SMOKE_TIMEOUT: Duration = Duration::from_secs(60);
 const SMOKE_CLOSE_GRACE: Duration = Duration::from_secs(10);
 const SETTINGS_DEBOUNCE: Duration = Duration::from_secs(1);
 const SETTINGS_ERROR_CHARS: usize = 60;
-const PLUGIN_NOTICE_CHARS: usize = 32;
+/// Nav-bar Track reminder: two overdue benchmarks, the longest text being 52 chars, fit; more are cut, the full text on
+/// hover.
+const REMINDER_CHARS: usize = 60;
 /// Heading of the benchmarks in the History workload filter.
 const BENCH_GROUP: &str = "Benchmarks";
 const STARTUP_NOTICE_CHARS: usize = 60;
@@ -228,6 +230,8 @@ pub struct GuiApp {
     dirty_since: Option<Instant>,
     theme: ThemeChoice,
     settings_error: Option<String>,
+    /// False when the settings file is unreadable and could not be kept aside: nothing is written over it.
+    save_settings: bool,
     plugin_notices: Vec<String>,
     plugin_labels: BTreeMap<String, String>,
     form_errors: HashMap<String, String>,
@@ -561,6 +565,7 @@ impl GuiApp {
             dirty_since: None,
             theme: ThemeChoice::System,
             settings_error: None,
+            save_settings: true,
             plugin_notices: Vec::new(),
             plugin_labels: BTreeMap::new(),
             form_errors,
@@ -671,6 +676,12 @@ impl GuiApp {
     /// Shows `msg` in the nav bar (e.g. a settings file that could not be loaded).
     pub fn with_settings_error(mut self, msg: String) -> Self {
         self.settings_error = Some(msg);
+        self
+    }
+
+    /// Never writes the settings file (it is unreadable and could not be kept aside).
+    pub fn without_saving(mut self) -> Self {
+        self.save_settings = false;
         self
     }
 
@@ -881,7 +892,7 @@ impl GuiApp {
     fn persist_settings(&mut self, ctx: &egui::Context) {
         let Some(path) = &self.settings_path else { return };
         let snap = self.settings_snapshot();
-        if Some(&snap) == self.saved.as_ref() {
+        if !self.save_settings || Some(&snap) == self.saved.as_ref() {
             self.dirty_since = None;
             return;
         }
@@ -1247,7 +1258,7 @@ impl GuiApp {
                         self.track_reminder = None;
                         self.reminder_dismissed = true;
                     }
-                    let text = egui::RichText::new(ellipsize(&msg, PLUGIN_NOTICE_CHARS)).color(theme::warn(ui));
+                    let text = egui::RichText::new(ellipsize(&msg, REMINDER_CHARS)).color(theme::warn(ui));
                     let resp = ui
                         .add(egui::Label::new(text).sense(egui::Sense::click()))
                         .on_hover_text(msg.as_str());
@@ -2001,7 +2012,7 @@ impl eframe::App for GuiApp {
     }
 
     fn on_exit(&mut self, _gl: Option<&eframe::glow::Context>) {
-        if let Some(path) = &self.settings_path {
+        if let Some(path) = self.settings_path.as_ref().filter(|_| self.save_settings) {
             let snap = self.settings_snapshot();
             if Some(&snap) != self.saved.as_ref() {
                 let _ = settings::save(path, &snap);
@@ -2038,9 +2049,9 @@ impl GuiApp {
 #[cfg(test)]
 mod tests {
     use super::{
-        ABOUT_WARNINGS, GuiApp, SETTINGS_ERROR_CHARS, abandoned_warning, cycle_shortfall, duration_is_custom, ellipsize,
-        first_sentence, is_info_note, selected_core_ids, step_outcome_text, suite_header, workload_hover, workload_name,
-        workload_names, View,
+        ABOUT_WARNINGS, GuiApp, REMINDER_CHARS, SETTINGS_DEBOUNCE, SETTINGS_ERROR_CHARS, abandoned_warning,
+        cycle_shortfall, duration_is_custom, ellipsize, first_sentence, is_info_note, selected_core_ids,
+        step_outcome_text, suite_header, workload_hover, workload_name, workload_names, View,
     };
     use crate::controller::{HwErrorsChoice, RunController, RunOptions, TelemetryChoice, default_registry};
     use crate::form::FieldValue;
@@ -2049,6 +2060,7 @@ mod tests {
     use eframe::egui;
     use std::borrow::Cow;
     use std::collections::BTreeMap;
+    use std::time::Instant;
     use workload_api::Descriptor;
 
     #[test]
@@ -2191,6 +2203,37 @@ mod tests {
         assert_eq!(multi.chars().count(), 60);
         assert!(multi.ends_with('…'));
         assert_eq!(ellipsize("abc", 0), "");
+    }
+
+    #[test]
+    fn reminder_fits_two_overdue_benchmarks() {
+        for text in [
+            "Re-run baseline: Storage benchmark, Memory benchmark",
+            "Re-run baseline: Memory benchmark",
+            "Re-run baseline: Storage benchmark",
+        ] {
+            let shown = ellipsize(text, REMINDER_CHARS);
+            assert!(matches!(shown, Cow::Borrowed(_)), "{text}");
+            assert_eq!(shown, text);
+        }
+    }
+
+    #[test]
+    fn without_saving_never_writes() {
+        let path = std::env::temp_dir().join(format!("sb-gui-settings-{}.json", uuid::Uuid::new_v4()));
+        let mut a = app().with_settings(GuiSettings::default(), path.clone()).without_saving();
+        assert!(!a.save_settings);
+        a.duration_secs += 7;
+        let ctx = egui::Context::default();
+        a.persist_settings(&ctx);
+        // Past the debounce: the first call would have started the clock, the second would have saved.
+        a.dirty_since = Some(Instant::now() - SETTINGS_DEBOUNCE * 2);
+        a.persist_settings(&ctx);
+        assert!(a.dirty_since.is_none());
+        assert!(!path.exists(), "debounced save wrote the file");
+        eframe::App::on_exit(&mut a, None);
+        assert!(!path.exists(), "on_exit wrote the file");
+        a.ctrl.shutdown();
     }
 
     #[test]

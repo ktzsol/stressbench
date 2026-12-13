@@ -259,18 +259,82 @@ pub fn settings_path() -> PathBuf {
     default_db_path().with_file_name("gui-settings.json")
 }
 
-/// Missing file gives `Ok(None)`; unreadable or corrupt gives `Err`.
-pub fn load(path: &Path) -> Result<Option<GuiSettings>, SettingsError> {
+/// A settings file read field by field: a field that cannot be read keeps its default, the others are kept.
+#[derive(Debug, Clone, PartialEq)]
+pub struct Loaded {
+    /// The settings (not yet sanitized).
+    pub settings: GuiSettings,
+    /// Dotted paths of the fields that were unreadable and fell back to their default, e.g. `abort.temp_c`, in key
+    /// order (the parsed JSON object keeps no file order).
+    pub dropped: Vec<String>,
+}
+
+/// Missing file gives `Ok(None)`; a file that is unreadable or not a JSON object as a whole gives `Err`. An
+/// unreadable single field does not: it is listed in `Loaded::dropped` and keeps its default.
+pub fn load(path: &Path) -> Result<Option<Loaded>, SettingsError> {
     let text = match std::fs::read_to_string(path) {
         Ok(t) => t,
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
         Err(e) => return Err(SettingsError::Io(e)),
     };
-    serde_json::from_str(&text).map(Some).map_err(SettingsError::Parse)
+    let value: serde_json::Value = serde_json::from_str(&text).map_err(SettingsError::Parse)?;
+    let serde_json::Value::Object(file) = &value else {
+        // Not an object: let serde word the error.
+        return match serde_json::from_value::<GuiSettings>(value) {
+            Err(e) => Err(SettingsError::Parse(e)),
+            Ok(_) => Err(SettingsError::Parse(<serde_json::Error as serde::de::Error>::custom(
+                "settings must be a JSON object",
+            ))),
+        };
+    };
+    let mut base = serde_json::to_value(GuiSettings::default()).map_err(SettingsError::Parse)?;
+    let mut dropped = Vec::new();
+    merge_fields(&mut base, &mut Vec::new(), file, &mut dropped);
+    let settings = serde_json::from_value(base).map_err(SettingsError::Parse)?;
+    Ok(Some(Loaded { settings, dropped }))
 }
 
-/// Writes `<path>.tmp` then renames it over `path`.
+/// The value of `root` at `path` (keys of nested objects).
+fn value_at<'a>(root: &'a mut serde_json::Value, path: &[String]) -> Option<&'a mut serde_json::Value> {
+    path.iter().try_fold(root, |v, key| v.get_mut(key.as_str()))
+}
+
+/// Takes the fields of `file` (the object at `path`) into `root`, one leaf at a time, keeping a leaf only if the whole
+/// settings still deserialize. Unknown keys are ignored; the rejected ones are pushed to `dropped`.
+fn merge_fields(
+    root: &mut serde_json::Value,
+    path: &mut Vec<String>,
+    file: &serde_json::Map<String, serde_json::Value>,
+    dropped: &mut Vec<String>,
+) {
+    for (key, new) in file {
+        path.push(key.clone());
+        match value_at(root, path).map(|v| v.is_object()) {
+            None => {}
+            Some(true) if new.is_object() => {
+                if let serde_json::Value::Object(inner) = new {
+                    merge_fields(root, path, inner, dropped);
+                }
+            }
+            Some(_) => {
+                let mut candidate = root.clone();
+                if let Some(slot) = value_at(&mut candidate, path) {
+                    *slot = new.clone();
+                }
+                if serde_json::from_value::<GuiSettings>(candidate.clone()).is_ok() {
+                    *root = candidate;
+                } else {
+                    dropped.push(path.join("."));
+                }
+            }
+        }
+        path.pop();
+    }
+}
+
+/// Writes `<path>.tmp` (flushed to disk) then renames it over `path`.
 pub fn save(path: &Path, s: &GuiSettings) -> Result<(), SettingsError> {
+    use std::io::Write;
     if let Some(dir) = path.parent() {
         std::fs::create_dir_all(dir).map_err(SettingsError::Io)?;
     }
@@ -278,8 +342,63 @@ pub fn save(path: &Path, s: &GuiSettings) -> Result<(), SettingsError> {
     let mut tmp = path.as_os_str().to_owned();
     tmp.push(".tmp");
     let tmp = PathBuf::from(tmp);
-    std::fs::write(&tmp, text).map_err(SettingsError::Io)?;
+    let mut file = std::fs::File::create(&tmp).map_err(SettingsError::Io)?;
+    file.write_all(text.as_bytes()).map_err(SettingsError::Io)?;
+    file.sync_all().map_err(SettingsError::Io)?;
+    drop(file);
     std::fs::rename(&tmp, path).map_err(SettingsError::Io)
+}
+
+/// Renames the settings file to `<path>.bad` (replacing an older copy) and returns that path.
+pub fn set_aside(path: &Path) -> std::io::Result<PathBuf> {
+    let mut bad = path.as_os_str().to_owned();
+    bad.push(".bad");
+    let bad = PathBuf::from(bad);
+    std::fs::rename(path, &bad)?;
+    Ok(bad)
+}
+
+/// What the app starts with: the settings, a message for the nav bar, and whether to write the file back.
+#[derive(Debug, Clone, PartialEq)]
+pub struct Startup {
+    /// The settings to apply (not yet sanitized).
+    pub settings: GuiSettings,
+    /// Nav-bar message: first line short, the rest on hover.
+    pub warning: Option<String>,
+    /// False when the file is unreadable and could not be kept aside: nothing may be written over it.
+    pub save: bool,
+}
+
+/// Loads the settings for startup. An unreadable file is kept as `<path>.bad` before anything is saved over it.
+pub fn load_for_startup(path: &Path) -> Startup {
+    match load(path) {
+        Ok(Some(l)) if l.dropped.is_empty() => Startup { settings: l.settings, warning: None, save: true },
+        Ok(Some(l)) => {
+            let warning = format!(
+                "Some settings were unreadable; defaults used for them\n{}: {}",
+                path.display(),
+                l.dropped.join(", ")
+            );
+            Startup { settings: l.settings, warning: Some(warning), save: true }
+        }
+        Ok(None) => Startup { settings: GuiSettings::default(), warning: None, save: true },
+        Err(e) => {
+            let (warning, save) = match set_aside(path) {
+                Ok(bad) => {
+                    let name = bad.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
+                    (format!("Settings file unreadable; kept as {name}\n{}: {e}", path.display()), true)
+                }
+                Err(io) => (
+                    format!(
+                        "Settings file unreadable; changes will not be saved\n{}: {e}\nCould not keep a copy: {io}",
+                        path.display()
+                    ),
+                    false,
+                ),
+            };
+            Startup { settings: GuiSettings::default(), warning: Some(warning), save }
+        }
+    }
 }
 
 #[cfg(test)]
@@ -288,6 +407,23 @@ mod tests {
 
     fn temp_dir() -> PathBuf {
         std::env::temp_dir().join(format!("sb-settings-{}", uuid::Uuid::new_v4()))
+    }
+
+    /// The settings of a file that loads without dropping anything.
+    fn loaded(path: &Path) -> GuiSettings {
+        let l = load(path).unwrap().unwrap();
+        assert!(l.dropped.is_empty(), "{:?}", l.dropped);
+        l.settings
+    }
+
+    /// Writes `text` as the settings file in a fresh directory and loads it.
+    fn load_text(text: &str) -> (PathBuf, Result<Option<Loaded>, SettingsError>) {
+        let dir = temp_dir();
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("gui-settings.json");
+        std::fs::write(&path, text).unwrap();
+        let r = load(&path);
+        (dir, r)
     }
 
     #[test]
@@ -324,7 +460,7 @@ mod tests {
         let path = dir.join("gui-settings.json");
         let s = GuiSettings { idle_before_secs: 45, cooldown_secs: 0, ..GuiSettings::default() };
         save(&path, &s).unwrap();
-        assert_eq!(load(&path).unwrap(), Some(s));
+        assert_eq!(loaded(&path), s);
         let _ = std::fs::remove_dir_all(&dir);
         let s = GuiSettings { idle_before_secs: 99_999, cooldown_secs: 99_999, ..GuiSettings::default() }.sanitized();
         assert_eq!((s.idle_before_secs, s.cooldown_secs), (3600, 3600));
@@ -347,10 +483,10 @@ mod tests {
             ..GuiSettings::default()
         };
         save(&path, &s).unwrap();
-        assert_eq!(load(&path).unwrap(), Some(s));
+        assert_eq!(loaded(&path), s);
         assert!(!dir.join("gui-settings.json.tmp").exists());
         save(&path, &GuiSettings::default()).unwrap();
-        assert_eq!(load(&path).unwrap(), Some(GuiSettings::default()));
+        assert_eq!(loaded(&path), GuiSettings::default());
         let _ = std::fs::remove_dir_all(&dir);
     }
 
@@ -464,7 +600,8 @@ mod tests {
         std::fs::create_dir_all(&dir).unwrap();
         std::fs::write(&path, r#"{"mode":"bench","repeats":7}"#).unwrap();
         let loaded = load(&path).unwrap().unwrap();
-        save(&path, &loaded).unwrap();
+        assert!(loaded.dropped.is_empty(), "{:?}", loaded.dropped);
+        save(&path, &loaded.settings).unwrap();
         let text = std::fs::read_to_string(&path).unwrap();
         assert!(!text.contains("\"mode\"") && !text.contains("\"repeats\""), "{text}");
         let _ = std::fs::remove_dir_all(&dir);
@@ -497,5 +634,104 @@ mod tests {
         assert_eq!(fix(f64::NAN), 7.0);
         assert_eq!(fix(-3.0), 0.0);
         assert_eq!(fix(1000.0), 365.0);
+    }
+
+    #[test]
+    fn wrong_typed_field_keeps_the_others() {
+        let (dir, r) = load_text(r#"{"theme":"dark","duration_secs":"60","store_enabled":false}"#);
+        let l = r.unwrap().unwrap();
+        assert_eq!(l.settings.theme, ThemeChoice::Dark);
+        assert_eq!(l.settings.duration_secs, GuiSettings::default().duration_secs);
+        assert!(!l.settings.store_enabled);
+        assert_eq!(l.dropped, vec!["duration_secs".to_string()]);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn unknown_enum_variant_is_dropped_alone() {
+        let (dir, r) = load_text(r#"{"window":"min_99","duration_secs":120}"#);
+        let l = r.unwrap().unwrap();
+        assert_eq!(l.settings.window, WindowChoice::Min1);
+        assert_eq!(l.settings.duration_secs, 120);
+        assert_eq!(l.dropped, vec!["window".to_string()]);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn nested_bad_field_keeps_its_siblings() {
+        let (dir, r) = load_text(r#"{"abort":{"temp_on":true,"temp_c":"hot"}}"#);
+        let l = r.unwrap().unwrap();
+        assert!(l.settings.abort.temp_on);
+        assert_eq!(l.settings.abort.temp_c, 95.0);
+        assert_eq!(l.dropped, vec!["abort.temp_c".to_string()]);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn top_level_array_is_parse_error() {
+        for text in ["[]", "[1,2]", "42", "null"] {
+            let (dir, r) = load_text(text);
+            assert!(matches!(r, Err(SettingsError::Parse(_))), "{text}");
+            let _ = std::fs::remove_dir_all(&dir);
+        }
+    }
+
+    #[test]
+    fn null_option_field_is_fine() {
+        let (dir, r) = load_text(r#"{"suite_name":null,"workload_id":null}"#);
+        let l = r.unwrap().unwrap();
+        assert!(l.dropped.is_empty(), "{:?}", l.dropped);
+        assert_eq!(l.settings, GuiSettings::default());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn set_aside_renames_and_replaces_an_old_copy() {
+        let dir = temp_dir();
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("gui-settings.json");
+        std::fs::write(dir.join("gui-settings.json.bad"), "old").unwrap();
+        std::fs::write(&path, "new").unwrap();
+        let bad = set_aside(&path).unwrap();
+        assert_eq!(bad, dir.join("gui-settings.json.bad"));
+        assert!(!path.exists());
+        assert_eq!(std::fs::read_to_string(&bad).unwrap(), "new");
+        assert!(set_aside(&path).is_err(), "nothing left to set aside");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn load_for_startup_keeps_an_unreadable_file_aside() {
+        let dir = temp_dir();
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("gui-settings.json");
+        std::fs::write(&path, b"not json {").unwrap();
+        let st = load_for_startup(&path);
+        let warning = st.warning.expect("a warning");
+        let first = warning.lines().next().unwrap();
+        assert!(first.starts_with("Settings file unreadable; kept as"), "{warning}");
+        assert!(first.chars().count() <= 60, "{first}");
+        assert!(!path.exists());
+        assert_eq!(std::fs::read(dir.join("gui-settings.json.bad")).unwrap(), b"not json {");
+        assert!(st.save);
+        assert_eq!(st.settings, GuiSettings::default());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn load_for_startup_reports_dropped_fields() {
+        let dir = temp_dir();
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("gui-settings.json");
+        std::fs::write(&path, r#"{"duration_secs":"x","abort":{"power_w":[]},"theme":"light"}"#).unwrap();
+        let st = load_for_startup(&path);
+        let warning = st.warning.expect("a warning");
+        assert!(warning.starts_with("Some settings were unreadable; defaults used for them\n"), "{warning}");
+        assert!(warning.ends_with("abort.power_w, duration_secs"), "{warning}");
+        assert!(path.exists() && st.save);
+        assert_eq!(st.settings.theme, ThemeChoice::Light);
+        let missing = load_for_startup(&dir.join("none.json"));
+        assert!(missing.warning.is_none() && missing.save);
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

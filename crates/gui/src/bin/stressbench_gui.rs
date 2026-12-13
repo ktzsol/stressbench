@@ -8,7 +8,7 @@ use eframe::egui;
 use gui::app::{GuiApp, SMOKE_EXIT, SmokeOpts};
 use gui::args::{GuiArgs, parse_args};
 use gui::controller::{self, RunController, startup_registry};
-use gui::settings::{self, GuiSettings};
+use gui::settings;
 use gui::theme;
 use std::sync::atomic::Ordering;
 
@@ -78,18 +78,14 @@ fn main() {
                 return Ok(Box::new(app));
             }
             let path = settings::settings_path();
-            let (s, err) = match settings::load(&path) {
-                Ok(Some(s)) => (s, None),
-                Ok(None) => (GuiSettings::default(), None),
-                Err(e) => (
-                    GuiSettings::default(),
-                    Some(format!("Settings file unreadable; using defaults\n{}: {e}", path.display())),
-                ),
-            };
-            theme::apply(&cc.egui_ctx, s.theme);
-            let mut app = app.with_settings(s, path);
-            if let Some(msg) = err {
+            let startup = settings::load_for_startup(&path);
+            theme::apply(&cc.egui_ctx, startup.settings.theme);
+            let mut app = app.with_settings(startup.settings, path);
+            if let Some(msg) = startup.warning {
                 app = app.with_settings_error(msg);
+            }
+            if !startup.save {
+                app = app.without_saving();
             }
             Ok(Box::new(app))
         }),

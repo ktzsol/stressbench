@@ -1038,23 +1038,9 @@ fn repeats_card(ui: &mut egui::Ui, live: &LiveRun, s: &engine::RunSummary, score
         Some(RunScore::Scored { repeat_scores, .. }) => repeat_scores,
         _ => &[],
     };
-    // A benchmark's summed rate adds different units: its table keeps the repeat and the score of the repeat, and has
-    // no drift warning (the drift is the summed rate's). Without a score for every repeat nothing is left to show.
+    // A benchmark has no per-repeat table, live or in History (history.rs) or in its report: its summed rate adds
+    // different units, and the per-repeat overall scores misled.
     if analysis::bench::is_benchmark(&live.workload_id) {
-        if scores.len() == s.repeats.len() {
-            card(ui, |ui| {
-                egui::Grid::new("repeats-grid").striped(true).num_columns(2).show(ui, |ui| {
-                    ui.strong("Repeat");
-                    ui.strong("Score");
-                    ui.end_row();
-                    for (r, v) in s.repeats.iter().zip(scores) {
-                        ui.label((r.repeat + 1).to_string());
-                        ui.label(fmt_score(*v));
-                        ui.end_row();
-                    }
-                });
-            });
-        }
         return;
     }
     card(ui, |ui| {
@@ -2920,15 +2906,11 @@ mod tests {
     }
 
     #[test]
-    fn a_benchmark_repeats_table_has_only_the_repeat_and_its_score() {
-        let lines = page_lines(&bench_live(&[], true), MonitorPage::Overview, 1400.0);
-        assert!(has(&lines, "Repeat") && !has(&lines, "Throughput"), "{lines:?}");
-        for n in ["1", "2", "3"] {
-            assert!(has(&lines, n), "repeat {n} in {lines:?}");
+    fn a_finished_benchmark_has_no_repeats_table() {
+        for unsupported in [&[][..], &["ray"][..]] {
+            let lines = page_lines(&bench_live(unsupported, true), MonitorPage::Overview, 1400.0);
+            assert!(!has(&lines, "Repeat"), "{unsupported:?}: {lines:?}");
         }
-        // No score for the run (a part is not supported): nothing is left of the table.
-        let lines = page_lines(&bench_live(&["ray"], true), MonitorPage::Overview, 1400.0);
-        assert!(!has(&lines, "Repeat"), "{lines:?}");
     }
 
     #[test]

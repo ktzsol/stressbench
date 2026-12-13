@@ -18,7 +18,7 @@ const COL_STARTED: f32 = 120.0;
 const COL_WORKLOAD: f32 = 130.0;
 const COL_STATUS: f32 = 170.0;
 const COL_SCORE: f32 = 70.0;
-const COL_OPS: f32 = 230.0;
+const COL_OPS: f32 = 250.0;
 const COL_ERRORS: f32 = 46.0;
 const TABLE_HEIGHT: f32 = 260.0;
 
@@ -669,6 +669,9 @@ pub struct HistoryView {
 
 const IMPORT_BLOCKED: &str = "Can't import during a run.";
 
+/// Drag and drop from a non-elevated Explorer cannot reach the elevated app.
+const DROP_HINT: &str = "Files dropped from Explorer reach the app only when Explorer also runs as administrator.";
+
 impl Default for HistoryView {
     fn default() -> Self {
         Self::new()
@@ -996,8 +999,15 @@ impl HistoryView {
                         cell(ui, COL_STARTED, &t.started);
                         cell(ui, COL_WORKLOAD, workload_name(workloads, &t.workload));
                         status_cell(ui, COL_STATUS, &t.status, t.status_tone);
-                        hover_cell(ui, COL_SCORE, &t.score, &t.score_hover);
-                        cell(ui, COL_OPS, &t.ops);
+                        if analysis::bench::is_benchmark(&t.workload) {
+                            // The headline scores need the width of the Score and Throughput columns (a benchmark
+                            // has no throughput); Errors and Label stay aligned with the other rows.
+                            let w = COL_SCORE + ui.spacing().item_spacing.x + COL_OPS;
+                            hover_cell(ui, w, &t.score, &t.score_hover);
+                        } else {
+                            hover_cell(ui, COL_SCORE, &t.score, &t.score_hover);
+                            cell(ui, COL_OPS, &t.ops);
+                        }
                         tinted_cell(ui, COL_ERRORS, &t.errors, t.passed.then(|| theme::pass(ui)));
                         if clickable_cell(ui, ui.available_width().max(60.0), &t.label, sel) {
                             clicked = Some(t.id);
@@ -1293,6 +1303,7 @@ impl HistoryView {
                     export::explorer(&self.bundles_dir);
                 }
             });
+            ui.weak(DROP_HINT);
             if blocked {
                 ui.colored_label(theme::warn(ui), IMPORT_BLOCKED);
             }
@@ -1670,6 +1681,102 @@ mod tests {
         });
         let _ = std::fs::remove_file(&db);
         assert!(lines.iter().any(|l| l == store::score::CAVEAT_LEGEND), "{lines:?}");
+    }
+
+    /// The worst realistic benchmark cell: three headlines, each scored 10,120 and carrying a caveat.
+    fn worst_bench_row() -> RunRow {
+        use store::score::Caveat;
+        let scored = || scored_with(10_120.0, vec![Caveat::Errors]);
+        bench_row(
+            vec![headline("Compute", scored()), headline("Raster", scored()), headline("Ray tracing", scored())],
+            scored(),
+        )
+    }
+
+    /// Runs `f` for two frames on a fresh context with the installed fonts and returns the text and `elided` flag of
+    /// every galley painted in the second frame.
+    fn galleys(width: f32, mut f: impl FnMut(&mut egui::Ui)) -> Vec<(String, bool)> {
+        fn collect(shape: &egui::Shape, out: &mut Vec<(String, bool)>) {
+            match shape {
+                egui::Shape::Text(t) => out.push((t.galley.text().to_string(), t.galley.elided)),
+                egui::Shape::Vec(v) => v.iter().for_each(|s| collect(s, out)),
+                _ => {}
+            }
+        }
+        let ctx = egui::Context::default();
+        crate::fonts::install(&ctx);
+        let input = egui::RawInput {
+            screen_rect: Some(egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(width, 4000.0))),
+            ..Default::default()
+        };
+        let mut out = Vec::new();
+        for _ in 0..3 {
+            let pass = ctx.run_ui(input.clone(), |u| f(u));
+            out.clear();
+            for clipped in &pass.shapes {
+                collect(&clipped.shape, &mut out);
+            }
+            pass.drop_without_applying_deltas();
+        }
+        out
+    }
+
+    #[test]
+    fn the_worst_benchmark_cell_fits_the_score_and_throughput_columns() {
+        let text = store::score::headlines_cell(&worst_bench_row().headlines);
+        assert_eq!(text, "Compute 10,120 * · Raster 10,120 * · Ray tracing 10,120 *");
+        let ctx = egui::Context::default();
+        crate::fonts::install(&ctx);
+        let input = egui::RawInput::default();
+        let mut measured = None;
+        for _ in 0..3 {
+            let pass = ctx.run_ui(input.clone(), |ui| {
+                let font = egui::TextStyle::Body.resolve(ui.style());
+                let galley = ui.painter().layout_no_wrap(text.clone(), font, egui::Color32::WHITE);
+                measured = Some((galley.size().x, COL_SCORE + ui.spacing().item_spacing.x + COL_OPS));
+            });
+            pass.drop_without_applying_deltas();
+        }
+        let (width, budget) = measured.expect("measured");
+        eprintln!("worst benchmark cell: {width} px of {budget} px");
+        assert!(width <= budget, "{text:?} is {width} px wide, the Score and Throughput columns give {budget} px");
+    }
+
+    #[test]
+    fn benchmark_row_score_spans_score_and_throughput() {
+        let r = worst_bench_row();
+        let cell = store::score::headlines_cell(&r.headlines);
+        let mut h = HistoryView::new();
+        h.texts = vec![RowText::new(&r, false)];
+        h.rows = vec![r];
+        h.stale = false;
+        let db = temp_db();
+        let workloads = [("bench.gpu".to_string(), "GPU".to_string())];
+        let galleys = galleys(1200.0, |ui| {
+            h.ui(ui, &db, &workloads, &[("Benchmarks", vec![0])]);
+        });
+        let _ = std::fs::remove_file(&db);
+        let shown: Vec<&(String, bool)> = galleys.iter().filter(|(t, _)| t == &cell).collect();
+        assert_eq!(shown.len(), 1, "{cell:?} in {galleys:?}");
+        assert!(!shown[0].1, "the headline cell is cut off: {cell:?}");
+        assert!(galleys.iter().all(|(t, _)| !t.contains('\u{2026}')), "{galleys:?}");
+        assert!(galleys.iter().all(|(t, _)| t != "\u{2014}"), "no throughput text for a benchmark: {galleys:?}");
+        assert!(galleys.iter().any(|(t, _)| t == "Throughput"), "the header is drawn: {galleys:?}");
+    }
+
+    #[test]
+    fn import_section_shows_the_drop_hint() {
+        let mut h = HistoryView::new();
+        let db = temp_db();
+        let closed = crate::monitor::test_text::rendered_lines(900.0, |ui| h.import_section(ui, &db));
+        assert!(closed.iter().any(|l| l == "Import bundle"), "{closed:?}");
+        assert!(!closed.iter().any(|l| l == DROP_HINT), "hint is inside the collapsed section: {closed:?}");
+        let open = crate::monitor::test_text::rendered_lines(900.0, |ui| {
+            // The header draws its body inside a child Ui, so its id cannot be rebuilt here: show every collapsed body.
+            ui.ctx().memory_mut(|m| m.set_everything_is_visible(true));
+            h.import_section(ui, &db);
+        });
+        assert!(open.iter().any(|l| l == DROP_HINT), "{open:?}");
     }
 
     /// Five repeats whose summed rate falls from 123,456,789; a benchmark's repeats also carry every part at its

@@ -540,6 +540,9 @@ fn history_compare_subview_renders() {
 fn track_controls_render() {
     let fx = fixture();
     let workloads = vec![("cpu.clock".to_string(), "CPU Clock".to_string())];
+    // Track follows the "baseline" label: record two runs of it so the view has a series to draw.
+    record(&fx.path, "baseline", false);
+    record(&fx.path, "baseline", false);
     let mut track = gui::track_view::TrackView::new();
     let mut days = 7.0;
     frame(&mut |ui| {
@@ -548,7 +551,9 @@ fn track_controls_render() {
     frame_sized(egui::vec2(960.0, 600.0), &mut |ui| {
         track.ui(ui, &fx.path, &mut days, &workloads);
     });
-    assert!(track.result().expect("recomputed").is_ok());
+    let report = track.result().expect("recomputed").as_ref().expect("a report");
+    assert!(!report.series.is_empty(), "{report:?}");
+    assert_eq!(report.series[0].workload_id, "cpu.clock");
     // The controls the GUI no longer has stay at their defaults.
     let req = track.request(days, chrono::Utc::now());
     assert_eq!(req.last, gui::track_view::DEFAULT_LAST);

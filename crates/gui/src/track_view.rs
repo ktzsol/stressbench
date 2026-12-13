@@ -1123,8 +1123,9 @@ mod tests {
         assert_eq!(overdue_summary(&report(vec![se]), &[]).as_deref(), Some("Re-run baseline: bench.cpu benchmark"));
     }
 
-    /// Records a finished `bench.memory` run labelled `label` that started at `at`, every part at its reference throughput.
-    fn record_bench_memory(db: &Path, label: &str, at: DateTime<Utc>) {
+    /// Records a finished `bench.memory` run labelled `label` that started at `at`, every part at `rate` times its
+    /// reference throughput.
+    fn record_bench_memory(db: &Path, label: &str, at: DateTime<Utc>, rate: f64) {
         use engine::{PartSummary, RepeatSummary, RunEvent, RunSpec, RunStatus};
         use serde_json::json;
         let def = analysis::bench::bench_def("bench.memory").unwrap();
@@ -1166,7 +1167,7 @@ mod tests {
                     .map(|p| {
                         let (rid, version, variant) = p.reference;
                         let row = analysis::score::reference_variant(rid, version, variant).expect("a reference row");
-                        let ops_per_sec = row.ops_per_sec * (1.0 + f64::from(i) * 0.001);
+                        let ops_per_sec = row.ops_per_sec * rate * (1.0 + f64::from(i) * 0.001);
                         PartSummary { part: p.key.into(), ops: 1, busy_ns: 1, ops_per_sec }
                     })
                     .collect();
@@ -1207,7 +1208,7 @@ mod tests {
     fn the_nav_bar_reminder_of_an_overdue_benchmark_names_it_as_a_benchmark() {
         let db = std::env::temp_dir().join(format!("sb-track-bench-{}.db", uuid::Uuid::new_v4()));
         let now = Utc::now();
-        record_bench_memory(&db, DEFAULT_TRACK_LABEL, now - chrono::Duration::days(30));
+        record_bench_memory(&db, DEFAULT_TRACK_LABEL, now - chrono::Duration::days(30), 1.0);
         // Built the way `GuiApp::refresh_reminder` does: the registry's descriptors, no plugin labels.
         let ctrl = crate::controller::RunController::new(crate::controller::default_registry().unwrap());
         let workloads = crate::app::workload_names(&ctrl.descriptors(), &std::collections::BTreeMap::new());
@@ -1223,5 +1224,38 @@ mod tests {
         assert_eq!(overdue.as_deref(), Some("Re-run baseline: Memory benchmark"));
         assert_eq!(fresh, None);
         assert_eq!(other_label, None);
+    }
+
+    /// A real benchmark series from the store, drawn by the view: its trend rows, header verdicts and no overall row.
+    #[test]
+    fn track_renders_a_benchmark_series_from_the_store() {
+        let db = std::env::temp_dir().join(format!("sb-track-render-{}.db", uuid::Uuid::new_v4()));
+        let now = Utc::now();
+        for (days, rate) in [(21, 1.0), (14, 0.95), (7, 0.90), (1, 0.85)] {
+            record_bench_memory(&db, DEFAULT_TRACK_LABEL, now - chrono::Duration::days(days), rate);
+        }
+        let workloads = [("bench.memory".to_string(), "Memory".to_string())];
+        let mut view = TrackView::new();
+        view.recompute(&db, 7.0, now);
+        let lines = crate::monitor::test_text::rendered_lines(1200.0, |ui| {
+            view.ui(ui, &db, &mut 7.0, &workloads);
+        });
+        for ext in ["", "-wal", "-shm"] {
+            let mut p = db.clone().into_os_string();
+            p.push(ext);
+            let _ = std::fs::remove_file(p);
+        }
+        let def = analysis::bench::bench_def("bench.memory").unwrap();
+        let names: Vec<&str> = def.groups.iter().map(|g| g.name).collect();
+        assert!(!names.is_empty());
+        // One trend row per headline, every one falling; no overall row.
+        for name in &names {
+            assert_eq!(lines.iter().filter(|l| l == name).count(), 1, "{name} in {lines:?}");
+        }
+        assert!(!lines.iter().any(|l| l.starts_with("Overall")), "{lines:?}");
+        let falling: Vec<String> = names.iter().map(|n| format!("{n}: score falling")).collect();
+        let header = format!("Memory \u{b7} Bench \u{2014} {}", falling.join("; "));
+        assert!(lines.contains(&header), "{header} not in {lines:?}");
+        assert!(lines.iter().any(|l| l.starts_with("4 runs \u{b7} ")), "{lines:?}");
     }
 }
