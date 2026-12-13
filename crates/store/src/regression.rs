@@ -714,7 +714,7 @@ pub fn reason_text(r: NoClockReason) -> &'static str {
         NoClockReason::NoIterations => "no iterations",
         NoClockReason::Unpinned => "unpinned or recorded before LP tracking",
         NoClockReason::NoTopology => "no topology",
-        NoClockReason::NoClockChannel => "no clock telemetry channel",
+        NoClockReason::NoClockChannel => "no clock sensor channel",
         NoClockReason::TooFewSamples => "too few samples",
         NoClockReason::GpuUnmapped => "GPU not matched to an NVML device",
         NoClockReason::MixedWorkload => "not applicable (mixed workload)",
@@ -779,7 +779,7 @@ pub const COLUMNS: [&str; 9] = [
     "Config",
     "n",
     "score",
-    "throughput mean ± CI95",
+    "throughput mean ± 95% CI",
     "clock MHz mean (min–max) [k/n repeats]",
     "ops/MHz mean",
     "Δ ops/s vs peak %",
@@ -913,7 +913,7 @@ pub fn headline_verdict_key(h: &HeadlineRegression, i: usize) -> &'static str {
 }
 
 /// Column headers of a headline table (CLI); the GUI uses its own short headers.
-pub const HEADLINE_COLUMNS: [&str; 5] = ["Config", "n", "score ± CI95", "Δ score vs peak %", "verdict"];
+pub const HEADLINE_COLUMNS: [&str; 5] = ["Config", "n", "score ± 95% CI", "Δ score vs peak %", "verdict"];
 
 /// The score of config `i` of a headline as a cell: the rounded score (" *" when caveated), "—" when it has none.
 fn headline_score_cell(h: &HeadlineRegression, i: usize) -> String {

@@ -248,7 +248,7 @@ struct RunArgs {
     /// Stop on first error (default: true in stress mode, false in bench mode).
     #[arg(long)]
     stop_on_error: Option<bool>,
-    /// Telemetry sampling interval.
+    /// Sensor sampling interval.
     #[arg(long, default_value = "500ms", value_parser = humantime::parse_duration)]
     telemetry_interval: Duration,
     /// Pin worker threads to cores.
@@ -315,7 +315,7 @@ struct SourceArgs {
     /// Directory holding the PawnIO module blobs.
     #[arg(long)]
     pawnio_modules: Option<PathBuf>,
-    /// Disable telemetry (same as --telemetry none).
+    /// Disable sensors (same as --telemetry none).
     #[arg(long)]
     no_telemetry: bool,
     /// Hardware error detection.
@@ -906,7 +906,7 @@ fn open_cpu(modules: Option<&Path>, quiet: bool) -> Result<Box<dyn TelemetryProv
     let p = telemetry::cpu::open_cpu_provider(&resolve_module_dir(modules))
         .map_err(|e| CpuOpenFailure { msg: e.msg, hint: e.hint })?;
     if !quiet {
-        eprintln!("telemetry: {}", p.summary);
+        eprintln!("sensors: {}", p.summary);
     }
     Ok(p.provider)
 }
@@ -916,9 +916,9 @@ fn open_cpu(modules: Option<&Path>, quiet: bool) -> Result<Box<dyn TelemetryProv
 fn open_nvml(quiet: bool) -> Result<Box<dyn TelemetryProvider>, NvmlOpenError> {
     let p = NvmlProvider::open()?;
     if !quiet {
-        eprintln!("telemetry: nvml ({})", p.info().summary());
+        eprintln!("sensors: nvml ({})", p.info().summary());
         if let Some(s) = p.info().skipped_summary() {
-            eprintln!("telemetry: nvml skipped: {s}");
+            eprintln!("sensors: nvml skipped: {s}");
         }
     }
     Ok(Box::new(p))
@@ -930,7 +930,7 @@ fn cmd_sensors(modules: Option<&std::path::Path>, interval: Duration, count: u32
     match open_cpu(modules, false) {
         Ok(p) => providers.push(p),
         Err(e) => {
-            eprintln!("note: cpu telemetry unavailable: {e}");
+            eprintln!("note: cpu sensors unavailable: {e}");
             e.print_hint();
             errors.push(format!("cpu: {e}"));
         }
@@ -1742,7 +1742,7 @@ fn open_telemetry(
         TelemetryArg::None => {}
         TelemetryArg::Synthetic => {
             if !quiet {
-                eprintln!("telemetry: synthetic (fake data)");
+                eprintln!("sensors: synthetic (fake data)");
             }
             providers.push(Box::new(SyntheticProvider::new(seed, threads)));
         }
@@ -1753,7 +1753,7 @@ fn open_telemetry(
                 Ok(p) => providers.push(p),
                 Err(e) => {
                     if !quiet {
-                        eprintln!("telemetry: PawnIO unavailable ({e})");
+                        eprintln!("sensors: PawnIO unavailable ({e})");
                         e.print_hint();
                     }
                 }
@@ -1763,12 +1763,12 @@ fn open_telemetry(
                 Err(NvmlOpenError::NotInstalled) => {}
                 Err(e) => {
                     if !quiet {
-                        eprintln!("telemetry: NVML unavailable ({e})");
+                        eprintln!("sensors: NVML unavailable ({e})");
                     }
                 }
             }
             if providers.is_empty() && !quiet {
-                eprintln!("telemetry: running without telemetry");
+                eprintln!("sensors: running without sensors");
             }
         }
     }
@@ -1890,15 +1890,75 @@ fn print_run_end(ui: &Live, summary: &RunSummary, stored_id: Option<i64>, worklo
         Some((id, s)) if store::drift::needs_points(&d0) => s.repeat_points(*id).ok(),
         _ => None,
     };
-    // Thermal analysis of the stored run; --no-store runs have nothing to read.
-    let thermal = st.as_ref().and_then(|(id, s)| s.thermal(*id).ok().flatten());
-    // Frame-time analysis of an M6 scene run; an open failure or a read error prints nothing.
+    // Thermal analysis of the stored run, its sensors named in plain words from the run's channel list; --no-store
+    // runs have nothing to read.
+    let thermal = st.as_ref().and_then(|(id, s)| {
+        let subjects = s.thermal(*id).ok().flatten()?;
+        let channels_json = s.get_run(*id).ok().map(|d| d.channels_json);
+        Some(subjects.iter().map(|t| t.named(channels_json.as_deref())).collect::<Vec<_>>())
+    });
+    // Frame-time analysis of an M6 scene run; an open failure or a read error prints nothing. A run that never
+    // iterated has no frame times to miss.
     let frame_times: Option<String> = st.as_ref().and_then(|(id, s)| match s.frame_times(*id) {
         Ok(Some(f)) => Some(f.summary_line()),
-        Ok(None) if store::is_scene_workload(workload_id) => Some(store::FRAME_TIMES_UNAVAILABLE.to_string()),
+        Ok(None) => frame_times_missing(summary.iterations, workload_id),
         _ => None,
     });
-    ui.print_summary(summary, stored_id, workload_id, points.as_ref(), thermal.as_deref(), frame_times.as_deref());
+    // Within-run drift of each role of a composite (sys.*) run, from the stored per-role throughput.
+    let roles = st.as_ref().map(|(id, s)| role_drift_lines(summary, s, *id)).unwrap_or_default();
+    let extras = StoredExtras { thermal: thermal.as_deref(), frame_times: frame_times.as_deref(), role_drift: &roles };
+    ui.print_summary(summary, stored_id, workload_id, points.as_ref(), &extras);
+}
+
+/// What the end-of-run summary prints from the stored run, besides the run-level lines.
+struct StoredExtras<'a> {
+    /// Thermal subjects (sensors named in plain words).
+    thermal: Option<&'a [store::ThermalSubject]>,
+    /// The frame-time line of a scene run.
+    frame_times: Option<&'a str>,
+    /// Drift lines per role of a composite run.
+    role_drift: &'a [RoleLine],
+}
+
+/// "Frame times: not available" for a scene run that iterated but stored no frame times; None for other workloads and
+/// for a run with no iteration at all (nothing was rendered, so nothing is missing).
+fn frame_times_missing(iterations: u64, workload_id: &str) -> Option<String> {
+    (iterations > 0 && store::is_scene_workload(workload_id)).then(|| store::FRAME_TIMES_UNAVAILABLE.to_string())
+}
+
+/// The drift lines of one role of a composite run: the neutral summary line and/or the warning (both optional).
+#[derive(Debug, PartialEq)]
+struct RoleLine {
+    summary: Option<String>,
+    warning: Option<String>,
+}
+
+/// One `RoleLine` per role that has a line to print, in role order ("<role> role (<workload>): ..." texts).
+fn role_lines(ds: &[store::drift::RoleDrift], total_repeats: usize) -> Vec<RoleLine> {
+    ds.iter()
+        .map(|d| RoleLine {
+            summary: store::drift::role_drift_summary(d, total_repeats),
+            warning: store::drift::role_drift_warning(d),
+        })
+        .filter(|l| l.summary.is_some() || l.warning.is_some())
+        .collect()
+}
+
+/// Role drift lines of a stored composite run; no lines for other runs or when the store cannot be read. The per-role
+/// clock is loaded only when a confirmed drop of a cpu./gpu. role has to be classified.
+fn role_drift_lines(summary: &RunSummary, st: &Store, id: i64) -> Vec<RoleLine> {
+    let Ok(Some(roles)) = st.role_throughput(id) else { return Vec::new() };
+    if roles.is_empty() {
+        return Vec::new();
+    }
+    let params = analysis::drift::DriftParams::default();
+    let mut ds = store::drift::role_drifts(summary, &roles, None, &params);
+    if store::drift::role_needs_points(&ds)
+        && let Ok(Some(p)) = st.role_points(id)
+    {
+        ds = store::drift::role_drifts(summary, &roles, Some(&p), &params);
+    }
+    role_lines(&ds, summary.repeats.len())
 }
 
 #[derive(Default)]
@@ -2029,14 +2089,14 @@ impl Live {
                     }
                     eprintln!("soak: {}", parts.join(", "));
                     if channels.is_empty() {
-                        eprintln!("warning: no telemetry channels; the soak phases record nothing");
+                        eprintln!("warning: no sensor channels; the soak phases record nothing");
                     }
                 }
             }
             RunEvent::SoakPhase { t_ns, phase, planned_ms } => {
                 let ms = |v: u64| humantime::format_duration(Duration::from_millis(v)).to_string();
                 match phase {
-                    SoakPhase::IdleBaseline => eprintln!("idle baseline {} (telemetry only)...", ms(*planned_ms)),
+                    SoakPhase::IdleBaseline => eprintln!("idle baseline {} (sensors only)...", ms(*planned_ms)),
                     SoakPhase::Load => {
                         self.in_load = true;
                         eprintln!("load...");
@@ -2044,7 +2104,7 @@ impl Live {
                     SoakPhase::Cooldown => {
                         self.in_load = false;
                         self.cooldown = Some((*t_ns, *planned_ms));
-                        eprintln!("cooldown {} (telemetry only)...", ms(*planned_ms));
+                        eprintln!("cooldown {} (sensors only)...", ms(*planned_ms));
                     }
                 }
             }
@@ -2070,7 +2130,7 @@ impl Live {
                             (Some(p), Some(by)) => format!("{} ({by})", p.trim_end_matches('_')),
                             _ => "not matched".to_string(),
                         };
-                        eprintln!("device: {} ({api} {idx}, PCI {pci}) · telemetry {tele}", g.name);
+                        eprintln!("device: {} ({api} {idx}, PCI {pci}) · sensors {tele}", g.name);
                     }
                 }
             }
@@ -2172,7 +2232,7 @@ impl Live {
             return;
         }
         let unit = |id: &str| self.units.get(id).map_or("", String::as_str);
-        println!("telemetry summary{}:", if self.soak { " (load phase)" } else { "" });
+        println!("sensors summary{}:", if self.soak { " (load phase)" } else { "" });
         // suffix -> (min of mins, sum of means, max of maxes, cores, unit)
         let mut agg: BTreeMap<&str, (f64, f64, f64, u32, &str)> = BTreeMap::new();
         for (id, s) in &self.stats {
@@ -2258,8 +2318,7 @@ impl Live {
         stored: Option<i64>,
         workload_id: &str,
         points: Option<&store::RunPoints>,
-        thermal: Option<&[store::ThermalSubject]>,
-        frame_times: Option<&str>,
+        extras: &StoredExtras,
     ) {
         println!("status: {:?}", s.status);
         let score = self.score(s);
@@ -2308,6 +2367,15 @@ impl Live {
             if let Some(w) = store::drift::drift_warning(&d) {
                 println!("warning: {w}");
             }
+            // A composite run's roles each drift on their own; the run-level lines above are the summed total.
+            for l in extras.role_drift {
+                if let Some(line) = &l.summary {
+                    println!("  {line}");
+                }
+                if let Some(w) = &l.warning {
+                    println!("warning: {w}");
+                }
+            }
         }
         if let Some(h) = self.link_health() {
             println!("{}", h.summary_line());
@@ -2321,13 +2389,13 @@ impl Live {
                 println!("note: {n}");
             }
         }
-        for t in thermal.unwrap_or_default() {
+        for t in extras.thermal.unwrap_or_default() {
             println!("{}", t.summary_line());
             if let Some(w) = t.warning() {
                 println!("warning: {w}");
             }
         }
-        if let Some(l) = frame_times {
+        if let Some(l) = extras.frame_times {
             println!("{l}");
         }
         if !s.hw_sources.is_empty() {
@@ -4136,6 +4204,77 @@ mod tests {
         let marked = live.score(&bad).unwrap();
         assert!((marked.value().unwrap() - 10_000.0).abs() < 1e-6, "errors are a caveat, not a blocker");
         assert_eq!(marked.caveats(), [store::score::Caveat::Errors]);
+    }
+
+    #[test]
+    fn role_drift_lines_name_the_role_and_its_workload() {
+        use engine::{RepeatSummary, RunStatus, RunSummary};
+        let ys = [100.0, 100.5, 99.5, 100.0, 100.2];
+        let summary = RunSummary {
+            status: RunStatus::Completed,
+            wall_ns: 1,
+            iterations: 1,
+            errors: 0,
+            repeats: ys
+                .iter()
+                .enumerate()
+                .map(|(i, y)| RepeatSummary {
+                    repeat: i as u32,
+                    wall_ns: 1,
+                    busy_ns: 1,
+                    ops: 1,
+                    bytes: 0,
+                    ops_per_sec: *y,
+                    iterations: 1,
+                    errors: 0,
+                    parts: Vec::new(),
+                    skipped_parts: Vec::new(),
+                })
+                .collect(),
+            failure: None,
+            hw_errors: 0,
+            hw_memory_errors: 0,
+            hw_sources: Vec::new(),
+            abort: None,
+            abandoned_workers: 0,
+        };
+        let role = |name: &str, workload: &str, ops: &[f64]| store::RoleThroughput {
+            role: name.into(),
+            workload: workload.into(),
+            first_worker: 0,
+            workers: 1,
+            ops_unit: "op".into(),
+            repeats: ops
+                .iter()
+                .enumerate()
+                .map(|(i, o)| store::RoleRepeat { repeat: i as u32, ops_per_sec: *o, ops: 1, iterations: 1 })
+                .collect(),
+        };
+        let roles = [
+            role("cpu", "cpu.heat", &[100.0, 97.0, 96.0, 95.7, 95.6]),
+            role("mem", "mem.stability", &[100.0, 100.5, 99.5, 100.0, 100.2]),
+        ];
+        let ds = store::drift::role_drifts(&summary, &roles, None, &analysis::drift::DriftParams::default());
+        let lines = super::role_lines(&ds, summary.repeats.len());
+        assert_eq!(lines.len(), 2, "{lines:?}");
+        // The falling cpu role only warns; the steady mem role only has the neutral summary line.
+        assert_eq!(lines[0].summary, None);
+        let w = lines[0].warning.as_deref().expect("cpu warning");
+        assert!(w.starts_with("cpu role (cpu.heat): Throughput fell"), "{w}");
+        assert_eq!(lines[1].warning, None);
+        let l = lines[1].summary.as_deref().expect("mem summary");
+        assert!(l.starts_with("mem role (mem.stability): No drift across 5 repeats"), "{l}");
+        // No roles, no lines.
+        assert!(super::role_lines(&[], 5).is_empty());
+    }
+
+    #[test]
+    fn frame_times_missing_only_for_a_scene_run_that_iterated() {
+        let note = |iters, id| super::frame_times_missing(iters, id);
+        assert_eq!(note(3, "gpu.raster").as_deref(), Some(store::FRAME_TIMES_UNAVAILABLE));
+        assert_eq!(note(3, "gpu.ray").as_deref(), Some(store::FRAME_TIMES_UNAVAILABLE));
+        assert_eq!(note(0, "gpu.raster"), None);
+        assert_eq!(note(3, "cpu.heat"), None);
     }
 
     /// A `Live` that saw `Started` for `id` (unit `unit`) with the given resolved params.

@@ -85,7 +85,7 @@ stressbench compare 3 4 7 9
 
 `compare` groups the selected runs by label and prints one row per group: the number of runs, the number of
 repeats `n`, verification errors, the `score`, the mean throughput, the 95% confidence interval as a percentage of the
-mean (`±CI95`), the coefficient of variation (`CV`), min, max, and the change against the baseline group.
+mean (`95% CI`), the coefficient of variation (`CV`), min, max, and the change against the baseline group.
 
 - With run ids, those runs are compared. Without them, `--workload`, `--label` and `--mode` select runs. Repeat
   `--label` to choose groups: the order of the flags is the order of the rows.
@@ -250,9 +250,9 @@ telemetry into baseline, load and cooldown.
   so idle-phase telemetry does not change them. The suite report's peak temperature may still include a reading from the
   cooldown; it is not clipped yet.
 - `soak` is not part of the configuration key for `compare`, `regress` and `track`, because it does not change throughput.
-- The CLI `telemetry summary (load phase)` covers the load only; the GUI charts show everything.
+- The CLI `sensors summary (load phase)` covers the load only; the GUI charts show everything.
 
-Without telemetry channels the phases record nothing, and the CLI and GUI warn. The run report shows a `Soak` configuration
+Without sensor channels the phases record nothing, and the CLI and GUI warn. The run report shows a `Soak` configuration
 row (`idle baseline`, `cooldown`) when the phases were set.
 
 ## Thermal analysis
@@ -300,7 +300,7 @@ cooldown phases.
 
 ### Comparing thermal results
 
-`compare`, `report compare` and the GUI Compare page show one thermal row per compared run and subject (baseline and
+`compare`, `report compare` and the Compare page of the History tab show one thermal row per compared run and subject (baseline and
 steady temperature, rise, over ambient (when a room temperature was entered), time to steady, °C/W, cooldown) under
 the comparison table. Only runs recorded with a soak (an idle baseline or a cooldown) get a row. `vs baseline` is the change of °C/W against the mean °C/W of the baseline group's
 steady runs for the same subject; only runs with an idle baseline have a °C/W, and a run that did not reach steady state
@@ -503,7 +503,9 @@ has thermal results, the comparison report also contains a Thermal table.
 - Without `--out`, the report goes to a new file in `%LOCALAPPDATA%\Stressbench\reports` and its path is printed.
   File names are `run-<id>-<time>`, `suite-<id>-<time>` and `compare-<workload>-<time>`. `--out -` writes to standard output.
 - In the GUI, a run's detail page in History (click its run id or workload; "← Back" returns to the list) and the
-  Compare page have an **Export** menu (HTML, Markdown) that write into the same reports folder.
+  Compare page of the History tab have an **Export** menu (HTML, Markdown) that write into the same reports folder. An
+  exported run report lists the run's `result.*` values (for example the plateau and cliff of `storage.sustained`, or the
+  rates of `gpu.pcie`) per repeat in a Results section; suite reports do not.
 
 Reports contain the system information of the run (CPU model, GPUs, firmware strings). Check a report before you share
 it.

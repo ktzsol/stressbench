@@ -414,10 +414,12 @@ pub(crate) fn run_once(
 /// longer than MAX_SUBMIT_MS. The estimate gates each ramp step and the last measurement is checked too, so a
 /// single-step calibration (inner <= 16) is guarded as well. Returns the dispatches per submit:
 /// (target_ms / ms).round().clamp(1, 4096).
+/// `settings` names the workload's own knobs that shorten one dispatch ("lower {settings}" in the error).
 /// `measure(iters)` returns the milliseconds of a 1-dispatch submit of `iters` iterations.
 pub(crate) fn calibrate(
     inner: u32,
     target_ms: u64,
+    settings: &str,
     mut measure: impl FnMut(u32) -> Result<f64, WlError>,
 ) -> Result<u32, WlError> {
     let mut iters = inner.min(16);
@@ -430,7 +432,7 @@ pub(crate) fn calibrate(
                 ErrorKind::Config,
                 format!(
                     "estimated {est:.0} ms per dispatch at inner_iters={next} exceeds {MAX_SUBMIT_MS} ms; \
-                     lower inner_iters or elements"
+                     lower {settings}"
                 ),
             ));
         }
@@ -442,7 +444,7 @@ pub(crate) fn calibrate(
             ErrorKind::Config,
             format!(
                 "measured {ms:.0} ms per dispatch at inner_iters={iters} exceeds {MAX_SUBMIT_MS} ms; \
-                 lower inner_iters or elements"
+                 lower {settings}"
             ),
         ));
     }
@@ -499,7 +501,7 @@ impl Workload for ChainWorkload {
             first: None,
         };
 
-        p.dispatches = calibrate(inner, target_ms, |iters| p.calibrate_ms(iters))?;
+        p.dispatches = calibrate(inner, target_ms, "inner_iters or elements", |iters| p.calibrate_ms(iters))?;
 
         // Golden: two identical full runs must agree bit-for-bit.
         let mut runs: Vec<Vec<u32>> = Vec::new();
@@ -601,8 +603,18 @@ mod tests {
 
     /// Runs `calibrate` with a scripted `ms(iters)`; returns the result and the requested iteration counts.
     fn drive(inner: u32, target_ms: u64, ms: impl Fn(u32) -> f64) -> (Result<u32, WlError>, Vec<u32>) {
+        drive_with(inner, target_ms, "inner_iters or elements", ms)
+    }
+
+    /// `drive` for a workload with its own `settings` text.
+    fn drive_with(
+        inner: u32,
+        target_ms: u64,
+        settings: &str,
+        ms: impl Fn(u32) -> f64,
+    ) -> (Result<u32, WlError>, Vec<u32>) {
         let mut calls = Vec::new();
-        let r = calibrate(inner, target_ms, |iters| {
+        let r = calibrate(inner, target_ms, settings, |iters| {
             calls.push(iters);
             Ok(ms(iters))
         });
@@ -656,6 +668,25 @@ mod tests {
         assert!(e.message.contains("estimated 320 ms"), "{}", e.message);
         assert!(e.message.contains("inner_iters=1024"), "{}", e.message);
         assert_eq!(calls, [16, 128]);
+    }
+
+    #[test]
+    fn calibrate_names_only_the_settings_of_its_workload() {
+        // The gpu.heat knobs: it has no `elements`.
+        let heat = "inner_iters, alu_steps or lanes";
+        let (r, _) = drive_with(8, 50, heat, |_| 300.0);
+        let e = r.expect_err("measured guard");
+        let m = &e.message;
+        assert!(m.starts_with("measured 300 ms per dispatch at inner_iters=8 exceeds 250 ms; "), "{m}");
+        assert!(m.ends_with("lower inner_iters, alu_steps or lanes") && !m.contains("elements"), "{m}");
+        let (r, _) = drive_with(1024, 50, heat, |iters| if iters == 16 { 10.0 } else { 40.0 });
+        let e = r.expect_err("estimate guard");
+        let m = &e.message;
+        assert!(m.starts_with("estimated 320 ms per dispatch at inner_iters=1024 exceeds 250 ms; "), "{m}");
+        assert!(m.ends_with("lower inner_iters, alu_steps or lanes") && !m.contains("elements"), "{m}");
+        // gpu.compute keeps its own wording.
+        let (r, _) = drive(8, 50, |_| 300.0);
+        assert!(r.expect_err("guard").message.ends_with("lower inner_iters or elements"));
     }
 
     const MATHS: [Math; 3] = [Math::Fp32, Math::Fp16, Math::Int32];

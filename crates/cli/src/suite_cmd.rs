@@ -460,7 +460,7 @@ pub(crate) fn run_suite(a: SuiteRunArgs, db: &Path, slot: &CancelSlot) -> Result
                     };
                     let now_ids = channel_ids(&providers);
                     if let Some(d) = source_diff(&pre_ids, pre_hw, &now_ids, !hw.is_empty(), !synthetic) {
-                        eprintln!("step {k}: warning: telemetry/hardware-error sources differ from pre-flight ({d})");
+                        eprintln!("step {k}: warning: sensor/hardware-error sources differ from pre-flight ({d})");
                     }
                     (providers, hw)
                 }

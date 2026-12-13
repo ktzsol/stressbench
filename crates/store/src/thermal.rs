@@ -46,6 +46,54 @@ pub(crate) fn temp(c: f64) -> String {
 }
 
 impl ThermalSubject {
+    /// Plain display form of a channel's human name: "Tctl" -> "CPU temperature"; firmware/register tags
+    /// (" (thread 0)", " (HW P-state)", " (SMU)", " (Tccd)", " (PERF_STATUS)", " (raw bits)", " (VID)") dropped; the
+    /// same phrase replacements as the GUI's `monitor::plain_name` (a copy of it: the GUI should switch to this one,
+    /// GUI follow-up). Only for showing.
+    pub fn plain_channel_name(name: &str) -> String {
+        if name == "Tctl" {
+            return "CPU temperature".to_string();
+        }
+        let mut s = name.to_string();
+        for tag in [" (thread 0)", " (HW P-state)", " (SMU)", " (Tccd)", " (PERF_STATUS)", " (raw bits)", " (VID)"] {
+            s = s.replace(tag, "");
+        }
+        // Longer phrases first: "memory-controller utilisation" before "utilisation". "requested voltage" and
+        // "voltage" stay as they are.
+        for (from, to) in [
+            ("current ratio clock", "ratio clock"),
+            ("PPT limit", "Power limit"),
+            ("TDC current", "Sustained current"),
+            ("TDC limit", "Sustained current limit"),
+            ("EDC current", "Peak current"),
+            ("EDC limit", "Peak current limit"),
+            ("Cores (PP0) power", "Cores power"),
+            ("memory-controller utilisation", "memory controller usage"),
+            ("utilisation", "usage"),
+            ("NVML sample time", "GPU sample time"),
+        ] {
+            s = s.replace(from, to);
+        }
+        s
+    }
+
+    /// A display copy whose `temp_channel` / `power_channel` hold plain sensor names looked up in the run's
+    /// `channels_json` (`ChannelDesc.id` -> `plain_channel_name(ChannelDesc.name)`); an id not found, or `None` /
+    /// unparsable json, keeps the raw id. Never stored or serialised.
+    pub fn named(&self, channels_json: Option<&str>) -> ThermalSubject {
+        let channels: Vec<telemetry::ChannelDesc> =
+            channels_json.and_then(|j| serde_json::from_str(j).ok()).unwrap_or_default();
+        let plain = |id: &str| {
+            channels.iter().find(|c| c.id == id).map_or_else(|| id.to_string(), |c| Self::plain_channel_name(&c.name))
+        };
+        ThermalSubject {
+            label: self.label.clone(),
+            temp_channel: plain(&self.temp_channel),
+            power_channel: self.power_channel.as_deref().map(plain),
+            fit: self.fit.clone(),
+        }
+    }
+
     /// "(slope +0.01 °C/min over the last 2m00s)" body, or None without a slope.
     fn slope_text(&self) -> Option<String> {
         let f = &self.fit;
@@ -390,6 +438,37 @@ mod tests {
         assert_eq!(get("Steadiness"), "unknown");
         assert_eq!(get("Thermal resistance"), "-");
         assert_eq!(get("Cooldown"), "-");
+    }
+
+    #[test]
+    fn plain_channel_name_drops_tags_and_uses_plain_words() {
+        assert_eq!(ThermalSubject::plain_channel_name("Tctl"), "CPU temperature");
+        assert_eq!(ThermalSubject::plain_channel_name("Package power (SMU)"), "Package power");
+        assert_eq!(ThermalSubject::plain_channel_name("PPT limit"), "Power limit");
+        let mem = ThermalSubject::plain_channel_name("GPU0 memory-controller utilisation");
+        assert_eq!(mem, "GPU0 memory controller usage");
+        assert_eq!(ThermalSubject::plain_channel_name("Temperature"), "Temperature");
+    }
+
+    #[test]
+    fn named_maps_known_ids_and_keeps_unknown_ones() {
+        let channels = r#"[
+            {"id": "amd.tctl", "name": "Tctl", "unit": "C", "kind": "temperature_c"},
+            {"id": "amd.package_power", "name": "Package power (SMU)", "unit": "W", "kind": "power_w"}
+        ]"#;
+        let s = subject(fit());
+        let n = s.named(Some(channels));
+        assert_eq!((n.temp_channel.as_str(), n.power_channel.as_deref()), ("CPU temperature", Some("Package power")));
+        assert_eq!((n.label.as_str(), &n.fit), ("CPU package", &s.fit));
+        assert!(n.key_values().iter().any(|(k, v)| k == "Sensor" && v == "CPU temperature / Package power"));
+        assert!(n.summary_line().starts_with("Thermal (CPU package, CPU temperature): "), "{}", n.summary_line());
+        // An id the run does not list keeps its raw form; so do missing and unparsable channels.
+        let one = r#"[{"id": "amd.tctl", "name": "Tctl", "unit": "C", "kind": "temperature_c"}]"#;
+        let n = s.named(Some(one));
+        let ids = (n.temp_channel.as_str(), n.power_channel.as_deref());
+        assert_eq!(ids, ("CPU temperature", Some("amd.package_power")));
+        assert_eq!(s.named(None), s);
+        assert_eq!(s.named(Some("not json")), s);
     }
 
     #[test]

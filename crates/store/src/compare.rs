@@ -18,7 +18,7 @@ pub const MIXED_UNITS: &str = "mixed units";
 
 /// Compare table header (11 columns), same as the CLI text table.
 pub const GROUP_COLUMNS: [&str; 11] =
-    ["label", "runs", "n", "errors", "score", "mean", "±CI95", "CV", "min", "max", "vs baseline"];
+    ["label", "runs", "n", "errors", "score", "mean", "95% CI", "CV", "min", "max", "vs baseline"];
 
 /// Footnote explaining the `*` marker and the pooling of samples.
 pub const CAVEAT: &str = "* in vs baseline = significant (p<0.05). CIs are optimistic for labels with several runs.";

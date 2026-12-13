@@ -489,7 +489,8 @@ pub(crate) fn run_body(r: &RunReport, system: bool) -> Vec<Block> {
         b.push(Block::Heading("Thermal".into()));
         for t in ts {
             b.push(Block::Para(t.label.clone()));
-            b.push(Block::KeyValues(t.key_values()));
+            // The Sensor row names the sensors in plain words, not by channel id.
+            b.push(Block::KeyValues(t.named(Some(&r.detail.channels_json)).key_values()));
         }
         b.push(Block::Para(store::THERMAL_NOTE.into()));
         for w in ts.iter().filter_map(store::ThermalSubject::warning) {
@@ -798,6 +799,16 @@ mod tests {
         assert!(md.contains("Thermal resistance"), "{md}");
         assert!(md.contains(store::THERMAL_NOTE), "{md}");
         assert!(md.contains("0.400 °C/W"), "{md}");
+        // Without the run's channel list the Sensor row keeps the ids; with it the sensors are named in plain words.
+        assert!(md.contains("amd.tctl / amd.package_power"), "{md}");
+        r.detail.channels_json = r#"[
+            {"id": "amd.tctl", "name": "Tctl", "unit": "C", "kind": "temperature_c"},
+            {"id": "amd.package_power", "name": "Package power", "unit": "W", "kind": "power_w"}
+        ]"#
+        .into();
+        let md = crate::render_run(&r, crate::Format::Markdown, &crate::Meta::now());
+        assert!(md.contains("CPU temperature / Package power"), "{md}");
+        assert!(!md.contains("amd.tctl"), "{md}");
         r.thermal = None;
         let md = crate::render_run(&r, crate::Format::Markdown, &crate::Meta::now());
         assert!(!md.contains("## Thermal"), "{md}");

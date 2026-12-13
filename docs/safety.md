@@ -37,7 +37,7 @@ stressbench run gpu.compute --abort-power <W> --abort-sustain 3
 stressbench run cpu.heat --abort-channel <ID>=<MAX>
 ```
 
-Channel ids come from telemetry. The "telemetry summary" at the end of a run lists them (per-core channels are
+Channel ids come from telemetry. The "sensors summary" at the end of a run lists them (per-core channels are
 grouped into one line), and `stressbench sensors` prints every channel id with its reading (it samples the sensors a
 few times).
 

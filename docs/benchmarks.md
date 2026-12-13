@@ -62,17 +62,17 @@ the hardware needs:
   (the Storage benchmark). The page always shows the folder the file goes to.
 - **Save run to history**: on by default, the same setting as on the Stress page.
 
-The optional **Label** names the hardware configuration so History and Compare can tell runs of the same benchmark
-apart. It changes nothing about the run, and the Stress page uses the same Label field.
+The optional **Label** names the hardware configuration so History (with its Compare page) can tell runs of the same
+benchmark apart. It changes nothing about the run, and the Stress page uses the same Label field.
 
 While a benchmark runs, the page shows the live monitor. When the run ends, the header shows the headline scores one
 tile each, then the overall score when every part ran, then a table of the parts with their result in the part's own
 unit and their score. A headline whose part the hardware cannot run reads "not supported"; when no part can run, the
-page shows the one line "This benchmark is not supported on this hardware" instead. History, Compare and Track show a
-benchmark by the same headline scores; Compare adds a verdict per headline score (its exported report carries them
-too) and Track a trend per headline score. Only one run is active at a time: while a benchmark runs the Stress page's
-Start is disabled, and while a stress run or a suite runs the Bench page's Start is disabled; each page's Stop stops
-its own run.
+page shows the one line "This benchmark is not supported on this hardware" instead. History (with its Compare page) and
+Track show a benchmark by the same headline scores; the Compare page adds a verdict per headline score (its exported
+report carries them too) and Track a trend per headline score. Only one run is active at a time: while a benchmark
+runs the Stress page's Start is disabled, and while a stress run or a suite runs the Bench page's Start is disabled;
+each page's Stop stops its own run.
 
 ## CPU
 

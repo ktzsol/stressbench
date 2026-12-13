@@ -114,16 +114,16 @@ The soak phases (each 1 ms to 1 h) add wall time to the run and are recorded as 
 the load only; a limit cannot trip during the cooldown. The cooldown is skipped when the load stops early (Ctrl+C, an abort, a failure, or
 a first error under `--stop-on-error`). Ctrl+C during the cooldown ends it early and keeps the load's status, so the exit code is the
 load's (0 for Completed); the CLI then prints `cooldown cut short`. Hardware errors seen during the cooldown still count: they make the
-run `CompletedWithErrors` (never `Aborted`) and, under stop-on-error, end the cooldown early. With soak phases the `telemetry summary
-(load phase)` covers the load only. Without telemetry channels the phases record nothing, and the CLI warns.
+run `CompletedWithErrors` (never `Aborted`) and, under stop-on-error, end the cooldown early. With soak phases the `sensors summary
+(load phase)` covers the load only. Without sensor channels the phases record nothing, and the CLI warns.
 
 Telemetry and hardware errors:
 
 | Flag | Value | Default | Meaning |
 |---|---|---|---|
-| `--telemetry` | `auto`, `pawnio`, `nvml`, `synthetic`, `none` | `auto` | Telemetry source. `auto` uses PawnIO and NVML, each best-effort. `pawnio` is the CPU provider (AMD Zen or Intel Sandy Bridge or later), `nvml` is NVIDIA only, `synthetic` is fake data. |
-| `--no-telemetry` | | | Disable telemetry (same as `--telemetry none`). |
-| `--telemetry-interval` | duration | `500ms` | Telemetry sampling interval. |
+| `--telemetry` | `auto`, `pawnio`, `nvml`, `synthetic`, `none` | `auto` | Sensor source. `auto` uses PawnIO and NVML, each best-effort. `pawnio` is the CPU provider (AMD Zen or Intel Sandy Bridge or later), `nvml` is NVIDIA only, `synthetic` is fake data. |
+| `--no-telemetry` | | | Disable sensors (same as `--telemetry none`). |
+| `--telemetry-interval` | duration | `500ms` | Sensor sampling interval. |
 | `--pawnio-modules` | directory | | Directory holding the PawnIO module blobs. |
 | `--hw-errors` | `auto`, `whea`, `mca`, `none` | `auto` | Hardware error detection. `auto` uses WHEA and MCA, each if available. |
 
@@ -272,7 +272,7 @@ stressbench regress --workload cpu.heat --label 4000 --label 4200 --label 4400
 ```
 
 For a benchmark (`bench.*`) `regress` compares the headline scores, not the summed throughput (which adds different
-units): one table per headline score with one row per label (`Config`, `n`, `score ± CI95`, `Δ score vs peak %`,
+units): one table per headline score with one row per label (`Config`, `n`, `score ± 95% CI`, `Δ score vs peak %`,
 `verdict`) and its own summary line, under the title `Benchmark bench.cpu — headline scores of 2 configs (drop ≥ 2 %)`.
 There is no overall score and no overall verdict. The verdict words are `baseline`, `insufficient data`, `improved`,
 `no significant change` and `regression`; a benchmark has no reference clock, so the clock-normalised kinds do not
@@ -346,7 +346,7 @@ Export stored runs as JSON or CSV.
 |---|---|---|---|
 | `<RUN_IDS>...` | run ids | | Required. Runs to export. |
 | `--format` | `json`, `csv` | `json` | Output format. `json` is an array, `csv` has a header line. |
-| `--what` | `summary`, `repeats`, `iterations`, `telemetry` | `summary` | What to export: one row per run, repeat, iteration or telemetry reading. `iterations` and `telemetry` can be large. |
+| `--what` | `summary`, `repeats`, `iterations`, `telemetry` | `summary` | What to export: one row per run, repeat, iteration or sensor reading. `iterations` and `telemetry` can be large. |
 | `--out` | path | stdout | Output file. |
 
 ```
@@ -536,6 +536,14 @@ run a workload.
 
 NVIDIA GPUs also report `nvml.gpu<N>_core_voltage` (V). NVML has no voltage API, so this one is the driver-reported core
 voltage read through NVAPI (`nvapi64.dll`, query only). It is absent on drivers or GPUs that do not report it.
+
+NVIDIA GPUs also report how long the GPU was held back, as cumulative time in ms: `nvml.gpu<N>_viol_power` (power cap),
+`_viol_thermal` (thermal slowdown), `_viol_sync_boost` (sync boost), `_viol_board` (board-level limit),
+`_viol_low_util` (low utilisation), `_viol_reliability` (reliability limit), `_viol_total_app_clocks` (time below the
+application clocks) and `_viol_total_base_clocks` (time below the base clocks). A counter the GPU does not support is
+left out. Next to the 0/1 flags `nvml.gpu<N>_limit_power`, `_limit_thermal` and `_limit_hw` (power cap or brake, thermal
+slowdown, hardware slowdown) are `nvml.gpu<N>_limit_board` (the board-level voltage limit, "Board Limit" in
+`nvidia-smi`) and `nvml.gpu<N>_limit_reliability` (clocks lowered for the reliability of the part).
 
 | Flag | Value | Default | Meaning |
 |---|---|---|---|

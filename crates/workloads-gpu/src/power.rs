@@ -363,7 +363,8 @@ impl Workload for Power {
             pending_errors: 0,
             first: None,
         };
-        p.dispatches = chain::calibrate(inner, target_ms, |iters| p.calibrate_ms(iters))?;
+        p.dispatches =
+            chain::calibrate(inner, target_ms, "inner_iters, alu_steps or lanes", |iters| p.calibrate_ms(iters))?;
 
         // Golden: two identical full runs must agree bit-for-bit; it then lives only in GPU memory.
         let words = state_words as usize;
