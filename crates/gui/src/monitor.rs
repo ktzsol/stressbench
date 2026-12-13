@@ -67,6 +67,9 @@ pub(crate) struct ChartGroup {
     /// Parallel to `limits`: the series index of the sensor each limit belongs to (the measured series whose id equals
     /// the limit's id minus its trailing "_limit"), or None.
     pub limit_sensor: Vec<Option<usize>>,
+    /// Sensor role key of the group (the id text after the provider and instance prefix, without a trailing "_limit",
+    /// e.g. "fan", "vram_used"); empty for a group that is not split by role (not plotted).
+    pub role: String,
 }
 
 fn provider(d: &ChannelDesc) -> &str {
@@ -374,6 +377,7 @@ pub(crate) fn chart_groups(descs: &[&ChannelDesc]) -> Vec<ChartGroup> {
                     limit_sensor: Vec::new(),
                     bucket,
                     bucket_title,
+                    role: String::new(),
                 });
                 continue;
             }
@@ -423,6 +427,7 @@ pub(crate) fn chart_groups(descs: &[&ChannelDesc]) -> Vec<ChartGroup> {
                     limit_sensor,
                     bucket: bucket.clone(),
                     bucket_title: bucket_title.clone(),
+                    role: key.to_string(),
                 });
             }
         }
@@ -433,8 +438,12 @@ pub(crate) fn chart_groups(descs: &[&ChannelDesc]) -> Vec<ChartGroup> {
 /// Mantissas of the nice y range tops.
 const NICE_STEPS: [f64; 11] = [1.0, 1.2, 1.5, 2.0, 2.5, 3.0, 4.0, 5.0, 6.0, 8.0, 10.0];
 
-/// Mantissas of the y grid steps (no 2.5, so ticks print exactly with the 1-decimal value formatters).
+/// Mantissas of the y grid steps for steps below 25 (no 2.5, so ticks print exactly with the 1-decimal value
+/// formatters).
 const GRID_STEPS: [f64; 9] = [1.0, 1.5, 2.0, 3.0, 4.0, 5.0, 6.0, 8.0, 10.0];
+
+/// Mantissas of the y grid steps for steps of 25 and more: `GRID_STEPS` plus 2.5.
+const GRID_STEPS_QUARTER: [f64; 10] = [1.0, 1.5, 2.0, 2.5, 3.0, 4.0, 5.0, 6.0, 8.0, 10.0];
 
 /// Smallest value of the form m x 10^k, m in {1, 1.2, 1.5, 2, 2.5, 3, 4, 5, 6, 8, 10}, that is at least `x`; 1.0 when
 /// `x` is not positive and finite.
@@ -443,9 +452,12 @@ pub(crate) fn nice_ceil(x: f64) -> f64 {
 }
 
 /// Y grid step of a plot whose fixed range is 0..top: 3-4 labelled intervals, the step's mantissa in
-/// {1, 1.5, 2, 3, 4, 5, 6, 8, 10}.
+/// {1, 1.5, 2, 3, 4, 5, 6, 8, 10}, or 2.5 when the step is 25 or more (0/25/50/75/100 on a percent axis). A 2.5 x 10^k
+/// step is only used from 25 up, so every tick is a whole number and prints exactly with every 0- and 1-decimal
+/// formatter; below that (1 W, 1 A, 1 ms, 10 W tops) the table without 2.5 stays (0.3, 3, ...).
 pub(crate) fn y_grid_step(top: f64) -> f64 {
-    ceil_to_steps(top / 4.0, &GRID_STEPS)
+    let q = ceil_to_steps(top / 4.0, &GRID_STEPS_QUARTER);
+    if q >= 25.0 * (1.0 - 1e-9) { q } else { ceil_to_steps(top / 4.0, &GRID_STEPS) }
 }
 
 /// Smallest value of the form m x 10^k, m in `steps` (ascending, 1.0 first, 10.0 last), that is at least `x`; 1.0 when
@@ -505,6 +517,28 @@ impl ValFmt<'_> {
     }
 }
 
+/// Y-axis tick label of a plot whose range is 0..top with ticks `step` apart. A clock axis ("MHz") uses one unit for
+/// all ticks (MHz up to a top of 1000, else GHz with just enough decimals for the step), so "0 MHz" and "1.00 GHz"
+/// never share an axis; every other formatter is `vf.fmt` unchanged.
+fn axis_label(vf: ValFmt<'_>, v: f64, top: f64, step: f64) -> String {
+    match vf {
+        ValFmt::Value("MHz") if v.is_finite() => {
+            if top <= 1000.0 {
+                return format!("{v:.0} MHz");
+            }
+            let ghz_step = step / 1000.0;
+            let decimals = (0..=2usize)
+                .find(|&d| {
+                    let scaled = ghz_step * 10f64.powi(d as i32);
+                    (scaled - scaled.round()).abs() < 1e-6
+                })
+                .unwrap_or(2);
+            format!("{:.*} GHz", decimals, v / 1000.0)
+        }
+        _ => vf.fmt(v),
+    }
+}
+
 struct PlotLine<'a> {
     name: Cow<'a, str>,
     pts: &'a [PlotPoint],
@@ -529,7 +563,7 @@ fn draw_plot(ui: &mut egui::Ui, id: &str, x: (f64, f64), y: (f64, f64), vf: ValF
         .allow_scroll(false)
         .allow_boxed_zoom(false)
         .allow_double_click_reset(false)
-        .y_axis_formatter(move |m, _| vf.fmt(m.value))
+        .y_axis_formatter(move |m, _| axis_label(vf, m.value, y.1, step))
         .y_grid_spacer(egui_plot::uniform_grid_spacer(move |_| [step, step * 2.0, step * 4.0]))
         .x_axis_formatter(|m, _| {
             if (m.value - m.value.round()).abs() < 1e-6 { fmt_clock(m.value.round()) } else { String::new() }
@@ -1081,8 +1115,19 @@ fn glance_kind(k: ChannelKind) -> bool {
     )
 }
 
+/// Percent sensor roles that are not load: fan speed and VRAM filled. They stay on Graphs and Table.
+const GLANCE_EXCLUDED_ROLES: [&str; 2] = ["fan", "vram_used"];
+
+/// Whether the Overview sensor summary has a row for this group. The Overview shows clock, temperature, power and load
+/// ("usage") rows; fan speed and VRAM filled are not load, so they stay on the Graphs and Table pages only.
+fn glance_group(g: &ChartGroup) -> bool {
+    g.graph
+        && glance_kind(g.kind)
+        && !(g.kind == ChannelKind::Percent && GLANCE_EXCLUDED_ROLES.contains(&g.role.as_str()))
+}
+
 fn glance_section(ui: &mut egui::Ui, live: &LiveRun, groups: &[ChartGroup], notes: [Option<&Notice>; 2]) {
-    let graphs: Vec<&ChartGroup> = groups.iter().filter(|g| g.graph && glance_kind(g.kind)).collect();
+    let graphs: Vec<&ChartGroup> = groups.iter().filter(|g| glance_group(g)).collect();
     if graphs.is_empty() && notes.iter().all(Option::is_none) {
         return;
     }
@@ -1984,7 +2029,16 @@ mod tests {
 
     #[test]
     fn y_grid_step_known_values() {
-        for (top, want) in [(80e6, 20e6), (100.0, 30.0), (1.0, 0.3), (10.0, 3.0)] {
+        for (top, want) in [
+            (80e6, 20e6),
+            (100.0, 25.0),
+            (1.0, 0.3),
+            (10.0, 3.0),
+            (1000.0, 250.0),
+            (1e8, 2.5e7),
+            (6000.0, 1500.0),
+            (120.0, 30.0),
+        ] {
             let got = y_grid_step(top);
             assert!(rel_close(got, want), "y_grid_step({top}) = {got}, want {want}");
         }
@@ -2032,6 +2086,44 @@ mod tests {
                 assert!(labels[i + 1..].iter().all(|b| a != b), "top {top}: duplicate labels in {labels:?}");
             }
         }
+        // A percent axis reads 0/25/50/75/100, a temperature axis 0.0/25.0/...
+        let labels = |vf: ValFmt<'_>| -> Vec<String> {
+            let step = y_grid_step(100.0);
+            (0..=4).map(|i| vf.fmt(f64::from(i) * step)).collect()
+        };
+        assert_eq!(labels(ValFmt::Value("%")), ["0 %", "25 %", "50 %", "75 %", "100 %"]);
+        assert_eq!(labels(ValFmt::Value("\u{b0}C"))[1], "25.0 \u{b0}C");
+    }
+
+    #[test]
+    fn clock_axis_uses_one_unit() {
+        let clock = ValFmt::Value("MHz");
+        let axis = |top: f64, step: f64| -> Vec<String> {
+            let n = (top / step).round() as i32;
+            (0..=n).map(|i| axis_label(clock, f64::from(i) * step, top, step)).collect()
+        };
+        assert_eq!(axis(6000.0, 1500.0), ["0.0 GHz", "1.5 GHz", "3.0 GHz", "4.5 GHz", "6.0 GHz"]);
+        assert_eq!(axis(8000.0, 2000.0), ["0 GHz", "2 GHz", "4 GHz", "6 GHz", "8 GHz"]);
+        assert_eq!(axis(1000.0, 250.0), ["0 MHz", "250 MHz", "500 MHz", "750 MHz", "1000 MHz"]);
+        assert!(axis(1000.0, 250.0).iter().all(|l| l.ends_with(" MHz")));
+        assert_eq!(axis(1200.0, 300.0), ["0.0 GHz", "0.3 GHz", "0.6 GHz", "0.9 GHz", "1.2 GHz"]);
+        assert_eq!(axis(800.0, 200.0), ["0 MHz", "200 MHz", "400 MHz", "600 MHz", "800 MHz"]);
+        // Every tick of an axis ends with the same unit.
+        for top in [1200.0, 3000.0, 6000.0, 8000.0] {
+            let labels = axis(top, y_grid_step(top));
+            let unit = |l: &String| l.rsplit(' ').next().unwrap_or_default().to_string();
+            assert!(labels.iter().all(|l| unit(l) == unit(&labels[0])), "top {top}: {labels:?}");
+            assert_eq!(unit(&labels[0]), "GHz", "top {top}: {labels:?}");
+        }
+    }
+
+    #[test]
+    fn axis_label_leaves_other_formatters_alone() {
+        for (unit, v) in [("W", 25.0), ("%", 75.0), ("\u{b0}C", 50.0), ("GHz", 1.5)] {
+            assert_eq!(axis_label(ValFmt::Value(unit), v, 100.0, 25.0), ValFmt::Value(unit).fmt(v), "{unit}");
+        }
+        let rate = ValFmt::Rate("records");
+        assert_eq!(axis_label(rate, 2e7, 8e7, 2e7), rate.fmt(2e7));
     }
 
     #[test]
@@ -3016,6 +3108,31 @@ mod tests {
         }
         for k in [VoltageV, Counter, Other] {
             assert!(!glance_kind(k), "{k:?}");
+        }
+    }
+
+    #[test]
+    fn overview_usage_rows_leave_out_fan_and_vram_used() {
+        let d: Vec<ChannelDesc> = [
+            ("util", "utilisation"),
+            ("mem_util", "memory-controller utilisation"),
+            ("vram_used", "VRAM used"),
+            ("fan", "fan"),
+        ]
+        .into_iter()
+        .map(|(id, name)| named(&format!("nvml.gpu0_{id}"), &format!("GPU0 {name}"), "%", ChannelKind::Percent))
+        .collect();
+        let all = groups(&d);
+        let glance: Vec<String> = all.iter().filter(|g| glance_group(g)).map(|g| g.title.clone()).collect();
+        let graphs: Vec<String> = all.iter().filter(|g| g.graph).map(|g| g.title.clone()).collect();
+        for t in ["GPU \u{b7} Usage", "GPU \u{b7} Memory controller usage"] {
+            assert!(glance.contains(&t.to_string()), "{t}: {glance:?}");
+        }
+        for t in ["GPU \u{b7} VRAM used", "GPU \u{b7} Fan"] {
+            assert!(!glance.contains(&t.to_string()), "{t}: {glance:?}");
+        }
+        for t in ["GPU \u{b7} Usage", "GPU \u{b7} Memory controller usage", "GPU \u{b7} VRAM used", "GPU \u{b7} Fan"] {
+            assert!(graphs.contains(&t.to_string()), "{t}: {graphs:?}");
         }
     }
 

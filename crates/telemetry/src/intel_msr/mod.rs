@@ -116,8 +116,10 @@ pub struct IntelInfo {
     pub base_mhz: Option<f64>,
     /// TjMax from TEMPERATURE_TARGET; `None` -> no temperature channels at all.
     pub tjmax_c: Option<f64>,
-    /// Per-core `_temp` channels exist.
+    /// At least one core has a `_temp` channel.
     pub core_temp: bool,
+    /// Cores with a `_temp` channel.
+    pub temp_cores: usize,
     /// Package temperature channel exists.
     pub package_temp: bool,
     /// Energy unit in joules from RAPL_POWER_UNIT; `None` -> no power channels.
@@ -148,6 +150,7 @@ struct CoreState {
     temp_id: String,
     ratio: bool,
     vid: bool,
+    temp: bool,
     prev: Option<Prev>,
 }
 
@@ -191,32 +194,33 @@ fn desc(id: &str, name: String, unit: &str, kind: ChannelKind) -> ChannelDesc {
 
 /// Read one MSR on `lp`; `None` on any failure.
 fn read1<B: IntelBackend>(backend: &mut B, lp: LogicalProcessor, msr: u32) -> Option<u64> {
-    let mut b = [0u64; 1];
-    backend.read_msrs_on(lp, &[msr], &mut b).ok().map(|_| b[0])
+    let mut b = [None; 1];
+    backend.read_msrs_on(lp, &[msr], &mut b).ok().and_then(|_| b[0])
 }
 
 impl<B: IntelBackend> IntelMsrProvider<B> {
     /// Probe the backend and build the channel list.
     ///
-    /// Probe call order (fake backends must match it): (a) `[MPERF, APERF]` on `cores[0]` (mandatory); (b)
-    /// `[PLATFORM_INFO]`; (c) `[TEMPERATURE_TARGET]`; (d) `[THERM_STATUS]` only if TjMax decoded; (e)
-    /// `[PACKAGE_THERM_STATUS]` only if TjMax decoded; (f) `[RAPL_POWER_UNIT]`, then `[PKG_ENERGY_STATUS]` and
-    /// `[PP0_ENERGY_STATUS]` only if the unit decoded; (g) `[PERF_STATUS]` once per core on that core's LP, in order.
-    /// Optional probes never fail construction.
+    /// Probe call order (fake backends must match it): (a) `[MPERF, APERF]` on `cores[0]` (mandatory: an outer error or
+    /// either slot `None` fails construction); (b) `[PLATFORM_INFO]`; (c) `[TEMPERATURE_TARGET]`; (d)
+    /// `[PACKAGE_THERM_STATUS]` only if TjMax decoded; (e) `[RAPL_POWER_UNIT]`, then `[PKG_ENERGY_STATUS]` and
+    /// `[PP0_ENERGY_STATUS]` only if the unit decoded; (f) per core, in order, one call on that core's LP:
+    /// `[PERF_STATUS]`, or `[PERF_STATUS, THERM_STATUS]` if TjMax decoded (every core is probed for its own
+    /// temperature). Optional probes never fail construction.
     pub fn with_backend(mut backend: B, family: u32, model: u32, cores: Vec<IntelCore>) -> Result<Self, IntelError> {
         let Some(first) = cores.first() else {
             return Err(IntelError::Probe("no cores".into()));
         };
         let first_lp = first.lp;
-        let mut buf = [0u64; 2];
+        let mut buf = [None; 2];
         backend.read_msrs_on(first_lp, &[MSR_MPERF, MSR_APERF], &mut buf)?;
+        if buf.iter().any(Option::is_none) {
+            return Err(IntelError::Probe("MPERF/APERF unreadable".into()));
+        }
         let base_mhz = read1(&mut backend, first_lp, MSR_PLATFORM_INFO).and_then(decode_base_mhz);
         let tjmax_c = read1(&mut backend, first_lp, MSR_TEMPERATURE_TARGET).and_then(decode_tjmax);
-        let mut core_temp = false;
         let mut package_temp = false;
         if let Some(tj) = tjmax_c {
-            core_temp = read1(&mut backend, first_lp, MSR_THERM_STATUS)
-                .is_some_and(|raw| decode_therm_c(raw, tj, true).is_some());
             package_temp = read1(&mut backend, first_lp, MSR_PACKAGE_THERM_STATUS)
                 .is_some_and(|raw| decode_therm_c(raw, tj, false).is_some());
         }
@@ -237,11 +241,19 @@ impl<B: IntelBackend> IntelMsrProvider<B> {
         let mut states = Vec::with_capacity(cores.len());
         let mut ratio_cores = 0;
         let mut vid_cores = 0;
+        let mut temp_cores = 0;
         for c in &cores {
-            let (mut ratio, mut vid) = (false, false);
-            if let Some(raw) = read1(&mut backend, c.lp, MSR_PERF_STATUS) {
-                ratio = decode_perf_status_mhz(raw).is_some();
-                vid = decode_perf_status_volts(raw).is_some();
+            let (mut ratio, mut vid, mut temp) = (false, false, false);
+            let probe: &[u32] = if tjmax_c.is_some() { &[MSR_PERF_STATUS, MSR_THERM_STATUS] } else { &[MSR_PERF_STATUS] };
+            let mut pb = [None; 2];
+            if backend.read_msrs_on(c.lp, probe, &mut pb[..probe.len()]).is_ok() {
+                if let Some(raw) = pb[0] {
+                    ratio = decode_perf_status_mhz(raw).is_some();
+                    vid = decode_perf_status_volts(raw).is_some();
+                }
+                if let (Some(tj), Some(raw)) = (tjmax_c, pb[1]) {
+                    temp = decode_therm_c(raw, tj, true).is_some();
+                }
             }
             let id = c.id;
             let tag = match (hybrid, c.efficiency_class == max_class) {
@@ -267,10 +279,11 @@ impl<B: IntelBackend> IntelMsrProvider<B> {
                 vid_cores += 1;
                 channels.push(desc(&vid_id, format!("Core {id} voltage (VID){tag}"), "V", ChannelKind::VoltageV));
             }
-            if core_temp {
+            if temp {
+                temp_cores += 1;
                 channels.push(desc(&temp_id, format!("Core {id} temperature{tag}"), "C", ChannelKind::TemperatureC));
             }
-            states.push(CoreState { lp: c.lp, eff_id, active_id, ratio_id, vid_id, temp_id, ratio, vid, prev: None });
+            states.push(CoreState { lp: c.lp, eff_id, active_id, ratio_id, vid_id, temp_id, ratio, vid, temp, prev: None });
         }
         if package_temp {
             channels.push(desc("intel.package_temp", "Package temperature".into(), "C", ChannelKind::TemperatureC));
@@ -283,6 +296,7 @@ impl<B: IntelBackend> IntelMsrProvider<B> {
         }
         channels.push(desc("intel.sample_ms", "Sample time".into(), "ms", ChannelKind::Other));
 
+        let core_temp = temp_cores > 0;
         let info = IntelInfo {
             family,
             model,
@@ -291,6 +305,7 @@ impl<B: IntelBackend> IntelMsrProvider<B> {
             base_mhz,
             tjmax_c,
             core_temp,
+            temp_cores,
             package_temp,
             energy_unit_j,
             package_power,
@@ -345,7 +360,6 @@ impl<B: IntelBackend> TelemetryProvider for IntelMsrProvider<B> {
         let mut out = Vec::new();
         let base = self.info.base_mhz;
         let tjmax = self.info.tjmax_c;
-        let core_temp = self.info.core_temp;
         let package_temp = self.info.package_temp;
         let unit = self.info.energy_unit_j;
         let (package_power, pp0_power) = (self.info.package_power, self.info.pp0_power);
@@ -360,14 +374,14 @@ impl<B: IntelBackend> TelemetryProvider for IntelMsrProvider<B> {
                 n - 1
             };
             let perf_idx = (core.ratio || core.vid).then(|| next(MSR_PERF_STATUS));
-            let therm_idx = core_temp.then(|| next(MSR_THERM_STATUS));
+            let therm_idx = core.temp.then(|| next(MSR_THERM_STATUS));
             let (mut pkg_therm_idx, mut pkg_idx, mut pp0_idx) = (None, None, None);
             if i == 0 {
                 pkg_therm_idx = package_temp.then(|| next(MSR_PACKAGE_THERM_STATUS));
                 pkg_idx = package_power.then(|| next(MSR_PKG_ENERGY_STATUS));
                 pp0_idx = pp0_power.then(|| next(MSR_PP0_ENERGY_STATUS));
             }
-            let mut buf = [0u64; 8];
+            let mut buf = [None::<u64>; 8];
             let t = match self.backend.read_msrs_on(core.lp, &msrs[..n], &mut buf[..n]) {
                 Ok(t) => t,
                 Err(_) => {
@@ -379,54 +393,58 @@ impl<B: IntelBackend> TelemetryProvider for IntelMsrProvider<B> {
                     continue;
                 }
             };
-            if let Some(p) = perf_idx {
+            if let Some(raw) = perf_idx.and_then(|p| buf[p]) {
                 if core.ratio
-                    && let Some(mhz) = decode_perf_status_mhz(buf[p])
+                    && let Some(mhz) = decode_perf_status_mhz(raw)
                 {
                     push(&mut out, &core.ratio_id, mhz, true);
                 }
                 if core.vid
-                    && let Some(v) = decode_perf_status_volts(buf[p])
+                    && let Some(v) = decode_perf_status_volts(raw)
                 {
                     push(&mut out, &core.vid_id, v, true);
                 }
             }
-            if let (Some(ix), Some(tj)) = (therm_idx, tjmax)
-                && let Some(c) = decode_therm_c(buf[ix], tj, true)
+            if let (Some(raw), Some(tj)) = (therm_idx.and_then(|ix| buf[ix]), tjmax)
+                && let Some(c) = decode_therm_c(raw, tj, true)
             {
                 push(&mut out, &core.temp_id, c, false);
             }
-            if let (Some(ix), Some(tj)) = (pkg_therm_idx, tjmax)
-                && let Some(c) = decode_therm_c(buf[ix], tj, false)
+            if let (Some(raw), Some(tj)) = (pkg_therm_idx.and_then(|ix| buf[ix]), tjmax)
+                && let Some(c) = decode_therm_c(raw, tj, false)
             {
                 push(&mut out, "intel.package_temp", c, false);
             }
-            let cur = Prev { t, mperf: buf[0], aperf: buf[1] };
-            match core.prev {
-                None => core.prev = Some(cur),
-                Some(p) => {
-                    let dt = t.saturating_duration_since(p.t);
-                    if dt >= MIN_DT {
-                        let da = cur.aperf.wrapping_sub(p.aperf) as f64;
-                        let dm = cur.mperf.wrapping_sub(p.mperf);
-                        push(&mut out, &core.eff_id, da / (dt.as_secs_f64() * 1e6), true);
-                        if let Some(b) = base
-                            && dm > 0
-                        {
-                            push(&mut out, &core.active_id, da / dm as f64 * b, true);
+            if let (Some(mperf), Some(aperf)) = (buf[0], buf[1]) {
+                let cur = Prev { t, mperf, aperf };
+                match core.prev {
+                    None => core.prev = Some(cur),
+                    Some(p) => {
+                        let dt = t.saturating_duration_since(p.t);
+                        if dt >= MIN_DT {
+                            let da = cur.aperf.wrapping_sub(p.aperf) as f64;
+                            let dm = cur.mperf.wrapping_sub(p.mperf);
+                            push(&mut out, &core.eff_id, da / (dt.as_secs_f64() * 1e6), true);
+                            if let Some(b) = base
+                                && dm > 0
+                            {
+                                push(&mut out, &core.active_id, da / dm as f64 * b, true);
+                            }
+                            core.prev = Some(cur);
                         }
-                        core.prev = Some(cur);
                     }
                 }
+            } else {
+                core.prev = None;
             }
             if let Some(unit) = unit {
-                if let Some(ix) = pkg_idx
-                    && let Some(w) = energy_power(&mut self.pkg_prev, t, buf[ix], unit)
+                if let Some(raw) = pkg_idx.and_then(|ix| buf[ix])
+                    && let Some(w) = energy_power(&mut self.pkg_prev, t, raw, unit)
                 {
                     push(&mut out, "intel.package_power", w, true);
                 }
-                if let Some(ix) = pp0_idx
-                    && let Some(w) = energy_power(&mut self.pp0_prev, t, buf[ix], unit)
+                if let Some(raw) = pp0_idx.and_then(|ix| buf[ix])
+                    && let Some(w) = energy_power(&mut self.pp0_prev, t, raw, unit)
                 {
                     push(&mut out, "intel.pp0_power", w, true);
                 }

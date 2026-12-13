@@ -42,6 +42,11 @@ fn alloc<T>(len: usize) -> Result<Vec<T>, WlError> {
 pub(crate) struct ChaseState {
     next: Vec<u32>,
     hops: u64,
+    /// `hops` is a whole number of laps of the single-cycle permutation. A full lap always ends on slot 0, so
+    /// the golden after `hops` hops would be 0 for every permutation and verify nothing (an all-zero buffer
+    /// would pass). In this mode the chase stops one hop short, its end (the predecessor of slot 0) is the
+    /// golden, and the last hop is checked inline. The default params are not whole laps and take the plain path.
+    whole_laps: bool,
     pub(crate) golden: u32,
     pending_errors: u64,
     first_bad: Option<u32>,
@@ -67,20 +72,27 @@ impl ChaseState {
             next[i * SLOTS_PER_LINE] = t;
         }
         drop(p);
-        let golden = chase(&next, hops);
-        Ok(Self { next, hops, golden, pending_errors: 0, first_bad: None })
+        let whole_laps = hops % lines as u64 == 0;
+        let golden = chase(&next, if whole_laps { hops - 1 } else { hops });
+        Ok(Self { next, hops, whole_laps, golden, pending_errors: 0, first_bad: None })
     }
 
     /// One chase, compared with the golden value; reports the per-load latency.
     pub(crate) fn run(&mut self) -> MethodResult {
+        let n = if self.whole_laps { self.hops - 1 } else { self.hops };
         let t = Instant::now();
-        let h = chase(&self.next, self.hops);
+        let h = chase(&self.next, n);
+        let last = if self.whole_laps {
+            (h as usize).checked_mul(SLOTS_PER_LINE).and_then(|i| self.next.get(i)).copied()
+        } else {
+            Some(0)
+        };
         let ns = t.elapsed().as_nanos() as f64;
-        let ok = h == self.golden;
+        let ok = h == self.golden && last == Some(0);
         if !ok {
             self.pending_errors += 1;
             if self.first_bad.is_none() {
-                self.first_bad = Some(h);
+                self.first_bad = Some(if h != self.golden { h } else { last.unwrap_or(u32::MAX) });
             }
         }
         MethodResult {
@@ -186,6 +198,62 @@ mod tests {
         // Changing this value requires bumping the descriptor version.
         let w = ChaseState::prepare(&ctx(0), &json!({ "chase_size_kib": 4, "chase_hops": 37 })).expect("prepare");
         assert_eq!(w.golden, 52);
+    }
+
+    // 4 KiB = 64 lines; 128 hops is exactly two laps.
+    fn laps() -> Value {
+        json!({ "chase_size_kib": 4, "chase_hops": 128 })
+    }
+
+    fn make_laps(worker: u32) -> ChaseState {
+        ChaseState::prepare(&ctx(worker), &laps()).expect("prepare")
+    }
+
+    #[test]
+    fn whole_laps_golden_depends_on_permutation() {
+        let (a, b) = (make_laps(0).golden, make_laps(1).golden);
+        assert_ne!(a, b);
+        assert_ne!(a, 0);
+        assert_ne!(b, 0);
+    }
+
+    #[test]
+    fn whole_laps_iteration_passes() {
+        let mut w = make_laps(0);
+        let r = w.run();
+        assert!(r.ok);
+        assert_eq!(r.ops, 128);
+        assert_eq!(r.bytes, 128 * 64);
+        assert!(w.take_failure().is_none());
+    }
+
+    #[test]
+    fn whole_laps_corruption_fails_verify() {
+        let mut w = make_laps(0);
+        w.corrupt();
+        assert!(!w.run().ok);
+        assert!(matches!(w.take_failure(), Some((1, _))));
+    }
+
+    #[test]
+    fn whole_laps_zeroed_buffer_fails_verify() {
+        let mut w = make_laps(0);
+        w.next.fill(0);
+        // The old whole-lap golden: every slot points to 0, so the chase ends on 0. This is the hole being closed.
+        assert_eq!(chase(&w.next, 128), 0);
+        assert!(!w.run().ok);
+        assert!(matches!(w.take_failure(), Some((1, _))));
+    }
+
+    #[test]
+    fn whole_laps_kat() {
+        // Changing this value requires bumping the descriptor version.
+        assert_eq!(make_laps(0).golden, 61);
+    }
+
+    #[test]
+    fn default_params_are_not_whole_laps() {
+        assert_ne!(DEFAULT_HOPS % (DEFAULT_SIZE_KIB * 1024 / 64), 0);
     }
 
     #[test]

@@ -1,4 +1,7 @@
+use super::backend::reason_bits;
 use super::*;
+use nvml_wrapper::bitmasks::device::ThrottleReasons as T;
+use nvml_wrapper::error::{Bits, NvmlError};
 use std::collections::{HashMap, HashSet};
 
 struct FakeBackend {
@@ -105,6 +108,8 @@ fn unsupported_and_failed_are_omitted_with_table_units() {
     assert_eq!(ch[pos + 1].id, "nvml.gpu0_limit_power");
     assert_eq!(ch[pos + 2].id, "nvml.gpu0_limit_thermal");
     assert_eq!(ch[pos + 3].id, "nvml.gpu0_limit_hw");
+    assert_eq!(ch[pos + 4].id, "nvml.gpu0_limit_board");
+    assert_eq!(ch[pos + 5].id, "nvml.gpu0_limit_reliability");
     assert_eq!(p.info().channels, ch.len() - 1);
     let skipped = &p.info().skipped;
     assert!(skipped.contains(&(0, GpuMetric::Fan, ReadError::NotSupported)));
@@ -291,4 +296,76 @@ fn live_core_voltage_channel_samples_in_range() {
     let r = p.sample();
     let v = get(&r, "nvml.gpu0_core_voltage").expect("a core voltage sample");
     assert!((0.3..1.5).contains(&v), "core voltage {v} V");
+}
+
+#[test]
+fn reason_bits_keeps_raw_mask() {
+    assert_eq!(reason_bits(Ok(T::GPU_IDLE | T::SW_POWER_CAP)), Ok(0x5));
+    assert_eq!(reason_bits(Err(NvmlError::IncorrectBits(Bits::U64(0x601)))), Ok(0x601));
+    assert_eq!(reason_bits(Err(NvmlError::IncorrectBits(Bits::U32(0x200)))), Ok(0x200));
+    assert_eq!(reason_bits(Err(NvmlError::NotSupported)), Err(ReadError::NotSupported));
+    assert!(matches!(reason_bits(Err(NvmlError::GpuLost)), Err(ReadError::Failed(_))));
+}
+
+#[test]
+fn board_and_reliability_flags_decode() {
+    // (bits, power, thermal, hw, board, reliability)
+    let cases = [
+        (0x200u64, 0.0, 0.0, 0.0, 1.0, 0.0),
+        (0x400, 0.0, 0.0, 0.0, 0.0, 1.0),
+        (0x7FF, 1.0, 1.0, 1.0, 1.0, 1.0),
+        (0x0, 0.0, 0.0, 0.0, 0.0, 0.0),
+        (0x601, 0.0, 0.0, 0.0, 1.0, 1.0),
+    ];
+    for (bits, power, thermal, hw, board, rel) in cases {
+        let b = FakeBackend::new(1).with(0, GpuMetric::GraphicsClock, 1.0).with(0, GpuMetric::ClockReasons, bits as f64);
+        let mut p = NvmlProvider::with_backend(b).unwrap();
+        let r = p.sample();
+        assert_eq!(get(&r, "nvml.gpu0_clock_reasons"), Some(bits as f64), "bits {bits:#x}");
+        let flags = ["limit_power", "limit_thermal", "limit_hw", "limit_board", "limit_reliability"];
+        for (flag, want) in flags.iter().zip([power, thermal, hw, board, rel]) {
+            assert_eq!(get(&r, &format!("nvml.gpu0_{flag}")), Some(want), "{flag} for bits {bits:#x}");
+        }
+    }
+    let b = FakeBackend::new(1).with(0, GpuMetric::ClockReasons, 0x601 as f64);
+    let r = NvmlProvider::with_backend(b).unwrap().sample();
+    assert_eq!(get(&r, "nvml.gpu0_clock_reasons"), Some(1537.0));
+}
+
+#[test]
+fn clock_reason_channels_keep_ids_units_and_kinds() {
+    let p = NvmlProvider::with_backend(basic(0, FakeBackend::new(1))).unwrap();
+    let ch = p.channels();
+    let pos = ch.iter().position(|c| c.id == "nvml.gpu0_clock_reasons").unwrap();
+    assert_eq!((ch[pos].unit.as_str(), ch[pos].kind), ("bits", ChannelKind::Other));
+    for (k, flag) in ["limit_power", "limit_thermal", "limit_hw", "limit_board", "limit_reliability"].iter().enumerate() {
+        let c = &ch[pos + 1 + k];
+        assert_eq!(c.id, format!("nvml.gpu0_{flag}"));
+        assert_eq!((c.unit.as_str(), c.kind), ("", ChannelKind::Other));
+    }
+}
+
+#[test]
+fn violation_counters_are_optional_and_quiet() {
+    let mut b = basic(0, FakeBackend::new(1))
+        .with(0, GpuMetric::ViolPower, 219.685)
+        .with(0, GpuMetric::ViolBoardLimit, 0.0);
+    b.values.insert((0, GpuMetric::ViolSyncBoost), Err(ReadError::Failed("boom".into())));
+    let mut p = NvmlProvider::with_backend(b).unwrap();
+    let ch = p.channels();
+    for id in ["nvml.gpu0_viol_power", "nvml.gpu0_viol_board"] {
+        let c = ch.iter().find(|c| c.id == id).unwrap_or_else(|| panic!("missing {id}"));
+        assert_eq!((c.unit.as_str(), c.kind), ("ms", ChannelKind::Counter), "{id}");
+    }
+    for other in ["viol_thermal", "viol_sync_boost", "viol_low_util", "viol_reliability", "viol_total_app_clocks"] {
+        assert!(ch.iter().all(|c| c.id != format!("nvml.gpu0_{other}")), "{other}");
+    }
+    let skipped = &p.info().skipped;
+    assert!(skipped.contains(&(0, GpuMetric::ViolSyncBoost, ReadError::Failed("boom".into()))));
+    assert!(skipped.iter().all(|(_, m, e)| !(m.is_violation() && *e == ReadError::NotSupported)));
+    assert_eq!(get(&p.sample(), "nvml.gpu0_viol_power"), Some(219.685));
+    // No Viol* id may end in "_limit" (GUI limit-line rule) or be a power channel (engine abort keys on PowerW).
+    for c in ch.iter().filter(|c| c.id.contains("_viol_")) {
+        assert!(!c.id.ends_with("_limit") && c.kind != ChannelKind::PowerW, "{}", c.id);
+    }
 }

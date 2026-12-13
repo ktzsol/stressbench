@@ -19,6 +19,8 @@ fn provider_samples_sane() {
         "limit_power",
         "limit_thermal",
         "limit_hw",
+        "limit_board",
+        "limit_reliability",
     ] {
         let id = format!("nvml.gpu0_{want}");
         assert!(ids.contains(&id), "missing {id}; skipped: {:?}", p.info().skipped);
