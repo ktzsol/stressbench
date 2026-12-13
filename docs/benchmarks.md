@@ -98,8 +98,10 @@ The parts run in this order. Expected duration: 4 parts x 20 s x 3 repeats = 4 m
 Memory requirement: the `memory` part (`cpu.memory`) uses 256 MiB per thread, on every thread. All threads together
 must fit in 75% of the RAM that Windows reports as usable (a total exactly at the limit passes). For example, 24 threads
 need 6 GiB, and an 8 GB machine reports a little under 8 GiB usable, so it allows less than 6 GiB: the part does not fit
-and the run fails with a not-enough-memory error. Each part is prepared when it starts, so that failure comes when the
-`memory` part starts, after the three parts before it have run, not before the benchmark starts.
+and the run fails. The benchmark checks this before its first part starts, so it fails at once, before any part
+runs. The error names the part in brackets, then reads "Not enough memory:" with the memory the run needs (threads x
+256 MiB), the most it may use (75%) and the RAM in the machine, and says the benchmark's settings are fixed and cannot
+be lowered.
 
 Run it with:
 
@@ -131,7 +133,9 @@ The parts run in this order. Expected duration: 4 parts x 20 s x 3 repeats = 4 m
 Memory requirement: each part (`mem.bandwidth` and `mem.latency`) uses 256 MiB per thread, on every thread. All threads
 together must fit in 75% of the RAM that Windows reports as usable (a total exactly at the limit passes). For example,
 24 threads need 6 GiB, and an 8 GB machine reports a little under 8 GiB usable, so it allows less than 6 GiB and the run
-does not fit: it fails with a not-enough-memory error when the first part starts.
+does not fit: the benchmark checks this before its first part starts, so it fails at once, before any part runs. The
+error names the part in brackets, then reads "Not enough memory:" with the memory the run needs (threads x 256 MiB), the
+most it may use (75%) and the RAM in the machine, and says the benchmark's settings are fixed and cannot be lowered.
 
 Run it with:
 
