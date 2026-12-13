@@ -36,6 +36,12 @@ pub fn parse_args(args: &[String]) -> Result<GuiArgs, String> {
     Ok(out)
 }
 
+/// Exit code for an argument error: `Some(1)` when `--smoke` is among the args (scripted use fails hard, the same code
+/// as the CLI's bad-argument exit), `None` when the GUI should start with an "arguments ignored" notice.
+pub fn arg_error_exit(args: &[String]) -> Option<i32> {
+    args.iter().any(|t| t == "--smoke").then_some(1)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -61,5 +67,14 @@ mod tests {
         assert!(p(&["--smoke"]).is_err());
         assert!(p(&["--smoke", "X", "--smoke", "Y"]).is_err());
         assert!(p(&["--bogus"]).is_err());
+    }
+
+    #[test]
+    fn bad_arguments_with_smoke_exit_1() {
+        let exit = |a: &[&str]| arg_error_exit(&a.iter().map(|s| s.to_string()).collect::<Vec<_>>());
+        assert_eq!(exit(&["--smoke"]), Some(1));
+        assert_eq!(exit(&["--smoke", "cpu.heat", "--bogus"]), Some(1));
+        assert_eq!(exit(&["--bogus"]), None);
+        assert_eq!(exit(&["--plugin"]), None);
     }
 }

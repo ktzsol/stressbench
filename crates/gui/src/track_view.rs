@@ -1037,13 +1037,13 @@ mod tests {
         let want = format!("Latest scores {}", store::series_headlines_cell(&se.runs[1].headlines));
         assert!(want.contains("Single-thread") && want.contains("Multi-thread"), "{want}");
         let lines = lines_of(&report(vec![se.clone()]));
-        assert!(lines.iter().any(|l| *l == want), "{want} not in {lines:?}");
+        assert!(lines.contains(&want), "{want} not in {lines:?}");
         assert!(!lines.iter().any(|l| l.starts_with("Latest score ")), "{lines:?}");
         // Every headline unsupported reads as one phrase, not as a row of dashes.
         se.runs.last_mut().unwrap().headlines = vec![series_head("Single-thread", None, &[], true)];
         let lines = lines_of(&report(vec![se.clone()]));
         let want = format!("Latest scores {}", store::score::NOT_SUPPORTED);
-        assert!(lines.iter().any(|l| *l == want), "{want} not in {lines:?}");
+        assert!(lines.contains(&want), "{want} not in {lines:?}");
         // Its trend row says so as well, with no verdict line.
         se.headline_trends = vec![trend_of("single", "Single-thread", &[], true)];
         let lines = lines_of(&report(vec![se]));

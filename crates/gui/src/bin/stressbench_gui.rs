@@ -17,10 +17,11 @@ fn main() {
     let a = match parse_args(&args) {
         Ok(a) => a,
         Err(e) => {
-            // Scripted smoke use keeps the hard failure; a shortcut launch has no visible stderr.
-            if args.iter().any(|t| t == "--smoke") {
+            // Scripted smoke use keeps the hard failure (exit 1, as in the CLI); a shortcut launch has no visible
+            // stderr.
+            if let Some(code) = gui::args::arg_error_exit(&args) {
                 eprintln!("{e}");
-                std::process::exit(2);
+                std::process::exit(code);
             }
             let msg = format!("Arguments ignored: {}", e.lines().next().unwrap_or_default());
             eprintln!("{e}");

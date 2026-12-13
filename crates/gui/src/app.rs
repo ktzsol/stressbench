@@ -608,9 +608,29 @@ impl GuiApp {
             .as_ref()
             .and_then(|n| self.suites.iter().position(|l| &l.def.name == n))
             .unwrap_or(0);
+        // "Show window" is remembered per workload. An unknown id, a workload without that option or a field of
+        // another kind is ignored.
+        for id in &s.show_window {
+            if let Some(f) = self.show_window_field_mut(id) {
+                f.value = FieldValue::Bool(true);
+            }
+        }
         self.settings_path = Some(path);
         self.saved = Some(self.settings_snapshot());
         self
+    }
+
+    /// The "Show window" field (key "visible", a boolean) of workload `id`'s form, only when the screen shows that
+    /// option for the workload.
+    fn show_window_field_mut(&mut self, id: &str) -> Option<&mut Field> {
+        if !options::shown(id)?.iter().any(|e| e.key == "visible") {
+            return None;
+        }
+        self.forms
+            .get_mut(id)?
+            .fields
+            .iter_mut()
+            .find(|f| f.key == "visible" && matches!(f.value, FieldValue::Bool(_)))
     }
 
     /// Records `i` as the last workload selected in its category.
@@ -704,6 +724,22 @@ impl GuiApp {
             .map(|d| picker::workload_category(&d.id, d.class))
     }
 
+    /// Ids of the workloads whose "Show window" option is shown and ticked, sorted.
+    fn show_window_ids(&self) -> Vec<String> {
+        let mut ids: Vec<String> = self
+            .forms
+            .iter()
+            .filter(|(id, form)| {
+                options::shown(id).is_some_and(|l| l.iter().any(|e| e.key == "visible"))
+                    && form.fields.iter().any(|f| f.key == "visible" && f.value == FieldValue::Bool(true))
+            })
+            .map(|(id, _)| id.clone())
+            .collect();
+        ids.sort();
+        ids.dedup();
+        ids
+    }
+
     fn settings_snapshot(&self) -> GuiSettings {
         GuiSettings {
             version: 1,
@@ -721,6 +757,7 @@ impl GuiApp {
             track_reminder_days: self.track_reminder_days,
             run_kind: self.run_kind,
             suite_name: self.suites.get(self.selected_suite).map(|l| l.def.name.clone()),
+            show_window: self.show_window_ids(),
         }
     }
 
@@ -3773,6 +3810,42 @@ mod tests {
         a.store_enabled = true;
         assert!(a.run_options().store_path.is_some());
         assert_eq!(a.advanced_changed(), 0);
+        a.ctrl.shutdown();
+    }
+
+    fn visible_of(a: &GuiApp, id: &str) -> Option<FieldValue> {
+        a.forms[id].fields.iter().find(|f| f.key == "visible").map(|f| f.value.clone())
+    }
+
+    #[test]
+    fn show_window_is_remembered_per_workload() {
+        let mut d = app();
+        assert_eq!(visible_of(&d, "gpu.raster"), Some(FieldValue::Bool(false)));
+        assert_eq!(d.settings_snapshot().show_window, GuiSettings::default().show_window);
+        assert!(d.settings_snapshot().show_window.is_empty());
+        d.ctrl.shutdown();
+        let path = temp_settings_path();
+        let gs = GuiSettings {
+            show_window: vec!["gpu.raster".into(), "cpu.heat".into(), "nope".into()],
+            ..GuiSettings::default()
+        };
+        let mut a = app().with_settings(gs, path.clone());
+        assert_eq!(visible_of(&a, "gpu.raster"), Some(FieldValue::Bool(true)));
+        assert_eq!(visible_of(&a, "gpu.ray"), Some(FieldValue::Bool(false)));
+        assert_eq!(visible_of(&a, "cpu.heat"), None);
+        assert!(!path.exists());
+        assert_eq!(a.saved, Some(a.settings_snapshot()), "a restore does not mark the settings changed");
+        assert_eq!(a.settings_snapshot().show_window, ["gpu.raster"]);
+        // The restored tick reaches the run.
+        let raster = a.descriptors[idx(&a, "gpu.raster")].clone();
+        let ray = a.descriptors[idx(&a, "gpu.ray")].clone();
+        assert_eq!(a.run_params(&raster, &a.forms["gpu.raster"]).unwrap()["visible"], true);
+        assert_eq!(a.run_params(&ray, &a.forms["gpu.ray"]).unwrap()["visible"], false);
+        // Ticking the other one is saved too, sorted.
+        set_field(&mut a, "gpu.ray", "visible", FieldValue::Bool(true));
+        assert_eq!(a.settings_snapshot().show_window, ["gpu.raster", "gpu.ray"]);
+        set_field(&mut a, "gpu.raster", "visible", FieldValue::Bool(false));
+        assert_eq!(a.settings_snapshot().show_window, ["gpu.ray"]);
         a.ctrl.shutdown();
     }
 
