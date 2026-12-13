@@ -260,6 +260,10 @@ pub struct HeadlineConfig {
     pub score: Option<f64>,
     /// `pooled_caveats` of the same; empty when `score` is None.
     pub score_caveats: Vec<String>,
+    /// Why the config has no score when it is not "not supported": the `short()` reason of the first member whose
+    /// headline is NotScored for a reason other than NotSupported (e.g. "no data", "incomplete"); None when `score` is
+    /// Some or `not_supported`. Such a config has no samples, so it never gets a verdict.
+    pub no_score: Option<String>,
 }
 
 /// The progression of one headline score over the configs.
@@ -329,18 +333,27 @@ impl BenchRegressionInput {
                     let scores: Vec<&RunScore> = members.iter().map(|r| bench_run_score(r, g.key, &none)).collect();
                     let unsupported = |s: &&RunScore| matches!(s, RunScore::NotScored(NotScored::NotSupported { .. }));
                     let not_supported = scores.iter().any(unsupported);
+                    // The same rule as the compare headline table: a config is scored only when every member is, so a
+                    // verdict never sits next to a "—" score.
+                    let pooled = if not_supported { None } else { pooled_score(scores.iter().copied()) };
                     let mut samples = Vec::new();
-                    if !not_supported {
+                    if pooled.is_some() {
                         for s in &scores {
                             if let RunScore::Scored { repeat_scores, .. } = s {
                                 samples.extend_from_slice(repeat_scores);
                             }
                         }
                     }
-                    let (score, score_caveats) = match pooled_score(scores.iter().copied()) {
-                        Some(v) if !not_supported => (Some(v), pooled_caveats(scores.iter().copied())),
-                        _ => (None, Vec::new()),
+                    let score_caveats = if pooled.is_some() { pooled_caveats(scores.iter().copied()) } else { Vec::new() };
+                    let no_score = if not_supported || pooled.is_some() {
+                        None
+                    } else {
+                        scores.iter().find_map(|s| match s {
+                            RunScore::NotScored(n) if !matches!(n, NotScored::NotSupported { .. }) => Some(n.short()),
+                            _ => None,
+                        })
                     };
+                    let score = pooled;
                     series.push(ConfigSeries {
                         label: label.clone(),
                         run_ids: members.iter().map(|r| r.run_id).collect(),
@@ -348,7 +361,7 @@ impl BenchRegressionInput {
                         clock_mhz: Vec::new(),
                         ops_per_mhz: Vec::new(),
                     });
-                    cfgs.push(HeadlineConfig { not_supported, score, score_caveats });
+                    cfgs.push(HeadlineConfig { not_supported, score, score_caveats, no_score });
                 }
                 HeadlineRegression {
                     key: g.key.to_string(),
@@ -868,12 +881,15 @@ pub fn summary_line(r: &RegressionReport) -> String {
     }
 }
 
-/// Verdict text of config `i` of a headline: "skipped (not supported)" when the config is not supported, "regression"
-/// for any regression verdict, otherwise [`verdict_text`] ("baseline", "insufficient data", "improved", "no
-/// significant change").
+/// Verdict text of config `i` of a headline: "skipped (not supported)" when the config is not supported, "no score
+/// (<reason>)" when it has no score for another reason, "regression" for any regression verdict, otherwise
+/// [`verdict_text`] ("baseline", "insufficient data", "improved", "no significant change").
 pub fn headline_verdict_text(h: &HeadlineRegression, i: usize) -> String {
     if h.configs[i].not_supported {
         return "skipped (not supported)".into();
+    }
+    if let Some(reason) = &h.configs[i].no_score {
+        return format!("no score ({reason})");
     }
     match h.progression.configs[i].verdict {
         Verdict::Regression(_) => "regression".into(),
@@ -881,10 +897,14 @@ pub fn headline_verdict_text(h: &HeadlineRegression, i: usize) -> String {
     }
 }
 
-/// Machine key of [`headline_verdict_text`]: "skipped_not_supported", "regression", else [`Verdict::key`].
+/// Machine key of [`headline_verdict_text`]: "skipped_not_supported", "no_score", "regression", else
+/// [`Verdict::key`].
 pub fn headline_verdict_key(h: &HeadlineRegression, i: usize) -> &'static str {
     if h.configs[i].not_supported {
         return "skipped_not_supported";
+    }
+    if h.configs[i].no_score.is_some() {
+        return "no_score";
     }
     match h.progression.configs[i].verdict {
         Verdict::Regression(_) => "regression",
@@ -920,13 +940,14 @@ pub fn headline_row_cells(h: &HeadlineRegression, i: usize) -> Vec<String> {
 
 /// The one-line summary under a headline table: "not supported" when every config is not supported; otherwise like
 /// [`summary_line`] but on scores ("Peak before regression: <label> (<score>); first regression: <label> —
-/// regression", "No regression detected; peak: <label>" or "No regression detected; no config has >= 2 repeats").
+/// regression", "No regression detected; peak: <label>" or "No regression detected; no config has >= 2 repeats"),
+/// followed by "; no score: <label> (<reason>), ..." when configs have no score for a reason other than not supported.
 pub fn headline_summary_line(h: &HeadlineRegression) -> String {
     if !h.configs.is_empty() && h.configs.iter().all(|c| c.not_supported) {
         return "not supported".into();
     }
     let p = &h.progression;
-    match (p.first_regression, p.peak_before_regression) {
+    let mut line = match (p.first_regression, p.peak_before_regression) {
         (Some(f), Some(pk)) => format!(
             "Peak before regression: {} ({}); first regression: {} — {}",
             label_text(&p.configs[pk].label),
@@ -938,13 +959,26 @@ pub fn headline_summary_line(h: &HeadlineRegression) -> String {
             Some(i) => format!("No regression detected; peak: {}", label_text(&p.configs[i].label)),
             None => "No regression detected; no config has >= 2 repeats".into(),
         },
+    };
+    let unscored: Vec<String> = p
+        .configs
+        .iter()
+        .zip(&h.configs)
+        .filter_map(|(c, hc)| hc.no_score.as_ref().map(|r| format!("{} ({r})", label_text(&c.label))))
+        .collect();
+    if !unscored.is_empty() {
+        line.push_str(&format!("; no score: {}", unscored.join(", ")));
     }
+    line
 }
 
-/// True when any config of any headline, not counting the not-supported ones, has fewer than two repeat scores.
+/// True when any config of any headline, not counting the not-supported and the unscored ones, has fewer than two
+/// repeat scores.
 pub fn bench_needs_more_repeats(r: &BenchRegressionReport) -> bool {
     r.headlines.iter().any(|h| {
-        h.progression.configs.iter().zip(&h.configs).any(|(c, hc)| !hc.not_supported && c.ops.is_none_or(|o| o.n < 2))
+        h.progression.configs.iter().zip(&h.configs).any(|(c, hc)| {
+            !hc.not_supported && hc.no_score.is_none() && c.ops.is_none_or(|o| o.n < 2)
+        })
     })
 }
 
@@ -1762,7 +1796,8 @@ mod tests {
     }
 
     #[test]
-    fn a_member_without_a_score_leaves_the_config_unscored_but_keeps_the_samples_of_the_others() {
+    fn a_member_without_a_score_leaves_the_config_unscored_and_without_samples() {
+        let no_data = NotScored::NoData.short();
         let multi = || scored_repeats(&MULTI_FLAT, Vec::new());
         let mut run2 = bench_run(2, "a", scored_repeats(&[10_000.0, 10_010.0], Vec::new()), multi());
         run2.headlines.retain(|h| h.key != "single");
@@ -1771,7 +1806,37 @@ mod tests {
         let h = &r.headlines[0];
         assert_eq!(h.configs[0].score, None);
         assert!(h.configs[0].score_caveats.is_empty());
-        assert_eq!(h.progression.configs[0].ops.map(|o| o.n), Some(2));
-        assert_eq!(headline_row_cells(h, 0)[1], "—");
+        assert_eq!(h.configs[0].no_score.as_deref(), Some(no_data.as_str()));
+        assert!(!h.configs[0].not_supported);
+        // The scored member's samples are not used: the config shows no verdict next to its "—" score.
+        assert!(h.progression.configs[0].ops.is_none());
+        assert_eq!(headline_verdict_key(h, 0), "no_score");
+        assert_eq!(headline_verdict_text(h, 0), format!("no score ({no_data})"));
+        assert_eq!(headline_row_cells(h, 0), ["0", "—", "—", "no score (no data)"]);
+        // The other headline has every member scored.
+        assert_eq!(r.headlines[1].configs[0].no_score, None);
+    }
+
+    #[test]
+    fn an_unscored_label_is_named_in_the_summary_and_never_asks_for_more_repeats() {
+        let no_data = NotScored::NoData.short();
+        let multi = || scored_repeats(&MULTI_FLAT, Vec::new());
+        let ok = |v: f64| scored_repeats(&[v - 20.0, v, v + 20.0], Vec::new());
+        // The newer label's runs lack the "single" headline (one run) or carry no data for it (the other).
+        let mut newer = bench_run(2, "b", ok(9_000.0), multi());
+        newer.headlines.retain(|h| h.key != "single");
+        let no_data_run = bench_run(3, "b", RunScore::NotScored(NotScored::NoData), multi());
+        let older = || bench_run(1, "a", ok(10_000.0), multi());
+        for runs in [vec![older(), newer], vec![older(), no_data_run]] {
+            let r = bench_input(&["a", "b"], runs).report(&RegressionParams::default());
+            let h = &r.headlines[0];
+            assert_eq!(headline_verdict_text(h, 0), "baseline");
+            assert_eq!(headline_verdict_text(h, 1), format!("no score ({no_data})"));
+            assert_eq!(headline_verdict_key(h, 1), "no_score");
+            assert_eq!(headline_summary_line(h), format!("No regression detected; peak: a; no score: b ({no_data})"));
+            assert!(!bench_needs_more_repeats(&r));
+            // The headline whose members are all scored has no such tail.
+            assert_eq!(headline_summary_line(&r.headlines[1]), "No regression detected; peak: a");
+        }
     }
 }

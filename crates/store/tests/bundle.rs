@@ -455,6 +455,45 @@ fn bundle_redaction_keeps_secrets_out_of_the_file_bytes() {
 }
 
 #[test]
+fn bundle_redaction_strips_a_benchmark_storage_dir_from_devices_json() {
+    const OUTSIDE: &str = "SbOutsideDirMarker";
+    let mut files = Files::default();
+    let (a_path, red, plain) = (files.path("db"), files.path("sbrun"), files.path("sbrun"));
+    let mut a = open_file(&a_path);
+    let outside = format!(r"D:\{OUTSIDE}");
+    let inside = format!(r"C:\Users\{MARKER}\bench");
+    let part = |key: &str, dir: &str| {
+        json!({"key": key, "workload": "storage.seq", "version": "1", "params": {"dir": dir, "size": 7}})
+    };
+    let info = json!({"parts": [part("a", &outside), part("b", &inside)], "info": null});
+    let id = {
+        let mut rec = a.recorder();
+        let id = rec.record(&started("bench")).unwrap().unwrap();
+        rec.record(&RunEvent::WorkloadInfo { repeat: 0, worker: 0, t_ns: 2, info }).unwrap();
+        rec.record(&RunEvent::Finished(summary())).unwrap();
+        rec.finish().unwrap();
+        id
+    };
+
+    a.export_bundle(&[id], &red, BundleOptions::default()).unwrap();
+    let d: Value = serde_json::from_str(&text_of(&red, "SELECT devices_json FROM runs WHERE id = ?1", id)).unwrap();
+    for (i, key) in ["a", "b"].into_iter().enumerate() {
+        let p = &d["workload"]["parts"][i];
+        assert_eq!(p["params"]["dir"], REDACTED, "part {key}");
+        assert_eq!(p["params"]["size"], 7, "part {key}");
+        assert_eq!((p["key"].as_str(), p["workload"].as_str()), (Some(key), Some("storage.seq")));
+    }
+    let bytes = std::fs::read(&red).unwrap();
+    assert!(!contains_bytes(&bytes, OUTSIDE.as_bytes()), "outside storage dir leaked into the redacted bundle");
+    assert!(!contains_bytes(&bytes, MARKER.as_bytes()), "profile dir leaked into the redacted bundle");
+
+    a.export_bundle(&[id], &plain, BundleOptions { redact: false }).unwrap();
+    let d: Value = serde_json::from_str(&text_of(&plain, "SELECT devices_json FROM runs WHERE id = ?1", id)).unwrap();
+    assert_eq!(d["workload"]["parts"][0]["params"]["dir"], outside);
+    assert_eq!(d["workload"]["parts"][1]["params"]["dir"], inside);
+}
+
+#[test]
 fn bundle_info_rejects_foreign_and_hostile_files() {
     let mut files = Files::default();
     let (db, bundle, missing) = (files.path("db"), files.path("sbrun"), files.path("sbrun"));
