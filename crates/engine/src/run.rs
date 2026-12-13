@@ -314,9 +314,20 @@ impl Engine {
     /// Like [`Engine::start`], with hardware error sources polled on their own thread for the duration of the run.
     pub fn start_with(
         &self,
+        spec: RunSpec,
+        telemetry: Vec<Box<dyn TelemetryProvider>>,
+        hw: Vec<Box<dyn HwErrorSource>>,
+    ) -> Result<RunHandle, EngineError> {
+        self.start_inner(spec, telemetry, hw, Arc::new(platform::pin_current_thread))
+    }
+
+    /// [`Engine::start_with`] with an injectable thread-pin function (tests fail it to reach the pin-error paths).
+    fn start_inner(
+        &self,
         mut spec: RunSpec,
         telemetry: Vec<Box<dyn TelemetryProvider>>,
         hw: Vec<Box<dyn HwErrorSource>>,
+        pin: PinFn,
     ) -> Result<RunHandle, EngineError> {
         let (factory, descriptor, resolved) = self.check(&spec)?;
         if spec.mode == Mode::Stress {
@@ -354,6 +365,7 @@ impl Engine {
             busy_since: (0..threads).map(|_| AtomicU64::new(0)).collect(),
             body_done: AtomicBool::new(false),
             abandoned_workers: AtomicU32::new(0),
+            pin,
         });
         st.send(RunEvent::Started {
             run_id,
@@ -379,6 +391,9 @@ impl Engine {
         Ok(RunHandle { run_id, rx, user_cancel, join })
     }
 }
+
+/// Pins the calling thread to a logical processor.
+type PinFn = Arc<dyn Fn(platform::LogicalProcessor) -> Result<(), platform::PlatformError> + Send + Sync>;
 
 /// State shared by the coordinator, workers and sampler of one run.
 struct RunState {
@@ -410,6 +425,8 @@ struct RunState {
     body_done: AtomicBool,
     /// Workers detached because they stayed stuck in `run_iteration` after the run stopped.
     abandoned_workers: AtomicU32,
+    /// Pins the calling worker thread; platform::pin_current_thread outside tests.
+    pin: PinFn,
 }
 
 impl RunState {
@@ -669,7 +686,7 @@ fn worker_main(a: WorkerArgs) -> Totals {
     };
     let mut cur_lp: Option<platform::LogicalProcessor> = a.st.affinity.get(a.worker as usize).copied();
     let pin_err = a.st.affinity.get(a.worker as usize).and_then(|&lp| {
-        platform::pin_current_thread(lp).err().map(|e| format!("pin worker {} to {lp:?}: {e}", a.worker))
+        (a.st.pin)(lp).err().map(|e| format!("pin worker {} to {lp:?}: {e}", a.worker))
     });
     let prep = if let Some(msg) = pin_err {
         a.st.workload_error(a.repeat, a.worker, None, WlError::new(ErrorKind::Resource, msg), true);
@@ -774,7 +791,7 @@ fn worker_main(a: WorkerArgs) -> Totals {
             }
             slot = (slot + 1) % a.st.cycle.len();
             let target = a.st.cycle[slot];
-            if let Err(e) = platform::pin_current_thread(target) {
+            if let Err(e) = (a.st.pin)(target) {
                 let msg = format!("pin worker {} to {target:?}: {e}", a.worker);
                 a.st.workload_error(a.repeat, a.worker, cur_lp, WlError::new(ErrorKind::Resource, msg), true);
                 broke = true;
@@ -2082,5 +2099,177 @@ mod gate_tests {
     fn verify_detail_suffix() {
         assert_eq!(idle_suffix(None), "");
         assert_eq!(idle_suffix(Some(20.4)), " (load window after 20 ms idle)");
+    }
+}
+
+#[cfg(test)]
+mod pin_tests {
+    use super::*;
+    use crate::Registry;
+    use serde_json::json;
+    use workload_api::{Descriptor, IterationResult, Requirements, WorkloadClass, WorkloadFactory};
+
+    /// Counts `prepare` and `run_iteration` calls across all workers.
+    struct Mock {
+        prepared: Arc<AtomicU32>,
+        iterations: Arc<AtomicU32>,
+    }
+
+    impl WorkloadFactory for Mock {
+        fn descriptor(&self) -> Descriptor {
+            Descriptor {
+                id: "test.pinmock".into(),
+                version: "1.0.0".into(),
+                class: WorkloadClass::Cpu,
+                name: "pinmock".into(),
+                description: "pinmock".into(),
+                stresses: Vec::new(),
+                params_schema: json!({"type": "object"}),
+                default_params: json!({}),
+                ops_unit: "ops".into(),
+                requirements: Requirements::default(),
+                contract_version: workload_api::CONTRACT_VERSION,
+            }
+        }
+        fn create(&self) -> Box<dyn Workload> {
+            Box::new(Wl { prepared: self.prepared.clone(), iterations: self.iterations.clone() })
+        }
+    }
+
+    struct Wl {
+        prepared: Arc<AtomicU32>,
+        iterations: Arc<AtomicU32>,
+    }
+
+    impl Workload for Wl {
+        fn prepare(&mut self, _ctx: &WorkerCtx, _p: &Value) -> Result<(), WlError> {
+            self.prepared.fetch_add(1, Ordering::SeqCst);
+            Ok(())
+        }
+        fn run_iteration(&mut self, _ctx: &WorkerCtx) -> Result<IterationResult, WlError> {
+            self.iterations.fetch_add(1, Ordering::SeqCst);
+            thread::sleep(Duration::from_millis(5));
+            Ok(IterationResult { ops: 1, bytes: 0, extra: vec![] })
+        }
+        fn verify(&mut self, _ctx: &WorkerCtx, _l: VerifyLevel) -> VerifyOutcome {
+            VerifyOutcome::Pass
+        }
+    }
+
+    struct Out {
+        evs: Vec<RunEvent>,
+        sum: RunSummary,
+        elapsed: Duration,
+        prepared: u32,
+        iterations: u32,
+    }
+
+    fn run_with(spec: RunSpec, pin: PinFn) -> Out {
+        let prepared = Arc::new(AtomicU32::new(0));
+        let iterations = Arc::new(AtomicU32::new(0));
+        let mut r = Registry::new();
+        r.register(Arc::new(Mock { prepared: prepared.clone(), iterations: iterations.clone() })).expect("register");
+        let t0 = Instant::now();
+        let h = Engine::new(r).start_inner(spec, vec![], vec![], pin).expect("start");
+        let mut evs = Vec::new();
+        loop {
+            let ev = h.events().recv_timeout(Duration::from_secs(10)).expect("timeout waiting for events");
+            let fin = matches!(ev, RunEvent::Finished(_));
+            evs.push(ev);
+            if fin {
+                break;
+            }
+        }
+        let elapsed = t0.elapsed();
+        let sum = h.join();
+        Out {
+            evs,
+            sum,
+            elapsed,
+            prepared: prepared.load(Ordering::SeqCst),
+            iterations: iterations.load(Ordering::SeqCst),
+        }
+    }
+
+    type WlErrEv<'a> = (u32, &'a WlError, Option<platform::LogicalProcessor>);
+
+    fn workload_errors(o: &Out) -> Vec<WlErrEv<'_>> {
+        o.evs
+            .iter()
+            .filter_map(|e| match e {
+                RunEvent::WorkloadError { worker, error, lp, .. } => Some((*worker, error, *lp)),
+                _ => None,
+            })
+            .collect()
+    }
+
+    fn base_spec() -> RunSpec {
+        let mut s = RunSpec::new("test.pinmock", Mode::Stress);
+        s.duration = Duration::from_secs(30);
+        s.stop_on_error = false;
+        s.telemetry_interval = Duration::from_millis(50);
+        s
+    }
+
+    #[test]
+    fn initial_pin_failure_fails_run_before_prepare() {
+        if platform::cached().topology.logical_count() < 2 {
+            eprintln!("skipped: needs at least 2 logical processors");
+            return;
+        }
+        let mut s = base_spec();
+        s.threads = 2;
+        s.pinning = Pinning::PhysicalFirst;
+        s.max_iterations = Some(5);
+        let o = run_with(s, Arc::new(|lp| Err(platform::PlatformError::InvalidLp(lp))));
+        assert_eq!(o.sum.status, RunStatus::Failed);
+        let mut errs = workload_errors(&o);
+        errs.sort_by_key(|e| e.0);
+        assert_eq!(errs.len(), 2, "{errs:?}");
+        for (w, (worker, e, lp)) in errs.iter().enumerate() {
+            assert_eq!(*worker, w as u32);
+            assert_eq!(e.kind, ErrorKind::Resource);
+            assert!(e.message.starts_with(&format!("pin worker {w} to ")), "{}", e.message);
+            assert!(e.message.contains("invalid logical processor"), "{}", e.message);
+            assert_eq!(*lp, None);
+        }
+        assert_eq!(o.prepared, 0);
+        assert_eq!(o.iterations, 0);
+        assert!(o.elapsed < Duration::from_secs(10), "{:?}", o.elapsed);
+    }
+
+    #[test]
+    fn core_cycle_repin_failure_fails_run() {
+        if platform::cached().topology.cores.iter().filter(|c| !c.lps.is_empty()).count() < 2 {
+            eprintln!("skipped: needs at least 2 cores");
+            return;
+        }
+        let mut s = base_spec();
+        s.threads = 1;
+        s.pinning = Pinning::CoreCycle;
+        s.cycle_dwell = Duration::from_millis(100);
+        let calls = Arc::new(AtomicU32::new(0));
+        let c = calls.clone();
+        // The first (initial) pin succeeds without pinning anything; every later one fails.
+        let pin: PinFn = Arc::new(move |lp| {
+            if c.fetch_add(1, Ordering::SeqCst) == 0 { Ok(()) } else { Err(platform::PlatformError::InvalidLp(lp)) }
+        });
+        let o = run_with(s, pin);
+        assert_eq!(o.sum.status, RunStatus::Failed);
+        let cycle = o
+            .evs
+            .iter()
+            .find_map(|e| if let RunEvent::Started { cycle, .. } = e { Some(cycle.clone()) } else { None })
+            .expect("started");
+        let errs = workload_errors(&o);
+        assert_eq!(errs.len(), 1, "{errs:?}");
+        let (worker, e, lp) = errs[0];
+        assert_eq!(worker, 0);
+        assert_eq!(e.kind, ErrorKind::Resource);
+        assert!(e.message.starts_with("pin worker 0 to "), "{}", e.message);
+        assert_eq!(lp, Some(cycle[0]));
+        assert!(o.iterations >= 1);
+        assert_eq!(calls.load(Ordering::SeqCst), 2);
+        assert!(o.elapsed < Duration::from_secs(10), "{:?}", o.elapsed);
     }
 }

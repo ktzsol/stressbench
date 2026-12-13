@@ -1,16 +1,23 @@
 use super::*;
 use std::collections::VecDeque;
 
-type MsrScript = VecDeque<Result<(Vec<u64>, Instant), IntelError>>;
+type Slots = Vec<Option<u64>>;
+type MsrScript = VecDeque<Result<(Slots, Instant), IntelError>>;
 
 struct FakeBackend {
     msr: MsrScript,
-    seen: Vec<Vec<u32>>,
+    /// (logical processor, MSRs) of every call, in order.
+    seen: Vec<(LogicalProcessor, Vec<u32>)>,
 }
 
 impl IntelBackend for FakeBackend {
-    fn read_msrs_on(&mut self, _lp: LogicalProcessor, msrs: &[u32], out: &mut [u64]) -> Result<Instant, IntelError> {
-        self.seen.push(msrs.to_vec());
+    fn read_msrs_on(
+        &mut self,
+        lp: LogicalProcessor,
+        msrs: &[u32],
+        out: &mut [Option<u64>],
+    ) -> Result<Instant, IntelError> {
+        self.seen.push((lp, msrs.to_vec()));
         match self.msr.pop_front() {
             Some(Ok((v, t))) => {
                 assert_eq!(v.len(), msrs.len());
@@ -52,7 +59,8 @@ fn cores(n: u32) -> Vec<IntelCore> {
 struct Probe {
     plat: Option<u64>,
     tt: Option<u64>,
-    therm: Option<u64>,
+    /// Per-core THERM_STATUS slot of the per-core probe (only read when TjMax decodes).
+    therm: Vec<Option<u64>>,
     pkg_therm: Option<u64>,
     unit: Option<u64>,
     pkge: Option<u64>,
@@ -64,7 +72,7 @@ fn full(n: usize) -> Probe {
     Probe {
         plat: Some(PLAT),
         tt: Some(TT),
-        therm: Some(THERM),
+        therm: vec![Some(THERM); n],
         pkg_therm: Some(PKG_THERM),
         unit: Some(UNIT),
         pkge: Some(1000),
@@ -73,11 +81,16 @@ fn full(n: usize) -> Probe {
     }
 }
 
-fn ok(v: &[u64], t: Instant) -> Result<(Vec<u64>, Instant), IntelError> {
+fn ok(v: &[u64], t: Instant) -> Result<(Slots, Instant), IntelError> {
+    Ok((v.iter().map(|x| Some(*x)).collect(), t))
+}
+
+/// A call that succeeds as a whole but whose `None` slots failed individually.
+fn part(v: &[Option<u64>], t: Instant) -> Result<(Slots, Instant), IntelError> {
     Ok((v.to_vec(), t))
 }
 
-fn one(r: Option<u64>, t: Instant) -> Result<(Vec<u64>, Instant), IntelError> {
+fn one(r: Option<u64>, t: Instant) -> Result<(Slots, Instant), IntelError> {
     match r {
         Some(v) => ok(&[v], t),
         None => Err(IntelError::Probe("denied".into())),
@@ -90,8 +103,8 @@ fn script(base: Instant, p: &Probe) -> MsrScript {
     s.push_back(ok(&[0, 0], base));
     s.push_back(one(p.plat, base));
     s.push_back(one(p.tt, base));
-    if p.tt.and_then(decode_tjmax).is_some() {
-        s.push_back(one(p.therm, base));
+    let tjmax = p.tt.and_then(decode_tjmax).is_some();
+    if tjmax {
         s.push_back(one(p.pkg_therm, base));
     }
     s.push_back(one(p.unit, base));
@@ -99,8 +112,8 @@ fn script(base: Instant, p: &Probe) -> MsrScript {
         s.push_back(one(p.pkge, base));
         s.push_back(one(p.pp0e, base));
     }
-    for r in &p.perf {
-        s.push_back(one(*r, base));
+    for (i, r) in p.perf.iter().enumerate() {
+        s.push_back(if tjmax { part(&[*r, p.therm[i]], base) } else { part(&[*r], base) });
     }
     s
 }
@@ -119,6 +132,16 @@ fn near(a: Option<f64>, b: f64) {
     assert!((a - b).abs() < 1e-3, "{a} != {b}");
 }
 
+/// Every MSR read so far, flattened.
+fn flat(p: &IntelMsrProvider<FakeBackend>) -> Vec<u32> {
+    p.backend.seen.iter().flat_map(|(_, m)| m.iter().copied()).collect()
+}
+
+/// The per-core probe calls (the ones that read PERF_STATUS during construction).
+fn core_probes(p: &IntelMsrProvider<FakeBackend>) -> Vec<&(LogicalProcessor, Vec<u32>)> {
+    p.backend.seen.iter().filter(|(_, m)| m.contains(&MSR_PERF_STATUS)).collect()
+}
+
 fn ids<B: IntelBackend>(p: &IntelMsrProvider<B>) -> Vec<String> {
     p.channels().into_iter().map(|c| c.id).collect()
 }
@@ -131,12 +154,12 @@ fn assert_known<B: IntelBackend>(p: &IntelMsrProvider<B>, r: &[Reading]) {
 }
 
 /// Core 0 sample with every optional MSR: [MPERF, APERF, PERF, THERM, PKG_THERM, PKG_E, PP0_E].
-fn c0(t: Instant, m: u64, a: u64, pkg: u64, pp0: u64) -> Result<(Vec<u64>, Instant), IntelError> {
+fn c0(t: Instant, m: u64, a: u64, pkg: u64, pp0: u64) -> Result<(Slots, Instant), IntelError> {
     ok(&[m, a, PERF, THERM, PKG_THERM, pkg, pp0], t)
 }
 
 /// Core 1+ sample: [MPERF, APERF, PERF, THERM].
-fn c1(t: Instant, m: u64, a: u64) -> Result<(Vec<u64>, Instant), IntelError> {
+fn c1(t: Instant, m: u64, a: u64) -> Result<(Slots, Instant), IntelError> {
     ok(&[m, a, PERF, THERM], t)
 }
 
@@ -167,6 +190,7 @@ fn full_two_core_channels_and_samples() {
     assert_eq!((i.family, i.model, i.cores, i.hybrid), (6, 0x9A, 2, false));
     assert_eq!((i.base_mhz, i.tjmax_c), (Some(3600.0), Some(100.0)));
     assert!(i.core_temp && i.package_temp && i.package_power && i.pp0_power);
+    assert_eq!(i.temp_cores, 2);
     assert_eq!((i.ratio_cores, i.vid_cores), (2, 2));
     assert_eq!(i.energy_unit_j, Some(1.0 / 16384.0));
     assert_eq!(p.name(), "intel");
@@ -224,7 +248,8 @@ fn undecodable_tjmax_skips_temperature_probes() {
     let p = provider(Instant::now(), &pr, cores(1));
     assert!(!ids(&p).iter().any(|i| i.ends_with("_temp")));
     assert!(!p.info().core_temp && !p.info().package_temp);
-    let flat: Vec<u32> = p.backend.seen.concat();
+    assert!(!p.info().core_temp && p.info().temp_cores == 0);
+    let flat = flat(&p);
     assert!(!flat.contains(&MSR_THERM_STATUS) && !flat.contains(&MSR_PACKAGE_THERM_STATUS));
 }
 
@@ -235,7 +260,7 @@ fn no_rapl_unit_means_no_power() {
     let p = provider(Instant::now(), &pr, cores(1));
     assert!(!ids(&p).iter().any(|i| i.ends_with("_power")));
     assert_eq!(p.info().energy_unit_j, None);
-    let flat: Vec<u32> = p.backend.seen.concat();
+    let flat = flat(&p);
     assert!(!flat.contains(&MSR_PKG_ENERGY_STATUS) && !flat.contains(&MSR_PP0_ENERGY_STATUS));
 
     let mut pr = full(1);
@@ -265,7 +290,7 @@ fn per_core_perf_status_probe() {
     ]);
     let r = p.sample();
     assert_known(&p, &r);
-    assert_eq!(p.backend.seen.last().unwrap(), &vec![MSR_MPERF, MSR_APERF, MSR_THERM_STATUS]);
+    assert_eq!(p.backend.seen.last().unwrap(), &(lp(4), vec![MSR_MPERF, MSR_APERF, MSR_THERM_STATUS]));
     assert!(find(&r, "intel.core2_temp").is_some());
     assert!(find(&r, "intel.core1_vid").is_none());
 }
@@ -348,4 +373,113 @@ fn invalid_therm_bit_drops_that_tick_only() {
     let r = p.sample();
     near(find(&r, "intel.core0_temp"), 52.0);
     assert_known(&p, &r);
+}
+
+#[test]
+fn per_core_temp_probe() {
+    let base = Instant::now();
+    let mut pr = full(2);
+    pr.therm = vec![None, Some(THERM)];
+    let mut p = provider(base, &pr, cores(2));
+    let ids = ids(&p);
+    assert!(!ids.contains(&"intel.core0_temp".to_string()));
+    assert!(ids.contains(&"intel.core1_temp".to_string()));
+    assert!(p.info().core_temp);
+    assert_eq!(p.info().temp_cores, 1);
+    let probes = core_probes(&p);
+    assert_eq!(probes.len(), 2);
+    assert_eq!(probes[1], &(lp(2), vec![MSR_PERF_STATUS, MSR_THERM_STATUS]));
+    p.backend.msr.extend([ok(&[0, 0, PERF, PKG_THERM, 1000, 1000], base), c1(base, 0, 0)]);
+    let r = p.sample();
+    assert_known(&p, &r);
+    assert_eq!(p.backend.seen[p.backend.seen.len() - 2].1, vec![MSR_MPERF, MSR_APERF, MSR_PERF_STATUS, MSR_PACKAGE_THERM_STATUS, MSR_PKG_ENERGY_STATUS, MSR_PP0_ENERGY_STATUS]);
+    assert_eq!(find(&r, "intel.core0_temp"), None);
+    near(find(&r, "intel.core1_temp"), 52.0);
+}
+
+#[test]
+fn no_tjmax_no_therm_in_per_core_probe() {
+    let mut pr = full(2);
+    pr.tt = Some(0);
+    let p = provider(Instant::now(), &pr, cores(2));
+    let probes = core_probes(&p);
+    assert_eq!(probes.len(), 2);
+    assert!(probes.iter().all(|(_, m)| m == &vec![MSR_PERF_STATUS]));
+    assert!(!ids(&p).iter().any(|i| i.ends_with("_temp")));
+    assert_eq!((p.info().core_temp, p.info().temp_cores), (false, 0));
+}
+
+#[test]
+fn optional_msr_failure_keeps_core_readings() {
+    let base = Instant::now();
+    let mut p = provider(base, &full(1), cores(1));
+    p.backend.msr.push_back(c0(base, 0, 0, 1000, 1000));
+    p.sample();
+    // Tick 2: this core's THERM_STATUS read fails, everything else on the core still reads.
+    let t = ms(base, 100);
+    let (m, a, e) = (360_000_000, 450_000_000, 1000 + 163_840);
+    p.backend.msr.push_back(part(&[Some(m), Some(a), Some(PERF), None, Some(PKG_THERM), Some(e), Some(e)], t));
+    let r = p.sample();
+    assert_known(&p, &r);
+    near(find(&r, "intel.core0_eff_clock"), 4500.0);
+    near(find(&r, "intel.core0_active_clock"), 4500.0);
+    near(find(&r, "intel.core0_ratio_clock"), 4600.0);
+    near(find(&r, "intel.core0_vid"), 1.25);
+    near(find(&r, "intel.package_temp"), 52.0);
+    near(find(&r, "intel.package_power"), 100.0);
+    assert_eq!(find(&r, "intel.core0_temp"), None);
+    // Tick 3: it comes back.
+    p.backend.msr.push_back(c0(ms(base, 200), 2 * m, 2 * a, 1000 + 2 * 163_840, 1000 + 2 * 163_840));
+    let r = p.sample();
+    near(find(&r, "intel.core0_temp"), 52.0);
+    near(find(&r, "intel.core0_eff_clock"), 4500.0);
+}
+
+#[test]
+fn mperf_slot_failure_drops_only_clocks() {
+    let base = Instant::now();
+    let mut p = provider(base, &full(1), cores(1));
+    p.backend.msr.push_back(c0(base, 0, 0, 1000, 1000));
+    p.sample();
+    p.backend.msr.push_back(part(&[None, Some(5), Some(PERF), Some(THERM), Some(PKG_THERM), Some(1000), Some(1000)], ms(base, 100)));
+    let r = p.sample();
+    assert_eq!(find(&r, "intel.core0_eff_clock"), None);
+    assert_eq!(find(&r, "intel.core0_active_clock"), None);
+    near(find(&r, "intel.core0_ratio_clock"), 4600.0);
+    near(find(&r, "intel.core0_temp"), 52.0);
+    // The next tick re-seeds prev: no rate yet.
+    p.backend.msr.push_back(c0(ms(base, 200), 1, 1, 1000, 1000));
+    let r = p.sample();
+    assert_eq!(find(&r, "intel.core0_eff_clock"), None);
+    // The one after yields a rate again.
+    p.backend.msr.push_back(c0(ms(base, 300), 1 + 360_000_000, 1 + 450_000_000, 1000, 1000));
+    let r = p.sample();
+    near(find(&r, "intel.core0_eff_clock"), 4500.0);
+}
+
+#[test]
+fn energy_slot_failure_keeps_prev() {
+    let base = Instant::now();
+    let mut p = provider(base, &full(1), cores(1));
+    p.backend.msr.push_back(c0(base, 0, 0, 1000, 1000));
+    p.sample();
+    p.backend.msr.push_back(part(&[Some(1), Some(1), Some(PERF), Some(THERM), Some(PKG_THERM), None, Some(1000)], ms(base, 100)));
+    let r = p.sample();
+    assert_eq!(find(&r, "intel.package_power"), None);
+    near(find(&r, "intel.core0_ratio_clock"), 4600.0);
+    // Average over the longer interval t1..t3.
+    let e2 = 1000 + 327_680;
+    p.backend.msr.push_back(c0(ms(base, 200), 2, 2, e2, 1000));
+    let r = p.sample();
+    near(find(&r, "intel.package_power"), (e2 - 1000) as f64 / 16384.0 / 0.2);
+}
+
+#[test]
+fn probe_mperf_slot_none_fails() {
+    for slots in [[None, Some(0)], [Some(0), None]] {
+        let mut msr = MsrScript::new();
+        msr.push_back(part(&slots, Instant::now()));
+        let b = FakeBackend { msr, seen: Vec::new() };
+        assert!(IntelMsrProvider::with_backend(b, 6, 0x9A, cores(1)).is_err());
+    }
 }

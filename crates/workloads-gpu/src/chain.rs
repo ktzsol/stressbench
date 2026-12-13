@@ -411,7 +411,9 @@ pub(crate) fn run_once(
 }
 
 /// Calibration: starts at inner.min(16) iterations, x8 up to `inner`; a Config error if a submit is estimated to run
-/// longer than MAX_SUBMIT_MS. Returns the dispatches per submit: (target_ms / ms).round().clamp(1, 4096).
+/// longer than MAX_SUBMIT_MS. The estimate gates each ramp step and the last measurement is checked too, so a
+/// single-step calibration (inner <= 16) is guarded as well. Returns the dispatches per submit:
+/// (target_ms / ms).round().clamp(1, 4096).
 /// `measure(iters)` returns the milliseconds of a 1-dispatch submit of `iters` iterations.
 pub(crate) fn calibrate(
     inner: u32,
@@ -434,6 +436,15 @@ pub(crate) fn calibrate(
         }
         ms = measure(next)?;
         iters = next;
+    }
+    if ms > MAX_SUBMIT_MS {
+        return Err(WlError::new(
+            ErrorKind::Config,
+            format!(
+                "measured {ms:.0} ms per dispatch at inner_iters={iters} exceeds {MAX_SUBMIT_MS} ms; \
+                 lower inner_iters or elements"
+            ),
+        ));
     }
     Ok((target_ms as f64 / ms.max(1e-6)).round().clamp(1.0, 4096.0) as u32)
 }
@@ -586,6 +597,65 @@ mod tests {
             assert_eq!(e.kind, ErrorKind::Config, "{bad}");
             assert_eq!(e.message, "visible must be true or false");
         }
+    }
+
+    /// Runs `calibrate` with a scripted `ms(iters)`; returns the result and the requested iteration counts.
+    fn drive(inner: u32, target_ms: u64, ms: impl Fn(u32) -> f64) -> (Result<u32, WlError>, Vec<u32>) {
+        let mut calls = Vec::new();
+        let r = calibrate(inner, target_ms, |iters| {
+            calls.push(iters);
+            Ok(ms(iters))
+        });
+        (r, calls)
+    }
+
+    #[test]
+    fn calibrate_guards_single_step() {
+        let (r, calls) = drive(8, 50, |_| 300.0);
+        let e = r.expect_err("300 ms exceeds the guard");
+        assert_eq!(e.kind, ErrorKind::Config);
+        assert!(e.message.contains("measured 300 ms"), "{}", e.message);
+        assert!(e.message.contains("inner_iters=8"), "{}", e.message);
+        assert_eq!(calls, [8]);
+        // Exactly MAX_SUBMIT_MS passes: (50 / 250).round() = 0, clamped to 1.
+        let (r, calls) = drive(8, 50, |_| 250.0);
+        assert_eq!(r.expect("250 ms is allowed"), 1);
+        assert_eq!(calls, [8]);
+    }
+
+    #[test]
+    fn calibrate_ok_path_unchanged() {
+        let (r, calls) = drive(1024, 50, |iters| 0.01 * f64::from(iters));
+        assert_eq!(r.expect("ok"), 5);
+        assert_eq!(calls, [16, 128, 1024]);
+        let (r, calls) = drive(16, 50, |_| 10.0);
+        assert_eq!(r.expect("ok"), 5);
+        assert_eq!(calls, [16]);
+    }
+
+    #[test]
+    fn calibrate_guards_final_measurement() {
+        // The estimate for the last step (240 ms) passes; the measurement (300 ms) does not.
+        let (r, calls) = drive(1024, 50, |iters| match iters {
+            16 => 0.5,
+            128 => 30.0,
+            _ => 300.0,
+        });
+        let e = r.expect_err("300 ms exceeds the guard");
+        assert_eq!(e.kind, ErrorKind::Config);
+        assert!(e.message.contains("measured 300 ms"), "{}", e.message);
+        assert!(e.message.contains("inner_iters=1024"), "{}", e.message);
+        assert_eq!(calls, [16, 128, 1024]);
+    }
+
+    #[test]
+    fn calibrate_estimate_error_unchanged() {
+        let (r, calls) = drive(1024, 50, |iters| if iters == 16 { 10.0 } else { 40.0 });
+        let e = r.expect_err("estimate exceeds the guard");
+        assert_eq!(e.kind, ErrorKind::Config);
+        assert!(e.message.contains("estimated 320 ms"), "{}", e.message);
+        assert!(e.message.contains("inner_iters=1024"), "{}", e.message);
+        assert_eq!(calls, [16, 128]);
     }
 
     const MATHS: [Math; 3] = [Math::Fp32, Math::Fp16, Math::Int32];
