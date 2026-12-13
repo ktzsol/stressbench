@@ -1,7 +1,7 @@
 //! `mem.bandwidth`: streaming read / write / copy over a per-worker buffer, self-verifying.
 use crate::common::{
-    alloc_buffer, check_budget, large_pages_metric, numa_metrics, numa_mode, page_policy, param_str, param_u64, placement,
-    worker_state, xorshift64star,
+    alloc_buffer, budget_shortfall, check_budget, large_pages_metric, numa_metrics, numa_mode, page_policy, param_str,
+    param_u64, placement, worker_state, xorshift64star,
 };
 use crate::nt;
 use platform::MemBuffer;
@@ -67,6 +67,17 @@ impl WorkloadFactory for BandwidthFactory {
 
     fn create(&self) -> Box<dyn Workload> {
         Box::new(Bandwidth::default())
+    }
+
+    fn preflight(&self, params: &Value, workers: u32) -> Result<(), WlError> {
+        if !params.is_object() {
+            return Err(WlError::new(ErrorKind::Config, "params must be an object"));
+        }
+        let size_mib = param_u64(params, "size_mib", DEFAULT_SIZE_MIB, 1, MAX_SIZE_MIB)?;
+        match budget_shortfall(size_mib << 20, workers, platform::total_physical_memory()) {
+            Some(msg) => Err(WlError::new(ErrorKind::Resource, msg)),
+            None => Ok(()),
+        }
     }
 }
 

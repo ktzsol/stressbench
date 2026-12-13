@@ -1,7 +1,7 @@
 //! `mem.latency`: DRAM pointer chase around one random cycle through every 64-byte line of a per-worker buffer.
 use crate::common::{
-    alloc_buffer, check_budget, large_pages_metric, numa_metrics, numa_mode, page_policy, param_u64, placement, worker_state,
-    xorshift64star,
+    alloc_buffer, budget_shortfall, check_budget, large_pages_metric, numa_metrics, numa_mode, page_policy, param_u64,
+    placement, worker_state, xorshift64star,
 };
 use platform::MemBuffer;
 use serde_json::{Value, json};
@@ -62,6 +62,17 @@ impl WorkloadFactory for LatencyFactory {
 
     fn create(&self) -> Box<dyn Workload> {
         Box::new(Latency::default())
+    }
+
+    fn preflight(&self, params: &Value, workers: u32) -> Result<(), WlError> {
+        if !params.is_object() {
+            return Err(WlError::new(ErrorKind::Config, "params must be an object"));
+        }
+        let size_mib = param_u64(params, "size_mib", DEFAULT_SIZE_MIB, 1, MAX_SIZE_MIB)?;
+        match budget_shortfall(size_mib << 20, workers, platform::total_physical_memory()) {
+            Some(msg) => Err(WlError::new(ErrorKind::Resource, msg)),
+            None => Ok(()),
+        }
     }
 }
 

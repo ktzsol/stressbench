@@ -24,6 +24,16 @@ pub(crate) fn vk_err(what: &str, r: vk::Result) -> WlError {
     }
 }
 
+/// A failure of vkCreateInstance / vkCreateDevice: device loss and out-of-memory keep their kind (`vk_err`);
+/// anything else means Vulkan or this device cannot run the workload (`unsupported` is that message).
+fn create_err(what: &str, r: vk::Result, unsupported: String) -> WlError {
+    let mapped = vk_err(what, r);
+    match mapped.kind {
+        ErrorKind::HardwareFault | ErrorKind::Resource => mapped,
+        _ => WlError::new(ErrorKind::Unsupported, unsupported),
+    }
+}
+
 /// Static facts about the chosen device.
 #[derive(Debug, Clone)]
 pub(crate) struct GpuInfo {
@@ -646,7 +656,7 @@ impl Gpu {
             vk::Result::ERROR_INCOMPATIBLE_DRIVER => {
                 WlError::new(ErrorKind::Unsupported, "no Vulkan 1.2 driver available (VK_ERROR_INCOMPATIBLE_DRIVER)")
             }
-            other => WlError::new(ErrorKind::Unsupported, format!("vkCreateInstance: {other:?}")),
+            other => create_err("vkCreateInstance", other, format!("vkCreateInstance: {other:?}")),
         })?;
         let validation = if validate {
             let loader = ash::ext::debug_utils::Instance::new(&entry, &instance);
@@ -974,7 +984,7 @@ impl Gpu {
         // accelerationStructure, rayQuery, the extension names (RayQuery's three, and VK_KHR_swapchain when `present`;
         // all supported, as queried above) and the arrays they point to outlive the call.
         let device_h = unsafe { instance.create_device(pd, &dinfo, None) }
-            .map_err(|e| WlError::new(ErrorKind::Unsupported, format!("vkCreateDevice: {e:?}")))?;
+            .map_err(|e| create_err("vkCreateDevice", e, format!("vkCreateDevice: {e:?}")))?;
         let (entry, instance, validation) =
             guard.0.take().ok_or_else(|| WlError::new(ErrorKind::Internal, "instance guard"))?;
         let ctx =
@@ -3592,5 +3602,26 @@ mod tests {
         let mut got = vec![0u32; WORDS];
         gpu.read(&rb, &mut got).unwrap();
         assert_eq!(got, data);
+    }
+
+    #[test]
+    fn create_err_keeps_device_loss_and_out_of_memory() {
+        let kind = |r| create_err("vkCreateDevice", r, "cannot run".to_string()).kind;
+        assert_eq!(kind(vk::Result::ERROR_DEVICE_LOST), ErrorKind::HardwareFault);
+        assert_eq!(kind(vk::Result::ERROR_OUT_OF_DEVICE_MEMORY), ErrorKind::Resource);
+        assert_eq!(kind(vk::Result::ERROR_OUT_OF_HOST_MEMORY), ErrorKind::Resource);
+    }
+
+    #[test]
+    fn create_err_classes_any_other_failure_as_unsupported() {
+        for r in [
+            vk::Result::ERROR_FEATURE_NOT_PRESENT,
+            vk::Result::ERROR_EXTENSION_NOT_PRESENT,
+            vk::Result::ERROR_INITIALIZATION_FAILED,
+        ] {
+            let e = create_err("vkCreateDevice", r, "cannot run".to_string());
+            assert_eq!(e.kind, ErrorKind::Unsupported, "{r:?}");
+            assert_eq!(e.message, "cannot run");
+        }
     }
 }

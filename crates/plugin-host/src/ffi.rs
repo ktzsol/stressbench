@@ -190,6 +190,40 @@ impl Drop for RawInstance {
     }
 }
 
+/// Validates the table header without assuming more of the plugin's memory than it declares, then returns the table.
+///
+/// # Safety
+/// `table` is non-null, points to at least `size_of::<usize>()` readable bytes holding `struct_size`, and to
+/// `struct_size` readable bytes in total (the part past the header fields is only read through the returned reference
+/// once `struct_size` equals `size_of::<SbPluginV1>()`), and stays valid for `'a`.
+unsafe fn checked_table<'a>(table: *const SbPluginV1) -> Result<&'a SbPluginV1, PluginError> {
+    if !table.is_aligned() {
+        return Err(PluginError::Misaligned { what: "plugin table" });
+    }
+    // SAFETY: aligned, and the caller guarantees `struct_size` (the first field) is readable; no reference is formed.
+    let declared = unsafe { std::ptr::addr_of!((*table).struct_size).read() };
+    // A table shorter than this host's reads as zero past its end, so the header checks below never touch memory the
+    // plugin did not declare.
+    let mut local = SbPluginV1 {
+        struct_size: 0,
+        abi_version: 0,
+        abi_hash: 0,
+        contract_version: 0,
+        name: SbStr::EMPTY,
+        version: SbStr::EMPTY,
+        workload_count: 0,
+        workloads: std::ptr::null(),
+    };
+    let n = declared.min(size_of::<SbPluginV1>());
+    // SAFETY: the caller guarantees `declared` readable bytes at `table`, `n <= declared`; `local` is a distinct local
+    // of at least `n` bytes, and every bit pattern is valid for its integer and pointer fields.
+    unsafe { std::ptr::copy_nonoverlapping(table.cast::<u8>(), (&raw mut local).cast::<u8>(), n) };
+    crate::check_header(&local)?;
+    // SAFETY: non-null, aligned, and `struct_size == size_of::<SbPluginV1>()` was just checked, so the whole table is
+    // readable; validity for `'a` is the caller's.
+    Ok(unsafe { &*table })
+}
+
 /// Load a plugin DLL, call its entry function and copy out the validated table. Never unloads the DLL.
 pub(crate) fn load_raw(path: &Path) -> Result<RawPlugin, PluginError> {
     use libloading::os::windows::{LOAD_LIBRARY_SEARCH_DLL_LOAD_DIR, LOAD_LIBRARY_SEARCH_SYSTEM32, Library as WinLib};
@@ -213,11 +247,14 @@ pub(crate) fn load_raw(path: &Path) -> Result<RawPlugin, PluginError> {
     if table.is_null() {
         return Err(PluginError::NullTable);
     }
-    // SAFETY: non-null table pointer from the plugin, valid for the process lifetime (contract (b)).
-    let t: &'static SbPluginV1 = unsafe { &*table };
-    crate::check_header(t)?;
+    // SAFETY: non-null table pointer from the plugin, valid for the process lifetime (contract (b)); a plugin table
+    // holds at least its `struct_size` field and as many bytes as that field declares.
+    let t: &'static SbPluginV1 = unsafe { checked_table(table) }?;
     if t.workloads.is_null() {
         return Err(PluginError::WorkloadCount(0));
+    }
+    if !t.workloads.is_aligned() {
+        return Err(PluginError::Misaligned { what: "workload array" });
     }
     // SAFETY: `workloads` is non-null and the plugin promises `workload_count` valid entries for the process
     // lifetime; the count was bounded by `check_header`.
@@ -243,4 +280,74 @@ pub(crate) fn load_raw(path: &Path) -> Result<RawPlugin, PluginError> {
         workloads.push(RawWorkload { descriptor_json, vt });
     }
     Ok(RawPlugin { name, version, workloads })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use plugin_abi::{ABI_HASH, CONTRACT_VERSION};
+
+    fn good() -> SbPluginV1 {
+        SbPluginV1 {
+            struct_size: size_of::<SbPluginV1>(),
+            abi_version: ABI_VERSION,
+            abi_hash: ABI_HASH,
+            contract_version: CONTRACT_VERSION,
+            name: SbStr::EMPTY,
+            version: SbStr::EMPTY,
+            workload_count: 1,
+            workloads: std::ptr::null(),
+        }
+    }
+
+    #[test]
+    fn a_full_valid_table_is_returned_as_is() {
+        let t = good();
+        // SAFETY: `t` is a complete table that outlives the returned reference.
+        let got = unsafe { checked_table(&t) }.expect("valid table");
+        assert!(std::ptr::eq(got, &t));
+    }
+
+    /// A table that declares only its first two fields; the rest of the host's table does not exist in memory.
+    #[repr(C)]
+    struct Short {
+        struct_size: usize,
+        abi_version: u32,
+    }
+
+    #[test]
+    fn a_truncated_table_is_rejected_without_reading_past_its_declared_size() {
+        let short = Short { struct_size: size_of::<Short>(), abi_version: ABI_VERSION };
+        // SAFETY: `short` has `struct_size` readable bytes (its own size), and the table is read no further than that.
+        let e = unsafe { checked_table(std::ptr::from_ref(&short).cast::<SbPluginV1>()) }.unwrap_err();
+        // The hash lies past the declared size, so it reads as zero.
+        assert!(matches!(e, PluginError::AbiHash { found: 0, .. }), "{e}");
+    }
+
+    #[test]
+    fn a_wrong_struct_size_is_rejected() {
+        for wrong in [size_of::<SbPluginV1>() + 8, size_of::<SbPluginV1>() - 8] {
+            let t = SbPluginV1 { struct_size: wrong, ..good() };
+            // SAFETY: `t` is a complete table; a declared size smaller than it is read only up to that size, and a
+            // larger one only up to the size of this host's table.
+            let e = unsafe { checked_table(&t) }.unwrap_err();
+            assert!(matches!(e, PluginError::StructSize { found, .. } if found == wrong), "{wrong}: {e}");
+        }
+        // A table declaring nothing but its size field has no version: it reads as zero.
+        let t = SbPluginV1 { struct_size: size_of::<usize>(), ..good() };
+        // SAFETY: as above.
+        let e = unsafe { checked_table(&t) }.unwrap_err();
+        assert!(matches!(e, PluginError::AbiVersion { found: 0, .. }), "{e}");
+    }
+
+    #[test]
+    fn a_misaligned_table_pointer_is_rejected_before_any_read() {
+        #[repr(C, align(8))]
+        struct Buf([u8; 2 * size_of::<SbPluginV1>()]);
+        let buf = Buf([0; 2 * size_of::<SbPluginV1>()]);
+        let p = buf.0.as_ptr().wrapping_add(1).cast::<SbPluginV1>();
+        // SAFETY: the pointer is rejected as misaligned before anything is read through it.
+        let e = unsafe { checked_table(p) }.unwrap_err();
+        assert!(matches!(e, PluginError::Misaligned { what: "plugin table" }), "{e}");
+    }
 }

@@ -5,6 +5,7 @@
 mod acl;
 mod affinity;
 mod apic;
+mod console;
 #[cfg(windows)]
 mod eventlog;
 mod gpu;
@@ -26,6 +27,7 @@ mod topology;
 pub use acl::{Ace, classify_writable, writable_by_non_admins};
 pub use affinity::{AffinityGuard, current_processor, pin_current_thread, pin_current_thread_scoped, raise_current_thread_priority};
 pub use apic::apic_ids;
+pub use console::ConsoleCtrlHook;
 #[cfg(windows)]
 pub use eventlog::{EventSubscription, query_xml};
 pub use memory::{

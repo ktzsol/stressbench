@@ -474,6 +474,8 @@ struct Totals {
     parts: Vec<(String, u64, u64)>,
     /// Parts the workload skipped as unsupported on this hardware (`Workload::skipped_parts`).
     skipped: Vec<String>,
+    /// Parts the time limit cut off (`Workload::unfinished_parts`), read only after a deadline exit.
+    unfinished: Vec<String>,
 }
 
 impl Totals {
@@ -718,6 +720,8 @@ fn worker_main(a: WorkerArgs) -> Totals {
     let mut index: u64 = 0;
     let mut since_verify: u64 = 0;
     let mut broke = false;
+    // The loop ended because the repeat's time limit passed (not by the workload, a stop or an error).
+    let mut cut_by_deadline = false;
     let watch_busy = a.spec.abort.stall.is_some();
     // Idle (ms) before the first iteration of the load window, until it has been reported.
     let mut idle_before: Option<f64> = None;
@@ -728,6 +732,7 @@ fn worker_main(a: WorkerArgs) -> Totals {
             break;
         }
         if deadline_passed() {
+            cut_by_deadline = true;
             break;
         }
         if a.spec.max_iterations.is_some_and(|m| index >= m) {
@@ -844,6 +849,9 @@ fn worker_main(a: WorkerArgs) -> Totals {
         do_verify(&a, &ctx, &mut *w, index.saturating_sub(1), cur_lp, &mut t, idle_note);
     }
     t.skipped = catch_unwind(AssertUnwindSafe(|| w.skipped_parts())).unwrap_or_default();
+    if cut_by_deadline && !a.st.should_stop() && !catch_unwind(AssertUnwindSafe(|| w.finished())).unwrap_or(true) {
+        t.unfinished = catch_unwind(AssertUnwindSafe(|| w.unfinished_parts())).unwrap_or_default();
+    }
     guarded_teardown(&a, &mut *w, cur_lp);
     t
 }
@@ -1173,6 +1181,21 @@ fn run_repeats(st: &Arc<RunState>, spec: &Arc<RunSpec>, factory: &Arc<dyn Worklo
                     p.ops_per_sec += *ops as f64 / (*busy_ns as f64 / 1e9);
                 }
             }
+        }
+        // A repeat that ran out of time before every part finished must not read as a completed run with scores
+        // silently missing: it is reported once, from the first worker that names parts (workers move in lockstep, so
+        // a union could name one part twice), and the run ends Failed after this repeat.
+        if let Some(parts) = totals.iter().map(|t| &t.unfinished).find(|u| !u.is_empty())
+            && !st.failed()
+            && !st.should_stop()
+        {
+            let msg = format!(
+                "Time limit reached: the {} s allowed for one repeat ended before these parts finished: {}. Their \
+                 scores are missing or come from a shortened measurement.",
+                spec.duration.as_secs(),
+                parts.join(", ")
+            );
+            st.workload_error(repeat, 0, None, WlError::new(ErrorKind::Resource, msg), false);
         }
         st.repeats.lock().expect("poisoned").push(rs.clone());
         st.send(RunEvent::RepeatFinished(rs));

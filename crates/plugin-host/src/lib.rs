@@ -117,6 +117,12 @@ pub enum PluginError {
         /// Reason.
         reason: String,
     },
+    /// A plugin pointer is not aligned for the type it points to.
+    #[error("{what}: pointer is not aligned")]
+    Misaligned {
+        /// Which pointer.
+        what: &'static str,
+    },
 }
 
 /// A validated plugin and its workload factories.

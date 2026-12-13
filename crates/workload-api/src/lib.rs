@@ -344,6 +344,13 @@ pub trait Workload: Send {
     fn skipped_parts(&self) -> Vec<String> {
         Vec::new()
     }
+    /// Display names of the parts that had not finished when the repeat's time limit ended this worker's loop; a part
+    /// cut short while it was being measured is named with a note. The engine reads it once, only after such an exit
+    /// with `finished()` false, and fails the run naming them. Default: none (a workload without parts simply runs
+    /// until the deadline).
+    fn unfinished_parts(&self) -> Vec<String> {
+        Vec::new()
+    }
 }
 
 /// Creates workload instances.
@@ -352,6 +359,12 @@ pub trait WorkloadFactory: Send + Sync {
     fn descriptor(&self) -> Descriptor;
     /// Create a fresh per-worker instance.
     fn create(&self) -> Box<dyn Workload>;
+    /// Checks, without allocating or touching hardware, that a run of `workers` workers with `params` fits this
+    /// machine (enough RAM for the working sets, say). A composite benchmark calls it for every part before its
+    /// first part runs, so a part that cannot run fails the benchmark at once. Default: accepts.
+    fn preflight(&self, _params: &serde_json::Value, _workers: u32) -> Result<(), WlError> {
+        Ok(())
+    }
 }
 
 #[cfg(test)]
