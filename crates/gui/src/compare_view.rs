@@ -875,7 +875,7 @@ mod tests {
         let w = welch(3.2, true);
         for (g, mean) in r.groups.iter_mut().zip([123_456_789.0, 120_000_000.0]) {
             g.group.stats = analysis::sample_stats(&[mean, mean * 1.01, mean * 0.99]);
-            g.vs_baseline = Some(w.clone());
+            g.vs_baseline = Some(w);
         }
         let lines = crate::monitor::test_text::rendered_lines(1400.0, |ui| report_ui(ui, &r, &[]));
         let rate = |v: f64| analysis::units::fmt_rate(v, "ops");

@@ -630,7 +630,7 @@ stressbench-gui [--plugin <absolute path to dll>]... [--smoke <workload-id>]
 | Flag | Value | Meaning |
 |---|---|---|
 | `--plugin` | absolute path to a DLL | Load a workload plugin (repeatable). |
-| `--smoke` | workload id | Developer/test flag: start the GUI, run this workload briefly as a self-test (stress mode, 5 seconds, 2 threads, default parameters), print a `SMOKE:` result line and exit. The exit code is 0 only if the run completed with iterations and telemetry points, otherwise 1; bad arguments given together with `--smoke` exit 2. A fixed benchmark id (`bench.*`) runs on the Bench page's fixed setup instead. |
+| `--smoke` | workload id | Developer/test flag: start the GUI, run this workload briefly as a self-test (stress mode, 5 seconds, 2 threads, default parameters), print a `SMOKE:` result line and exit. The exit code is 0 only if the run completed with iterations and telemetry points, otherwise 1; bad arguments given together with `--smoke` exit 1, as in the CLI. A fixed benchmark id (`bench.*`) runs on the Bench page's fixed setup instead. |
 
 The `SMOKE:` line is printed to standard output, which the release exe (a Windows-subsystem program) has no console
 for: read it by redirecting the output, otherwise only the exit code is visible. Bad arguments without `--smoke` start
