@@ -465,7 +465,7 @@ pub(crate) fn open_store(db: &Path) -> Result<Store, store::StoreError> {
                 eprintln!(
                     "note: suite {} ({}, started {}) was interrupted: {}",
                     s.id,
-                    s.name,
+                    suite::title(&s.name),
                     s.started_at,
                     s.report.summary_line()
                 );

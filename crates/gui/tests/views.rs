@@ -496,13 +496,23 @@ fn history_detail_renders() {
     };
     assert_eq!(status_of(&h, fx.a1), "Completed");
     assert_eq!(status_of(&h, fx.cancelled), "Cancelled");
+    assert_eq!(h.page(), HistoryPage::List);
     h.open_detail(&fx.path, fx.a1);
     assert_eq!(h.detail_id(), Some(fx.a1));
     assert_eq!(h.error(), None);
+    assert_eq!(h.page(), HistoryPage::Detail, "opening a run goes to its own page");
     frame_sized(egui::vec2(1200.0, 800.0), &mut |ui| {
         h.ui(ui, &fx.path, &[("cpu.clock".to_string(), "CPU Clock".to_string())], &[("CPU", vec![0])]);
     });
     assert_eq!(h.detail_id(), Some(fx.a1));
+    assert_eq!(h.page(), HistoryPage::Detail, "drawing the detail does not leave the page");
+    // A run that fails to load leaves the page and the open run as they are.
+    h.open_detail(&fx.path, 99_999);
+    assert!(h.error().is_some());
+    assert_eq!((h.page(), h.detail_id()), (HistoryPage::Detail, Some(fx.a1)));
+    h.show_list();
+    assert_eq!(h.page(), HistoryPage::List);
+    assert_eq!(h.detail_id(), Some(fx.a1), "the last opened run stays selected in the list");
     remove_db(&fx.path);
 }
 

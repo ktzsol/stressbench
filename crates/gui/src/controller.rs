@@ -377,7 +377,7 @@ pub(crate) fn open_store(path: &Path, notes: &mut Vec<String>) -> Option<Store> 
                         notes.push(format!(
                             "suite {} ({}, started {}) was interrupted: {}",
                             x.id,
-                            x.name,
+                            suite::title(&x.name),
                             x.started_at,
                             x.report.summary_line()
                         ));
@@ -720,7 +720,7 @@ impl RunController {
         }
 
         let progress: SharedSuite = Arc::new(Mutex::new(SuiteProgress {
-            name: def.name.clone(),
+            name: def.title().to_string(),
             planned,
             titles: (0..n).map(title).collect(),
             checks: checks.clone(),

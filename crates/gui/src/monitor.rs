@@ -569,7 +569,6 @@ struct View<'a> {
     no_sensors: Option<&'a Notice>,
     scratch: &'a [Vec<PlotPoint>],
     x: (f64, f64),
-    dark: bool,
 }
 
 /// Scratch slot of the first aggregate line of aggregate `a`; slot 0 is throughput, 1..=n are the series.
@@ -646,7 +645,7 @@ fn throughput_card(ui: &mut egui::Ui, v: &View<'_>) {
         let lines = [PlotLine {
             name: Cow::Borrowed("throughput"),
             pts: &v.scratch[0],
-            color: theme::series(0, v.dark),
+            color: theme::series(0),
             dashed: false,
         }];
         draw_plot(ui, "throughput", v.x, y, ValFmt::Rate(&live.ops_unit), &lines);
@@ -659,7 +658,7 @@ fn extra_limits(g: &ChartGroup) -> Vec<(usize, Option<usize>)> {
 }
 
 /// The lines a graph card draws for `g`.
-fn group_lines<'a>(live: &'a LiveRun, g: &ChartGroup, scratch: &'a [Vec<PlotPoint>], dark: bool) -> Vec<PlotLine<'a>> {
+fn group_lines<'a>(live: &'a LiveRun, g: &ChartGroup, scratch: &'a [Vec<PlotPoint>]) -> Vec<PlotLine<'a>> {
     let extra = extra_limits(g);
     if let Some(a) = agg_index(live, g) {
         let s = agg_slot(live, a);
@@ -669,14 +668,14 @@ fn group_lines<'a>(live: &'a LiveRun, g: &ChartGroup, scratch: &'a [Vec<PlotPoin
             .map(|(k, name)| PlotLine {
                 name: Cow::Borrowed(*name),
                 pts: &scratch[s + k],
-                color: theme::series(k, dark),
+                color: theme::series(k),
                 dashed: false,
             })
             .collect();
         lines.extend(extra.iter().map(|&(i, _)| PlotLine {
             name: Cow::Borrowed("limit"),
             pts: &scratch[i + 1],
-            color: theme::limit(dark),
+            color: theme::limit(),
             dashed: true,
         }));
         return lines;
@@ -688,7 +687,7 @@ fn group_lines<'a>(live: &'a LiveRun, g: &ChartGroup, scratch: &'a [Vec<PlotPoin
         .map(|(k, &i)| PlotLine {
             name: Cow::Owned(plain_name(&live.series[i].desc.name)),
             pts: &scratch[i + 1],
-            color: theme::series(k, dark),
+            color: theme::series(k),
             dashed: false,
         })
         .collect();
@@ -696,7 +695,7 @@ fn group_lines<'a>(live: &'a LiveRun, g: &ChartGroup, scratch: &'a [Vec<PlotPoin
     for (i, sensor) in extra {
         let color = sensor
             .and_then(|m| g.measured.iter().position(|&x| x == m))
-            .map_or_else(|| theme::limit(dark), |k| theme::series(k, dark));
+            .map_or_else(theme::limit, theme::series);
         let name = if single { Cow::Owned(plain_name(&live.series[i].desc.name)) } else { Cow::Borrowed("limit") };
         lines.push(PlotLine { name, pts: &scratch[i + 1], color, dashed: true });
     }
@@ -708,7 +707,7 @@ fn group_card(ui: &mut egui::Ui, v: &View<'_>, g: &ChartGroup) {
     card(ui, |ui| {
         card_header(ui, &g.title, &card_value(live, g));
         let y = y_bounds(Some(g.kind), &g.unit, group_run_max(live, g));
-        let lines = group_lines(live, g, v.scratch, v.dark);
+        let lines = group_lines(live, g, v.scratch);
         draw_plot(ui, &g.id, v.x, y, ValFmt::Value(&g.unit), &lines);
     });
 }
@@ -1382,7 +1381,6 @@ pub(crate) fn ui(
                     no_sensors: no_sensors.as_ref(),
                     scratch,
                     x,
-                    dark: ui.visuals().dark_mode,
                 };
                 if page == MonitorPage::Overview {
                     overview(ui, &v, score.as_ref());
@@ -1428,6 +1426,58 @@ pub(crate) mod test_text {
             out.drop_without_applying_deltas();
         }
         lines
+    }
+
+    /// What one frame painted: every text galley with its screen rect, and every filled rectangle, in paint order.
+    pub(crate) struct Painted {
+        pub(crate) texts: Vec<(String, egui::Rect)>,
+        pub(crate) fills: Vec<(egui::Rect, egui::Color32)>,
+    }
+
+    fn collect_painted(shape: &egui::Shape, out: &mut Painted) {
+        match shape {
+            egui::Shape::Text(t) => {
+                out.texts.push((t.galley.text().to_string(), t.galley.rect.translate(t.pos.to_vec2())));
+            }
+            egui::Shape::Rect(r) => out.fills.push((r.rect, r.fill)),
+            egui::Shape::Vec(v) => v.iter().for_each(|s| collect_painted(s, out)),
+            _ => {}
+        }
+    }
+
+    /// Like `rendered_lines`, but returns the second frame's galleys with their rects and the filled rectangles.
+    pub(crate) fn rendered_shapes(width: f32, mut f: impl FnMut(&mut egui::Ui)) -> Painted {
+        let ctx = egui::Context::default();
+        let input = egui::RawInput {
+            screen_rect: Some(egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(width, 4000.0))),
+            ..Default::default()
+        };
+        let mut painted = Painted { texts: Vec::new(), fills: Vec::new() };
+        for _ in 0..2 {
+            let out = ctx.run_ui(input.clone(), |u| f(u));
+            painted = Painted { texts: Vec::new(), fills: Vec::new() };
+            for clipped in &out.shapes {
+                collect_painted(&clipped.shape, &mut painted);
+            }
+            out.drop_without_applying_deltas();
+        }
+        painted
+    }
+
+    /// Checks a tile row: the first galley of every name in `names` is painted, in this order, and the label of tile
+    /// `selected` (none when `None`) sits inside a rectangle filled with the selection colour while no other
+    /// tile's label does.
+    pub(crate) fn assert_tile_selection(p: &Painted, names: &[&str], selected: Option<usize>) {
+        let fill = egui::Visuals::dark().selection.bg_fill;
+        let mut last = None;
+        for (i, name) in names.iter().enumerate() {
+            let at = p.texts.iter().position(|(t, _)| t == name).unwrap_or_else(|| panic!("{name} not painted"));
+            assert!(last.is_none_or(|l| l < at), "{name} is out of order");
+            last = Some(at);
+            let centre = p.texts[at].1.center();
+            let marked = p.fills.iter().any(|(r, c)| *c == fill && r.contains(centre));
+            assert_eq!(marked, selected == Some(i), "tile {name}: marked = {marked}, selected = {selected:?}");
+        }
     }
 }
 
@@ -1789,42 +1839,40 @@ mod tests {
         run_with(channels, false)
     }
 
-    fn lines_of(live: &LiveRun, dark: bool, f: impl FnOnce(&[PlotLine<'_>])) {
+    fn lines_of(live: &LiveRun, f: impl FnOnce(&[PlotLine<'_>])) {
         let descs: Vec<&ChannelDesc> = live.series.iter().map(|s| &s.desc).collect();
         let g = chart_groups(&descs).remove(0);
         let scratch = vec![Vec::new(); 1 + live.series.len() + 3 * live.aggs.len()];
-        f(&group_lines(live, &g, &scratch, dark));
+        f(&group_lines(live, &g, &scratch));
     }
 
     #[test]
     fn group_lines_four_gpus() {
         let live = power_run(4);
         assert!(live.aggs.is_empty());
-        for dark in [true, false] {
-            lines_of(&live, dark, |lines| {
-                assert_eq!(lines.len(), 8);
-                assert!(show_legend(lines));
-                let measured: Vec<_> = lines.iter().filter(|l| !l.dashed).collect();
-                assert_eq!(measured.len(), 4);
-                for (a, la) in measured.iter().enumerate() {
-                    for lb in &measured[a + 1..] {
-                        assert_ne!(la.color, lb.color);
-                    }
+        lines_of(&live, |lines| {
+            assert_eq!(lines.len(), 8);
+            assert!(show_legend(lines));
+            let measured: Vec<_> = lines.iter().filter(|l| !l.dashed).collect();
+            assert_eq!(measured.len(), 4);
+            for (a, la) in measured.iter().enumerate() {
+                for lb in &measured[a + 1..] {
+                    assert_ne!(la.color, lb.color);
                 }
-                let dashed: Vec<_> = lines.iter().filter(|l| l.dashed).collect();
-                assert_eq!(dashed.len(), 4);
-                for (k, l) in dashed.iter().enumerate() {
-                    assert_eq!(l.name, "limit");
-                    assert_eq!(l.color, measured[k].color);
-                }
-            });
-        }
+            }
+            let dashed: Vec<_> = lines.iter().filter(|l| l.dashed).collect();
+            assert_eq!(dashed.len(), 4);
+            for (k, l) in dashed.iter().enumerate() {
+                assert_eq!(l.name, "limit");
+                assert_eq!(l.color, measured[k].color);
+            }
+        });
     }
 
     #[test]
     fn group_lines_single_gpu_keeps_limit_name() {
         let live = power_run(1);
-        lines_of(&live, true, |lines| {
+        lines_of(&live, |lines| {
             assert_eq!(lines.len(), 2);
             assert!(!lines[0].dashed);
             assert!(lines[1].dashed);
@@ -1837,19 +1885,17 @@ mod tests {
     fn group_lines_aggregated_limits() {
         let live = power_run(7);
         assert_eq!(live.aggs.len(), 1);
-        for dark in [true, false] {
-            lines_of(&live, dark, |lines| {
-                assert_eq!(lines.len(), 10);
-                assert_eq!(lines.iter().filter(|l| !l.dashed).count(), 3);
-                let dashed: Vec<_> = lines.iter().filter(|l| l.dashed).collect();
-                assert_eq!(dashed.len(), 7);
-                for l in dashed {
-                    assert_eq!(l.name, "limit");
-                    assert_eq!(l.color, theme::limit(dark));
-                    assert!(lines[..3].iter().all(|s| s.color != l.color));
-                }
-            });
-        }
+        lines_of(&live, |lines| {
+            assert_eq!(lines.len(), 10);
+            assert_eq!(lines.iter().filter(|l| !l.dashed).count(), 3);
+            let dashed: Vec<_> = lines.iter().filter(|l| l.dashed).collect();
+            assert_eq!(dashed.len(), 7);
+            for l in dashed {
+                assert_eq!(l.name, "limit");
+                assert_eq!(l.color, theme::limit());
+                assert!(lines[..3].iter().all(|s| s.color != l.color));
+            }
+        });
     }
 
     #[test]

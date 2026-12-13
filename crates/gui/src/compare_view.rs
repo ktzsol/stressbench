@@ -618,7 +618,6 @@ fn thermal_shown(cells: &[String]) -> (Vec<String>, String) {
 fn chart(ui: &mut egui::Ui, r: &CompareReport) {
     let names: Vec<String> = r.groups.iter().map(|g| label_str(&g.group.label).to_string()).collect();
     let n = names.len();
-    let dark = ui.visuals().dark_mode;
     let muted = theme::muted(ui);
     Plot::new("compare-chart")
         .height(CHART_HEIGHT)
@@ -643,7 +642,7 @@ fn chart(ui: &mut egui::Ui, r: &CompareReport) {
                 plot_ui.hline(HLine::new("Baseline mean", st.mean).color(muted));
             }
             for (i, g) in r.groups.iter().enumerate() {
-                let color = theme::series(i, dark);
+                let color = theme::series(i);
                 let name = label_str(&g.group.label).to_string();
                 let x = i as f64;
                 let pts: Vec<[f64; 2]> = g.group.samples.iter().enumerate().map(|(k, y)| [x + jitter(k), *y]).collect();

@@ -570,6 +570,11 @@ impl AbortDef {
 }
 
 impl SuiteDef {
+    /// [`title`] of this suite's name.
+    pub fn title(&self) -> &str {
+        title(&self.name)
+    }
+
     /// Parse and run the structural checks. `origin` names the text in `SuiteError::Parse` (`<builtin:NAME>` or a
     /// file path).
     pub fn from_json(text: &str, origin: &str) -> Result<SuiteDef, SuiteError> {
@@ -802,12 +807,13 @@ impl SuiteDef {
     }
 }
 
-const PRESETS: [(&str, &str); 5] = [
-    ("quick-check", include_str!("../presets/quick-check.json")),
-    ("overnight-soak", include_str!("../presets/overnight-soak.json")),
-    ("baseline", include_str!("../presets/baseline.json")),
-    ("transition-check", include_str!("../presets/transition-check.json")),
-    ("thermal-soak", include_str!("../presets/thermal-soak.json")),
+/// (id, title, JSON). The title is what a user reads in the apps; `baseline` has none (CLI only): its title is its id.
+const PRESETS: [(&str, Option<&str>, &str); 5] = [
+    ("quick-check", Some("Quick"), include_str!("../presets/quick-check.json")),
+    ("overnight-soak", Some("Overnight"), include_str!("../presets/overnight-soak.json")),
+    ("baseline", None, include_str!("../presets/baseline.json")),
+    ("transition-check", Some("Transitions"), include_str!("../presets/transition-check.json")),
+    ("thermal-soak", Some("Thermal"), include_str!("../presets/thermal-soak.json")),
 ];
 
 /// The built-in presets in the order quick-check, overnight-soak, baseline, transition-check, thermal-soak. Panics
@@ -815,10 +821,15 @@ const PRESETS: [(&str, &str); 5] = [
 pub fn builtin() -> Vec<SuiteDef> {
     PRESETS
         .iter()
-        .map(|(name, text)| {
+        .map(|(name, _, text)| {
             SuiteDef::from_json(text, &format!("<builtin:{name}>")).unwrap_or_else(|e| panic!("built-in suite {name}: {e}"))
         })
         .collect()
+}
+
+/// The name a user reads for suite `name`: a built-in's title, else `name` itself (user suites, unknown names).
+pub fn title(name: &str) -> &str {
+    PRESETS.iter().find(|(id, _, _)| *id == name).and_then(|(_, title, _)| *title).unwrap_or(name)
 }
 
 /// `%LOCALAPPDATA%\Stressbench\suites` (`None` if `LOCALAPPDATA` is unset).

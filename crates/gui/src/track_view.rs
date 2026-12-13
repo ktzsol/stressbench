@@ -627,7 +627,6 @@ fn link_and_overdue_ui(ui: &mut egui::Ui, se: &Series, interval_days: f64) {
 }
 
 fn chart(ui: &mut egui::Ui, se: &Series, sid: egui::Id) {
-    let dark = ui.visuals().dark_mode;
     let muted = theme::muted(ui);
     let lines = norm_lines(se);
     Plot::new(sid.with("chart"))
@@ -647,7 +646,7 @@ fn chart(ui: &mut egui::Ui, se: &Series, sid: egui::Id) {
                 if pts.is_empty() {
                     continue;
                 }
-                let color = theme::series(k, dark);
+                let color = theme::series(k);
                 plot_ui.line(Line::new(name, PlotPoints::new(pts.clone())).color(color));
                 plot_ui.points(Points::new(name, PlotPoints::new(pts)).color(color).radius(2.5));
             }

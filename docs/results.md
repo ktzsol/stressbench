@@ -228,7 +228,7 @@ first repeat and a cooldown after the last. Telemetry and hardware-error polling
 keeps counting, but no worker exists, so no iterations are recorded. Each phase is 1 ms to 1 h.
 
 In the GUI, tick **Soak phases** in the run setup and set the idle baseline and cooldown in seconds; the built-in
-`thermal-soak` suite sets both for each step. The optional **Room temperature** setting (a checkbox
+Thermal suite (`thermal-soak`) sets both for each step. The optional **Room temperature** setting (a checkbox
 and a value in the collapsed **Advanced** section of the run setup, for single runs and suites) records the room
 temperature you measured; see the thermal analysis below.
 
@@ -456,7 +456,7 @@ the change is in percentage points). The verdicts are:
 temperature mostly cancels. The verdict is `COOLING DEGRADING` when °C/W rose by at least `--cooling-pct` (default 10 %)
 over the span and the rise is significant; this catches dried-out paste, dust and a failing pump over weeks. Runs
 without an idle baseline or without a steady state are not part of the series; they are counted as excluded ("N run(s)
-without a steady idle-baseline fit"). The built-in `thermal-soak` suite (label `thermal-soak`) produces such runs:
+without a steady idle-baseline fit"). The built-in Thermal suite (`thermal-soak`, label `thermal-soak`) produces such runs:
 `stressbench track --label thermal-soak`, or the GUI Track view with the label `thermal-soak`. Values are comparable only
 when each run starts from a cooled system with the same idle-before length and the same fan profile. The suite's CPU
 step does this; a GPU step right after a CPU cooldown starts warmer.
@@ -501,8 +501,8 @@ has thermal results, the comparison report also contains a Thermal table.
 - `--format html` (default) writes one self-contained HTML file. `--format md` writes Markdown.
 - Without `--out`, the report goes to a new file in `%LOCALAPPDATA%\Stressbench\reports` and its path is printed.
   File names are `run-<id>-<time>`, `suite-<id>-<time>` and `compare-<workload>-<time>`. `--out -` writes to standard output.
-- In the GUI, the History detail panel and the Compare page have an **Export** menu (HTML, Markdown) that
-  write into the same reports folder.
+- In the GUI, a run's detail page in History (click its run id or workload; "← Back" returns to the list) and the
+  Compare page have an **Export** menu (HTML, Markdown) that write into the same reports folder.
 
 Reports contain the system information of the run (CPU model, GPUs, firmware strings). Check a report before you share
 it.
@@ -593,7 +593,7 @@ Run ids are the ids inside the bundle (`bundle info` lists them). Two warnings:
 
 ### In the GUI
 
-- **Save bundle**: in the History view, the Export menu of a run's detail panel has "Save bundle", and the run list has
+- **Save bundle**: in the History view, the Export menu of a run's detail page has "Save bundle", and the run list has
   "Save bundle (n)" for the runs you ticked. The file goes to the bundles folder, redacted.
 - **Import**: drop one or more `.sbrun` files on the window, paste a path into the "Import bundle" section of the
   History view ("Open bundles folder" opens the folder). Dropping from Explorer works only when Explorer

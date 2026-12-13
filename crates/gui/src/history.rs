@@ -22,6 +22,9 @@ const COL_OPS: f32 = 250.0;
 const COL_ERRORS: f32 = 46.0;
 const TABLE_HEIGHT: f32 = 260.0;
 
+/// Hover text of the run id and workload cells of the list.
+const OPEN_RUN_HOVER: &str = "Open run details";
+
 /// Shown instead of the table while the database holds no runs.
 pub const EMPTY_DB_HINT: &str = "No runs yet.";
 /// Shown instead of the table when the filters match no run.
@@ -101,10 +104,12 @@ pub(crate) fn mode_text(mode: &str) -> String {
 /// Which page of the History tab is showing.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum HistoryPage {
-    /// The run list with the run detail.
+    /// The run list.
     List,
     /// The comparison of the ticked runs.
     Compare,
+    /// One run's detail.
+    Detail,
 }
 
 /// The Last filter's default (and its value on a new view).
@@ -181,6 +186,8 @@ struct Detail {
     status: String,
     status_tone: StatusTone,
     label: Option<String>,
+    /// Error count of the run (None while it has not finished).
+    errors: Option<i64>,
     stats: String,
     /// Neutral within-run drift line (the warning, if any, is in `warnings`).
     drift: Option<String>,
@@ -431,6 +438,7 @@ fn load_detail(db: &Path, id: i64) -> Result<Detail, store::StoreError> {
         status,
         status_tone,
         label,
+        errors: r.errors,
         stats,
         drift,
         role_drift,
@@ -566,15 +574,18 @@ fn padded_cell(ui: &mut egui::Ui, w: f32, text: &str) {
     );
 }
 
-/// Run id drawn as a link in a fixed-width cell; strong while it is the open run. Returns whether it was clicked.
-fn link_cell(ui: &mut egui::Ui, w: f32, text: &str, open: bool) -> bool {
+/// Text drawn as a link in a fixed-width cell (truncated; strong while it is the open run) with `hover` as its hover
+/// text. Returns whether it was clicked.
+fn link_cell(ui: &mut egui::Ui, w: f32, text: &str, open: bool, hover: &str) -> bool {
     ui.allocate_ui_with_layout(
         egui::vec2(w, ui.spacing().interact_size.y),
         egui::Layout::left_to_right(egui::Align::Center),
         |ui| {
             ui.set_min_width(w);
-            let text = if open { egui::RichText::new(text).strong() } else { egui::RichText::new(text) };
-            ui.link(text).clicked()
+            let rich = egui::RichText::new(text).color(ui.visuals().hyperlink_color);
+            let rich = if open { rich.strong() } else { rich };
+            let label = egui::Label::new(rich).truncate().sense(egui::Sense::click());
+            ui.add(label).on_hover_cursor(egui::CursorIcon::PointingHand).on_hover_text(hover).clicked()
         },
     )
     .inner
@@ -741,7 +752,7 @@ impl HistoryView {
         self.page = HistoryPage::Compare;
     }
 
-    /// Goes back to the run list.
+    /// Goes back to the run list (the last opened run stays highlighted).
     pub fn show_list(&mut self) {
         self.page = HistoryPage::List;
     }
@@ -903,13 +914,15 @@ impl HistoryView {
         self.error.as_deref()
     }
 
-    /// Loads and shows the detail of run `id`; on failure records the error and keeps the previous detail.
+    /// Loads run `id` and shows its detail page; on failure records the error, keeps the previous detail and stays
+    /// on the current page.
     pub fn open_detail(&mut self, db: &Path, id: i64) {
         match load_detail(db, id) {
             Ok(d) => {
                 self.detail = Some((id, d));
                 self.export_result = None;
                 self.error = None;
+                self.page = HistoryPage::Detail;
             }
             Err(e) => self.error = Some(format!("run {id}: {e}")),
         }
@@ -1054,11 +1067,13 @@ impl HistoryView {
                             checked.remove(&t.id);
                         }
                         let sel = detail_id == Some(t.id);
-                        if link_cell(ui, COL_ID, &t.id_text, sel) {
+                        if link_cell(ui, COL_ID, &t.id_text, sel, OPEN_RUN_HOVER) {
                             clicked = Some(t.id);
                         }
                         cell(ui, COL_STARTED, &t.started);
-                        cell(ui, COL_WORKLOAD, workload_name(workloads, &t.workload));
+                        if link_cell(ui, COL_WORKLOAD, workload_name(workloads, &t.workload), sel, OPEN_RUN_HOVER) {
+                            clicked = Some(t.id);
+                        }
                         status_cell(ui, COL_STATUS, &t.status, t.status_tone);
                         if analysis::bench::is_benchmark(&t.workload) {
                             // The headline scores need the width of the Score and Throughput columns (a benchmark
@@ -1086,10 +1101,15 @@ impl HistoryView {
     /// Draws the detail panel; returns the Export menu entry that was clicked.
     fn detail_ui(&self, ui: &mut egui::Ui, workloads: &[(String, String)]) -> Option<export::ExportAction> {
         let (_, d) = self.detail.as_ref()?;
-        ui.separator();
         detail_header(ui, d, workloads);
         match &d.bench {
-            Some((headlines, parts)) => crate::bench_view::result_ui(ui, headlines, &d.score, parts),
+            Some((headlines, parts)) => {
+                crate::bench_view::result_ui(ui, headlines, &d.score, parts);
+                let texts = crate::bench_view::result_texts(headlines, &d.score, parts);
+                if crate::bench_view::has_unexplained_mark(&texts) {
+                    ui.weak(store::score::CAVEAT_LEGEND);
+                }
+            }
             None => crate::monitor::score_line(ui, &d.score, 20.0),
         }
         let headline_scored = d.bench.as_ref().is_some_and(|(h, _)| h.iter().any(|x| x.score.value().is_some()));
@@ -1158,6 +1178,20 @@ impl HistoryView {
                     ui.end_row();
                 }
             });
+        }
+        if let Some(n) = d.errors {
+            let colour = if d.hw_pass {
+                Some(theme::pass(ui))
+            } else if n > 0 {
+                Some(theme::error(ui))
+            } else {
+                None
+            };
+            let text = format!("Errors: {n}");
+            match colour {
+                Some(c) => ui.colored_label(c, text),
+                None => ui.label(text),
+            };
         }
         if let Some(hw) = &d.hw {
             let colour = if d.hw_unchecked {
@@ -1242,6 +1276,19 @@ impl HistoryView {
                 return;
             }
         }
+        if self.page == HistoryPage::Detail {
+            if self.detail.is_none() || ui.button("\u{2190} Back").clicked() {
+                self.show_list();
+            } else {
+                export::bundle_result_ui(ui, &self.bundle_result);
+                let action = egui::ScrollArea::vertical()
+                    .id_salt("history-detail-scroll")
+                    .show(ui, |ui| self.detail_ui(ui, workloads))
+                    .inner;
+                self.handle_export(db, action);
+                return;
+            }
+        }
         // Nothing saved yet: filters, count and table would only be noise.
         let empty_db = self.error.is_none() && self.rows.is_empty() && !self.filtered;
         if empty_db {
@@ -1294,10 +1341,10 @@ impl HistoryView {
         if let Some(ids) = compare_ids {
             self.open_compare(ids);
         }
-        let action = egui::ScrollArea::vertical()
-            .id_salt("history-detail-scroll")
-            .show(ui, |ui| self.detail_ui(ui, workloads))
-            .inner;
+    }
+
+    /// Carries out the Export menu entry clicked on the detail page.
+    fn handle_export(&mut self, db: &Path, action: Option<export::ExportAction>) {
         match action {
             Some(export::ExportAction::Report(fmt)) => self.export_run(db, fmt),
             Some(export::ExportAction::SaveBundle) => {
@@ -1980,10 +2027,31 @@ mod tests {
         hw_sources: &[&str],
         repeats: Vec<engine::RepeatSummary>,
     ) -> i64 {
-        use engine::{RunEvent, RunSpec, RunStatus, RunSummary};
+        let ended = Ended { status: engine::RunStatus::Completed, errors: 0, failure: None };
+        record_mode(db, workload, Mode::Bench, pinning, finish.then_some(ended), hw_sources, repeats)
+    }
+
+    /// How a recorded run ended.
+    struct Ended {
+        status: engine::RunStatus,
+        errors: u64,
+        failure: Option<workload_api::WlError>,
+    }
+
+    /// Records a run of `mode`; `ended` None leaves it unfinished.
+    fn record_mode(
+        db: &Path,
+        workload: &str,
+        mode: Mode,
+        pinning: engine::Pinning,
+        ended: Option<Ended>,
+        hw_sources: &[&str],
+        repeats: Vec<engine::RepeatSummary>,
+    ) -> i64 {
+        use engine::{RunEvent, RunSpec, RunSummary};
         use serde_json::json;
         let mut store = Store::open(db).unwrap();
-        let mut spec = RunSpec::new(workload, Mode::Bench);
+        let mut spec = RunSpec::new(workload, mode);
         spec.pinning = pinning;
         let core = |id: u32, a: u8| json!({"id": id, "lps": [{"group": 0, "number": a}]});
         let system = serde_json::from_value(json!({"topology": {"cores": [core(0, 0), core(1, 1)]}})).unwrap();
@@ -2016,14 +2084,14 @@ mod tests {
             })
             .unwrap()
             .unwrap();
-        if finish {
+        if let Some(e) = ended {
             rec.record(&RunEvent::Finished(RunSummary {
-                status: RunStatus::Completed,
+                status: e.status,
                 wall_ns: 1,
                 iterations: 1,
-                errors: 0,
+                errors: e.errors,
                 repeats,
-                failure: None,
+                failure: e.failure,
                 hw_errors: 0,
                 hw_memory_errors: 0,
                 hw_sources: hw_sources.iter().map(|s| (*s).to_string()).collect(),
@@ -2294,6 +2362,233 @@ mod tests {
         h.set_import_blocked(true);
         h.import_paths(Path::new("none.db"), &[PathBuf::from("x.sbrun")]);
         assert_eq!(h.page(), HistoryPage::List);
+    }
+
+    const BACK: &str = "\u{2190} Back";
+
+    fn page_workloads() -> Vec<(String, String)> {
+        vec![("cpu.mock".to_string(), "Mock".to_string()), ("bench.cpu".to_string(), "CPU".to_string())]
+    }
+
+    /// One frame of `h.ui` on `ctx` with `events`: every painted galley text with the centre of its galley.
+    fn page_frame(
+        ctx: &egui::Context,
+        h: &mut HistoryView,
+        db: &Path,
+        events: Vec<egui::Event>,
+    ) -> Vec<(String, egui::Pos2)> {
+        fn collect(shape: &egui::Shape, out: &mut Vec<(String, egui::Pos2)>) {
+            match shape {
+                egui::Shape::Text(t) => {
+                    out.push((t.galley.text().to_string(), t.pos + t.galley.rect.center().to_vec2()));
+                }
+                egui::Shape::Vec(v) => v.iter().for_each(|s| collect(s, out)),
+                _ => {}
+            }
+        }
+        let input = egui::RawInput {
+            screen_rect: Some(egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(1600.0, 2000.0))),
+            events,
+            ..Default::default()
+        };
+        let workloads = page_workloads();
+        let out = ctx.run_ui(input, |ui| h.ui(ui, db, &workloads, &[]));
+        let mut texts = Vec::new();
+        for c in &out.shapes {
+            collect(&c.shape, &mut texts);
+        }
+        out.drop_without_applying_deltas();
+        texts
+    }
+
+    /// The text lines the page paints once it has settled (two frames).
+    fn page_lines(h: &mut HistoryView, db: &Path) -> Vec<String> {
+        let ctx = egui::Context::default();
+        page_frame(&ctx, h, db, Vec::new());
+        page_frame(&ctx, h, db, Vec::new()).into_iter().map(|(t, _)| t).collect()
+    }
+
+    fn has(lines: &[String], text: &str) -> bool {
+        lines.iter().any(|l| l == text)
+    }
+
+    fn completed() -> Option<Ended> {
+        Some(Ended { status: engine::RunStatus::Completed, errors: 0, failure: None })
+    }
+
+    #[test]
+    fn a_stress_run_opens_on_its_own_page_with_back() {
+        let db = temp_db();
+        let id = record_mode(&db, "cpu.mock", Mode::Stress, engine::Pinning::None, completed(), &["whea"], Vec::new());
+        let mut h = HistoryView::new();
+        h.refresh(&db);
+        assert_eq!(h.page(), HistoryPage::List);
+        h.open_detail(&db, id);
+        assert_eq!((h.page(), h.detail_id()), (HistoryPage::Detail, Some(id)));
+        let lines = page_lines(&mut h, &db);
+        assert_eq!(h.page(), HistoryPage::Detail, "drawing the page does not leave it");
+        assert!(has(&lines, BACK), "{lines:?}");
+        let header = lines.iter().find(|l| l.starts_with(&format!("Run #{id} "))).expect("the run header");
+        assert!(header.contains("Mock") && header.contains("Stress") && header.ends_with("Completed"), "{header}");
+        assert!(has(&lines, "Errors: 0"), "{lines:?}");
+        assert!(lines.iter().any(|l| l.starts_with("Hardware errors:")), "{lines:?}");
+        assert!(lines.iter().any(|l| l.starts_with("No repeats recorded")), "{lines:?}");
+        let (value, reason, _) = crate::monitor::score_parts(&h.detail.as_ref().expect("detail").1.score);
+        assert!(has(&lines, &value), "the score line {value:?}: {lines:?}");
+        assert!(reason.is_none_or(|r| has(&lines, &r)), "the score note: {lines:?}");
+        // The list is not drawn under the detail.
+        for list_only in ["Started", "Status", "Throughput", "Label", "Compare (0)"] {
+            assert!(!has(&lines, list_only), "{list_only} in {lines:?}");
+        }
+        // Back returns to the list, which is drawn again with the run still marked as the open one.
+        h.show_list();
+        assert_eq!((h.page(), h.detail_id()), (HistoryPage::List, Some(id)));
+        let lines = page_lines(&mut h, &db);
+        assert!(has(&lines, "Started") && has(&lines, "Compare (0)"), "{lines:?}");
+        assert!(!has(&lines, BACK) && !has(&lines, "Errors: 0"), "{lines:?}");
+        let _ = std::fs::remove_file(&db);
+    }
+
+    #[test]
+    fn a_benchmark_run_opens_on_its_own_page_with_its_headlines() {
+        let db = temp_db();
+        let repeats = falling_repeats("bench.cpu");
+        let id = record_mode(&db, "bench.cpu", Mode::Bench, engine::Pinning::None, completed(), &["whea"], repeats);
+        let mut h = HistoryView::new();
+        h.refresh(&db);
+        h.open_detail(&db, id);
+        assert_eq!(h.page(), HistoryPage::Detail);
+        let lines = page_lines(&mut h, &db);
+        assert!(has(&lines, BACK) && has(&lines, "Errors: 0"), "{lines:?}");
+        let (heads, _) = h.detail.as_ref().and_then(|(_, d)| d.bench.clone()).expect("a benchmark result");
+        assert!(!heads.is_empty());
+        for head in &heads {
+            assert!(lines.iter().any(|l| l.starts_with(&head.name)), "{} in {lines:?}", head.name);
+        }
+        assert!(lines.iter().any(|l| l.starts_with(&format!("Run #{id} "))), "{lines:?}");
+        assert!(!has(&lines, "Started"), "{lines:?}");
+        let _ = std::fs::remove_file(&db);
+    }
+
+    #[test]
+    fn a_failed_run_shows_its_failure_and_error_count_on_its_page() {
+        let db = temp_db();
+        let ended = Ended {
+            status: engine::RunStatus::Failed,
+            errors: 3,
+            failure: Some(workload_api::WlError::new(workload_api::ErrorKind::Resource, "no buffer for the test")),
+        };
+        let id = record_mode(&db, "cpu.mock", Mode::Stress, engine::Pinning::None, Some(ended), &[], Vec::new());
+        let mut h = HistoryView::new();
+        h.open_detail(&db, id);
+        let lines = page_lines(&mut h, &db);
+        assert!(has(&lines, "no buffer for the test"), "{lines:?}");
+        assert!(has(&lines, "Errors: 3"), "{lines:?}");
+        let header = lines.iter().find(|l| l.starts_with(&format!("Run #{id} "))).expect("the run header");
+        assert!(header.ends_with("Failed"), "{header}");
+        let _ = std::fs::remove_file(&db);
+    }
+
+    #[test]
+    fn an_unfinished_run_has_no_errors_line() {
+        let db = temp_db();
+        let id = record_mode(&db, "cpu.mock", Mode::Stress, engine::Pinning::None, None, &[], Vec::new());
+        let mut h = HistoryView::new();
+        h.open_detail(&db, id);
+        let lines = page_lines(&mut h, &db);
+        assert!(has(&lines, BACK), "{lines:?}");
+        assert!(!lines.iter().any(|l| l.starts_with("Errors:")), "{lines:?}");
+        let _ = std::fs::remove_file(&db);
+    }
+
+    #[test]
+    fn a_click_on_the_run_id_or_the_workload_opens_the_detail_page() {
+        let db = temp_db();
+        let rec = || record_mode(&db, "cpu.mock", Mode::Stress, engine::Pinning::None, completed(), &["whea"], Vec::new());
+        let (first, second) = (rec(), rec());
+        for (target, expect) in [(second.to_string(), second), ("Mock".to_string(), second)] {
+            let mut h = HistoryView::new();
+            let ctx = egui::Context::default();
+            page_frame(&ctx, &mut h, &db, Vec::new());
+            let texts = page_frame(&ctx, &mut h, &db, Vec::new());
+            assert_eq!(h.page(), HistoryPage::List);
+            // The newest run is the first row: its cell is the first galley with this text.
+            let pos = texts.iter().find(|(t, _)| *t == target).map(|(_, p)| *p).expect("the cell is painted");
+            let press = |pressed| egui::Event::PointerButton {
+                pos,
+                button: egui::PointerButton::Primary,
+                pressed,
+                modifiers: Default::default(),
+            };
+            page_frame(&ctx, &mut h, &db, vec![egui::Event::PointerMoved(pos)]);
+            page_frame(&ctx, &mut h, &db, vec![press(true)]);
+            page_frame(&ctx, &mut h, &db, vec![press(false)]);
+            assert_eq!((h.page(), h.detail_id()), (HistoryPage::Detail, Some(expect)), "click on {target}");
+            let lines: Vec<String> = page_frame(&ctx, &mut h, &db, Vec::new()).into_iter().map(|(t, _)| t).collect();
+            assert!(has(&lines, BACK), "{lines:?}");
+            assert_ne!(first, second);
+        }
+        let _ = std::fs::remove_file(&db);
+    }
+
+    #[test]
+    fn the_back_button_returns_to_the_list() {
+        let db = temp_db();
+        let id = record_mode(&db, "cpu.mock", Mode::Stress, engine::Pinning::None, completed(), &["whea"], Vec::new());
+        let mut h = HistoryView::new();
+        h.refresh(&db);
+        h.open_detail(&db, id);
+        let ctx = egui::Context::default();
+        page_frame(&ctx, &mut h, &db, Vec::new());
+        let texts = page_frame(&ctx, &mut h, &db, Vec::new());
+        let pos = texts.iter().find(|(t, _)| t == BACK).map(|(_, p)| *p).expect("the Back button");
+        let press = |pressed| egui::Event::PointerButton {
+            pos,
+            button: egui::PointerButton::Primary,
+            pressed,
+            modifiers: Default::default(),
+        };
+        page_frame(&ctx, &mut h, &db, vec![egui::Event::PointerMoved(pos)]);
+        page_frame(&ctx, &mut h, &db, vec![press(true)]);
+        let after = page_frame(&ctx, &mut h, &db, vec![press(false)]);
+        assert_eq!(h.page(), HistoryPage::List);
+        assert!(after.iter().any(|(t, _)| t == "Started"), "the list is drawn in the same frame");
+        let _ = std::fs::remove_file(&db);
+    }
+
+    #[test]
+    fn a_detail_page_without_a_detail_falls_back_to_the_list() {
+        let db = temp_db();
+        record_mode(&db, "cpu.mock", Mode::Stress, engine::Pinning::None, completed(), &["whea"], Vec::new());
+        let mut h = HistoryView::new();
+        h.page = HistoryPage::Detail;
+        let lines = page_lines(&mut h, &db);
+        assert_eq!(h.page(), HistoryPage::List);
+        assert!(has(&lines, "Started") && !has(&lines, BACK), "{lines:?}");
+        let _ = std::fs::remove_file(&db);
+    }
+
+    #[test]
+    fn an_export_result_shows_on_the_detail_page() {
+        let db = temp_db();
+        let id = record_mode(&db, "cpu.mock", Mode::Stress, engine::Pinning::None, completed(), &["whea"], Vec::new());
+        let mut h = HistoryView::new();
+        h.open_detail(&db, id);
+        h.export_result = Some(Err("disk full".to_string()));
+        h.bundle_result = Some(Err("no folder".to_string()));
+        let lines = page_lines(&mut h, &db);
+        assert!(lines.iter().any(|l| l.contains("disk full")), "{lines:?}");
+        assert!(lines.iter().any(|l| l.contains("no folder")), "{lines:?}");
+        // A bundle saved from the detail's Export menu lands in the bundles folder and is reported there too.
+        let dir = std::env::temp_dir().join(format!("stressbench-bundles-{}", uuid::Uuid::new_v4()));
+        h.set_bundles_dir(dir.clone());
+        h.handle_export(&db, Some(export::ExportAction::SaveBundle));
+        assert!(matches!(h.bundle_result(), Some(Ok(_))), "{:?}", h.bundle_result());
+        let lines = page_lines(&mut h, &db);
+        assert!(!lines.iter().any(|l| l.contains("no folder")), "{lines:?}");
+        assert_eq!(h.page(), HistoryPage::Detail);
+        let _ = std::fs::remove_dir_all(&dir);
+        let _ = std::fs::remove_file(&db);
     }
 
     #[test]

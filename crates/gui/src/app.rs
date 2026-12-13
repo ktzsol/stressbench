@@ -13,7 +13,7 @@ use crate::options::{self, Widget};
 use crate::picker;
 use crate::settings::{self, GuiSettings, RunKind, WindowChoice};
 use crate::suite_run::{SuiteProgress, lock_suite, suite_score};
-use crate::theme::{self, ThemeChoice};
+use crate::theme;
 use crate::track_view::{self, TrackView};
 use analysis::bench::{BENCH_REPEATS, BENCHMARKS, run_duration_secs};
 use analysis::units::fmt_score;
@@ -230,7 +230,6 @@ pub struct GuiApp {
     settings_path: Option<std::path::PathBuf>,
     saved: Option<GuiSettings>,
     dirty_since: Option<Instant>,
-    theme: ThemeChoice,
     settings_error: Option<String>,
     /// False when the settings file is unreadable and could not be kept aside: nothing is written over it.
     save_settings: bool,
@@ -565,7 +564,6 @@ impl GuiApp {
             settings_path: None,
             saved: None,
             dirty_since: None,
-            theme: ThemeChoice::System,
             settings_error: None,
             save_settings: true,
             plugin_notices: Vec::new(),
@@ -603,7 +601,6 @@ impl GuiApp {
         self.suite_abort = s.suite_abort.clone();
         self.store_enabled = s.store_enabled;
         self.window = s.window;
-        self.theme = s.theme;
         self.track_reminder_days = s.track_reminder_days;
         self.run_kind = s.run_kind;
         self.selected_suite = s
@@ -710,7 +707,6 @@ impl GuiApp {
     fn settings_snapshot(&self) -> GuiSettings {
         GuiSettings {
             version: 1,
-            theme: self.theme,
             workload_id: self.descriptors.get(self.selected).map(|d| d.id.clone()),
             duration_secs: self.duration_secs,
             cycle_dwell_secs: self.cycle_dwell_secs,
@@ -1229,7 +1225,7 @@ impl GuiApp {
         self.was_running = running;
     }
 
-    /// The navigation bar: view tabs, run state, theme buttons and the settings / startup / track notices.
+    /// The navigation bar: view tabs, run state and the settings / startup / track notices.
     fn nav_bar(&mut self, ui: &mut egui::Ui) {
         ui.horizontal(|ui| {
             let mut clicked = None;
@@ -1254,7 +1250,6 @@ impl GuiApp {
                 ui.weak("● Running");
             }
             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                egui::global_theme_preference_buttons(ui);
                 if let Some(msg) = &self.settings_error {
                     let clear = ui.small_button("✕").clicked();
                     let first = msg.lines().next().unwrap_or_default();
@@ -1568,7 +1563,7 @@ impl GuiApp {
     /// Suite mode of the setup form: suite picker, step list with pre-checks, label and Advanced.
     fn suite_form(&mut self, ui: &mut egui::Ui) {
         self.ensure_suite_checks();
-        let names: Vec<String> = self.suites.iter().map(|l| l.def.name.clone()).collect();
+        let names: Vec<String> = self.suites.iter().map(|l| l.def.title().to_string()).collect();
         ui.horizontal(|ui| {
             ui.label("Suite");
             let shown = names.get(self.selected_suite).map_or("(none)", String::as_str);
@@ -1681,21 +1676,22 @@ impl GuiApp {
         self.abort_section(ui, false);
     }
 
-    /// The tab row at the top of the setup form: one tab per workload category, then "Suites".
+    /// The tile row at the top of the setup form: one tile per workload category, then "Suites".
     fn run_tabs(&mut self, ui: &mut egui::Ui) {
         let groups = picker::group_workloads(&self.descriptors, &self.plugin_labels);
-        let shown = self.shown_category();
-        let on_workloads = self.run_kind == RunKind::Workload;
-        ui.horizontal_wrapped(|ui| {
-            for (c, _) in &groups {
-                if ui.selectable_label(on_workloads && Some(*c) == shown, c.label()).clicked() {
-                    self.pick_category(*c);
-                }
+        let mut items: Vec<(&str, Option<&str>)> = groups.iter().map(|(c, _)| (c.label(), None)).collect();
+        items.push(("Suites", None));
+        let selected = if self.run_kind == RunKind::Suite {
+            Some(groups.len())
+        } else {
+            self.shown_category().and_then(|s| groups.iter().position(|(c, _)| *c == s))
+        };
+        if let Some(i) = theme::choice_tiles(ui, "run-kind", &items, selected) {
+            match groups.get(i) {
+                Some((c, _)) => self.pick_category(*c),
+                None => self.run_kind = RunKind::Suite,
             }
-            if ui.selectable_label(!on_workloads, "Suites").clicked() {
-                self.run_kind = RunKind::Suite;
-            }
-        });
+        }
         ui.separator();
     }
 
@@ -1992,7 +1988,6 @@ fn volume_picker(
 
 impl eframe::App for GuiApp {
     fn logic(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
-        self.theme = theme::current(ctx);
         self.persist_settings(ctx);
         self.poll_controller();
         let running = self.ctrl.is_running();
@@ -3002,6 +2997,58 @@ mod tests {
         a.ensure_suite_checks();
         let r = a.start_blocker().expect("the benchmark step is invalid");
         assert!(r.starts_with("Step 2 is invalid"), "{r}");
+        a.ctrl.shutdown();
+    }
+
+    #[test]
+    fn the_stress_page_picks_its_hardware_from_one_tile_row() {
+        use crate::monitor::test_text::{assert_tile_selection, rendered_shapes};
+        let mut a = app();
+        let groups = picker::group_workloads(&a.descriptors, &a.plugin_labels);
+        let mut names: Vec<&str> = groups.iter().map(|(c, _)| c.label()).collect();
+        assert_eq!(names.first(), Some(&"CPU"), "{names:?}");
+        names.push("Suites");
+        let suites = names.len() - 1;
+        a.run_kind = RunKind::Workload;
+        let shown = a.shown_category().and_then(|s| groups.iter().position(|(c, _)| *c == s));
+        assert!(shown.is_some());
+        let p = rendered_shapes(1000.0, |ui| a.setup_form(ui));
+        assert_tile_selection(&p, &names, shown);
+        a.run_kind = RunKind::Suite;
+        let p = rendered_shapes(1000.0, |ui| a.setup_form(ui));
+        assert_tile_selection(&p, &names, Some(suites));
+        // Picking a category from the tiles leaves the suites and marks that tile.
+        if let Some(other) = groups.iter().position(|(c, _)| Some(*c) != a.shown_category()) {
+            a.pick_category(groups[other].0);
+            let p = rendered_shapes(1000.0, |ui| a.setup_form(ui));
+            assert_tile_selection(&p, &names, Some(other));
+        }
+        a.ctrl.shutdown();
+    }
+
+    #[test]
+    fn the_suite_picker_shows_titles_and_keeps_ids() {
+        let mut a = app();
+        let quick = a.suites.iter().position(|l| l.def.name == "quick-check").expect("quick-check is offered");
+        a.selected_suite = quick;
+        let lines = page_text(1000.0, |ui| a.suite_form(ui));
+        assert!(has_line(&lines, "Quick"), "{lines:?}");
+        assert!(!lines.iter().any(|l| l.contains("quick-check")), "{lines:?}");
+        // The id is what is saved and restored.
+        assert_eq!(a.settings_snapshot().suite_name.as_deref(), Some("quick-check"));
+        a.ctrl.shutdown();
+    }
+
+    #[test]
+    fn the_bench_page_marks_the_selected_benchmark_tile() {
+        use crate::monitor::test_text::{assert_tile_selection, rendered_shapes};
+        let mut a = app();
+        let names = ["CPU", "Memory", "GPU", "Storage"];
+        for selected in [0, 2, 3] {
+            a.bench.selected = selected;
+            let p = rendered_shapes(1000.0, |ui| a.bench_view(ui));
+            assert_tile_selection(&p, &names, Some(selected));
+        }
         a.ctrl.shutdown();
     }
 

@@ -81,7 +81,7 @@ fn step_row(s: &SuiteStepReport) -> Vec<String> {
 
 pub(crate) fn suite_blocks(r: &SuiteReport, meta: &Meta) -> (String, Vec<Block>) {
     let row = &r.suite;
-    let title = format!("Stressbench suite #{} — {}", row.id, row.name);
+    let title = format!("Stressbench suite #{} — {}", row.id, suite::title(&row.name));
     let mut b = vec![Block::Title(title.clone()), Block::Heading("Suite".into())];
     let mut kv = vec![("Label".to_string(), store::label_text(&row.label).to_string())];
     if let Some(d) = r.def.as_ref().map(|d| d.description.trim()).filter(|d| !d.is_empty()) {

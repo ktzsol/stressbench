@@ -1,48 +1,5 @@
-//! Theme preference and semantic colours that follow the active egui visuals.
+//! Semantic colours for the dark visuals the app always runs with, and the shared tile-button row.
 use eframe::egui;
-
-/// User-selectable theme.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, serde::Serialize, serde::Deserialize)]
-#[serde(rename_all = "snake_case")]
-pub enum ThemeChoice {
-    /// Follow the OS.
-    #[default]
-    System,
-    /// Always dark.
-    Dark,
-    /// Always light.
-    Light,
-}
-
-impl ThemeChoice {
-    /// The egui equivalent.
-    pub fn to_egui(self) -> egui::ThemePreference {
-        match self {
-            Self::System => egui::ThemePreference::System,
-            Self::Dark => egui::ThemePreference::Dark,
-            Self::Light => egui::ThemePreference::Light,
-        }
-    }
-
-    /// From the egui preference.
-    pub fn from_egui(p: egui::ThemePreference) -> Self {
-        match p {
-            egui::ThemePreference::System => Self::System,
-            egui::ThemePreference::Dark => Self::Dark,
-            egui::ThemePreference::Light => Self::Light,
-        }
-    }
-}
-
-/// Applies the preference to the context.
-pub fn apply(ctx: &egui::Context, choice: ThemeChoice) {
-    ctx.set_theme(choice.to_egui());
-}
-
-/// Reads the current preference back from the context.
-pub fn current(ctx: &egui::Context) -> ThemeChoice {
-    ThemeChoice::from_egui(ctx.options(|o| o.theme_preference))
-}
 
 /// Error text colour.
 pub fn error(ui: &egui::Ui) -> egui::Color32 {
@@ -54,14 +11,14 @@ pub fn warn(ui: &egui::Ui) -> egui::Color32 {
     ui.visuals().warn_fg_color
 }
 
-/// Pass colour: a finished run with zero errors whose hardware-error check ran. Readable on both themes.
-pub fn pass(ui: &egui::Ui) -> egui::Color32 {
-    pass_colour(ui.visuals().dark_mode)
+/// Pass colour: a finished run with zero errors whose hardware-error check ran.
+pub fn pass(_ui: &egui::Ui) -> egui::Color32 {
+    pass_colour()
 }
 
-/// The pass colour for a dark or light background.
-pub fn pass_colour(dark_mode: bool) -> egui::Color32 {
-    if dark_mode { egui::Color32::from_rgb(110, 200, 120) } else { egui::Color32::from_rgb(25, 120, 50) }
+/// The pass colour on the dark background.
+pub fn pass_colour() -> egui::Color32 {
+    egui::Color32::from_rgb(110, 200, 120)
 }
 
 /// De-emphasised colour.
@@ -79,14 +36,11 @@ pub fn primary_button(ui: &egui::Ui, text: &str) -> egui::Button<'static> {
 
 /// Fill colour of a per-core grid cell for a verdict.
 pub fn core_verdict(ui: &egui::Ui, v: store::CoreVerdict) -> egui::Color32 {
-    let dark = ui.visuals().dark_mode;
     match v {
         store::CoreVerdict::Errors => error(ui),
         store::CoreVerdict::Suspect => warn(ui),
-        store::CoreVerdict::Stretched if dark => egui::Color32::from_rgb(205, 185, 60),
-        store::CoreVerdict::Stretched => egui::Color32::from_rgb(150, 120, 0),
-        store::CoreVerdict::Clean if dark => egui::Color32::from_rgb(70, 160, 90),
-        store::CoreVerdict::Clean => egui::Color32::from_rgb(40, 140, 70),
+        store::CoreVerdict::Stretched => egui::Color32::from_rgb(205, 185, 60),
+        store::CoreVerdict::Clean => egui::Color32::from_rgb(70, 160, 90),
         store::CoreVerdict::NotTested => ui.visuals().widgets.noninteractive.bg_fill,
     }
 }
@@ -94,7 +48,7 @@ pub fn core_verdict(ui: &egui::Ui, v: store::CoreVerdict) -> egui::Color32 {
 /// Number of distinct series colours.
 pub const SERIES_LEN: usize = 6;
 
-const DARK_SERIES: [egui::Color32; SERIES_LEN] = [
+const SERIES: [egui::Color32; SERIES_LEN] = [
     egui::Color32::from_rgb(90, 160, 240),
     egui::Color32::from_rgb(240, 150, 70),
     egui::Color32::from_rgb(110, 200, 120),
@@ -103,25 +57,78 @@ const DARK_SERIES: [egui::Color32; SERIES_LEN] = [
     egui::Color32::from_rgb(200, 190, 90),
 ];
 
-const LIGHT_SERIES: [egui::Color32; SERIES_LEN] = [
-    egui::Color32::from_rgb(20, 100, 200),
-    egui::Color32::from_rgb(200, 100, 10),
-    egui::Color32::from_rgb(30, 140, 50),
-    egui::Color32::from_rgb(190, 40, 80),
-    egui::Color32::from_rgb(110, 60, 180),
-    egui::Color32::from_rgb(140, 125, 0),
-];
-
-/// Categorical series colour `i` (wraps), tuned for a dark or light background.
-pub fn series(i: usize, dark_mode: bool) -> egui::Color32 {
-    let p = if dark_mode { &DARK_SERIES } else { &LIGHT_SERIES };
-    p[i % SERIES_LEN]
+/// Categorical series colour `i` (wraps).
+pub fn series(i: usize) -> egui::Color32 {
+    SERIES[i % SERIES_LEN]
 }
 
 /// Colour of a limit line that has no paired sensor (aggregated groups, unpaired limits); distinct from every
 /// `series` colour.
-pub fn limit(dark_mode: bool) -> egui::Color32 {
-    if dark_mode { egui::Color32::from_rgb(170, 170, 170) } else { egui::Color32::from_rgb(110, 110, 110) }
+pub fn limit() -> egui::Color32 {
+    egui::Color32::from_rgb(170, 170, 170)
+}
+
+/// Tiles per row of [`choice_tiles`].
+const TILES_PER_ROW: usize = 4;
+/// Height of a choice tile.
+const TILE_HEIGHT: f32 = 40.0;
+
+/// A row of equal-width selectable tiles drawn in the card style (the `Frame::group` look): 4 tiles per row, the
+/// selected one in the accent colours. `items` is (text, optional hover text). Returns the index clicked this frame,
+/// also when that tile is already selected. A disabled `ui` draws the tiles faded (its painter already fades) and
+/// never reports a click.
+pub(crate) fn choice_tiles(
+    ui: &mut egui::Ui,
+    id_salt: &str,
+    items: &[(&str, Option<&str>)],
+    selected: Option<usize>,
+) -> Option<usize> {
+    let mut clicked = None;
+    ui.push_id(id_salt, |ui| {
+        ui.vertical(|ui| {
+            let gap = ui.spacing().item_spacing.x;
+            let width = ((ui.available_width() - (TILES_PER_ROW - 1) as f32 * gap) / TILES_PER_ROW as f32).max(56.0);
+            for (row, chunk) in items.chunks(TILES_PER_ROW).enumerate() {
+                ui.horizontal(|ui| {
+                    for (k, (text, hover)) in chunk.iter().enumerate() {
+                        let i = row * TILES_PER_ROW + k;
+                        if tile(ui, egui::vec2(width, TILE_HEIGHT), text, *hover, selected == Some(i)) {
+                            clicked = Some(i);
+                        }
+                    }
+                });
+            }
+        });
+    });
+    clicked
+}
+
+/// One tile of [`choice_tiles`]; true when it was clicked.
+fn tile(ui: &mut egui::Ui, size: egui::Vec2, text: &str, hover: Option<&str>, is_selected: bool) -> bool {
+    let (rect, resp) = ui.allocate_exact_size(size, egui::Sense::click());
+    resp.widget_info(|| egui::WidgetInfo::selected(egui::Role::Button, ui.is_enabled(), is_selected, text));
+    if ui.is_rect_visible(rect) {
+        let v = ui.visuals();
+        let radius = v.widgets.noninteractive.corner_radius;
+        let (fill, stroke, colour) = if is_selected {
+            (v.selection.bg_fill, v.selection.stroke, v.selection.stroke.color)
+        } else if resp.hovered() {
+            (v.widgets.hovered.weak_bg_fill, v.widgets.hovered.bg_stroke, v.widgets.inactive.text_color())
+        } else {
+            (v.faint_bg_color, v.widgets.noninteractive.bg_stroke, v.widgets.inactive.text_color())
+        };
+        let font = egui::TextStyle::Button.resolve(ui.style());
+        let painter = ui.painter();
+        painter.rect_filled(rect, radius, fill);
+        painter.rect_stroke(rect, radius, stroke, egui::StrokeKind::Inside);
+        let galley = painter.layout(text.to_string(), font, colour, rect.width() - 8.0);
+        painter.galley(rect.center() - galley.size() / 2.0, galley, colour);
+    }
+    let clicked = resp.clicked();
+    if let Some(h) = hover {
+        resp.on_hover_text(h);
+    }
+    clicked
 }
 
 #[cfg(test)]
@@ -130,26 +137,15 @@ mod tests {
 
     #[test]
     fn limit_differs_from_series() {
-        for d in [true, false] {
-            for i in 0..SERIES_LEN {
-                assert_ne!(limit(d), series(i, d));
-            }
-        }
-    }
-
-    #[test]
-    fn choice_round_trips_egui() {
-        for c in [ThemeChoice::System, ThemeChoice::Dark, ThemeChoice::Light] {
-            assert_eq!(ThemeChoice::from_egui(c.to_egui()), c);
+        for i in 0..SERIES_LEN {
+            assert_ne!(limit(), series(i));
         }
     }
 
     #[test]
     fn series_wraps() {
-        for d in [true, false] {
-            for i in 0..SERIES_LEN {
-                assert_eq!(series(i + SERIES_LEN, d), series(i, d));
-            }
+        for i in 0..SERIES_LEN {
+            assert_eq!(series(i + SERIES_LEN), series(i));
         }
     }
 
@@ -168,23 +164,89 @@ mod tests {
     }
 
     #[test]
-    fn pass_is_readable_on_both_themes() {
-        assert!(contrast(pass_colour(true), egui::Visuals::dark().panel_fill) >= 4.5);
-        assert!(contrast(pass_colour(false), egui::Visuals::light().panel_fill) >= 4.5);
+    fn pass_is_readable_on_the_dark_panel() {
+        assert!(contrast(pass_colour(), egui::Visuals::dark().panel_fill) >= 4.5);
     }
 
     #[test]
     fn pass_differs_from_error_and_warn() {
-        for (dark, v) in [(true, egui::Visuals::dark()), (false, egui::Visuals::light())] {
-            assert_ne!(pass_colour(dark), v.error_fg_color);
-            assert_ne!(pass_colour(dark), v.warn_fg_color);
+        let v = egui::Visuals::dark();
+        assert_ne!(pass_colour(), v.error_fg_color);
+        assert_ne!(pass_colour(), v.warn_fg_color);
+    }
+
+    const ITEMS: [(&str, Option<&str>); 6] =
+        [("CPU", None), ("Memory", Some("RAM")), ("GPU", None), ("Storage", None), ("System", None), ("Suites", None)];
+
+    /// One frame of `choice_tiles` (tile 1 selected) with the given pointer events: the click it reported and the
+    /// centre of every painted tile label.
+    fn frame(
+        ctx: &egui::Context,
+        events: Vec<egui::Event>,
+        enabled: bool,
+    ) -> (Option<usize>, Vec<(String, egui::Pos2)>) {
+        let input = egui::RawInput {
+            screen_rect: Some(egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(800.0, 600.0))),
+            events,
+            ..Default::default()
+        };
+        let mut clicked = None;
+        let out = ctx.run_ui(input, |ui| {
+            if !enabled {
+                ui.disable();
+            }
+            clicked = choice_tiles(ui, "tiles", &ITEMS, Some(1));
+        });
+        let mut labels = Vec::new();
+        for c in &out.shapes {
+            if let egui::Shape::Text(t) = &c.shape {
+                labels.push((t.galley.text().to_string(), t.pos + t.galley.rect.center().to_vec2()));
+            }
         }
+        out.drop_without_applying_deltas();
+        (clicked, labels)
+    }
+
+    fn button(pos: egui::Pos2, pressed: bool) -> egui::Event {
+        egui::Event::PointerButton { pos, button: egui::PointerButton::Primary, pressed, modifiers: Default::default() }
+    }
+
+    /// Hover, press and release over the label `target`; the click reported by every frame.
+    fn click_on(target: &str, enabled: bool) -> Vec<Option<usize>> {
+        let ctx = egui::Context::default();
+        let (_, labels) = frame(&ctx, Vec::new(), enabled);
+        let (_, labels2) = frame(&ctx, Vec::new(), enabled);
+        assert_eq!(labels, labels2);
+        let pos = labels.iter().find(|(t, _)| t == target).map(|(_, p)| *p).expect("label painted");
+        vec![
+            frame(&ctx, vec![egui::Event::PointerMoved(pos)], enabled).0,
+            frame(&ctx, vec![button(pos, true)], enabled).0,
+            frame(&ctx, vec![button(pos, false)], enabled).0,
+        ]
     }
 
     #[test]
-    fn palettes_differ() {
-        for i in 0..SERIES_LEN {
-            assert_ne!(series(i, true), series(i, false));
-        }
+    fn tiles_are_painted_in_order_four_to_a_row() {
+        let ctx = egui::Context::default();
+        let (_, labels) = frame(&ctx, Vec::new(), true);
+        let names: Vec<&str> = labels.iter().map(|(t, _)| t.as_str()).collect();
+        assert_eq!(names, ["CPU", "Memory", "GPU", "Storage", "System", "Suites"]);
+        let y = |i: usize| labels[i].1.y;
+        assert!(labels[0].1.x < labels[1].1.x && labels[1].1.x < labels[3].1.x);
+        assert!((y(0) - y(3)).abs() < 0.5, "first four share a row");
+        assert!(y(4) > y(3) + 20.0, "the fifth starts a second row");
+        assert!((labels[0].1.x - labels[4].1.x).abs() < 0.5, "rows align");
+    }
+
+    #[test]
+    fn a_click_returns_the_tile_index_also_when_selected() {
+        assert_eq!(click_on("GPU", true), [None, None, Some(2)]);
+        assert_eq!(click_on("Memory", true), [None, None, Some(1)], "tile 1 is the selected one");
+        assert_eq!(click_on("Suites", true), [None, None, Some(5)]);
+    }
+
+    #[test]
+    fn a_disabled_ui_never_reports_a_click() {
+        assert_eq!(click_on("GPU", false), [None, None, None]);
     }
 }

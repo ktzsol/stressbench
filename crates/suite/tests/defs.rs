@@ -53,6 +53,18 @@ fn builtins_parse_and_validate_ok() {
 }
 
 #[test]
+fn builtin_titles_are_pinned_and_other_names_map_to_themselves() {
+    let all = suite::builtin();
+    let titles: Vec<&str> = all.iter().map(|d| d.title()).collect();
+    assert_eq!(titles, ["Quick", "Overnight", "baseline", "Transitions", "Thermal"]);
+    assert_eq!(suite::title("thermal-soak"), "Thermal");
+    assert_eq!(suite::title("my-suite"), "my-suite");
+    assert_eq!(suite::title(""), "");
+    let user = parse(&one_step(r#"{"workload": "cpu.heat"}"#)).expect("user suite");
+    assert_eq!(user.title(), "t");
+}
+
+#[test]
 fn json_round_trip() {
     for d in suite::builtin() {
         assert_eq!(SuiteDef::from_json(&d.to_json(), "rt").expect("parse"), d);

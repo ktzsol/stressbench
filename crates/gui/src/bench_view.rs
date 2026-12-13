@@ -2,6 +2,7 @@
 //! live monitor header and the History detail read the same texts).
 use crate::drives;
 use crate::monitor::{self, HERO_SIZE, TILE_SIZE};
+use crate::theme;
 use analysis::bench::{BENCH_REPEATS, BENCHMARKS, BenchDef, PART_SECS, run_duration_secs};
 use analysis::units::{fmt_rate, fmt_score};
 use eframe::egui;
@@ -155,6 +156,12 @@ pub(crate) fn result_texts(headlines: &[Headline], overall: &RunScore, parts: &[
     ResultTexts { banner: None, tiles, parts: rows }
 }
 
+/// Whether `texts` carries a " *" mark that no "* <reason>" note explains (the History detail then needs the legend).
+pub(crate) fn has_unexplained_mark(texts: &ResultTexts) -> bool {
+    texts.tiles.iter().any(|t| t.value.contains(" *") && !t.note.as_deref().is_some_and(|n| n.starts_with("* ")))
+        || texts.parts.iter().any(|row| row.iter().any(|c| c.contains(" *")))
+}
+
 /// Draws the banner or the tiles of `texts` into the current row (the caller provides the wrapping row; the headline
 /// tiles are the big ones, Overall the smaller secondary one).
 pub(crate) fn result_tiles(ui: &mut egui::Ui, texts: &ResultTexts) {
@@ -218,12 +225,12 @@ pub(crate) fn setup_form(
     label: &mut String,
     store_enabled: &mut bool,
 ) {
-    for (i, (name, hover)) in lineup().into_iter().enumerate() {
-        if ui.selectable_label(state.selected == i, name).on_hover_text(hover).clicked() && state.selected != i {
-            state.selected = i;
-            // Entering the storage benchmark re-lists the drives (free space and removable drives change).
-            *volumes = None;
-        }
+    let items: Vec<(&str, Option<&str>)> = lineup().into_iter().map(|(name, hover)| (name, Some(hover))).collect();
+    let clicked = theme::choice_tiles(ui, "bench-pick", &items, Some(state.selected));
+    if let Some(i) = clicked.filter(|&i| i != state.selected) {
+        state.selected = i;
+        // Entering the storage benchmark re-lists the drives (free space and removable drives change).
+        *volumes = None;
     }
     let def = state.def();
     monitor::card(ui, |ui| {
@@ -311,6 +318,26 @@ mod tests {
         }
         assert_eq!(about_minutes(analysis::bench::bench_def("bench.gpu").unwrap()), "About 3 min");
         assert_eq!(about_minutes(analysis::bench::bench_def("bench.cpu").unwrap()), "About 4 min");
+    }
+
+    #[test]
+    fn a_mark_needs_the_legend_only_when_no_note_explains_it() {
+        let tile = |value: &str, note: Option<&str>| ResultTile {
+            caption: "CPU".into(),
+            value: value.into(),
+            note: note.map(str::to_string),
+            hover: None,
+            overall: false,
+        };
+        let texts = |tiles: Vec<ResultTile>, parts: Vec<PartRow>| ResultTexts { banner: None, tiles, parts };
+        assert!(!has_unexplained_mark(&texts(vec![tile("1,000", None)], Vec::new())));
+        assert!(!has_unexplained_mark(&texts(vec![tile("1,000 *", Some("* errors"))], Vec::new())));
+        assert!(has_unexplained_mark(&texts(vec![tile("1,000 *", None)], Vec::new())));
+        assert!(has_unexplained_mark(&texts(vec![tile("1,000 *", Some("errors"))], Vec::new())));
+        assert!(has_unexplained_mark(&texts(Vec::new(), vec![["a".into(), "b".into(), "9 *".into()]])));
+        // The texts a caveated score produces always carry their own note.
+        let heads = [headline("cpu", "CPU", scored(10_000.0, vec![Caveat::Errors]))];
+        assert!(!has_unexplained_mark(&result_texts(&heads, &scored(10_000.0, vec![Caveat::Errors]), &[])));
     }
 
     #[test]

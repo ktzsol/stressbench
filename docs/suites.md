@@ -143,7 +143,7 @@ failed pre-flight or bad arguments exit with 1.
 
 ### In the GUI
 
-The Stress page can run a suite too: choose the "Suites" tab, next to the workload category tabs at the top of the
+The Stress page can run a suite too: choose the "Suites" tile, next to the workload category tiles at the top of the
 form, and pick a built-in or user suite (Reload rescans the user suite folder). The step list shows each step with its
 pre-check (an optional step whose workload is missing shows "skipped", an invalid step blocks Start). Start runs the
 same pre-flight as `suite run`. The abort settings of a single run do not apply to suites; "Extra abort limits" in
@@ -179,24 +179,29 @@ run, so it shows `not_run`.
 
 ## Built-in suites
 
-| Suite              | Steps | About  | Content |
-|--------------------|-------|--------|---------|
-| `quick-check`      | 4     | 15 min | `cpu.heat` 3 min; `mem.stability` 5 min; `gpu.compute` (FP32) 3 min (optional); `cpu.heat` core cycle, 4 min at 15 s per core. |
-| `overnight-soak`   | 5     | 8 h    | `cpu.heat` 2 h; `mem.stability` 2 h; `cpu.clock` (method `mix`) 1 h; `gpu.compute` (FP32) 1 h (optional); `cpu.heat` core cycle 2 h at 60 s per core. |
-| `baseline`         | 6     | 6 min  | Bench, 3 repeats of 20 s each, label `baseline`, continues after a failure: `cpu.heat`, `cpu.clock` (method `hash`), `mem.bandwidth`, `mem.latency`, `gpu.compute` (FP32, optional), `gpu.vram` (optional). |
-| `transition-check` | 2     | 13 min | Idle↔load schedule (default load 250 ms, idles 2 ms, 20 ms, 200 ms, 2 s): `cpu.heat` all threads 5 min; `cpu.clock` (method `hash`) core cycle, 8 min at 30 s per core. |
-| `thermal-soak`     | 2     | 74 min | Label `thermal-soak`; each step 2 min idle baseline, 30 min load, 5 min cooldown: `cpu.heat`; `gpu.compute` (FP32, optional). |
+The app and the command line's messages show a built-in suite by its title (Quick, Overnight, Transitions,
+Thermal). The id in backticks is what `suite run` and `suite show` use, and it does not change. `suite list`
+prints the title in a column after the id (empty when it equals the id), and `suite list --json` has a `title` key
+next to `name`.
+
+| Suite                            | Steps | About  | Content |
+|----------------------------------|-------|--------|---------|
+| Quick (`quick-check`)            | 4     | 15 min | `cpu.heat` 3 min; `mem.stability` 5 min; `gpu.compute` (FP32) 3 min (optional); `cpu.heat` core cycle, 4 min at 15 s per core. |
+| Overnight (`overnight-soak`)     | 5     | 8 h    | `cpu.heat` 2 h; `mem.stability` 2 h; `cpu.clock` (method `mix`) 1 h; `gpu.compute` (FP32) 1 h (optional); `cpu.heat` core cycle 2 h at 60 s per core. |
+| `baseline`                       | 6     | 6 min  | Bench, 3 repeats of 20 s each, label `baseline`, continues after a failure: `cpu.heat`, `cpu.clock` (method `hash`), `mem.bandwidth`, `mem.latency`, `gpu.compute` (FP32, optional), `gpu.vram` (optional). |
+| Transitions (`transition-check`) | 2     | 13 min | Idle↔load schedule (default load 250 ms, idles 2 ms, 20 ms, 200 ms, 2 s): `cpu.heat` all threads 5 min; `cpu.clock` (method `hash`) core cycle, 8 min at 30 s per core. |
+| Thermal (`thermal-soak`)         | 2     | 74 min | Label `thermal-soak`; each step 2 min idle baseline, 30 min load, 5 min cooldown: `cpu.heat`; `gpu.compute` (FP32, optional). |
 
 `baseline` is for the command line only (`stressbench suite run baseline` runs it in bench mode as above): the app does
 not list it. In the app, run the benchmarks from the Bench page (see [benchmarks.md](benchmarks.md)); earlier
 `baseline` runs stay visible in History and Track.
 
-The 4 minute core cycle of `quick-check` at 15 s per core covers 16 cores. For a CPU with more cores, copy the preset
-into a user suite and raise that step's `duration`.
+The 4 minute core cycle of the Quick suite (`quick-check`) at 15 s per core covers 16 cores. For a CPU with more
+cores, copy the preset into a user suite and raise that step's `duration`.
 
-The 8 minute core cycle of `transition-check` covers 16 cores (copy the preset and raise `duration` for more). At 30 s
-per core each core gets about 38 load steps (one schedule cycle is about 3.2 s), about 9 of them after a 2 s idle.
-With the default 500 ms telemetry the per-core clock and voltage columns of its core map are mostly empty (a tick
+The 8 minute core cycle of the Transitions suite (`transition-check`) covers 16 cores (copy the preset and raise
+`duration` for more). At 30 s per core each core gets about 38 load steps (one schedule cycle is about 3.2 s), about 9
+of them after a 2 s idle. With the default 500 ms telemetry the per-core clock and voltage columns of its core map are mostly empty (a tick
 counts only when it is at least 90% load), but verify failures and errors are still attributed to the core they ran on.
 
 ## Example

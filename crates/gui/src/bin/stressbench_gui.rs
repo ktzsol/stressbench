@@ -9,7 +9,6 @@ use gui::app::{GuiApp, SMOKE_EXIT, SmokeOpts};
 use gui::args::{GuiArgs, parse_args};
 use gui::controller::{self, RunController, startup_registry};
 use gui::settings;
-use gui::theme;
 use std::sync::atomic::Ordering;
 
 fn main() {
@@ -66,6 +65,8 @@ fn main() {
         "Stressbench",
         opts,
         Box::new(move |cc| {
+            // The app is dark only: nothing follows the system theme or offers a switch.
+            cc.egui_ctx.set_theme(egui::ThemePreference::Dark);
             let font_warnings = gui::fonts::install(&cc.egui_ctx);
             let mut notices = notices;
             for w in font_warnings {
@@ -79,7 +80,6 @@ fn main() {
             }
             let path = settings::settings_path();
             let startup = settings::load_for_startup(&path);
-            theme::apply(&cc.egui_ctx, startup.settings.theme);
             let mut app = app.with_settings(startup.settings, path);
             if let Some(msg) = startup.warning {
                 app = app.with_settings_error(msg);

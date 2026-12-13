@@ -107,7 +107,7 @@ pub fn run(cmd: SuiteCmd, db: &Path) -> Result<u8, String> {
                 Ok(0)
             } else {
                 let bad = checks.iter().filter(|c| matches!(c, StepCheck::Invalid(_))).count();
-                Err(format!("suite '{}': {bad} invalid step(s)", def.name))
+                Err(format!("suite '{}': {bad} invalid step(s)", def.title()))
             }
         }
         SuiteCmd::Run(a) => {
@@ -159,6 +159,7 @@ pub(crate) fn render_list(loaded: &[Loaded], json: bool) -> String {
                 let (d, lower) = l.def.estimated();
                 serde_json::json!({
                     "name": l.def.name,
+                    "title": l.def.title(),
                     "description": l.def.description,
                     "steps": l.def.steps.len(),
                     "estimate_s": d.as_secs(),
@@ -172,11 +173,12 @@ pub(crate) fn render_list(loaded: &[Loaded], json: bool) -> String {
             .collect();
         return serde_json::to_string_pretty(&rows).unwrap_or_else(|_| "[]".to_string());
     }
-    let rows: Vec<[String; 5]> = loaded
+    let rows: Vec<[String; 6]> = loaded
         .iter()
         .map(|l| {
             [
                 l.def.name.clone(),
+                if l.def.title() == l.def.name { String::new() } else { l.def.title().to_string() },
                 l.def.steps.len().to_string(),
                 estimate_text(&l.def),
                 source_text(&l.source),
@@ -184,7 +186,7 @@ pub(crate) fn render_list(loaded: &[Loaded], json: bool) -> String {
             ]
         })
         .collect();
-    let mut widths = [0usize; 4];
+    let mut widths = [0usize; 5];
     for r in &rows {
         for (w, c) in widths.iter_mut().zip(r.iter()) {
             *w = (*w).max(c.chars().count());
@@ -193,8 +195,8 @@ pub(crate) fn render_list(loaded: &[Loaded], json: bool) -> String {
     let pad = |s: &str, w: usize| format!("{s}{}", " ".repeat(w.saturating_sub(s.chars().count())));
     rows.iter()
         .map(|r| {
-            let cells: Vec<String> = (0..4).map(|i| pad(&r[i], widths[i])).collect();
-            format!("{}  {}", cells.join("  "), r[4]).trim_end().to_string()
+            let cells: Vec<String> = (0..5).map(|i| pad(&r[i], widths[i])).collect();
+            format!("{}  {}", cells.join("  "), r[5]).trim_end().to_string()
         })
         .collect::<Vec<_>>()
         .join("\n")
@@ -216,7 +218,7 @@ pub(crate) fn render_validate(def: &SuiteDef, checks: &[StepCheck], device_note:
     let invalid = checks.iter().any(|c| matches!(c, StepCheck::Invalid(_)));
     if !invalid {
         let skipped = checks.iter().filter(|c| matches!(c, StepCheck::Skipped(_))).count();
-        lines.push(format!("suite '{}': valid ({skipped} skipped)", def.name));
+        lines.push(format!("suite '{}': valid ({skipped} skipped)", def.title()));
     }
     (lines.join("\n"), !invalid)
 }
@@ -290,7 +292,7 @@ pub(crate) fn render_summary(
     let wall = humantime::format_duration(Duration::from_secs(s.wall_s.round() as u64));
     let mut lines = vec![format!(
         "suite {}: {} in {wall}{}",
-        def.name,
+        def.title(),
         suite::status_text(s.status),
         suite_id.map_or(String::new(), |id| format!(" (suite id {id})"))
     )];
@@ -379,9 +381,9 @@ pub(crate) fn run_suite(a: SuiteRunArgs, db: &Path, slot: &CancelSlot) -> Result
     if bad > 0 {
         let (text, _) = render_validate(&def, &checks, false);
         println!("{text}");
-        return Err(format!("suite '{}': {bad} invalid step(s)", def.name));
+        return Err(format!("suite '{}': {bad} invalid step(s)", def.title()));
     }
-    eprintln!("suite {}: {n} step(s), estimated {}", def.name, estimate_text(&def));
+    eprintln!("suite {}: {n} step(s), estimated {}", def.title(), estimate_text(&def));
     if slot.pressed() {
         eprintln!("suite cancelled before its first step");
         return Ok(130);
@@ -706,10 +708,16 @@ mod tests {
         }
         assert_eq!(text.lines().count(), 5);
         assert!(text.contains("built-in"));
+        let first = text.lines().next().expect("row");
+        assert_eq!(first.split_whitespace().take(3).collect::<Vec<_>>(), ["quick-check", "Quick", "4"], "{first}");
+        let baseline = text.lines().nth(2).expect("row");
+        assert!(!baseline.contains("baseline  baseline"), "{baseline}");
         let v: serde_json::Value = serde_json::from_str(&render_list(&loaded, true)).expect("json");
         let rows = v.as_array().expect("array");
         assert_eq!(rows.len(), 5);
         assert_eq!(rows[0]["name"], "quick-check");
+        assert_eq!(rows[0]["title"], "Quick");
+        assert_eq!(rows[2]["title"], "baseline");
         assert_eq!(rows[0]["source"], "builtin");
         assert_eq!(rows[0]["steps"], 4);
         assert_eq!(rows[0]["estimate_s"], 15 * 60);
@@ -731,7 +739,7 @@ mod tests {
         assert!(valid, "{text}");
         assert!(text.contains("  1  cpu.heat  ok"), "{text}");
         assert!(text.contains("is detected when its step starts"), "{text}");
-        assert!(text.ends_with("suite 'quick-check': valid (0 skipped)"), "{text}");
+        assert!(text.ends_with("suite 'Quick': valid (0 skipped)"), "{text}");
 
         let bad = SuiteDef::from_json(
             r#"{"name": "bad", "steps": [{"workload": "nope.nothing"}, {"workload": "nope.nothing", "optional": true}]}"#,
@@ -887,6 +895,8 @@ mod tests {
         assert_eq!(render_summary(&def, &s, Some(4), &scores), expected);
         s.status = engine::RunStatus::CompletedWithErrors;
         assert!(render_summary(&def, &s, None, &[]).starts_with("suite demo: completed_with_errors in 2m 5s\n"));
+        let quick = suite::builtin().remove(0);
+        assert!(render_summary(&quick, &s, None, &[]).starts_with("suite Quick: completed_with_errors"));
         // A scoreless benchmark step blocks the composite and says which one.
         let text = render_summary(&def, &s, None, &[None, None, None]);
         assert!(text.ends_with("suite score: — (CPU FFT: no result)"), "{text}");

@@ -1,6 +1,5 @@
 //! Persisted GUI settings (JSON next to the run database).
 use crate::controller::default_db_path;
-use crate::theme::ThemeChoice;
 use std::path::{Path, PathBuf};
 
 /// Dashboard time window.
@@ -47,8 +46,6 @@ pub enum RunKind {
 pub struct GuiSettings {
     /// File format version.
     pub version: u32,
-    /// Theme preference.
-    pub theme: ThemeChoice,
     /// Selected workload id.
     pub workload_id: Option<String>,
     /// Run duration in seconds.
@@ -187,7 +184,6 @@ impl Default for GuiSettings {
     fn default() -> Self {
         Self {
             version: 1,
-            theme: ThemeChoice::System,
             workload_id: None,
             duration_secs: 60,
             cycle_dwell_secs: 30.0,
@@ -471,7 +467,6 @@ mod tests {
         let dir = temp_dir();
         let path = dir.join("gui-settings.json");
         let s = GuiSettings {
-            theme: ThemeChoice::Light,
             workload_id: Some("w".into()),
             duration_secs: 120,
             abort: AbortSettings {
@@ -590,6 +585,23 @@ mod tests {
     }
 
     #[test]
+    fn an_old_theme_key_is_ignored_silently() {
+        for theme in ["light", "system", "dark"] {
+            let dir = temp_dir();
+            std::fs::create_dir_all(&dir).unwrap();
+            let path = dir.join("gui-settings.json");
+            std::fs::write(&path, format!(r#"{{"theme":"{theme}","duration_secs":90,"store_enabled":false}}"#)).unwrap();
+            let st = load_for_startup(&path);
+            assert!(st.warning.is_none() && st.save, "{theme}: {:?}", st.warning);
+            assert_eq!(st.settings.duration_secs, 90);
+            assert!(!st.settings.store_enabled);
+            save(&path, &st.settings).unwrap();
+            assert!(!std::fs::read_to_string(&path).unwrap().contains("theme"));
+            let _ = std::fs::remove_dir_all(&dir);
+        }
+    }
+
+    #[test]
     fn old_mode_and_repeats_keys_load_and_are_dropped_on_save() {
         let s: GuiSettings = serde_json::from_str(r#"{"mode":"bench","repeats":7,"duration_secs":90}"#).unwrap();
         assert_eq!(s.duration_secs, 90);
@@ -611,7 +623,6 @@ mod tests {
     fn defaults_match_app() {
         let d = GuiSettings::default();
         assert_eq!(d.version, 1);
-        assert_eq!(d.theme, ThemeChoice::System);
         assert_eq!(d.workload_id, None);
         assert_eq!(d.duration_secs, 60);
         assert_eq!(d.cycle_dwell_secs, 30.0);
@@ -638,9 +649,9 @@ mod tests {
 
     #[test]
     fn wrong_typed_field_keeps_the_others() {
-        let (dir, r) = load_text(r#"{"theme":"dark","duration_secs":"60","store_enabled":false}"#);
+        let (dir, r) = load_text(r#"{"workload_id":"w","duration_secs":"60","store_enabled":false}"#);
         let l = r.unwrap().unwrap();
-        assert_eq!(l.settings.theme, ThemeChoice::Dark);
+        assert_eq!(l.settings.workload_id.as_deref(), Some("w"));
         assert_eq!(l.settings.duration_secs, GuiSettings::default().duration_secs);
         assert!(!l.settings.store_enabled);
         assert_eq!(l.dropped, vec!["duration_secs".to_string()]);
@@ -729,7 +740,6 @@ mod tests {
         assert!(warning.starts_with("Some settings were unreadable; defaults used for them\n"), "{warning}");
         assert!(warning.ends_with("abort.power_w, duration_secs"), "{warning}");
         assert!(path.exists() && st.save);
-        assert_eq!(st.settings.theme, ThemeChoice::Light);
         let missing = load_for_startup(&dir.join("none.json"));
         assert!(missing.warning.is_none() && missing.save);
         let _ = std::fs::remove_dir_all(&dir);
