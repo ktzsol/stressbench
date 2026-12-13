@@ -2,10 +2,10 @@
 
 use super::NvmlOpenError;
 use nvml_wrapper::Nvml;
-use nvml_wrapper::enum_wrappers::device::{Clock, PerformanceState, TemperatureSensor};
-use nvml_wrapper::error::NvmlError;
+use nvml_wrapper::bitmasks::device::ThrottleReasons;
+use nvml_wrapper::enum_wrappers::device::{Clock, PerformancePolicy, PerformanceState, TemperatureSensor};
+use nvml_wrapper::error::{Bits, NvmlError};
 use std::collections::HashMap;
-use std::ffi::OsString;
 use std::path::PathBuf;
 use std::sync::Mutex;
 
@@ -42,8 +42,42 @@ pub enum GpuMetric {
     PcieGen,
     /// Current PCIe lane count.
     PcieWidth,
-    /// Raw clock-limit reason bits, `current_throttle_reasons()`.
+    /// Raw clock-limit reason bits, `current_throttle_reasons_strict()` (keeps bits newer than the wrapper knows).
     ClockReasons,
+    /// ms, cumulative, `violation_status(PerformancePolicy::Power)`.
+    ViolPower,
+    /// ms, cumulative, `violation_status(PerformancePolicy::Thermal)`.
+    ViolThermal,
+    /// ms, cumulative, `violation_status(PerformancePolicy::SyncBoost)`.
+    ViolSyncBoost,
+    /// ms, cumulative, `violation_status(PerformancePolicy::BoardLimit)`.
+    ViolBoardLimit,
+    /// ms, cumulative, `violation_status(PerformancePolicy::LowUtilization)`.
+    ViolLowUtil,
+    /// ms, cumulative, `violation_status(PerformancePolicy::Reliability)`.
+    ViolReliability,
+    /// ms, cumulative, `violation_status(PerformancePolicy::TotalAppClocks)`.
+    ViolTotalAppClocks,
+    /// ms, cumulative, `violation_status(PerformancePolicy::TotalBaseClocks)`.
+    ViolTotalBaseClocks,
+}
+
+impl GpuMetric {
+    /// One of the cumulative violation-time counters (consumer GPUs often lack them).
+    pub(super) fn is_violation(self) -> bool {
+        use GpuMetric::*;
+        matches!(
+            self,
+            ViolPower
+                | ViolThermal
+                | ViolSyncBoost
+                | ViolBoardLimit
+                | ViolLowUtil
+                | ViolReliability
+                | ViolTotalAppClocks
+                | ViolTotalBaseClocks
+        )
+    }
 }
 
 /// Why one metric read failed.
@@ -96,13 +130,11 @@ pub struct WrapperBackend {
     buses: HashMap<u32, u32>,
 }
 
+/// The only place nvml.dll is loaded from: `<GetSystemDirectoryW>\nvml.dll`. Windows 11 drivers are DCH and install it
+/// to System32 (the old `Program Files\NVIDIA Corporation\NVSMI` copy is the pre-DCH location), and the path comes from
+/// the OS, not from an environment variable a caller could redirect.
 fn candidate_paths() -> Vec<PathBuf> {
-    let root = std::env::var_os("SystemRoot").unwrap_or_else(|| OsString::from("C:\\Windows"));
-    let pf = std::env::var_os("ProgramFiles").unwrap_or_else(|| OsString::from("C:\\Program Files"));
-    vec![
-        PathBuf::from(root).join("System32").join("nvml.dll"),
-        PathBuf::from(pf).join("NVIDIA Corporation").join("NVSMI").join("nvml.dll"),
-    ]
+    platform::system_directory().map(|d| d.join("nvml.dll")).into_iter().collect()
 }
 
 impl WrapperBackend {
@@ -157,6 +189,22 @@ fn read_err(e: NvmlError) -> ReadError {
         NvmlError::NotSupported => ReadError::NotSupported,
         other => ReadError::Failed(other.to_string()),
     }
+}
+
+/// Raw clock-event-reason bits from the strict wrapper call. `ThrottleReasons` (nvml-wrapper 0.13) lacks Board Limit
+/// (0x200) and Reliability (0x400); the strict call then reports `IncorrectBits` carrying the whole raw mask.
+pub(super) fn reason_bits(r: Result<ThrottleReasons, NvmlError>) -> Result<u64, ReadError> {
+    match r {
+        Ok(reasons) => Ok(reasons.bits()),
+        Err(NvmlError::IncorrectBits(Bits::U64(b))) => Ok(b),
+        Err(NvmlError::IncorrectBits(Bits::U32(b))) => Ok(u64::from(b)),
+        Err(e) => Err(read_err(e)),
+    }
+}
+
+/// Violation counter of one policy in ms (NVML reports ns); `reference_time` is not needed.
+fn violation_ms(dev: &nvml_wrapper::Device<'_>, policy: PerformancePolicy) -> Result<f64, ReadError> {
+    dev.violation_status(policy).map(|v| v.violation_time as f64 / 1e6).map_err(read_err)
 }
 
 fn pstate_number(p: PerformanceState) -> Result<f64, ReadError> {
@@ -218,9 +266,17 @@ fn read_one(dev: &nvml_wrapper::Device<'_>, bus: Option<u32>, metric: GpuMetric)
         PcieReplay => dev.pcie_replay_counter().map(f64::from).map_err(read_err),
         PcieGen => dev.current_pcie_link_gen().map(f64::from).map_err(read_err),
         PcieWidth => dev.current_pcie_link_width().map(f64::from).map_err(read_err),
-        // Non-strict variant: nvml-wrapper 0.13 `ThrottleReasons` lacks newer reasons that nvidia-smi shows on current
-        // drivers (Board Limit, Reliability); `from_bits_truncate` drops them, which is acceptable here.
-        ClockReasons => dev.current_throttle_reasons().map(|r| r.bits() as f64).map_err(read_err),
+        // Strict variant: its IncorrectBits payload carries the raw mask, so bits newer than nvml-wrapper 0.13's
+        // `ThrottleReasons` (Board Limit 0x200, Reliability 0x400) are kept instead of truncated.
+        ClockReasons => reason_bits(dev.current_throttle_reasons_strict()).map(|b| b as f64),
+        ViolPower => violation_ms(dev, PerformancePolicy::Power),
+        ViolThermal => violation_ms(dev, PerformancePolicy::Thermal),
+        ViolSyncBoost => violation_ms(dev, PerformancePolicy::SyncBoost),
+        ViolBoardLimit => violation_ms(dev, PerformancePolicy::BoardLimit),
+        ViolLowUtil => violation_ms(dev, PerformancePolicy::LowUtilization),
+        ViolReliability => violation_ms(dev, PerformancePolicy::Reliability),
+        ViolTotalAppClocks => violation_ms(dev, PerformancePolicy::TotalAppClocks),
+        ViolTotalBaseClocks => violation_ms(dev, PerformancePolicy::TotalBaseClocks),
     }
 }
 
@@ -300,5 +356,22 @@ mod tests {
         assert_eq!(REASON_HW_THERMAL, T::HW_THERMAL_SLOWDOWN.bits());
         assert_eq!(REASON_HW_POWER_BRAKE, T::HW_POWER_BRAKE_SLOWDOWN.bits());
         assert_eq!(REASON_DISPLAY_CLOCK, T::DISPLAY_CLOCK_SETTING.bits());
+    }
+
+    #[test]
+    fn new_reason_bits_unknown_to_wrapper() {
+        assert_eq!(REASON_BOARD_LIMIT, 0x200);
+        assert_eq!(REASON_RELIABILITY, 0x400);
+        assert_eq!(T::all().bits() & (REASON_BOARD_LIMIT | REASON_RELIABILITY), 0);
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn candidate_paths_is_system_directory_only() {
+        let paths = super::candidate_paths();
+        assert_eq!(paths.len(), 1, "{paths:?}");
+        assert!(paths[0].is_absolute());
+        assert_eq!(paths[0].file_name().unwrap(), "nvml.dll");
+        assert_eq!(paths[0].parent().unwrap(), platform::system_directory().unwrap());
     }
 }
