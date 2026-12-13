@@ -144,6 +144,11 @@ pub struct CompareView {
     export_result: Option<Result<PathBuf, String>>,
     /// Full description of the last mixed-configuration refusal (the error line itself is short).
     mixed_refusal: Option<String>,
+    /// Frame times per selected run id (None = the run has none; a failed read is not cached); filled lazily by `recompute`,
+    /// cleared by `set_runs` (a baseline/filter change never re-reads them).
+    frame_cache: std::collections::HashMap<i64, Option<store::FrameTimes>>,
+    /// Rows of the frame-time table: (group index, run id, frame times), in group then run order; rebuilt by recompute.
+    frame_rows: Vec<(usize, i64, store::FrameTimes)>,
 }
 
 impl Default for CompareView {
@@ -170,6 +175,8 @@ impl CompareView {
             bench_regression: None,
             export_result: None,
             mixed_refusal: None,
+            frame_cache: std::collections::HashMap::new(),
+            frame_rows: Vec::new(),
         }
     }
 
@@ -180,6 +187,8 @@ impl CompareView {
         self.export_result = None;
         self.reg_input = None;
         self.bench_reg_input = None;
+        self.frame_cache.clear();
+        self.frame_rows.clear();
         self.stale = true;
     }
 
@@ -225,6 +234,7 @@ impl CompareView {
         self.bench_regression = None;
         self.export_result = None;
         self.mixed_refusal = None;
+        self.frame_rows.clear();
         if self.run_ids.is_empty() {
             self.result = None;
             return;
@@ -247,6 +257,9 @@ impl CompareView {
         self.result = Some(res);
         self.notes = notes;
         self.mixed_refusal = mixed;
+        if compared && !bench {
+            self.load_frame_rows(&store);
+        }
         if compared {
             let key: RegKey = (self.run_ids.clone(), self.include_failed, self.allow_mixed);
             let cached = if bench {
@@ -275,6 +288,24 @@ impl CompareView {
                 self.bench_reg_input = None;
             }
             self.rebuild_regression();
+        }
+    }
+
+    /// Rebuilds `frame_rows` from the comparison's runs, reading each run's frame times once (a failed read is left
+    /// uncached, so the next recompute retries it, and adds no row).
+    fn load_frame_rows(&mut self, store: &Store) {
+        let Some(Ok(r)) = &self.result else { return };
+        let ids: Vec<(usize, i64)> =
+            r.groups.iter().enumerate().flat_map(|(gi, g)| g.group.run_ids.iter().map(move |&id| (gi, id))).collect();
+        for (gi, id) in ids {
+            if !self.frame_cache.contains_key(&id)
+                && let Ok(v) = store.frame_times(id)
+            {
+                self.frame_cache.insert(id, v);
+            }
+            if let Some(Some(f)) = self.frame_cache.get(&id) {
+                self.frame_rows.push((gi, id, f.clone()));
+            }
         }
     }
 
@@ -397,6 +428,9 @@ impl CompareView {
                 }
             });
             if let Some(Ok(r)) = &self.regression {
+                for line in extra_regression_notes(&self.notes, &r.notes) {
+                    ui.weak(line);
+                }
                 crate::regression_view::ui(ui, r);
             }
         });
@@ -427,6 +461,9 @@ impl CompareView {
                 }
             });
             if let Some(Ok(r)) = &self.bench_regression {
+                for line in extra_regression_notes(&self.notes, &r.notes) {
+                    ui.weak(line);
+                }
                 crate::regression_view::bench_ui(ui, r);
             }
         });
@@ -491,7 +528,10 @@ impl CompareView {
                         ui.colored_label(theme::error(ui), e);
                     }
                 },
-                Some(Ok(r)) => report_ui(ui, r, workloads),
+                Some(Ok(r)) => {
+                    report_ui(ui, r, workloads);
+                    frame_times_ui(ui, r, &self.frame_rows);
+                }
             }
             self.regression_ui(ui);
         });
@@ -601,6 +641,56 @@ fn report_ui(ui: &mut egui::Ui, r: &CompareReport, workloads: &[(String, String)
             }
         });
     }
+}
+
+/// Keys of `FrameTimes::key_values` shown as cells (the rest is in the Median cell's hover via summary_line).
+const FRAME_SHOWN: [&str; 4] = ["Median", "p99", "1% low", "Stutter"];
+
+/// The shown cells of a frame-time row, one per [`FRAME_SHOWN`] entry: the store's value text, "-" when absent. A
+/// run that is not resolvable shows its status (the text before the first ':') in the first cell.
+fn frame_cells(ft: &store::FrameTimes) -> Vec<String> {
+    let kv = ft.key_values();
+    let get = |k: &str| kv.iter().find(|(key, _)| key == k).map(|(_, v)| v.as_str());
+    if !ft.stats.resolvable {
+        let status = get("Status").map_or("-", |s| s.split(':').next().unwrap_or(s).trim());
+        let mut cells = vec!["-".to_string(); FRAME_SHOWN.len()];
+        cells[0] = status.to_string();
+        return cells;
+    }
+    FRAME_SHOWN.iter().map(|k| get(k).unwrap_or("-").to_string()).collect()
+}
+
+/// The frame-time table (one row per compared run that has frame times); nothing when there are none.
+fn frame_times_ui(ui: &mut egui::Ui, r: &CompareReport, rows: &[(usize, i64, store::FrameTimes)]) {
+    if rows.is_empty() {
+        return;
+    }
+    ui.strong("Frame times").on_hover_text(store::FRAME_TIMES_NOTE);
+    egui::Grid::new("compare-frame-times").striped(true).show(ui, |ui| {
+        ui.strong("Label");
+        ui.strong("Run");
+        for k in FRAME_SHOWN {
+            ui.strong(k);
+        }
+        ui.end_row();
+        for (gi, id, ft) in rows {
+            let Some(g) = r.groups.get(*gi) else { continue };
+            ui.label(label_str(&g.group.label));
+            ui.label(format!("#{id}"));
+            for (j, cell) in frame_cells(ft).into_iter().enumerate() {
+                let resp = ui.label(cell);
+                if j == 0 {
+                    resp.on_hover_text(ft.summary_line());
+                }
+            }
+            ui.end_row();
+        }
+    });
+}
+
+/// The lines of the regression's own notes that the page does not already show, in order.
+fn extra_regression_notes(page: &[CompareNote], reg: &[CompareNote]) -> Vec<String> {
+    reg.iter().filter(|n| !page.contains(n)).map(note_text).collect()
 }
 
 /// The shown cells of a thermal row (`cells` in the store's order, one per [`THERMAL_SHOWN`] entry) and the hover of
@@ -1221,5 +1311,183 @@ mod tests {
         v.export_result = Some(Ok(PathBuf::from("x.html")));
         v.set_regression_params(RegressionParams { drop_pct: 7.5, clock_tol_pct: 3.0 });
         assert!(v.export_result.is_none());
+    }
+
+    /// Frame times with the given median and fastest-1% values (a run is resolvable when p1 >= half the median).
+    fn frame_times_of(p50_ms: f64, p1_ms: f64) -> store::FrameTimes {
+        store::FrameTimes {
+            iterations: 3,
+            stats: analysis::frametime::FrameTimeStats {
+                frames: 177,
+                min_ms: p1_ms,
+                max_ms: p50_ms * 2.0,
+                mean_ms: p50_ms,
+                p1_ms,
+                p50_ms,
+                p95_ms: p50_ms * 1.1,
+                p99_ms: p50_ms * 1.2,
+                avg_fps: 1000.0 / p50_ms,
+                low_1pct_fps: 1000.0 / (p50_ms * 1.5),
+                stutter_threshold_ms: p50_ms * 2.0,
+                stutter_frames: 2,
+                resolvable: p1_ms >= p50_ms * 0.5,
+            },
+            first_excluded: 3,
+            first_median_ms: Some(p50_ms * 1.25),
+            with_first: None,
+        }
+    }
+
+    #[test]
+    fn frame_cells_take_the_store_text() {
+        let ok = frame_times_of(0.32, 0.3);
+        assert!(ok.stats.resolvable);
+        let kv = ok.key_values();
+        let value = |k: &str| kv.iter().find(|(key, _)| key == k).map(|(_, v)| v.clone()).unwrap();
+        let want: Vec<String> = FRAME_SHOWN.iter().map(|k| value(k)).collect();
+        assert_eq!(frame_cells(&ok), want);
+        assert_eq!(frame_cells(&ok).len(), FRAME_SHOWN.len());
+        let skewed = frame_times_of(0.32, 0.01);
+        assert!(!skewed.stats.resolvable);
+        assert_eq!(frame_cells(&skewed), ["not resolvable", "-", "-", "-"]);
+    }
+
+    /// Records a finished `gpu.raster` run labelled `label` whose 3 batches of 60 frames take `frame_ns` each.
+    fn record_scene(db: &Path, label: &str, frame_ns: f64) -> i64 {
+        use engine::{IterationRecord, RepeatSummary, RunEvent, RunSpec, RunStatus, RunSummary};
+        use serde_json::json;
+        let mut store = Store::open(db).unwrap();
+        let mut spec = RunSpec::new("gpu.raster", workload_api::Mode::Stress);
+        spec.label = Some(label.into());
+        let descriptor = workload_api::Descriptor {
+            id: "gpu.raster".into(),
+            version: "1".into(),
+            class: workload_api::WorkloadClass::Gpu,
+            name: "raster".into(),
+            description: "raster".into(),
+            stresses: Vec::new(),
+            params_schema: json!({"type": "object"}),
+            default_params: json!({}),
+            ops_unit: "frames".into(),
+            requirements: workload_api::Requirements::default(),
+            contract_version: workload_api::CONTRACT_VERSION,
+        };
+        let mut rec = store.recorder();
+        let id = rec
+            .record(&RunEvent::Started {
+                run_id: uuid::Uuid::new_v4(),
+                started_at: chrono::Utc::now(),
+                spec,
+                descriptor,
+                resolved_params: json!({}),
+                threads: 1,
+                channels: Vec::new(),
+                system: engine::SystemInfo { schema: 1, ..engine::SystemInfo::default() },
+                affinity: Vec::new(),
+                cycle: Vec::new(),
+            })
+            .unwrap()
+            .unwrap();
+        for i in 0..3u64 {
+            let mut ns = vec![frame_ns; 60];
+            ns[0] = frame_ns * 1.25;
+            rec.record(&RunEvent::Iteration(IterationRecord {
+                repeat: 0,
+                worker: 0,
+                index: i,
+                t_start_ns: i * 1000,
+                duration_ns: 1000,
+                ops: 1,
+                bytes: 0,
+                extra: workload_api::frametime::encode(&ns),
+                lp: None,
+            }))
+            .unwrap();
+        }
+        rec.record(&RunEvent::Finished(RunSummary {
+            status: RunStatus::Completed,
+            wall_ns: 1,
+            iterations: 3,
+            errors: 0,
+            repeats: vec![RepeatSummary {
+                repeat: 0,
+                wall_ns: 1,
+                busy_ns: 1,
+                ops: 1,
+                bytes: 0,
+                ops_per_sec: 1.0,
+                iterations: 3,
+                errors: 0,
+                parts: Vec::new(),
+                skipped_parts: Vec::new(),
+            }],
+            failure: None,
+            hw_errors: 0,
+            hw_memory_errors: 0,
+            hw_sources: Vec::new(),
+            abort: None,
+            abandoned_workers: 0,
+        }))
+        .unwrap();
+        rec.finish().unwrap();
+        id
+    }
+
+    fn remove_db(db: &Path) {
+        for ext in ["", "-wal", "-shm"] {
+            let mut p = db.to_path_buf().into_os_string();
+            p.push(ext);
+            let _ = std::fs::remove_file(p);
+        }
+    }
+
+    #[test]
+    fn a_scene_comparison_shows_one_frame_time_row_per_run() {
+        let db = std::env::temp_dir().join(format!("sb-gui-compare-{}.db", uuid::Uuid::new_v4()));
+        let a = record_scene(&db, "fast", 320_000.0);
+        let b = record_scene(&db, "slow", 640_000.0);
+        let mut v = CompareView::new();
+        v.set_runs(vec![a, b]);
+        v.recompute(&db);
+        assert_eq!(v.frame_rows.len(), 2, "{:?}", v.result);
+        assert_eq!(v.frame_cache.len(), 2);
+        let Some(Ok(r)) = &v.result else { panic!("{:?}", v.result) };
+        let lines = crate::monitor::test_text::rendered_lines(1400.0, |ui| frame_times_ui(ui, r, &v.frame_rows));
+        assert!(lines.iter().any(|l| l == "Frame times"), "{lines:?}");
+        let store = Store::open(&db).unwrap();
+        let mut medians = Vec::new();
+        for id in [a, b] {
+            let ft = store.frame_times(id).unwrap().expect("frame times");
+            let median = ft.key_values().into_iter().find(|(k, _)| k == "Median").unwrap().1;
+            assert!(lines.iter().any(|l| l == &format!("#{id}")), "#{id}: {lines:?}");
+            assert!(lines.contains(&median), "{median}: {lines:?}");
+            medians.push(median);
+        }
+        assert_ne!(medians[0], medians[1]);
+        // A baseline change recomputes without re-reading: same cache, same rows.
+        let before: Vec<_> = v.frame_rows.iter().map(|(g, id, f)| (*g, *id, f.key_values())).collect();
+        v.baseline = Some("slow".into());
+        v.recompute(&db);
+        assert_eq!(v.frame_cache.len(), 2);
+        let after: Vec<_> = v.frame_rows.iter().map(|(g, id, f)| (*g, *id, f.key_values())).collect();
+        assert_eq!(before, after);
+        // A stress comparison has no frame times and no section.
+        let s = vec![record_stress(&db, "a", 100.0), record_stress(&db, "b", 80.0)];
+        v.set_runs(s);
+        v.recompute(&db);
+        assert!(v.frame_rows.is_empty());
+        assert!(matches!(&v.result, Some(Ok(_))), "{:?}", v.result);
+        let Some(Ok(r)) = &v.result else { panic!() };
+        let lines = crate::monitor::test_text::rendered_lines(1400.0, |ui| frame_times_ui(ui, r, &v.frame_rows));
+        remove_db(&db);
+        assert!(!lines.iter().any(|l| l == "Frame times"), "{lines:?}");
+    }
+
+    #[test]
+    fn regression_notes_show_once() {
+        let a = CompareNote::NoRunsForLabel("a".into());
+        let b = CompareNote::Unfinished(7);
+        assert_eq!(extra_regression_notes(std::slice::from_ref(&a), &[a.clone(), b.clone()]), [note_text(&b)]);
+        assert!(extra_regression_notes(&[a], &[]).is_empty());
     }
 }
