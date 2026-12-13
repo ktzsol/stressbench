@@ -155,7 +155,7 @@ fn metric(r: &workload_api::IterationResult, name: &str) -> f64 {
 }
 
 #[test]
-fn slc_write_pass_then_read_back() {
+fn slc_write_pass_then_full_check() {
     let c = ctx(120);
     let mut w = make("storage.sustained");
     w.prepare(&c, &slc_params()).expect("prepare");
@@ -163,23 +163,55 @@ fn slc_write_pass_then_read_back() {
     println!("valid_data_preset = {}", d["valid_data_preset"]);
     assert!(d["valid_data_preset"].is_boolean());
     let preset = d["valid_data_preset"].as_bool().expect("bool");
-    for i in 0..8 {
+    let mut i = 0;
+    while !w.finished() {
+        assert!(i < 10, "the workload must finish after its write pass");
         let r = w.run_iteration(&c).expect("iteration");
         assert_eq!(r.bytes, 16 << 20, "iteration {i}");
+        assert_eq!(r.ops, 16, "iteration {i}");
         assert_eq!(metric(&r, "result.valid_data_preset"), f64::from(u8::from(preset)), "iteration {i}");
-        assert_eq!(w.verify(&c, VerifyLevel::Full), VerifyOutcome::Pass, "iteration {i}");
-        let pass = if i < 4 { 1.0 } else { 2.0 };
-        assert_eq!(metric(&r, "pass"), pass, "iteration {i}");
-        assert_eq!(metric(&r, "phase"), pass, "iteration {i}");
-        let gib = if i < 4 { 16.0 * (i + 1) as f64 / 1024.0 } else { 0.0625 };
+        for gone in ["phase", "pass"] {
+            assert!(!r.extra.iter().any(|m| m.name == gone), "iteration {i}: extra {gone}");
+        }
+        let gib = 16.0 * (i + 1) as f64 / 1024.0;
         assert!((metric(&r, "written_gib") - gib).abs() < 1e-9, "iteration {i}: {}", metric(&r, "written_gib"));
         assert!((metric(&r, "result.first_pass_gib") - metric(&r, "written_gib")).abs() < 1e-9);
-        assert_eq!(metric(&r, "result.write_pass_complete"), if i >= 3 { 1.0 } else { 0.0 }, "iteration {i}");
+        assert_eq!(metric(&r, "result.write_pass_complete"), if i == 3 { 1.0 } else { 0.0 }, "iteration {i}");
         assert!(r.extra.iter().any(|m| m.name == "result.cliff_detected"), "iteration {i}");
         assert!(metric(&r, "window_mibs").is_finite());
+        // After the last window this is the full read-back check of the whole file.
+        assert_eq!(w.verify(&c, VerifyLevel::Full), VerifyOutcome::Pass, "iteration {i}");
+        i += 1;
     }
+    assert_eq!(i, 4, "four windows of 16 MiB");
     w.teardown();
     assert!(!file_path(120).exists());
+}
+
+#[test]
+fn slc_cut_short_reports_what_it_wrote() {
+    let c = ctx(124);
+    let mut w = make("storage.sustained");
+    w.prepare(&c, &slc_params()).expect("prepare");
+    let mut last = None;
+    for _ in 0..2 {
+        last = Some(w.run_iteration(&c).expect("iteration"));
+        assert_eq!(w.verify(&c, VerifyLevel::Full), VerifyOutcome::Pass);
+    }
+    let r = last.expect("two iterations");
+    assert!(!w.finished());
+    assert_eq!(metric(&r, "result.write_pass_complete"), 0.0);
+    assert!((metric(&r, "written_gib") - 32.0 / 1024.0).abs() < 1e-9, "{}", metric(&r, "written_gib"));
+    w.teardown();
+    assert!(!file_path(124).exists());
+}
+
+#[test]
+fn storage_descriptor_versions() {
+    for (id, version) in [("storage.sustained", "0.2.0"), ("storage.throughput", "0.1.0"), ("storage.responsiveness", "0.1.0")] {
+        let f = workloads_storage::factories().into_iter().find(|f| f.descriptor().id == id).expect(id);
+        assert_eq!(f.descriptor().version, version, "{id}");
+    }
 }
 
 #[test]
@@ -229,7 +261,7 @@ fn nvme_health_monitoring_live() {
     let monitored = !nvme["drives"].as_array().unwrap().is_empty();
     let r = w.run_iteration(&c).expect("iteration");
     if monitored {
-        assert!(r.extra.iter().any(|m| m.name == "nvme_media_errors_delta"));
+        assert!(r.extra.iter().any(|m| m.name == "result.nvme_media_errors_delta"));
         assert_eq!(w.verify(&c, VerifyLevel::Full), VerifyOutcome::Pass);
     }
     w.teardown();
