@@ -91,6 +91,21 @@ fn record_by(
     skip: &[&str],
     hw_errors: u64,
 ) -> i64 {
+    let repeats: Vec<RepeatSummary> =
+        (0..3).map(|i| repeat_by(bench_id, i, &|key| factor_of(key) + f64::from(i) * 0.001, skip)).collect();
+    record_repeats(store, bench_id, label, day, RunStatus::Completed, repeats, hw_errors)
+}
+
+/// Records a run of `bench_id` that ended `status` with exactly these `repeats`.
+fn record_repeats(
+    store: &mut Store,
+    bench_id: &str,
+    label: &str,
+    day: i64,
+    status: RunStatus,
+    repeats: Vec<RepeatSummary>,
+    hw_errors: u64,
+) -> i64 {
     let mut spec = RunSpec::new(bench_id, Mode::Bench);
     spec.label = Some(label.into());
     let at = Utc.with_ymd_and_hms(2026, 1, 1, 12, 0, 0).unwrap() + Duration::days(day);
@@ -110,10 +125,8 @@ fn record_by(
         })
         .expect("started")
         .expect("id");
-    let repeats: Vec<RepeatSummary> =
-        (0..3).map(|i| repeat_by(bench_id, i, &|key| factor_of(key) + f64::from(i) * 0.001, skip)).collect();
     w.record(&RunEvent::Finished(RunSummary {
-        status: RunStatus::Completed,
+        status,
         wall_ns: 1,
         iterations: 3,
         errors: 0,
@@ -128,6 +141,15 @@ fn record_by(
     .expect("finished");
     w.finish().expect("finish");
     id
+}
+
+/// Records a bench.memory run `day` days after 2026-01-01 whose three repeats lack the latency part without listing it
+/// as skipped (a run that never got there): the Latency headline has no data, Bandwidth is scored.
+fn record_without_latency_data(store: &mut Store, label: &str, day: i64, status: RunStatus) -> i64 {
+    let repeats: Vec<RepeatSummary> = (0..3)
+        .map(|i| RepeatSummary { skipped_parts: Vec::new(), ..repeat_by("bench.memory", i, &|_| 1.0, &["latency"]) })
+        .collect();
+    record_repeats(store, "bench.memory", label, day, status, repeats, 0)
 }
 
 fn row(store: &Store, id: i64) -> store::RunRow {
@@ -192,6 +214,7 @@ fn a_tracked_run_reads_not_supported_when_every_headline_is_and_n_s_when_only_so
         score,
         caveats: Vec::new(),
         not_supported,
+        no_score: None,
     };
     assert_eq!(store::series_headlines_cell(&[]), "");
     let all = [sh("Bandwidth", None, true), sh("Latency", None, true)];
@@ -443,6 +466,68 @@ fn a_headline_that_every_run_of_a_series_skipped_is_not_supported_and_has_no_ver
     let latency = &report.series[0].headline_trends[1];
     assert!(!latency.not_supported && latency.metric.n == 1, "{latency:?}");
     assert_eq!(latency.verdict, Some(LongVerdict::Insufficient { n: 1, need: 3 }));
+    // The three runs that skipped the part are left out of the trend, oldest first, as not supported.
+    let ids: Vec<i64> = report.series[0].runs.iter().take(3).map(|r| r.run_id).collect();
+    let want: Vec<store::LeftOutRun> =
+        ids.iter().map(|&run_id| store::LeftOutRun { run_id, reason: "not supported".into() }).collect();
+    assert_eq!(latency.left_out, want);
+    assert!(report.series[0].headline_trends[0].left_out.is_empty());
+}
+
+#[test]
+fn a_run_without_data_for_a_headline_is_left_out_of_that_trend_with_its_reason() {
+    let mut store = Store::open_in_memory().unwrap();
+    for day in [0, 10, 20] {
+        record(&mut store, "baseline", day, 1.0, &[]);
+    }
+    let bad = record_without_latency_data(&mut store, "baseline", 30, RunStatus::Failed);
+    let now = Utc.with_ymd_and_hms(2026, 2, 15, 12, 0, 0).unwrap();
+    // A failed run is not tracked unless asked for.
+    let report = store.track(&track_req(None, now), &LongParams::default()).expect("track");
+    assert_eq!(report.series[0].runs.len(), 3);
+    assert!(report.series[0].headline_trends.iter().all(|t| t.left_out.is_empty()));
+    let req = TrackRequest { include_failed: true, ..track_req(None, now) };
+    let report = store.track(&req, &LongParams::default()).expect("track");
+    let s = &report.series[0];
+    assert_eq!(s.runs.len(), 4);
+    let (bandwidth, latency) = (&s.headline_trends[0], &s.headline_trends[1]);
+    assert_eq!(latency.metric.n, 3, "{latency:?}");
+    assert_eq!(latency.left_out, [store::LeftOutRun { run_id: bad, reason: "no data".into() }]);
+    assert!(bandwidth.left_out.is_empty() && bandwidth.metric.n == 4, "{bandwidth:?}");
+    let last = s.runs.last().unwrap();
+    assert_eq!(last.run_id, bad);
+    assert_eq!(last.headlines[1].no_score.as_deref(), Some("no data"));
+    assert!(last.headlines[0].no_score.is_none() && last.headlines[0].score.is_some());
+    assert!(s.runs[0].headlines.iter().all(|h| h.no_score.is_none()));
+    // The same run, finished, is left out the same way.
+    let mut store = Store::open_in_memory().unwrap();
+    for day in [0, 10, 20] {
+        record(&mut store, "baseline", day, 1.0, &[]);
+    }
+    let bad = record_without_latency_data(&mut store, "baseline", 30, RunStatus::Completed);
+    let report = store.track(&track_req(None, now), &LongParams::default()).expect("track");
+    let latency = &report.series[0].headline_trends[1];
+    assert_eq!(latency.left_out, [store::LeftOutRun { run_id: bad, reason: "no data".into() }]);
+    let json = serde_json::to_value(latency).unwrap();
+    assert_eq!(json["left_out"], json!([{"run_id": bad, "reason": "no data"}]));
+}
+
+#[test]
+fn a_series_whose_runs_are_all_scored_serializes_without_left_out_or_no_score() {
+    let mut store = Store::open_in_memory().unwrap();
+    for day in [0, 10, 20] {
+        record(&mut store, "baseline", day, 1.0, &[]);
+    }
+    let now = Utc.with_ymd_and_hms(2026, 2, 15, 12, 0, 0).unwrap();
+    let report = store.track(&track_req(None, now), &LongParams::default()).expect("track");
+    let s = &report.series[0];
+    assert_eq!(s.headline_trends.len(), 2);
+    for t in &s.headline_trends {
+        assert!(serde_json::to_value(t).unwrap().get("left_out").is_none(), "{t:?}");
+    }
+    for h in s.runs.iter().flat_map(|r| &r.headlines) {
+        assert!(serde_json::to_value(h).unwrap().get("no_score").is_none(), "{h:?}");
+    }
 }
 
 #[test]

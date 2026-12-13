@@ -327,12 +327,16 @@ For a benchmark, a series shows the headline scores of its latest run (`latest C
 down`, or `Ray tracing  not supported` when every run of the series lacks it), followed by one verdict line per headline
 (`=> Single-thread: score falling`, `stable`, `improved`, `possible drift (not significant yet)` or
 `insufficient data: …`). It has no ops/s, clock or ops/MHz trend and no drift verdict of its own, because the summed
-throughput adds different units. The "baseline overdue" reminder applies to a benchmark series like to any other.
+throughput adds different units. The "baseline overdue" reminder applies to a benchmark series like to any other. A
+headline trend that leaves out runs without that score, such as a run with the part not supported or without data, is
+followed by `left out: 2 runs without a score: run 12 (no data), …`.
 
 In `track --json`, the series of a benchmark has `null` for each run's `point.ops_per_sec` and `point.ops_per_mhz`; its
 runs carry the `headlines`, the series has no ops/s trend, and `headline_trends` lists one entry per headline (`key`,
-`name`, `not_supported`, `metric` with `n` and `trend`, and `verdict`, which is `null` when `not_supported`). Other
-series have no `headline_trends`.
+`name`, `not_supported`, `metric` with `n` and `trend`, `verdict`, which is `null` when `not_supported`, and
+`left_out`, present only when runs were left out: one `{run_id, reason}` per run without that score). Each run's
+headline carries `no_score` with the reason when it has no score for a reason other than not supported. Other series
+have no `headline_trends`.
 
 ## export
 
@@ -352,6 +356,10 @@ stressbench export 1 2 3 --format csv --out runs.csv
 The summed throughput of a benchmark run is left out: in the `summary` CSV its `ops_per_sec_mean`, `ops_per_sec_stddev`,
 `ci95_low`, `ci95_high` and `cv_pct` cells are empty, and in the `repeats` CSV its `ops`, `ops_per_sec` and
 `ops_per_mhz` cells are empty (`repeats` JSON: `null`). The `score` and `bytes` columns stay.
+
+The `summary` CSV ends with `unfinished_parts`: for a benchmark that hit its time limit and ended Failed, the parts that
+did not finish, separated by `; ` (a part cut mid-measurement reads `<name> (cut short)`); empty otherwise. JSON exports
+carry the same list in the run's failure message.
 
 ## report
 
@@ -622,7 +630,7 @@ stressbench-gui [--plugin <absolute path to dll>]... [--smoke <workload-id>]
 | Flag | Value | Meaning |
 |---|---|---|
 | `--plugin` | absolute path to a DLL | Load a workload plugin (repeatable). |
-| `--smoke` | workload id | Developer/test flag: start the GUI, run this workload briefly as a self-test (stress mode, 5 seconds, 2 threads, default parameters), print a `SMOKE:` result line and exit. The exit code is 0 only if the run completed with iterations and telemetry points, otherwise 1; bad arguments given together with `--smoke` exit 2. A fixed benchmark id (`bench.*`) runs on the Bench page's fixed setup instead. |
+| `--smoke` | workload id | Developer/test flag: start the GUI, run this workload briefly as a self-test (stress mode, 5 seconds, 2 threads, default parameters), print a `SMOKE:` result line and exit. The exit code is 0 only if the run completed with iterations and telemetry points, otherwise 1; bad arguments given together with `--smoke` exit 1, as in the CLI. A fixed benchmark id (`bench.*`) runs on the Bench page's fixed setup instead. |
 
 The `SMOKE:` line is printed to standard output, which the release exe (a Windows-subsystem program) has no console
 for: read it by redirecting the output, otherwise only the exit code is visible. Bad arguments without `--smoke` start

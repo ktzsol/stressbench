@@ -934,6 +934,15 @@ fn track_text(r: &store::TrackReport, max_age_days: Option<f64>) -> String {
                 };
                 let verdict = m.verdict.map_or("n/a", |v| v.key());
                 s.push_str(&format!("  {:<13} n {:<3} {change:<12} {verdict}\n", t.name, m.n));
+                if !t.left_out.is_empty() {
+                    let count = match t.left_out.len() {
+                        1 => "1 run".to_string(),
+                        n => format!("{n} runs"),
+                    };
+                    let list: Vec<String> =
+                        t.left_out.iter().map(|l| format!("run {} ({})", l.run_id, l.reason)).collect();
+                    s.push_str(&format!("  {:<13} left out: {count} without a score: {}\n", "", list.join(", ")));
+                }
             }
         } else {
             s.push_str(&metric_line("ops/s", &a.ops, "%", false));
@@ -1181,12 +1190,21 @@ fn export_to(store: &Store, rows: &[RunRow], format: ExportFormat, what: ExportW
         ExportWhat::Summary if csv => {
             csv_header(
                 w,
-                "run_id,uuid,workload_id,mode,label,started_at,status,errors,repeats,ops_per_sec_mean,ops_per_sec_stddev,ci95_low,ci95_high,cv_pct,ops_unit,score",
+                "run_id,uuid,workload_id,mode,label,started_at,status,errors,repeats,ops_per_sec_mean,ops_per_sec_stddev,ci95_low,ci95_high,cv_pct,ops_unit,score,unfinished_parts",
             )?;
             for r in rows {
                 // A benchmark's summed throughput adds different units: its rate cells are empty.
                 let bench = analysis::bench::is_benchmark(&r.workload_id);
                 let st: Option<SampleStats> = sample_stats(&r.repeat_ops_per_sec).filter(|_| !bench);
+                // The parts a run that hit its time limit did not finish; a run whose summary cannot be read has none.
+                let unfinished = store
+                    .summary(r.id)
+                    .ok()
+                    .flatten()
+                    .and_then(|s| s.failure)
+                    .filter(|f| f.kind == workload_api::ErrorKind::Resource)
+                    .and_then(|f| store::score::time_limit_parts(&f.message))
+                    .map(|p| p.join("; "));
                 csv_row(
                     w,
                     &[
@@ -1206,6 +1224,7 @@ fn export_to(store: &Store, rows: &[RunRow], format: ExportFormat, what: ExportW
                         opt_num(st.filter(|s| s.n >= 2).map(|s| s.cv_pct)),
                         opt_text(r.ops_unit.as_deref()),
                         opt_num(r.score.value()),
+                        opt_text(unfinished.as_deref()),
                     ],
                 )?;
             }
@@ -1934,8 +1953,8 @@ mod tests {
         }
         let s = export_string(&store, &[1], ExportFormat::Csv, ExportWhat::Summary);
         let row = s.lines().nth(1).unwrap();
-        assert!(row.ends_with(",100,,,,,op,"), "{row}");
-        assert!(s.lines().next().unwrap().ends_with(",cv_pct,ops_unit,score"), "{s}");
+        assert!(row.ends_with(",100,,,,,op,,"), "{row}");
+        assert!(s.lines().next().unwrap().ends_with(",cv_pct,ops_unit,score,unfinished_parts"), "{s}");
         let s = export_string(&populated(), &[1], ExportFormat::Csv, ExportWhat::Summary);
         assert!(!s.lines().nth(1).unwrap().ends_with(",,,,"));
     }
@@ -2292,9 +2311,11 @@ mod tests {
         let (metric, verdict) = analyze_score(&pts, &LongParams::default());
         if not_supported {
             let metric = analysis::longitudinal::Metric { n: 0, trend: None, verdict: None };
-            return store::HeadlineTrend { key: key.into(), name: name.into(), not_supported, metric, verdict: None };
+            let (key, name, left_out) = (key.into(), name.into(), Vec::new());
+            return store::HeadlineTrend { key, name, not_supported, metric, verdict: None, left_out };
         }
-        store::HeadlineTrend { key: key.into(), name: name.into(), not_supported, metric, verdict: Some(verdict) }
+        let (key, name, left_out) = (key.into(), name.into(), Vec::new());
+        store::HeadlineTrend { key, name, not_supported, metric, verdict: Some(verdict), left_out }
     }
 
     /// A bench.cpu series of five weekly runs: Single-thread falls (10,000 -> 9,500), Multi-thread is flat.
@@ -2310,6 +2331,7 @@ mod tests {
                 score: Some(v),
                 caveats: Vec::new(),
                 not_supported: false,
+                no_score: None,
             };
             run.headlines = vec![h("single", "Single-thread", single[i]), h("multi", "Multi-thread", multi[i])];
         }
@@ -2700,6 +2722,7 @@ mod tests {
             score,
             caveats: Vec::new(),
             not_supported,
+            no_score: None,
         };
         se.runs.last_mut().unwrap().headlines = vec![hl("Compute", None, true), hl("Ray tracing", None, true)];
         se.headline_trends = vec![
@@ -2718,6 +2741,79 @@ mod tests {
         se.runs.last_mut().unwrap().headlines = vec![compute, ray];
         let t = track_text(&track_report(vec![se]), None);
         assert!(t.contains(" · latest Compute 10,000 · Ray tracing n/s\n"), "{t}");
+    }
+
+    #[test]
+    fn track_text_names_the_runs_left_out_of_a_headline_trend() {
+        let left = |run_id: i64, reason: &str| store::LeftOutRun { run_id, reason: reason.into() };
+        let mut se = bench_track_series(false);
+        let plain = track_text(&track_report(vec![se.clone()]), None);
+        assert!(!plain.contains("left out"), "{plain}");
+        se.headline_trends[0].left_out = vec![left(12, "no data"), left(15, "not supported")];
+        se.headline_trends[1].left_out = vec![left(15, "no reference (v2)")];
+        let t = track_text(&track_report(vec![se.clone()]), None);
+        let want = "                left out: 2 runs without a score: run 12 (no data), run 15 (not supported)\n";
+        let line = "left out: 2 runs without a score: run 12 (no data), run 15 (not supported)";
+        assert_eq!(t.matches(line).count(), 1, "{t}");
+        assert!(t.contains(want), "{t}");
+        assert!(t.contains("                left out: 1 run without a score: run 15 (no reference (v2))\n"), "{t}");
+        // The trend line, the verdict lines and everything else are those of the report without left-out runs.
+        let strip = |s: &str| s.lines().filter(|l| !l.contains("left out")).collect::<Vec<_>>().join("\n");
+        assert_eq!(strip(&t), strip(&plain));
+        let lines: Vec<&str> = t.lines().collect();
+        let at = lines.iter().position(|l| l.starts_with("  Single-thread ")).expect(&t);
+        assert_eq!(lines[at + 1], want.trim_end_matches('\n'), "{t}");
+        // JSON: `left_out` appears only on the trend that has it.
+        se.headline_trends[1].left_out.clear();
+        let v = serde_json::to_value(track_masked(&track_report(vec![se]))).unwrap();
+        let trends = &v["series"][0]["headline_trends"];
+        let want = json!([{"run_id": 12, "reason": "no data"}, {"run_id": 15, "reason": "not supported"}]);
+        assert_eq!(trends[0]["left_out"], want);
+        assert!(trends[1].get("left_out").is_none(), "{}", trends[1]);
+        assert!(v["series"][0]["runs"][0]["headlines"][0].get("no_score").is_none());
+    }
+
+    #[test]
+    fn summary_csv_names_the_parts_a_time_limit_left_unfinished() {
+        let limit = "Time limit reached: the 30 s allowed for one repeat ended before these parts finished: Read (cut \
+                     short), Copy. Their scores are missing or come from a shortened measurement.";
+        let mut store = Store::open_in_memory().unwrap();
+        for (status, failure) in [
+            (RunStatus::Failed, Some(workload_api::WlError::new(workload_api::ErrorKind::Resource, limit))),
+            (RunStatus::Completed, None),
+            (RunStatus::Failed, Some(workload_api::WlError::new(workload_api::ErrorKind::Resource, "out of memory"))),
+            (RunStatus::Failed, Some(workload_api::WlError::new(workload_api::ErrorKind::Internal, limit))),
+        ] {
+            let mut rec = store.recorder();
+            rec.record(&started("x")).unwrap();
+            rec.record(&RunEvent::Finished(RunSummary {
+                status,
+                wall_ns: 20,
+                iterations: 2,
+                errors: 0,
+                repeats: vec![repeat(0, 100.0)],
+                failure,
+                hw_errors: 0,
+                hw_memory_errors: 0,
+                hw_sources: Vec::new(),
+                abort: None,
+                abandoned_workers: 0,
+            }))
+            .unwrap();
+            rec.finish().unwrap();
+        }
+        let s = export_string(&store, &[1, 2, 3, 4], ExportFormat::Csv, ExportWhat::Summary);
+        let lines: Vec<&str> = s.lines().collect();
+        assert!(lines[0].ends_with(",score,unfinished_parts"), "{s}");
+        assert_eq!(lines.len(), 5, "{s}");
+        assert!(lines[1].ends_with(",Read (cut short); Copy"), "{s}");
+        // Only a time-limit failure names parts; every other run has an empty last cell and the same number of cells.
+        for line in &lines[2..] {
+            assert!(line.ends_with(","), "{line}");
+        }
+        for line in &lines {
+            assert_eq!(line.split(',').count(), lines[0].split(',').count(), "{line}");
+        }
     }
 
     fn bench_head(key: &str, name: &str, score: store::score::RunScore) -> store::score::Headline {

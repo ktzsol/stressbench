@@ -74,6 +74,9 @@ pub struct GuiSettings {
     pub idle_before_secs: u64,
     /// Soak cooldown after the load, seconds (0..=3600).
     pub cooldown_secs: u64,
+    /// Workload ids (gpu.raster, gpu.ray) whose "Show window" is ticked; sorted, no duplicates. Unknown ids are
+    /// ignored.
+    pub show_window: Vec<String>,
 }
 
 /// Parses a comma-separated list of idle lengths in milliseconds ("2, 20, 200, 2000"); 1 to 16 entries of
@@ -198,6 +201,7 @@ impl Default for GuiSettings {
             idle_ms: engine::LoadSchedule::DEFAULT_IDLE_MS.to_vec(),
             idle_before_secs: 120,
             cooldown_secs: 300,
+            show_window: Vec::new(),
         }
     }
 }
@@ -226,6 +230,8 @@ impl GuiSettings {
         }
         self.idle_before_secs = self.idle_before_secs.min(3600);
         self.cooldown_secs = self.cooldown_secs.min(3600);
+        self.show_window.sort();
+        self.show_window.dedup();
         self
     }
 }
@@ -483,6 +489,40 @@ mod tests {
         save(&path, &GuiSettings::default()).unwrap();
         assert_eq!(loaded(&path), GuiSettings::default());
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn show_window_round_trips_sorts_and_loads_from_old_files() {
+        let dir = temp_dir();
+        let path = dir.join("gui-settings.json");
+        let s = GuiSettings { show_window: vec!["gpu.ray".into()], ..GuiSettings::default() };
+        save(&path, &s).unwrap();
+        assert_eq!(loaded(&path).show_window, ["gpu.ray"]);
+        assert_eq!(loaded(&path), s);
+        let _ = std::fs::remove_dir_all(&dir);
+        let messy = GuiSettings { show_window: vec!["gpu.ray".into(), "gpu.raster".into(), "gpu.ray".into()], ..s };
+        assert_eq!(messy.sanitized().show_window, ["gpu.raster", "gpu.ray"]);
+        // An old file has no such key.
+        let (dir, r) = load_text(r#"{"version":1,"duration_secs":60}"#);
+        let l = r.unwrap().unwrap();
+        assert!(l.settings.show_window.is_empty() && l.dropped.is_empty(), "{l:?}");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn a_bad_show_window_drops_only_that_field() {
+        let bad = [
+            r#"{"show_window": ["gpu.raster", 7], "duration_secs": 70}"#,
+            r#"{"show_window": 5, "duration_secs": 70}"#,
+        ];
+        for text in bad {
+            let (dir, r) = load_text(text);
+            let l = r.unwrap().unwrap();
+            assert_eq!(l.settings.duration_secs, 70, "{text}");
+            assert!(l.settings.show_window.is_empty(), "{text}");
+            assert_eq!(l.dropped, vec!["show_window".to_string()], "{text}");
+            let _ = std::fs::remove_dir_all(&dir);
+        }
     }
 
     #[test]

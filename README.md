@@ -110,6 +110,8 @@ Use `--db <path>` to work with another database file.
 
 - [docs/cli.md](docs/cli.md): command-line reference.
 - [docs/workloads.md](docs/workloads.md): the built-in workloads and their parameters.
+- [docs/benchmarks.md](docs/benchmarks.md): the four benchmarks, their parts and how they are scored.
+- [docs/suites.md](docs/suites.md): suites, named sequences of workload steps, and how to run them.
 - [docs/safety.md](docs/safety.md): safety notes and abort limits.
 - [docs/results.md](docs/results.md): how to read results, reports and bundles.
 - [docs/plugins.md](docs/plugins.md): writing and loading workload plugins.

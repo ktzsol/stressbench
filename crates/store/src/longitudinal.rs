@@ -62,6 +62,10 @@ pub struct SeriesHeadline {
     pub caveats: Vec<String>,
     /// The hardware cannot run a part of the headline.
     pub not_supported: bool,
+    /// Why this headline has no score in this run ("no data", "no reference (v2)", ...); None when scored or not
+    /// supported.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub no_score: Option<String>,
 }
 
 impl SeriesHeadline {
@@ -81,6 +85,15 @@ pub fn series_headlines_cell(headlines: &[SeriesHeadline]) -> String {
     headlines.iter().map(SeriesHeadline::compact).collect::<Vec<_>>().join(" · ")
 }
 
+/// A run left out of a headline trend because that headline has no score in it.
+#[derive(Debug, Clone, PartialEq, Serialize)]
+pub struct LeftOutRun {
+    /// Run id.
+    pub run_id: RunId,
+    /// Why the run has no score for the headline ("no data", "not supported", ...).
+    pub reason: String,
+}
+
 /// Trend of one headline score over a benchmark series.
 #[derive(Debug, Clone, Serialize)]
 pub struct HeadlineTrend {
@@ -94,6 +107,9 @@ pub struct HeadlineTrend {
     pub metric: Metric,
     /// The verdict on the trend; None only when `not_supported`.
     pub verdict: Option<LongVerdict>,
+    /// Runs of the series left out of this trend, oldest first. Empty (and absent from JSON) when none.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub left_out: Vec<LeftOutRun>,
 }
 
 /// One run of a series.
@@ -301,6 +317,10 @@ impl Store {
                         score: h.score.value(),
                         caveats: h.score.caveats().iter().map(crate::score::Caveat::short).collect(),
                         not_supported: matches!(h.score, RunScore::NotScored(NotScored::NotSupported { .. })),
+                        no_score: match &h.score {
+                            RunScore::NotScored(NotScored::NotSupported { .. }) | RunScore::Scored { .. } => None,
+                            RunScore::NotScored(n) => Some(n.short()),
+                        },
                     })
                     .collect(),
                 key,
@@ -551,17 +571,26 @@ fn headline_trends(workload_id: &str, runs: &[SeriesRun], p: &LongParams) -> Vec
             let (key, name) = (g.key.to_string(), g.name.to_string());
             if not_supported {
                 let metric = Metric { n: 0, trend: None, verdict: None };
-                return HeadlineTrend { key, name, not_supported, metric, verdict: None };
+                return HeadlineTrend { key, name, not_supported, metric, verdict: None, left_out: Vec::new() };
             }
-            let points: Vec<(f64, f64)> = runs
-                .iter()
-                .filter_map(|r| {
-                    let score = of_run(r, g.key).filter(|h| !h.not_supported).and_then(|h| h.score);
-                    score.map(|s| (r.point.days, s))
-                })
-                .collect();
+            let mut points: Vec<(f64, f64)> = Vec::new();
+            let mut left_out: Vec<LeftOutRun> = Vec::new();
+            for r in runs {
+                let h = of_run(r, g.key);
+                match h.filter(|h| !h.not_supported).and_then(|h| h.score) {
+                    Some(s) => points.push((r.point.days, s)),
+                    None => {
+                        let reason = match h {
+                            Some(h) if h.not_supported => crate::score::NOT_SUPPORTED.to_string(),
+                            Some(h) => h.no_score.clone().unwrap_or_else(|| "no data".to_string()),
+                            None => "no data".to_string(),
+                        };
+                        left_out.push(LeftOutRun { run_id: r.run_id, reason });
+                    }
+                }
+            }
             let (metric, verdict) = analyze_score(&points, p);
-            HeadlineTrend { key, name, not_supported, metric, verdict: Some(verdict) }
+            HeadlineTrend { key, name, not_supported, metric, verdict: Some(verdict), left_out }
         })
         .collect()
 }
