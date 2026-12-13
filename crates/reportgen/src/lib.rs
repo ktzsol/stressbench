@@ -419,6 +419,18 @@ mod tests {
             assert_eq!(out.matches(store::score::CAVEAT_LEGEND).count(), 1, "{out}");
             assert!(out.contains("fast: scored with caveats: errors, custom settings"), "{out}");
         }
+        // Markdown: the legend is its own paragraph and its leading star is escaped so it is no list marker.
+        let md = render_compare(&c, None, Format::Markdown, &meta());
+        assert!(md.contains(&format!("\n\n\\{}\n", store::score::CAVEAT_LEGEND)), "{md}");
+        assert!(!md.contains("\n\n* after"), "{md}");
+    }
+
+    #[test]
+    fn the_markdown_compare_note_escapes_its_star_and_angle_bracket() {
+        let md = render_compare(&compare_report(None), None, Format::Markdown, &meta());
+        assert!(md.contains("\n\\* in vs baseline = significant (p\\<0.05). CIs are optimistic"), "{md}");
+        let html = render_compare(&compare_report(None), None, Format::Html, &meta());
+        assert!(html.contains("* in vs baseline = significant (p&lt;0.05)."), "{html}");
     }
 
     #[test]
@@ -961,6 +973,18 @@ mod tests {
     }
 
     #[test]
+    fn a_benchmark_run_without_an_overall_score_still_lists_the_caveat_details_of_its_headlines_once() {
+        // A part is not supported (no overall score) and the run had errors: the Bandwidth headline carries the caveat.
+        let r = gather_run(&bench_store(&["latency"], 2), 1).unwrap();
+        assert!(r.detail.row.score.value().is_none());
+        assert!(!r.detail.row.headlines[0].score.caveats().is_empty());
+        for fmt in [Format::Markdown, Format::Html] {
+            let out = render_run(&r, fmt, &meta());
+            assert_eq!(out.matches("Scored with caveats: the run had errors").count(), 1, "{out}");
+        }
+    }
+
+    #[test]
     fn run_report_flags_same_clock_drift() {
         let store = seeded_store();
         let mut r = gather_run(&store, 1).unwrap();
@@ -1393,7 +1417,7 @@ mod tests {
         let md = render_suite(&r, Format::Markdown, &meta());
         assert!(md.starts_with("# Stressbench suite #1 — burn"), "{md}");
         assert!(!md.contains("Suite definition could not be read"), "{md}");
-        assert!(md.contains("Burn <in>") && md.contains("| Label | lab |"), "{md}");
+        assert!(md.contains("Burn \\<in>") && md.contains("| Label | lab |"), "{md}");
         assert!(md.contains("| Status | completed |") && md.contains("12.3 s"), "{md}");
         assert!(md.contains("3 planned · 1 run · 1 skipped · 1 not run"), "{md}");
         assert!(md.contains("skipped: no gpu") && md.contains("not_run"), "{md}");

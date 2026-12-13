@@ -35,8 +35,56 @@ pub(crate) enum Block {
 
 // ===== Markdown =====
 
+/// A table cell: backslash, pipe, `<` and `&` escaped, line breaks turned into spaces. `*` stays as it is: the trailing
+/// " *" caveat mark renders literally in a cell.
 fn md_cell(s: &str) -> String {
-    s.replace('|', "\\|").replace(['\r', '\n'], " ")
+    let mut o = String::with_capacity(s.len());
+    for c in s.chars() {
+        match c {
+            '\\' | '|' | '<' | '&' => {
+                o.push('\\');
+                o.push(c);
+            }
+            '\r' | '\n' => o.push(' '),
+            _ => o.push(c),
+        }
+    }
+    o
+}
+
+/// One line of text outside a table: line breaks turned into spaces, every Markdown inline special backslash-escaped,
+/// and a leading block marker (heading, list item, setext rule, ordered list) defused.
+fn md_text(s: &str) -> String {
+    let mut o = String::with_capacity(s.len());
+    for c in s.chars() {
+        match c {
+            '\\' | '`' | '*' | '_' | '[' | ']' | '<' | '>' | '&' | '|' => {
+                o.push('\\');
+                o.push(c);
+            }
+            '\r' | '\n' => o.push(' '),
+            _ => o.push(c),
+        }
+    }
+    let lead = o.len() - o.trim_start_matches(' ').len();
+    let rest = &o[lead..];
+    let digits = rest.chars().take_while(char::is_ascii_digit).count();
+    let at = if rest.starts_with(['#', '-', '+', '=']) {
+        Some(lead)
+    } else if digits > 0 && rest[digits..].starts_with(['.', ')']) {
+        Some(lead + digits)
+    } else {
+        None
+    };
+    if let Some(i) = at {
+        o.insert(i, '\\');
+    }
+    o
+}
+
+/// The lines of a paragraph, each through [`md_text`], joined with `sep`.
+fn md_lines(s: &str, sep: &str) -> String {
+    s.split('\n').map(md_text).collect::<Vec<_>>().join(sep)
 }
 
 fn md_row(cells: impl Iterator<Item = String>) -> String {
@@ -48,11 +96,13 @@ pub(crate) fn to_markdown(blocks: &[Block]) -> String {
     let mut parts: Vec<String> = Vec::new();
     for b in blocks {
         match b {
-            Block::Title(t) => parts.push(format!("# {t}")),
-            Block::Heading(h) => parts.push(format!("## {h}")),
-            Block::Para(p) => parts.push(p.clone()),
-            Block::Warn(w) => parts.push(format!("> **Warning:** {}", w.replace('\n', "\n> "))),
-            Block::List(items) => parts.push(items.iter().map(|i| format!("- {i}")).collect::<Vec<_>>().join("\n")),
+            Block::Title(t) => parts.push(format!("# {}", md_text(t))),
+            Block::Heading(h) => parts.push(format!("## {}", md_text(h))),
+            Block::Para(p) => parts.push(md_lines(p, "\n")),
+            Block::Warn(w) => parts.push(format!("> **Warning:** {}", md_lines(w, "\n> "))),
+            Block::List(items) => {
+                parts.push(items.iter().map(|i| format!("- {}", md_text(i))).collect::<Vec<_>>().join("\n"));
+            }
             Block::KeyValues(kv) => {
                 let mut s = String::from("| Field | Value |\n|---|---|");
                 for (k, v) in kv {
@@ -280,6 +330,34 @@ mod tests {
         assert!(m.contains("x\\|y z "), "{m}");
         assert!(m.contains("|---|---:|"), "{m}");
         assert_eq!(m.lines().count(), 3);
+    }
+
+    #[test]
+    fn markdown_escapes_the_text_outside_tables() {
+        let m = to_markdown(&[Block::Para(s("* after a score: x"))]);
+        assert_eq!(m, "\\* after a score: x\n");
+        let m = to_markdown(&[Block::Heading(s("# a <img src=x> [l](u)"))]);
+        assert_eq!(m, "## \\# a \\<img src=x\\> \\[l\\](u)\n");
+        assert!(!m.replace("\\<", "").contains('<'), "{m}");
+        let m = to_markdown(&[Block::List(vec![s("1. x\ny"), s("- z"), s("2) w"), s("a_b `c` | d & e")])]);
+        assert_eq!(m, "- 1\\. x y\n- \\- z\n- 2\\) w\n- a\\_b \\`c\\` \\| d \\& e\n");
+        let m = to_markdown(&[Block::Title(s("a\\b"))]);
+        assert_eq!(m, "# a\\\\b\n");
+        // A paragraph and a warning keep their line structure; every line is escaped on its own.
+        let m = to_markdown(&[Block::Para(s("+ a\n= b\n12. c")), Block::Warn(s("# x\n* y"))]);
+        assert_eq!(m, "\\+ a\n\\= b\n12\\. c\n\n> **Warning:** \\# x\n> \\* y\n");
+        // Not a block marker: left alone.
+        assert_eq!(md_text("v1.5 GiB/s - ok"), "v1.5 GiB/s - ok");
+        assert_eq!(md_text("1.5 GiB/s"), "1\\.5 GiB/s");
+        assert_eq!(md_text("  - x"), "  \\- x");
+        assert_eq!(md_text("p<0.05"), "p\\<0.05");
+    }
+
+    #[test]
+    fn markdown_cells_escape_backslash_pipe_angle_and_ampersand_but_not_the_caveat_star() {
+        assert_eq!(md_cell(r"a\|b<c&d"), r"a\\\|b\<c\&d");
+        assert_eq!(md_cell("9,000 *"), "9,000 *");
+        assert_eq!(md_cell("x\r\ny"), "x  y");
     }
 
     #[test]
