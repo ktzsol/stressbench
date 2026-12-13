@@ -79,6 +79,9 @@ fn main() {
             if smoke_mode {
                 return Ok(Box::new(app));
             }
+            // The launch-time PawnIO probe (cached); not applied in smoke mode, which stays host-independent.
+            let p = &platform::cached().pawnio;
+            let app = app.with_pawnio_status(p.driver_open, p.error.clone());
             let path = settings::settings_path();
             let startup = settings::load_for_startup(&path);
             let mut app = app.with_settings(startup.settings, path);

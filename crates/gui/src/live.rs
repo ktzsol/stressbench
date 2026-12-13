@@ -178,6 +178,12 @@ pub struct LiveRun {
     pub current_repeat: Option<u32>,
     /// Soak phase in progress ("idle baseline", "cooldown"); `None` during the load. Reset by `Started`.
     pub(crate) phase: Option<&'static str>,
+    /// The soak phase in progress as (phase start in run seconds, planned seconds, when it was applied); `None`
+    /// during the load. Lets the progress advance while no telemetry arrives. Reset by `Started`.
+    pub(crate) phase_clock: Option<(f64, f64, std::time::Instant)>,
+    /// Run time of the soak's load phase start (0.0 before it): the progress never reads less once the load runs.
+    /// Reset by `Started`.
+    pub(crate) phase_floor: f64,
     /// Event log, oldest first, capped at [`LOG_CAP`].
     pub log: VecDeque<String>,
     /// Run status.
@@ -290,6 +296,8 @@ impl LiveRun {
             lp_noted: false,
             current_repeat: None,
             phase: None,
+            phase_clock: None,
+            phase_floor: 0.0,
             mem_auto_pages: false,
             log: VecDeque::new(),
             status: LiveStatus::Running,
@@ -490,12 +498,20 @@ impl LiveRun {
                     }
                 }
             }
-            RunEvent::SoakPhase { phase, planned_ms, .. } => {
+            RunEvent::SoakPhase { t_ns, phase, planned_ms } => {
                 self.phase = match phase {
                     engine::SoakPhase::IdleBaseline => Some("idle baseline"),
                     engine::SoakPhase::Load => None,
                     engine::SoakPhase::Cooldown => Some("cooldown"),
                 };
+                let t = *t_ns as f64 / 1e9;
+                self.phase_clock = match phase {
+                    engine::SoakPhase::Load => None,
+                    _ => Some((t, *planned_ms as f64 / 1000.0, std::time::Instant::now())),
+                };
+                if matches!(phase, engine::SoakPhase::Load) {
+                    self.phase_floor = t;
+                }
                 let line = match phase {
                     engine::SoakPhase::IdleBaseline => format!("idle baseline {} (telemetry only)…", ms(*planned_ms)),
                     engine::SoakPhase::Load => "load…".to_string(),
@@ -668,6 +684,15 @@ impl LiveRun {
             .reduce(f64::max)
     }
 
+    /// Run seconds elapsed for the progress display: the latest timestamp, or, in a soak idle baseline or cooldown
+    /// (where no telemetry may arrive), the phase start plus the wall time since it began (capped at the phase's
+    /// planned length), and never less than the start of the load. `None` before any of them is known.
+    pub fn progress_elapsed(&self) -> Option<f64> {
+        let clock = self.phase_clock.map(|(t, planned, at)| t + at.elapsed().as_secs_f64().min(planned));
+        let floor = (self.phase_floor > 0.0).then_some(self.phase_floor);
+        [self.latest_t(), clock, floor].into_iter().flatten().reduce(f64::max)
+    }
+
     /// Earliest timestamp over all series and throughput.
     pub fn earliest_t(&self) -> Option<f64> {
         self.series
@@ -707,18 +732,18 @@ impl LiveRun {
         store::score::part_scores(&self.workload_id, &self.workload_version, Some(summary))
     }
 
-    /// Planned run length in seconds (duration x repeats); `None` for iteration-bounded or unbounded runs. A
-    /// benchmark's stored duration is a cap per part, so its plan is the nominal length (parts x part length x
-    /// repeats).
+    /// Planned run length in seconds (duration x repeats, plus a soak's idle baseline and cooldown); `None` for
+    /// iteration-bounded or unbounded runs. A benchmark's stored duration is a cap per part, so its plan is the
+    /// nominal length (parts x part length x repeats).
     pub fn planned_secs(&self) -> Option<f64> {
         let spec = self.spec.as_ref()?;
         if let Some(def) = analysis::bench::bench_def(&spec.workload_id) {
             return Some(crate::bench_view::nominal_secs(def) as f64);
         }
         let d = spec.duration.as_secs_f64();
-        // A soak adds idle and cooldown phases outside duration x repeats.
-        (spec.max_iterations.is_none() && spec.soak.is_none() && d > 0.0)
-            .then(|| d * f64::from(spec.repeats.max(1)))
+        // A soak adds its idle baseline and cooldown once, outside duration x repeats.
+        let soak = spec.soak.map_or(0.0, |s| (s.idle_before_ms + s.cooldown_ms) as f64 / 1000.0);
+        (spec.max_iterations.is_none() && d > 0.0).then(|| d * f64::from(spec.repeats.max(1)) + soak)
     }
 
     /// Last throughput value.
@@ -1138,7 +1163,23 @@ mod tests {
         assert_eq!(l.phase, Some("cooldown"));
         l.apply(&started(&[]));
         assert_eq!(l.phase, None);
+        assert!(l.phase_clock.is_none());
+        assert_eq!(l.phase_floor, 0.0);
         assert!(l.log.iter().all(|s| !s.starts_with("cooldown")));
+    }
+
+    #[test]
+    fn soak_progress_never_goes_backwards_at_load() {
+        let ev = |t_ns, phase| RunEvent::SoakPhase { t_ns, phase, planned_ms: 30_000 };
+        let mut l = LiveRun::new();
+        l.apply(&started(&[]));
+        assert_eq!(l.progress_elapsed(), None);
+        l.apply(&ev(0, engine::SoakPhase::IdleBaseline));
+        assert!(l.progress_elapsed().is_some_and(|t| (0.0..30.0).contains(&t)));
+        // The load starts at 30 s with no telemetry or iteration yet: the elapsed time stays at that point.
+        l.apply(&ev(30_000_000_000, engine::SoakPhase::Load));
+        assert!(l.phase_clock.is_none());
+        assert!(l.progress_elapsed().unwrap() >= 30.0);
     }
 
     #[test]
@@ -1469,9 +1510,16 @@ mod tests {
         l.spec = Some(spec.clone());
         assert_eq!(l.planned_secs(), None);
         spec.max_iterations = None;
-        spec.soak = Some(engine::Soak { idle_before_ms: 1000, cooldown_ms: 0 });
+        // A soak adds its idle baseline and cooldown once to duration x repeats.
+        spec.duration = std::time::Duration::from_secs(60);
+        spec.repeats = 1;
+        spec.soak = Some(engine::Soak { idle_before_ms: 30_000, cooldown_ms: 30_000 });
+        l.spec = Some(spec.clone());
+        assert_eq!(l.planned_secs(), Some(120.0));
+        spec.max_iterations = Some(10);
         l.spec = Some(spec.clone());
         assert_eq!(l.planned_secs(), None);
+        spec.max_iterations = None;
         spec.soak = None;
         spec.duration = std::time::Duration::ZERO;
         l.spec = Some(spec);

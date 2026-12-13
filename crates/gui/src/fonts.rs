@@ -3,7 +3,7 @@ use eframe::egui::{self, FontData, FontDefinitions, FontFamily};
 use std::path::PathBuf;
 use std::sync::{Arc, OnceLock};
 
-/// (file stem in %WINDIR%\Fonts, required)
+/// (file stem in %WINDIR%\Fonts; a missing file only adds a warning, see `load`)
 const PROPORTIONAL: &[&str] = &["segoeui", "seguisym"];
 const MONOSPACE: &[&str] = &["consola", "segoeui", "seguisym"];
 
@@ -92,7 +92,7 @@ mod tests {
         let mono = FontId::monospace(14.0);
         let mut missing = Vec::new();
         for c in "\u{2026}\u{b0}\u{2265}\u{b1}\u{2013}\u{2014}\u{b7}\u{2192}\u{2605}\u{25cf}\u{2715}\
-            \u{2212}\u{25be}"
+            \u{2212}\u{25be}\u{203a}\u{2190}\u{d7}"
             .chars()
         {
             if !fonts.has_glyph(&prop, c) {

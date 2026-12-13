@@ -248,6 +248,11 @@ pub struct GuiApp {
     suite_checks: Option<(usize, Vec<suite::StepCheck>)>,
     suite_export: Option<std::thread::JoinHandle<Result<std::path::PathBuf, String>>>,
     suite_export_result: Option<Result<std::path::PathBuf, String>>,
+    /// Raw h/min/s of the Custom duration while one of its fields is being edited (never persisted); None re-splits
+    /// `duration_secs`, which carries 75 min into 1 h 15 min once the edit is committed.
+    dur_edit: Option<(u64, u64, u64)>,
+    /// Why the PawnIO driver was not found when the app started; None when it is present or not probed.
+    pawnio_missing: Option<String>,
 }
 
 /// Text of a duration: "1 h 05 min", "12 min 30 s", "45 s".
@@ -358,7 +363,8 @@ fn about_warning(id: &str) -> Option<&'static str> {
     ABOUT_WARNINGS.iter().find(|(w, _)| *w == id).map(|(_, text)| *text)
 }
 
-/// Duration column of the suite step grid: the duration and/or the iteration bound.
+/// Duration column of the suite step grid: the duration and/or the iteration bound, then the step's idle baseline and
+/// cooldown when it has them ("30 min + idle baseline 2 min + cooldown 5 min"), as `SuiteDef::estimated` counts them.
 fn step_bound_text(step: &suite::StepDef) -> String {
     let mut parts = Vec::new();
     if !step.duration.is_zero() {
@@ -367,7 +373,14 @@ fn step_bound_text(step: &suite::StepDef) -> String {
     if let Some(n) = step.iterations {
         parts.push(format!("{n} iterations"));
     }
-    if parts.is_empty() { "-".to_string() } else { parts.join(" or ") }
+    let mut text = if parts.is_empty() { "-".to_string() } else { parts.join(" or ") };
+    if let Some(idle) = step.idle_before.filter(|d| !d.is_zero()) {
+        text.push_str(&format!(" + idle baseline {}", fmt_secs(idle.as_secs())));
+    }
+    if let Some(cd) = step.cooldown.filter(|d| !d.is_zero()) {
+        text.push_str(&format!(" + cooldown {}", fmt_secs(cd.as_secs())));
+    }
+    text
 }
 
 /// Suite report written to the default reports folder (runs on the export thread).
@@ -582,6 +595,8 @@ impl GuiApp {
             suite_checks: None,
             suite_export: None,
             suite_export_result: None,
+            dur_edit: None,
+            pawnio_missing: None,
         }
     }
 
@@ -714,6 +729,13 @@ impl GuiApp {
     pub fn with_plugins(mut self, notices: Vec<String>, labels: BTreeMap<String, String>) -> Self {
         self.plugin_notices = notices;
         self.plugin_labels = labels;
+        self
+    }
+
+    /// The launch-time PawnIO probe (`driver_open`, probe `error`): a missing driver adds an info line above Start. It
+    /// never blocks a run. Not used in smoke mode.
+    pub fn with_pawnio_status(mut self, driver_open: bool, error: Option<String>) -> Self {
+        self.pawnio_missing = (!driver_open).then(|| error.unwrap_or_else(|| "not found".into()));
         self
     }
 
@@ -965,7 +987,7 @@ impl GuiApp {
         self.reminder_job.is_some()
     }
 
-    /// Waits until the running reminder query has finished and been applied (tests); false on timeout.
+    /// Waits until the running reminder query has finished (tests); false on timeout. `poll_reminder` applies it.
     #[cfg(test)]
     fn wait_reminder(&mut self, timeout: Duration) -> bool {
         let t0 = Instant::now();
@@ -1373,12 +1395,48 @@ impl GuiApp {
 
     fn setup_panel(&mut self, ui: &mut egui::Ui) {
         let running = self.ctrl.is_running();
-        egui::Panel::bottom("setup-actions").resizable(false).show(ui, |ui| self.action_bar(ui));
+        egui::Panel::bottom("setup-actions").resizable(false).show(ui, |ui| {
+            if !running {
+                let limits = match self.run_kind {
+                    RunKind::Suite => self.suite_abort.enabled_count() > 0,
+                    _ => self.abort.enabled_count() > 0,
+                };
+                self.pawnio_line(ui, limits);
+            }
+            self.action_bar(ui);
+        });
         egui::ScrollArea::vertical().show(ui, |ui| {
             ui.add_enabled_ui(!running, |ui| {
                 self.setup_form(ui);
             });
         });
+    }
+
+    /// The PawnIO info line above Start: (line, hover, warn colour). Only inform: a missing driver never blocks a run
+    /// (the GUI runs telemetry and hardware errors on Auto). None when the driver is present or was not probed.
+    /// `page_has_limits`: a temperature or power abort limit is on, which needs a sensor the missing driver takes away.
+    fn pawnio_info(&self, page_has_limits: bool) -> Option<(String, String, bool)> {
+        let reason = self.pawnio_missing.as_ref()?;
+        let mut hover = format!(
+            "PawnIO driver not found ({reason}). Runs still start, without CPU temperature, power and clock sensors \
+             and without MCA error polling; WHEA error checks still run. Install PawnIO 2.2.0 or newer from \
+             https://pawnio.eu/. (Checked when the app started.)"
+        );
+        if page_has_limits {
+            hover.push_str(
+                " A temperature or power abort limit needs a matching sensor; without one the run will not start.",
+            );
+        }
+        Some(("CPU sensors unavailable \u{2014} install PawnIO".to_string(), hover, page_has_limits))
+    }
+
+    /// Draws `pawnio_info` as one line (above the action bar).
+    fn pawnio_line(&self, ui: &mut egui::Ui, page_has_limits: bool) {
+        if let Some((line, hover, warn)) = self.pawnio_info(page_has_limits) {
+            let text = egui::RichText::new(line);
+            let resp = if warn { ui.label(text.color(theme::warn(ui))) } else { ui.label(text.weak()) };
+            resp.on_hover_text(hover);
+        }
     }
 
     /// The sticky bottom bar of the setup panel: Start (primary) and Stop, the reason Start is disabled and the last
@@ -1440,7 +1498,12 @@ impl GuiApp {
     /// The Bench page's setup panel: the form (disabled while any run is active) above the sticky action bar.
     fn bench_panel(&mut self, ui: &mut egui::Ui) {
         let running = self.ctrl.is_running();
-        egui::Panel::bottom("bench-actions").resizable(false).show(ui, |ui| self.bench_action_bar(ui));
+        egui::Panel::bottom("bench-actions").resizable(false).show(ui, |ui| {
+            if !running {
+                self.pawnio_line(ui, false);
+            }
+            self.bench_action_bar(ui);
+        });
         egui::ScrollArea::vertical().show(ui, |ui| {
             ui.add_enabled_ui(!running, |ui| {
                 bench_view::setup_form(
@@ -1781,10 +1844,12 @@ impl GuiApp {
     fn setup_form(&mut self, ui: &mut egui::Ui) {
         self.run_tabs(ui);
         if self.run_kind == RunKind::Suite {
+            self.dur_edit = None;
             self.suite_form(ui);
             return;
         }
         if self.descriptors.get(self.selected).is_none() {
+            self.dur_edit = None;
             ui.label("No workloads registered.");
             return;
         }
@@ -1824,16 +1889,25 @@ impl GuiApp {
         });
         if duration_is_custom(self.duration_secs, self.duration_custom) {
             ui.horizontal(|ui| {
-                let (mut h, mut m, mut s) = split_hms(self.duration_secs);
-                let mut changed = ui.add(egui::DragValue::new(&mut h).range(0..=24).suffix(" h")).changed();
-                changed |= ui.add(egui::DragValue::new(&mut m).range(0..=59).suffix(" min")).changed();
-                changed |= ui.add(egui::DragValue::new(&mut s).range(0..=59).suffix(" s")).changed();
-                if changed {
+                // The raw fields while one is being edited, else the carried split of the duration.
+                let (mut h, mut m, mut s) = self.dur_edit.unwrap_or_else(|| split_hms(self.duration_secs));
+                let rh = ui.add(egui::DragValue::new(&mut h).range(0..=24).suffix(" h"));
+                let rm = ui.add(egui::DragValue::new(&mut m).range(0..=1440).suffix(" min"));
+                let rs = ui.add(egui::DragValue::new(&mut s).range(0..=86_400).suffix(" s"));
+                if rh.changed() || rm.changed() || rs.changed() {
+                    self.dur_edit = Some((h, m, s));
                     self.duration_secs = join_hms(h, m, s);
                     // Keep the fields on screen when the edit lands on a preset value.
                     self.duration_custom = true;
                 }
+                // The edit is committed once no field is focused or dragged: the next frame re-splits (carries).
+                let editing = [&rh, &rm, &rs].iter().any(|r| r.has_focus() || r.dragged());
+                if !editing {
+                    self.dur_edit = None;
+                }
             });
+        } else {
+            self.dur_edit = None;
         }
         let show_cores = pinning_applies(&cur) && !self.core_ids.is_empty();
         let curated = options::shown(&cur.id);
@@ -4081,6 +4155,98 @@ mod tests {
             let (h, m, s) = super::split_hms(secs);
             assert_eq!(super::join_hms(h, m, s), secs);
         }
+    }
+
+    #[test]
+    fn step_bound_text_shows_idle_and_cooldown() {
+        let text = r#"{"name": "soak", "description": "d", "steps": [
+            {"workload": "cpu.heat", "duration": "45s"},
+            {"workload": "cpu.heat", "duration": "10m", "idle_before": "30s"},
+            {"workload": "cpu.heat", "duration": "30m", "idle_before": "2m", "cooldown": "5m"},
+            {"workload": "cpu.heat", "duration": "20s", "iterations": 5, "cooldown": "1m"},
+            {"workload": "cpu.heat", "duration": "45s", "idle_before": "0s", "cooldown": "0s"}]}"#;
+        let def = suite::SuiteDef::from_json(text, "test").unwrap();
+        let got: Vec<String> = def.steps.iter().map(super::step_bound_text).collect();
+        assert_eq!(
+            got,
+            [
+                "45 s",
+                "10 min + idle baseline 30 s",
+                "30 min + idle baseline 2 min + cooldown 5 min",
+                "20 s or 5 iterations + cooldown 1 min",
+                "45 s",
+            ]
+        );
+    }
+
+    #[test]
+    fn a_custom_duration_edit_carries_into_hours_when_committed() {
+        let mut a = app();
+        a.duration_custom = true;
+        a.dur_edit = Some((0, 75, 0));
+        a.duration_secs = 4500;
+        let lines = page_text(1000.0, |ui| a.setup_form(ui));
+        assert!(a.dur_edit.is_none());
+        assert_eq!(super::split_hms(a.duration_secs), (1, 15, 0));
+        assert!(lines.concat().contains("1 h15 min0 s"), "{lines:?}");
+        // The seconds carry the same way: 0:59:61 is 1 h 0 min 1 s.
+        a.dur_edit = Some((0, 59, 61));
+        a.duration_secs = super::join_hms(0, 59, 61);
+        let lines = page_text(1000.0, |ui| a.setup_form(ui));
+        assert!(a.dur_edit.is_none());
+        assert_eq!(super::split_hms(a.duration_secs), (1, 0, 1));
+        assert!(lines.concat().contains("1 h0 min1 s"), "{lines:?}");
+        // The most the field holds is 24 h.
+        a.dur_edit = Some((24, 30, 0));
+        a.duration_secs = super::join_hms(24, 30, 0);
+        page_text(1000.0, |ui| a.setup_form(ui));
+        assert!(a.dur_edit.is_none());
+        assert_eq!(a.duration_secs, 86_400);
+        // Picking a preset leaves nothing of an old edit behind.
+        a.duration_custom = false;
+        a.duration_secs = 60;
+        a.dur_edit = Some((0, 1, 0));
+        page_text(1000.0, |ui| a.setup_form(ui));
+        assert!(a.dur_edit.is_none());
+        a.ctrl.shutdown();
+    }
+
+    #[test]
+    fn a_default_app_shows_no_pawnio_line() {
+        let mut a = app();
+        assert!(a.pawnio_info(false).is_none());
+        let lines = page_text(1000.0, |ui| a.setup_panel(ui));
+        assert!(!lines.iter().any(|l| l.contains("PawnIO")), "{lines:?}");
+        a.ctrl.shutdown();
+    }
+
+    #[test]
+    fn a_missing_driver_informs_but_never_blocks() {
+        let mut a = app().with_pawnio_status(false, Some("x".into()));
+        let (line, hover, warn) = a.pawnio_info(false).expect("info");
+        assert_eq!(line, "CPU sensors unavailable \u{2014} install PawnIO");
+        assert!(!warn);
+        assert!(hover.contains("(x)") && hover.contains("WHEA"), "{hover}");
+        assert!(!hover.contains("abort limit"), "{hover}");
+        assert_eq!(a.start_blocker(), None);
+        a.abort.temp_on = true;
+        let (_, hover, warn) = a.pawnio_info(a.abort.enabled_count() > 0).expect("info");
+        assert!(warn && hover.contains("abort limit"), "{hover}");
+        assert_eq!(a.start_blocker(), None);
+        // A driver that is present (or a probe without a reason) says what it knows.
+        assert!(app().with_pawnio_status(true, None).pawnio_info(false).is_none());
+        let b = app().with_pawnio_status(false, None);
+        assert!(b.pawnio_info(false).unwrap().1.contains("(not found)"));
+        // The line shows above Start on the Stress page (both tabs) and on the Bench page.
+        a.abort.temp_on = false;
+        let lines = page_text(1000.0, |ui| a.setup_panel(ui));
+        assert!(has_line(&lines, "CPU sensors unavailable \u{2014} install PawnIO"), "{lines:?}");
+        a.run_kind = RunKind::Suite;
+        let lines = page_text(1000.0, |ui| a.setup_panel(ui));
+        assert!(has_line(&lines, "CPU sensors unavailable \u{2014} install PawnIO"), "{lines:?}");
+        let lines = page_text(1000.0, |ui| a.bench_panel(ui));
+        assert!(has_line(&lines, "CPU sensors unavailable \u{2014} install PawnIO"), "{lines:?}");
+        a.ctrl.shutdown();
     }
 
     #[test]

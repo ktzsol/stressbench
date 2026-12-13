@@ -319,6 +319,8 @@ fn kind_label(kind: ChannelKind, unit: &str) -> String {
         ChannelKind::PowerW => "Power".to_string(),
         ChannelKind::VoltageV => "Voltage".to_string(),
         ChannelKind::Percent => "Usage".to_string(),
+        // The NVML throttle-time counters (cumulative ms) get a title of their own next to the replay count.
+        ChannelKind::Counter if unit == "ms" => "Throttle time".to_string(),
         ChannelKind::Counter => "Counter".to_string(),
         ChannelKind::Other => match unit {
             "A" => "Current".to_string(),
@@ -871,7 +873,7 @@ fn saved_value(store: &StoreStatus, finished: bool) -> (String, bool) {
 /// runs without a planned length.
 fn progress_text(live: &LiveRun) -> Option<(f32, String)> {
     let planned = live.planned_secs()?;
-    let t = live.latest_t().unwrap_or(0.0);
+    let t = live.progress_elapsed().unwrap_or(0.0);
     // A benchmark's nominal length leaves out its preparation, so the clock stops at the plan instead of passing it.
     let shown = if live.spec.as_ref().is_some_and(|s| analysis::bench::is_benchmark(&s.workload_id)) {
         t.clamp(0.0, planned)
@@ -2314,6 +2316,17 @@ mod tests {
             ("EDC current (SMU)", "Peak current"),
             ("Core 1 active clock (P-core)", "Core 1 active clock (P-core)"),
             ("Tctl is not a whole name here", "Tctl is not a whole name here"),
+            // The NVML throttle-time counters and flags keep their telemetry names (only "utilisation" is reworded).
+            ("GPU0 power-limited time (cumulative)", "GPU0 power-limited time (cumulative)"),
+            ("GPU0 thermal-limited time (cumulative)", "GPU0 thermal-limited time (cumulative)"),
+            ("GPU0 sync-boost-limited time (cumulative)", "GPU0 sync-boost-limited time (cumulative)"),
+            ("GPU0 board-limited time (cumulative)", "GPU0 board-limited time (cumulative)"),
+            ("GPU0 low-utilisation-limited time (cumulative)", "GPU0 low-usage-limited time (cumulative)"),
+            ("GPU0 reliability-limited time (cumulative)", "GPU0 reliability-limited time (cumulative)"),
+            ("GPU0 time below application clocks (cumulative)", "GPU0 time below application clocks (cumulative)"),
+            ("GPU0 time below base clocks (cumulative)", "GPU0 time below base clocks (cumulative)"),
+            ("GPU0 board-limited", "GPU0 board-limited"),
+            ("GPU0 reliability-limited", "GPU0 reliability-limited"),
         ] {
             assert_eq!(plain_name(name), want, "{name}");
         }
@@ -2390,6 +2403,20 @@ mod tests {
             v.push(c("pstate", "P-state", "", Other));
             v.push(c("pcie_replay", "PCIe replays", "count", Counter));
             v.push(c("clock_reasons", "clock-limit reasons (raw bits)", "bits", Other));
+            for (id, name) in [
+                ("viol_power", "power-limited time (cumulative)"),
+                ("viol_thermal", "thermal-limited time (cumulative)"),
+                ("viol_sync_boost", "sync-boost-limited time (cumulative)"),
+                ("viol_board", "board-limited time (cumulative)"),
+                ("viol_low_util", "low-utilisation-limited time (cumulative)"),
+                ("viol_reliability", "reliability-limited time (cumulative)"),
+                ("viol_total_app_clocks", "time below application clocks (cumulative)"),
+                ("viol_total_base_clocks", "time below base clocks (cumulative)"),
+            ] {
+                v.push(c(id, name, "ms", Counter));
+            }
+            v.push(c("limit_board", "board-limited", "", Other));
+            v.push(c("limit_reliability", "reliability-limited", "", Other));
         }
         v.push(named("nvml.sample_ms", "NVML sample time", "ms", Other));
         v
@@ -2425,6 +2452,9 @@ mod tests {
         let t = titles(&nvml_channels());
         assert!(t.contains(&"GPU \u{b7} SM clock".to_string()), "{t:?}");
         assert!(t.contains(&"GPU \u{b7} Memory controller usage".to_string()), "{t:?}");
+        // The cumulative throttle-time counters and the PCIe replay count are different buckets with different titles.
+        assert!(t.contains(&"GPU \u{b7} Throttle time".to_string()), "{t:?}");
+        assert!(t.contains(&"GPU \u{b7} Counter".to_string()), "{t:?}");
     }
 
     #[test]
@@ -2615,6 +2645,24 @@ mod tests {
         // Iteration-bounded runs have no bar.
         live.spec.as_mut().unwrap().max_iterations = Some(10);
         assert_eq!(progress_text(&live), None);
+    }
+
+    #[test]
+    fn soak_progress_counts_idle_and_cooldown() {
+        // No telemetry channels: nothing but the phase clock advances during the idle baseline.
+        let mut live = run_with(Vec::new(), false);
+        let spec = live.spec.as_mut().unwrap();
+        spec.duration = std::time::Duration::from_secs(60);
+        spec.soak = Some(engine::Soak { idle_before_ms: 30_000, cooldown_ms: 30_000 });
+        assert_eq!(live.latest_t(), None);
+        live.apply(&engine::RunEvent::SoakPhase {
+            t_ns: 10_000_000_000,
+            phase: engine::SoakPhase::IdleBaseline,
+            planned_ms: 30_000,
+        });
+        let (frac, text) = progress_text(&live).unwrap();
+        assert!(frac >= 10.0 / 120.0, "{frac}");
+        assert!(text.ends_with("of ~2:00"), "{text}");
     }
 
     fn page_lines(live: &LiveRun, page: MonitorPage, width: f32) -> Vec<String> {
