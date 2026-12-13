@@ -14,8 +14,16 @@ All notable changes to Stressbench are documented here. The format follows Keep 
   two versions. The CLI default (`--pin none`, all cores) is unchanged.
 - The database schema (version 10) and the `.sbrun` bundle format are unchanged: a 0.2.0 database opens without an
   upgrade step.
+- Compare and regress treat runs recorded with different workload versions as different configurations: they report
+  "differs in workload version", and `--allow-mixed` compares them anyway. Track starts a new series when a workload's
+  version changes and names each series' version. `storage.sustained` is now version 0.2.0 (see Changed), so its
+  earlier runs count as a different configuration.
+- The NVMe health readings of a storage run are now result metrics: `result.nvme_temp_c`,
+  `result.nvme_media_errors_delta`, `result.nvme_error_log_delta` and `result.nvme_critical_warning` (they were
+  `nvme_*`). Runs stored earlier keep the old names.
 - Scripts: bad command-line arguments now exit 1 (was 2), and `stressbench suite list` has a new Title column after
-  the id, which shifts the later columns (`suite list --json` only gains a `title` key).
+  the id, which shifts the later columns (`suite list --json` only gains a `title` key). CLI messages say "sensors"
+  where they said "telemetry", and confidence intervals read "95% CI" (see Changed).
 - App settings load unchanged. Settings the app no longer offers (mode, repeats, sensor and hardware-error sources,
   module folder, hardware-error, stall and sustain abort limits) are ignored and dropped on the next save; use the CLI
   flags for them. A saved bench-mode setup opens as a Stress run.
@@ -47,12 +55,30 @@ All notable changes to Stressbench are documented here. The format follows Keep 
   of its runs has a score; otherwise it reads "no score (<reason>)" (`regress --json`: `no_score`). The exported
   compare reports carry the per-headline verdicts, the exported run report lists the caveats of the headline scores,
   and the overdue-baseline reminder names the benchmark.
+- `track` names the benchmark runs it leaves out of a headline trend because they have no score, and why, for example
+  `left out: 2 runs without a score: run 12 (no data), run 15 (not supported)`; the app's Track page names them too.
+  `track --json` gives each headline trend a `left_out` list of `{run_id, reason}` and each run's headline a
+  `no_score` reason; neither key appears when there is nothing to report.
+- `export --format csv`: the summary CSV ends with an `unfinished_parts` column. For a benchmark that hit its time
+  limit it lists the parts that did not finish, separated by `; `, with `(cut short)` after a part that stopped
+  mid-measurement.
 - App: a Bench page with an optional label; History shows a benchmark's headline scores without hovering.
   `stressbench-gui --smoke bench.<x>` runs a benchmark through the Bench page.
 - `cpu.memory` (CPU + Memory): an application-style workload that loads the cores and RAM together and checks every
   step; listed under System in the app. Its runs are scored against a reference measured on the reference system.
 - App History: a run's details open on their own page with a "← Back" button (click the run id or the workload); the
   page has an "Errors: N" line.
+- App History: the run details list the run's results per repeat (storage plateau and cliff, NVMe readings, `gpu.pcie`
+  rates) with the same text as the exported report. Compare shows a "Frame times" table for scene runs, one row per
+  run: Median, p99, 1% low and Stutter; hover the Median cell for the full summary.
+- App: soak runs have a progress bar covering idle baseline, load and cooldown. If PawnIO is missing, the Stress and
+  Bench pages show one line about it above the Start bar; it is information only and never blocks a run, and it is
+  highlighted when an abort temperature or power limit needs the driver.
+- Exported run reports list the `result.*` values in a Results section, for example the `storage.sustained` plateau
+  and cliff, the `gpu.pcie` rates and the NVMe health readings.
+- NVIDIA sensors: cumulative throttle-time counters per GPU (`nvml.gpu{N}_viol_*`, in ms) from NVML violation status,
+  shown in the app as "GPU · Throttle time"; unsupported ones are left out. The Board Limit and Reliability
+  clock-limit reasons are kept in `clock_reasons` and reported as new `limit_board` / `limit_reliability` flags.
 - Built-in suites have titles: Quick, Overnight, Transitions and Thermal, shown in the app, CLI messages and suite
   reports. Their ids (`quick-check` and so on) and the `thermal-soak` label are unchanged. `suite list` shows the
   titles in a new Title column; `suite list --json` has a `title` key.
@@ -78,17 +104,50 @@ All notable changes to Stressbench are documented here. The format follows Keep 
   columns in History, Compare and Track (Track uses the default window and thresholds).
 - App text cut to labels, values and warnings throughout; workload descriptions (app tooltips and
   `stressbench describe`) are one sentence each.
+- CLI messages and run reports say "sensors" instead of "telemetry": startup lines, "sensors summary", soak phases,
+  help texts and "needs a requested-clock sensor". The flags (`--telemetry`, `--no-telemetry`) are unchanged.
+- Confidence intervals read "95% CI" everywhere: compare and regress tables, reports and docs. JSON keys are
+  unchanged.
+- Thermal rows name sensors in plain words: "CPU temperature / Package power" instead of `amd.tctl` /
+  `amd.package_power`.
+- The score note now reads "Scores are relative to the reference system: 10,000 = 'reference system' running each
+  workload at its default settings" in the CLI, the app and exported reports; at the end of a `bench` run it no longer
+  starts with `scores: `.
 - Starting a run, a benchmark or a suite no longer freezes the app window while the sensors and the history database
   open. Importing a bundle runs in the background ("Importing…"); a second import during one is refused.
+- App: History › Track loads its report in the background and shows "Loading…" until it is ready; the overdue-baseline
+  reminder is also checked in the background. A suite step's time includes its idle baseline and cooldown ("+ idle
+  baseline X + cooldown Y"). "Peak before regression" shows the regression's own notes when they are not already at
+  the top of the page.
 - Pressing Stop while a run is still starting cancels it before it begins, without an error.
 - The overdue-baseline reminder in the nav bar shows up to 60 characters.
 - App settings: one unreadable setting falls back to its default without resetting the others; an unreadable
   settings file is kept as `gui-settings.json.bad`.
+- Live charts on a 0-100 scale (usage %, temperature) show 0, 25, 50, 75 and 100 on the side, and clock charts use one
+  unit on their side scale, MHz or GHz, instead of mixing both. The Live overview no longer counts GPU fan speed and
+  VRAM used as usage; both are still on the Graphs and Table pages.
 - The executables link the C runtime statically, so they no longer need the Visual C++ redistributable.
+- NVIDIA: `nvml.dll` is loaded only from the Windows system directory; the NVSMI-folder fallback for pre-DCH drivers
+  is gone.
+- `storage.sustained` (version 0.2.0) writes its file once, then reads all of it back and checks it, outside the
+  timing; its headline MiB/s is the write speed only. A timed or stress run ends when the file is written and checked.
+  A run stopped before the file is fully written reports the speed of what it wrote, with `write_pass_complete = 0`.
+- `--db` pointing at a `.sbrun` bundle opens it read-only: the file is never changed, and a read-only file also opens.
+  `run`, `bench`, `suite run` and `bundle import` refuse a `.sbrun` bundle as `--db`, and a `.sbrun` file that is not
+  a bundle gives an error.
+- When link health says "not recorded", it says why.
+- GPU stress settings that would make one dispatch run longer than 250 ms are refused for small iteration counts too
+  (for example `gpu.heat` at its default), instead of risking a GPU reset. `gpu.heat`'s "too slow" error names its own
+  settings: `inner_iters`, `alu_steps` or `lanes`.
+- `cpu.heat`: guards around the narrow (H=4) FFT stage's optimisation barrier, plus an opt-in timing test that detects
+  a compiler that defeats it. The engine's tests cover a worker thread that cannot be pinned to its core, at start and
+  when moving to the next core in core-cycle mode. Machine code and scores are unchanged.
 - Documentation corrected: exit code 4 (only from `run` and `suite run`), `--threads 0` per workload type, `--repeats`
   ignored in stress mode, the `suite` command, score columns in `history`, `compare` and `regress`, Room temperature
   under Advanced, Direct3D 12 as `api=d3d12`, the safety note for benchmarks, redaction of device information and the
-  building notes.
+  building notes. New documentation: the History tab's Compare page, the NVML `viol_*` throttle-time counters (ms,
+  cumulative) and the `limit_board` / `limit_reliability` flags (0/1), leftover storage test files and per-drive PCIe
+  link health. The README's Documentation list links docs/benchmarks.md and docs/suites.md.
 
 ### Removed
 
@@ -101,13 +160,33 @@ All notable changes to Stressbench are documented here. The format follows Keep 
 
 - Live charts no longer show only `0` on the y axis for some value ranges (CPU + Memory records/s, %, °C and voltage
   charts); every live chart now has at least three labelled gridlines.
-- Bad command-line arguments exit 1, as documented, instead of 2; `--help` and `--version` exit 0.
+- Bad command-line arguments exit 1, as documented, instead of 2, also for `stressbench-gui --smoke`; `--help` and
+  `--version` exit 0.
 - Markdown exports escape run labels, titles, notes and table cells.
 - A GPU hang while `gpu.pcie` prepares ends in a clean error instead of a possible driver or process crash.
 - A GPU that faults or runs out of memory while its device is created fails the run instead of reading "not
   supported"; with `device=-1`, Direct3D 12 no longer moves on to the next adapter after such a fault.
 - `stressbench spd --port N` puts the PIIX4 SMBus port back on Ctrl+C, Ctrl+Break, window close, logoff and shutdown.
 - A malformed plugin table is rejected before the host reads past what the plugin declares.
+- A custom duration is kept when you finish dragging or press Enter (capped at 24 h), and "Show window" for GPU Raster
+  and GPU Ray is remembered between launches.
+- `cpu.clock` (chase): self-verification catches a damaged buffer when the hop count is a whole number of laps
+  (before, the expected value was always slot 0). Default settings and scores are unchanged.
+- `gpu.vram`: the first iteration no longer includes a one-time startup delay of about 80 ms, so its first reading
+  matches the rest.
+- Vulkan ray tracing: a failed acceleration-structure build no longer leaks GPU memory for the rest of the process
+  when the GPU had already finished the work.
+- "Frame times: not available" no longer appears for a `gpu.raster` or `gpu.ray` run that never iterated (CLI and
+  reports).
+- Intel sensors: core temperature is checked on every core, and one unreadable optional MSR no longer drops that
+  core's other readings.
+- Storage tests with several workers check that there is free space for every worker's test file, not just one. An
+  NVMe media-error rise is counted once per run, not once per worker. A test file left behind after a crash or power
+  loss is deleted by the next storage run in the same folder.
+- On a volume spread over several NVMe drives, each drive's link is checked against that drive's own maximum, so one
+  slow drive is no longer hidden.
+- The CLI end of a stored `sys.*` run prints each role's drift line instead of only "see per-role drift".
+- Exported compare reports list the regression's notes (dropped runs, unmatched labels) once.
 
 ## [0.2.0] - 2026-12-10
 

@@ -1,7 +1,7 @@
 # Stressbench
 
 Stressbench is a Windows 11 stress and benchmark harness for the CPU, memory, GPU and storage, with hardware
-telemetry. Every workload verifies its own results and reports throughput. Runs are stored locally, so you can look at
+sensors. Every workload verifies its own results and reports throughput. Runs are stored locally, so you can look at
 history, compare configurations and find regressions.
 
 It has a graphical interface (`stressbench-gui`) and a command-line tool (`stressbench`).
@@ -17,7 +17,7 @@ It has a graphical interface (`stressbench-gui`) and a command-line tool (`stres
 - Windows 11 x64 and administrator rights. Both `stressbench.exe` and `stressbench-gui.exe` ask for elevation.
 - PawnIO 2.2.0 or newer for AMD or Intel CPU sensors, DIMM SPD reads and machine-check (MCA) banks. It is optional.
   Without it Stressbench still runs, and prints a hint where a feature needs it.
-- NVIDIA GPU telemetry uses NVML, which comes with the NVIDIA driver.
+- NVIDIA GPU sensors use NVML, which comes with the NVIDIA driver.
 - GPU workloads use Vulkan; `gpu.raster` and `gpu.ray` run on Direct3D 12 (the default) or Vulkan (`api`). The
   ray-tracing workload needs a GPU and driver with ray query support, and `gpu.compute` with `math=fp16` needs the
   Vulkan `shaderFloat16` feature. See [docs/workloads.md](docs/workloads.md).
