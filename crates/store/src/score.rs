@@ -191,7 +191,23 @@ impl NotScored {
 
 /// The sentence that explains the scale; shown once next to any score value.
 pub fn reference_note() -> String {
-    format!("{} = {} at default settings", fmt_score(analysis::score::SCORE_SCALE), analysis::score::REFERENCE_SYSTEM)
+    format!(
+        "Scores are relative to the reference system: {} = {} running each workload at its default settings",
+        fmt_score(analysis::score::SCORE_SCALE),
+        analysis::score::REFERENCE_SYSTEM
+    )
+}
+
+/// The part names a "Time limit reached" failure names (`engine/src/run.rs` writes the message), in order, each as
+/// written (a part cut mid-measurement keeps its " (cut short)" suffix). None when `message` is not that failure.
+pub fn time_limit_parts(message: &str) -> Option<Vec<String>> {
+    const MARKER: &str = " ended before these parts finished: ";
+    const SUFFIX: &str = ". Their scores";
+    let rest = message.strip_prefix("Time limit reached: ")?;
+    let rest = &rest[rest.find(MARKER)? + MARKER.len()..];
+    let list = &rest[..rest.rfind(SUFFIX)?];
+    let parts: Vec<String> = list.split(", ").map(str::trim).filter(|p| !p.is_empty()).map(str::to_string).collect();
+    (!parts.is_empty()).then_some(parts)
 }
 
 /// The legend line printed once under any text or HTML output that contains a starred score cell.
@@ -949,6 +965,33 @@ mod tests {
 
     fn ref_params(id: &str) -> Value {
         serde_json::from_str(refr(id).params_json).unwrap()
+    }
+
+    #[test]
+    fn reference_note_says_relative_and_workload_settings() {
+        let note = reference_note();
+        let reference = analysis::score::REFERENCE_SYSTEM;
+        let tail = "running each workload at its default settings";
+        for want in ["relative to the reference system", "10,000 = ", reference, tail] {
+            assert!(note.contains(want), "{want}: {note}");
+        }
+        assert!(!note.contains(&format!("{reference} at default settings")), "{note}");
+    }
+
+    #[test]
+    fn time_limit_parts_reads_the_parts_the_engine_names() {
+        let msg = |parts: &str| {
+            format!(
+                "Time limit reached: the 30 s allowed for one repeat ended before these parts finished: {parts}. Their \
+                 scores are missing or come from a shortened measurement."
+            )
+        };
+        let two = time_limit_parts(&msg("Alpha, Beta (cut short)"));
+        assert_eq!(two, Some(vec!["Alpha".to_string(), "Beta (cut short)".to_string()]));
+        assert_eq!(time_limit_parts(&msg("Read")), Some(vec!["Read".to_string()]));
+        assert_eq!(time_limit_parts("Verify error: bad block"), None);
+        assert_eq!(time_limit_parts("Time limit reached: "), None);
+        assert_eq!(time_limit_parts(&msg("")), None);
     }
 
     fn repeat(i: u32, ops_per_sec: f64) -> RepeatSummary {

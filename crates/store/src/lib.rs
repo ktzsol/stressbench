@@ -36,8 +36,8 @@ pub use link_health::{LinkCaps, LinkHealth, LinkSubject, LinkThroughput, LinkVer
 pub use devices::{RoleInfo, StressedGpu, is_gpu_workload, roles_of, roles_of_json, stressed_gpu, stressed_gpu_json};
 pub use roles::{RolePoints, RoleRepeat, RoleThroughput};
 pub use longitudinal::{
-    DEFAULT_TRACK_LABEL, HardwareKey, HeadlineTrend, Series, SeriesHeadline, SeriesRole, SeriesRun, ThermalSeries,
-    TrackReport, TrackRequest, series_headlines_cell,
+    DEFAULT_TRACK_LABEL, HardwareKey, HeadlineTrend, LeftOutRun, Series, SeriesHeadline, SeriesRole, SeriesRun,
+    ThermalSeries, TrackReport, TrackRequest, series_headlines_cell,
 };
 pub use regression::*;
 mod schema;

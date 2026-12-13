@@ -885,6 +885,7 @@ mod tests {
             score,
             caveats: caveats.iter().map(|c| c.to_string()).collect(),
             not_supported,
+            no_score: None,
         }
     }
 
@@ -915,7 +916,8 @@ mod tests {
         let (metric, verdict) = analysis::longitudinal::analyze_score(&pts, &LongParams::default());
         let (metric, verdict) =
             if not_supported { (Metric { n: 0, trend: None, verdict: None }, None) } else { (metric, Some(verdict)) };
-        store::HeadlineTrend { key: key.into(), name: name.into(), not_supported, metric, verdict }
+        let left_out = Vec::new();
+        store::HeadlineTrend { key: key.into(), name: name.into(), not_supported, metric, verdict, left_out }
     }
 
     /// A two-run `bench.cpu` series, like `rate_series`, with the headline trends of a real five-run series: Single-thread
