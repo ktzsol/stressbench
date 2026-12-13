@@ -38,9 +38,10 @@ runs three by default (`--repeats` changes that). The run's reported mean is the
 
 Next to the throughput, `history`, `compare` and `regress` show a **score**: the run's mean throughput divided by the
 frozen throughput of a reference system for the same workload, version and variant, times 10,000. Twice the throughput
-gives twice the score, and 10,000 is the reference system at default settings. A run with errors, one that did not
-finish and one with non-default settings are still scored and marked `*`. The score is `—` for a workload without a
-reference, such as a plugin. For a benchmark, see "How a benchmark is scored" in [benchmarks.md](benchmarks.md).
+gives twice the score, and 10,000 is the reference system running the workload at its default settings. A run with
+errors, one that did not finish and one with non-default settings are still scored and marked `*`. The score is `—` for
+a workload without a reference, such as a plugin. For a benchmark, see "How a benchmark is scored" in
+[benchmarks.md](benchmarks.md).
 
 ### Derived FPS (GPU Raster and GPU Ray)
 
@@ -521,6 +522,9 @@ count; the effective core clock for CPU workloads, the NVML graphics or memory c
 `max_mhz` and `samples`). Memory and storage rows report the effective clock of the worker cores, which is not a
 throughput reference for those workloads. Composite (`sys.*`) rows have `no_clock_reason` = `mixed_workload`;
 per-role clocks are not exported.
+
+The `summary` CSV ends with `unfinished_parts`: for a benchmark that hit its time limit and ended Failed, the parts that
+did not finish, separated by `; ` (a part cut mid-measurement reads `<name> (cut short)`); empty otherwise.
 
 ## Bundles
 

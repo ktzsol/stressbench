@@ -109,8 +109,8 @@ pub(crate) fn compare_blocks(c: &CompareReport, reg: Option<RegSection>, meta: &
     // A stress section is dropped for a benchmark comparison, a benchmark one is kept only for it. The benchmark one
     // feeds neither the scale note nor the caveat lines: the headline table above already does.
     let (reg, bench_reg) = match reg {
-        Some(RegSection::Stress(r)) => (Some(r).filter(|_| headlines.is_none()), None),
-        Some(RegSection::Bench(r)) => (None, Some(r).filter(|_| headlines.is_some())),
+        Some(RegSection::Stress(r)) => (headlines.is_none().then_some(r), None),
+        Some(RegSection::Bench(r)) => (None, headlines.is_some().then_some(r)),
         None => (None, None),
     };
     let head_scored = c.groups.iter().any(|g| g.headlines.iter().any(|h| h.score.is_some()));

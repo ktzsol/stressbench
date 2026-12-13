@@ -14,7 +14,7 @@ static HOOK: Mutex<Option<Box<dyn FnMut() + Send>>> = Mutex::new(None);
 fn dispatch() {
     let mut hook = HOOK.lock().unwrap_or_else(|e| e.into_inner());
     if let Some(f) = hook.as_mut() {
-        let _ = catch_unwind(AssertUnwindSafe(|| f()));
+        let _ = catch_unwind(AssertUnwindSafe(f));
     }
 }
 

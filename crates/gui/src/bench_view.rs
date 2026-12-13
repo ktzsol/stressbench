@@ -466,7 +466,7 @@ mod tests {
             assert_eq!(s.params, serde_json::json!({}));
             assert_eq!((s.threads, s.pinning, s.max_iterations), (d.threads, d.pinning, d.max_iterations));
             assert_eq!((s.verify_every, s.stop_on_error, s.seed), (d.verify_every, d.stop_on_error, d.seed));
-            let fixed = |s: &RunSpec| (s.abort.clone(), s.load_schedule.clone(), s.soak.clone(), s.ambient_c);
+            let fixed = |s: &RunSpec| (s.abort.clone(), s.load_schedule.clone(), s.soak, s.ambient_c);
             assert_eq!(fixed(&s), fixed(&d));
             assert_eq!((s.cores, s.cycle_dwell, s.telemetry_interval), (d.cores, d.cycle_dwell, d.telemetry_interval));
             assert_eq!(s.label, None);
@@ -605,7 +605,7 @@ mod tests {
             let lines = rendered_lines(900.0, |ui| {
                 setup_form(ui, &mut state, &[], &mut volumes, &mut label, &mut store);
             });
-            assert!(lines.iter().any(|l| *l == d.description), "{}: {lines:?}", def.id);
+            assert!(lines.contains(&d.description), "{}: {lines:?}", def.id);
             for (name, _) in &lineup {
                 assert!(lines.iter().any(|l| l == name), "{name} in {lines:?}");
             }
@@ -642,17 +642,17 @@ mod tests {
         assert!(lines.iter().any(|l| l == "Drive to test"), "{lines:?}");
         for v in &two {
             let text = drives::volume_text(v, windows_drive);
-            assert!(lines.iter().any(|l| *l == text), "{text} in {lines:?}");
+            assert!(lines.contains(&text), "{text} in {lines:?}");
         }
-        assert!(lines.iter().any(|l| *l == folder), "{lines:?}");
+        assert!(lines.contains(&folder), "{lines:?}");
         let mut one = two_volumes();
         one.truncate(1);
         let lines = render(one);
         assert!(!lines.iter().any(|l| l == "Drive to test"), "{lines:?}");
         assert!(!lines.iter().any(|l| l.contains("unknown drive")), "{lines:?}");
-        assert!(lines.iter().any(|l| *l == folder), "{lines:?}");
+        assert!(lines.contains(&folder), "{lines:?}");
         let lines = render(Vec::new());
-        assert!(lines.iter().any(|l| *l == folder), "{lines:?}");
+        assert!(lines.contains(&folder), "{lines:?}");
     }
 
     #[test]

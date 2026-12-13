@@ -2375,7 +2375,7 @@ fn bench_end_lines(
     lines.extend(part_table_lines(parts));
     let scored = headlines.iter().any(|h| h.score.value().is_some()) || overall.is_some_and(|o| o.value().is_some());
     if note && scored {
-        lines.push(format!("scores: {}", store::score::reference_note()));
+        lines.push(store::score::reference_note());
     }
     if marked {
         lines.push(store::score::CAVEAT_LEGEND.to_string());
@@ -2559,7 +2559,7 @@ mod tests {
         assert_eq!(lines[2], "  caveats: the run had errors");
         assert_eq!(lines[3], "parts:");
         assert!(lines[5].starts_with("  Ray  ") && lines[5].ends_with("—  not supported"), "{}", lines[5]);
-        assert!(lines[6].starts_with("scores: 10,000 = "), "{}", lines[6]);
+        assert!(lines[6].starts_with("Scores are relative to the reference system: 10,000 = "), "{}", lines[6]);
         assert_eq!(lines[7], store::score::CAVEAT_LEGEND);
         assert_eq!(lines.len(), 8, "{lines:?}");
         assert!(!lines.iter().any(|l| l.starts_with("Overall")));
@@ -2603,7 +2603,7 @@ mod tests {
         let lines = bench_end_lines(&heads, Some(&ns), &parts, true);
         assert_eq!(lines[..3], ["Compute: 10,120", "Ray tracing: not supported", "parts:"], "{lines:?}");
         assert!(lines[3].starts_with("  Cmp  ") && lines[4].ends_with("—  not supported"), "{lines:?}");
-        assert!(lines[5].starts_with("scores: 10,000 = "), "{lines:?}");
+        assert!(lines[5].starts_with("Scores are relative to the reference system: 10,000 = "), "{lines:?}");
         assert_eq!(lines.len(), 6, "{lines:?}");
         // No mark, no caveats line, no legend, no overall score.
         let text = lines.join("\n");
@@ -2873,7 +2873,9 @@ mod tests {
         }
         for def in analysis::bench::BENCHMARKS {
             if !all.iter().any(|d| d.id == def.id) {
-                assert!(!cfg!(windows), "{} is not registered", def.id);
+                if cfg!(windows) {
+                    panic!("{} is not registered", def.id);
+                }
                 continue;
             }
             for p in def.parts {

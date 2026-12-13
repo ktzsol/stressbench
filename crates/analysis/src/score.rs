@@ -13,8 +13,8 @@ pub const REFERENCE_SYSTEM: &str =
 /// Tooltip / help text, shown next to every score.
 pub const SCORE_HELP: &str = "Score = work done per second relative to a fixed reference system, × 10,000. \
     It is linear in work: twice the throughput gives twice the score. 10,000 = the reference system \
-    at default settings. Runs at other settings, with errors or unfinished are scored too and marked *, \
-    so scores stay comparable and the marked ones can be read with care.";
+    running the workload at its default settings. Runs at other settings, with errors or unfinished are scored \
+    too and marked *, so scores stay comparable and the marked ones can be read with care.";
 
 /// The frozen reference measurement of one (workload, version, variant).
 #[derive(Debug, Clone, Copy, PartialEq)]
@@ -681,5 +681,7 @@ mod tests {
     fn reference_system_is_one_line() {
         assert!(!REFERENCE_SYSTEM.is_empty() && !REFERENCE_SYSTEM.contains('\n'));
         assert!(SCORE_HELP.contains("10,000"));
+        assert!(SCORE_HELP.contains("relative to a fixed reference system"));
+        assert!(SCORE_HELP.contains("running the workload at its default settings"), "{SCORE_HELP}");
     }
 }
