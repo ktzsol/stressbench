@@ -478,6 +478,20 @@ fn number_duplicates(headers: Vec<String>) -> Vec<String> {
         .collect()
 }
 
+/// The line naming the runs a headline trend left out because they have no score, worded like the CLI's: "Single-thread:
+/// left out: 2 runs without a score: run 12 (no data), run 15 (not supported)"; `None` when nothing was left out.
+fn left_out_text(t: &store::HeadlineTrend) -> Option<String> {
+    if t.left_out.is_empty() {
+        return None;
+    }
+    let count = match t.left_out.len() {
+        1 => "1 run".to_string(),
+        n => format!("{n} runs"),
+    };
+    let list: Vec<String> = t.left_out.iter().map(|l| format!("run {} ({})", l.run_id, l.reason)).collect();
+    Some(format!("{}: left out: {count} without a score: {}", t.name, list.join(", ")))
+}
+
 fn series_ui(
     ui: &mut egui::Ui,
     se: &Series,
@@ -546,6 +560,10 @@ fn series_ui(
                         ui.end_row();
                     }
                 });
+            }
+            // Runs without a score are left out of a headline's trend; say which (information, not a verdict).
+            for text in se.headline_trends.iter().filter_map(left_out_text) {
+                ui.label(text);
             }
             // The flagged verdicts are already in the header; only the others (stable, improved, too little data)
             // are shown here.
@@ -989,6 +1007,41 @@ mod tests {
         bare.headline_trends.clear();
         let lines = lines_of(&report(vec![bare]));
         assert!(!lines.iter().any(|l| l == "Score" || l == "Runs"), "{lines:?}");
+    }
+
+    fn left_out_run(run_id: store::RunId, reason: &str) -> store::LeftOutRun {
+        store::LeftOutRun { run_id, reason: reason.into() }
+    }
+
+    #[test]
+    fn left_out_text_names_the_runs_like_the_cli() {
+        let mut t = trend_of("single", "Single-thread", &[10_000.0, 9_900.0, 9_790.0], false);
+        assert_eq!(left_out_text(&t), None);
+        t.left_out = vec![left_out_run(15, "no reference (v2)")];
+        assert_eq!(
+            left_out_text(&t).as_deref(),
+            Some("Single-thread: left out: 1 run without a score: run 15 (no reference (v2))")
+        );
+        t.left_out = vec![left_out_run(12, "no data"), left_out_run(15, "not supported")];
+        assert_eq!(
+            left_out_text(&t).as_deref(),
+            Some("Single-thread: left out: 2 runs without a score: run 12 (no data), run 15 (not supported)")
+        );
+    }
+
+    #[test]
+    fn a_benchmark_series_names_the_runs_a_trend_left_out_and_changes_nothing_else() {
+        let line = "Single-thread: left out: 2 runs without a score: run 12 (no data), run 15 (not supported)";
+        let plain = bench_series_with_trends();
+        let before = lines_of(&report(vec![plain.clone()]));
+        assert!(!before.iter().any(|l| l.contains("left out")), "{before:?}");
+        let mut se = plain;
+        se.headline_trends[0].left_out = vec![left_out_run(12, "no data"), left_out_run(15, "not supported")];
+        let after = lines_of(&report(vec![se]));
+        assert_eq!(after.iter().filter(|l| l.as_str() == line).count(), 1, "{after:?}");
+        assert_eq!(after.iter().filter(|l| l.contains("left out")).count(), 1, "{after:?}");
+        let stripped: Vec<String> = after.into_iter().filter(|l| !l.contains("left out")).collect();
+        assert_eq!(stripped, before);
     }
 
     #[test]
