@@ -376,12 +376,15 @@ pub(crate) struct ConfigKey {
     gpu: Value,
     /// Idle↔load schedule (`RunSpec.load_schedule`); `Null` = continuous load. Not wildcard-filled.
     load_schedule: Value,
+    /// Workload descriptor version (`runs.workload_version`); a different version is a different configuration.
+    pub(crate) workload_version: String,
 }
 
 impl ConfigKey {
     /// Equal in every field except the wildcard-filled `pages` and `hypervisor`.
     pub(crate) fn eq_ignoring_wildcards(&self, o: &Self) -> bool {
-        self.mode == o.mode
+        self.workload_version == o.workload_version
+            && self.mode == o.mode
             && self.threads == o.threads
             && self.params == o.params
             && self.pinning == o.pinning
@@ -392,6 +395,9 @@ impl ConfigKey {
 
     fn diff(&self, o: &Self) -> Vec<&'static str> {
         let mut d = Vec::new();
+        if self.workload_version != o.workload_version {
+            d.push("workload version");
+        }
         if self.mode != o.mode {
             d.push("mode");
         }
@@ -504,6 +510,7 @@ fn config_key(spec_json: &str, resolved_params_json: &str, mode: &str, run_id: R
             hypervisor: Value::Null,
             gpu: Value::Null,
             load_schedule: serde_json::to_value(&spec.load_schedule).unwrap_or(Value::Null),
+            workload_version: String::new(),
         },
         Err(_) => ConfigKey {
             mode: mode.to_string(),
@@ -515,6 +522,7 @@ fn config_key(spec_json: &str, resolved_params_json: &str, mode: &str, run_id: R
             hypervisor: Value::Null,
             gpu: Value::Null,
             load_schedule: Value::Null,
+            workload_version: String::new(),
         },
     }
 }
@@ -536,6 +544,7 @@ fn mixed_description(keys: &[(RunId, ConfigKey)]) -> Option<String> {
     // hypervisor state. The hypervisor and gpu suffixes only appear when the keys actually disagree on them.
     let hv_differs = distinct.iter().any(|(k, _)| k.hypervisor != distinct[0].0.hypervisor);
     let gpu_differs = distinct.iter().any(|(k, _)| k.gpu != distinct[0].0.gpu);
+    let version_differs = distinct.iter().any(|(k, _)| k.workload_version != distinct[0].0.workload_version);
     let suffix = |k: &ConfigKey| {
         let mut t = k.pages.as_str().map(|p| format!(" (pages: {p})")).unwrap_or_default();
         if hv_differs && let Some(on) = k.hypervisor.as_bool() {
@@ -543,6 +552,9 @@ fn mixed_description(keys: &[(RunId, ConfigKey)]) -> Option<String> {
         }
         if gpu_differs && let Some(s) = k.gpu.as_str() {
             t.push_str(&format!(" (gpu: {s})"));
+        }
+        if version_differs {
+            t.push_str(&format!(" (version: {})", k.workload_version));
         }
         t
     };
@@ -797,6 +809,7 @@ impl Store {
     pub(crate) fn run_key(&self, r: &RunRow) -> Result<ConfigKey, StoreError> {
         let (spec, params) = self.run_config(r.id)?;
         let mut key = config_key(&spec, &params, &r.mode, r.id);
+        key.workload_version = r.workload_version.clone();
         if r.workload_id.starts_with("sys.") {
             let dj = self.run_devices_json(r.id)?;
             let roles = crate::devices::roles_of_json(dj.as_deref());
@@ -1322,6 +1335,7 @@ mod tests {
             hypervisor: Value::Null,
             gpu: Value::Null,
             load_schedule: Value::Null,
+            workload_version: String::new(),
         };
         assert!(mixed_description(&[(1, k(2, json!({"a": 1}))), (2, k(2, json!({"a": 1})))]).is_none());
         let kp = |pages: Value| ConfigKey { pages, ..k(2, json!({"pages": "auto"})) };
@@ -1346,6 +1360,7 @@ mod tests {
             hypervisor,
             gpu: Value::Null,
             load_schedule: Value::Null,
+            workload_version: String::new(),
         };
         let d = mixed_description(&[(1, k(json!(true), 2)), (2, k(json!(false), 2))]).unwrap();
         let lines: Vec<&str> = d.lines().collect();
@@ -1409,6 +1424,7 @@ mod tests {
             hypervisor: Value::Null,
             gpu: json!(gpu),
             load_schedule: Value::Null,
+            workload_version: String::new(),
         };
         let d = mixed_description(&[(1, k("A", 2)), (2, k("B", 2))]).unwrap();
         let lines: Vec<&str> = d.lines().collect();
@@ -1439,6 +1455,32 @@ mod tests {
         assert!(!config_summary(&a).contains("load"), "{}", config_summary(&a));
         let d = mixed_description(&[(1, a), (2, b)]).unwrap();
         assert!(d.contains("differs in load schedule"), "{d}");
+    }
+
+    #[test]
+    fn workload_version_is_part_of_the_key() {
+        let k = |v: &str| ConfigKey {
+            mode: "bench".into(),
+            threads: json!(2),
+            params: json!({}),
+            pinning: json!("none"),
+            cores: json!([]),
+            pages: Value::Null,
+            hypervisor: Value::Null,
+            gpu: Value::Null,
+            load_schedule: Value::Null,
+            workload_version: v.into(),
+        };
+        let (a, b) = (k("1.0.0"), k("1.1.0"));
+        assert_ne!(a, b);
+        assert!(!a.eq_ignoring_wildcards(&b));
+        assert_eq!(b.diff(&a), vec!["workload version"]);
+        assert!(a.eq_ignoring_wildcards(&k("1.0.0")));
+        let d = mixed_description(&[(1, a), (2, b)]).unwrap();
+        assert!(d.contains("runs 1: first configuration (version: 1.0.0)"), "{d}");
+        assert!(d.contains("runs 2: differs in workload version (version: 1.1.0)"), "{d}");
+        let same = mixed_description(&[(1, k("1.0.0")), (2, k("1.0.0"))]);
+        assert!(same.is_none());
     }
 
     #[test]

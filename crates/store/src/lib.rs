@@ -194,6 +194,10 @@ fn enable_wal(conn: &Connection) -> Result<(), StoreError> {
 pub struct Store {
     conn: Connection,
     owner: Option<platform::ProcessIdentity>,
+    /// Private copy a bundle opened with `open_bundle` reads from; deleted on drop.
+    /// Declared AFTER `conn` so the connection closes first. Only held for its Drop (read by tests).
+    #[allow(dead_code)]
+    scratch: Option<bundle::TempCopy>,
 }
 
 impl Store {
@@ -213,7 +217,30 @@ impl Store {
         }
         conn.pragma_update(None, "foreign_keys", true)?;
         schema::migrate(&mut conn)?;
-        Ok(Self { conn, owner: platform::current_process_identity() })
+        Ok(Self { conn, owner: platform::current_process_identity(), scratch: None })
+    }
+
+    /// Open a run bundle (.sbrun) for reading. The user's file is only ever opened for reading (a read-only file opens
+    /// too). Its bytes are copied to a private temp file, together with a `<path>-wal` sibling when one exists. The copy
+    /// is validated like `read_bundle_info` (format, quick_check, bundle/schema version) and migrated when its schema is
+    /// older than the current one. All reads are served from the copy, which is deleted when the Store drops. No WAL
+    /// switch, no interrupted-run sweeps.
+    pub fn open_bundle(path: &Path) -> Result<Self, StoreError> {
+        let copy = bundle::TempCopy::new(path, false)?;
+        let mut conn = Connection::open(copy.path())?;
+        conn.busy_timeout(std::time::Duration::from_secs(5))?;
+        conn.query_row("SELECT COUNT(*) FROM sqlite_master", [], |r| r.get::<_, i64>(0)).map_err(|e| match e {
+            rusqlite::Error::SqliteFailure(f, _) if f.code == rusqlite::ErrorCode::NotADatabase => {
+                StoreError::Bundle("not a Stressbench bundle".into())
+            }
+            other => other.into(),
+        })?;
+        let info = bundle::validate_bundle(&conn)?;
+        if info.schema_version < schema::SCHEMA_VERSION {
+            schema::migrate(&mut conn)?;
+        }
+        conn.pragma_update(None, "foreign_keys", true)?;
+        Ok(Self { conn, owner: platform::current_process_identity(), scratch: Some(copy) })
     }
 
     /// Open a private in-memory database.
@@ -221,7 +248,7 @@ impl Store {
         let mut conn = Connection::open_in_memory()?;
         conn.pragma_update(None, "foreign_keys", true)?;
         schema::migrate(&mut conn)?;
-        Ok(Self { conn, owner: platform::current_process_identity() })
+        Ok(Self { conn, owner: platform::current_process_identity(), scratch: None })
     }
 
     /// Override the owner identity written into new runs (tests).
@@ -1470,5 +1497,30 @@ mod tests {
         for ext in ["", "-wal", "-shm"] {
             let _ = std::fs::remove_file(format!("{}{ext}", path.display()));
         }
+    }
+
+    #[test]
+    fn open_bundle_reads_a_private_copy_that_goes_away_with_the_store() {
+        let dir = std::env::temp_dir();
+        let bundle = dir.join(format!("stressbench-scratch-test-{}.{BUNDLE_EXTENSION}", uuid::Uuid::new_v4()));
+        let mut a = Store::open_in_memory().unwrap();
+        let mut rec = a.recorder();
+        let id = rec.record(&pk_started()).unwrap().unwrap();
+        rec.record(&pk_finished()).unwrap();
+        rec.finish().unwrap();
+        a.export_bundle(&[id], &bundle, BundleOptions::default()).unwrap();
+        let store = Store::open_bundle(&bundle).unwrap();
+        assert_eq!(store.list_runs(10).unwrap().len(), 1);
+        let copy = store.scratch.as_ref().unwrap().path().to_owned();
+        assert!(copy.exists());
+        assert_ne!(copy, bundle);
+        drop(store);
+        for ext in ["", "-wal", "-shm", "-journal"] {
+            let mut p = copy.clone().into_os_string();
+            p.push(ext);
+            assert!(!std::path::Path::new(&p).exists(), "{} left behind", std::path::Path::new(&p).display());
+        }
+        assert!(bundle.exists());
+        let _ = std::fs::remove_file(&bundle);
     }
 }

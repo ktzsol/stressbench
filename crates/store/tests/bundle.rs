@@ -543,12 +543,10 @@ ALTER TABLE iterations ADD COLUMN lp_group INTEGER; ALTER TABLE iterations ADD C
 ALTER TABLE runs ADD COLUMN devices_json TEXT;
 ";
 
-#[test]
-fn bundle_older_schema_imports_through_a_temp_copy() {
-    let mut files = Files::default();
-    let old = files.path("sbrun");
+/// A hand-built bundle at schema v4 (before the ops_unit column) with one finished run, at `old`.
+fn old_schema_bundle(old: &Path) {
     {
-        let c = raw(&old);
+        let c = raw(old);
         c.execute_batch(V1_DDL).unwrap();
         c.execute_batch(
             "CREATE TABLE bundle_meta(key TEXT PRIMARY KEY, value TEXT NOT NULL);
@@ -565,6 +563,13 @@ fn bundle_older_schema_imports_through_a_temp_copy() {
         )
         .unwrap();
     }
+}
+
+#[test]
+fn bundle_older_schema_imports_through_a_temp_copy() {
+    let mut files = Files::default();
+    let old = files.path("sbrun");
+    old_schema_bundle(&old);
     let info = read_bundle_info(&old).unwrap();
     assert_eq!((info.schema_version, info.runs.len()), (4, 1));
     let mut b = Store::open_in_memory().unwrap();
@@ -792,4 +797,152 @@ fn bundle_export_of_a_suite_step_drops_the_suite_link() {
         .unwrap();
     assert_eq!((suite_id, suite_step), (None, None));
     assert_eq!(count(&b_path, "suites"), 0);
+}
+
+/// Exports two finished runs into a fresh bundle file; returns its path.
+fn two_run_bundle(files: &mut Files) -> PathBuf {
+    let (a_path, bundle) = (files.path("db"), files.path("sbrun"));
+    let mut a = open_file(&a_path);
+    let (id1, _) = record_mock(&mut a, "a");
+    let (id2, _) = record_mock(&mut a, "b");
+    a.export_bundle(&[id1, id2], &bundle, BundleOptions { redact: false }).unwrap();
+    bundle
+}
+
+fn assert_no_siblings(bundle: &Path) {
+    for suffix in ["-wal", "-shm", "-journal"] {
+        let mut s = bundle.as_os_str().to_owned();
+        s.push(suffix);
+        assert!(!PathBuf::from(&s).exists(), "{suffix} sibling created next to the bundle");
+    }
+}
+
+#[test]
+fn open_bundle_reads_without_touching_the_file() {
+    let mut files = Files::default();
+    let bundle = two_run_bundle(&mut files);
+    let before = std::fs::read(&bundle).unwrap();
+    let mtime = std::fs::metadata(&bundle).unwrap().modified().unwrap();
+    {
+        let s = Store::open_bundle(&bundle).unwrap();
+        let runs = s.list_runs(10).unwrap();
+        assert_eq!(runs.len(), 2);
+        let ids: Vec<i64> = runs.iter().map(|r| r.id).collect();
+        let req = CompareRequest { run_ids: ids, ..CompareRequest::default() };
+        assert!(s.compare(&req).is_ok());
+    }
+    assert_eq!(std::fs::read(&bundle).unwrap(), before);
+    assert_eq!(std::fs::metadata(&bundle).unwrap().modified().unwrap(), mtime);
+    assert_no_siblings(&bundle);
+}
+
+#[test]
+fn open_bundle_opens_a_read_only_file() {
+    let mut files = Files::default();
+    let bundle = two_run_bundle(&mut files);
+    let before = std::fs::read(&bundle).unwrap();
+    let mut perm = std::fs::metadata(&bundle).unwrap().permissions();
+    perm.set_readonly(true);
+    std::fs::set_permissions(&bundle, perm).unwrap();
+    let res = Store::open_bundle(&bundle).and_then(|s| s.list_runs(10));
+    // Clear read-only before asserting so cleanup works even on failure.
+    #[allow(clippy::permissions_set_readonly_false)] // test cleanup only: the file is a temp bundle we created
+    {
+        let mut perm = std::fs::metadata(&bundle).unwrap().permissions();
+        perm.set_readonly(false);
+        std::fs::set_permissions(&bundle, perm).unwrap();
+    }
+    assert_eq!(res.unwrap().len(), 2);
+    assert_eq!(std::fs::read(&bundle).unwrap(), before);
+    assert_no_siblings(&bundle);
+}
+
+#[test]
+fn open_bundle_migrates_an_older_schema_on_its_copy_only() {
+    let mut files = Files::default();
+    let old = files.path("sbrun");
+    old_schema_bundle(&old);
+    let before = std::fs::read(&old).unwrap();
+    {
+        let s = Store::open_bundle(&old).unwrap();
+        let runs = s.list_runs(10).unwrap();
+        assert_eq!(runs.len(), 1);
+        // The migrated copy has the ops_unit column (unit unset for a v4 run).
+        assert_eq!((runs[0].ops_unit.as_deref(), runs[0].unit()), (None, "ops"));
+        assert_eq!(s.run_counts(runs[0].id).unwrap().iterations, 2);
+    }
+    assert_eq!(std::fs::read(&old).unwrap(), before);
+    let v: i64 = raw(&old).query_row("PRAGMA user_version", [], |r| r.get(0)).unwrap();
+    assert_eq!(v, 4);
+}
+
+#[test]
+fn open_bundle_refuses_a_plain_database_and_a_missing_path() {
+    let mut files = Files::default();
+    let (db, renamed, missing) = (files.path("db"), files.path("sbrun"), files.path("sbrun"));
+    let mut a = open_file(&db);
+    record_mock(&mut a, "a");
+    drop(a);
+    // A store database has no bundle_meta; copy its bytes after a checkpoint so the main file holds the data.
+    raw(&db).execute_batch("PRAGMA wal_checkpoint(TRUNCATE)").unwrap();
+    std::fs::copy(&db, &renamed).unwrap();
+    let e = Store::open_bundle(&renamed).err().expect("a store database is not a bundle");
+    assert!(bundle_msg(e).contains("not a Stressbench bundle"));
+    assert_no_siblings(&renamed);
+    assert!(Store::open_bundle(&missing).is_err());
+    assert!(!missing.exists(), "a missing path must not be created");
+    // Random bytes with the bundle extension.
+    let junk = files.path("sbrun");
+    std::fs::write(&junk, b"this is not a database at all, just some text padding ".repeat(100)).unwrap();
+    assert!(Store::open_bundle(&junk).is_err());
+}
+
+#[test]
+fn open_bundle_leaves_an_unfinished_run_unfinished() {
+    let mut files = Files::default();
+    let (a_path, bundle) = (files.path("db"), files.path("sbrun"));
+    let mut a = open_file(&a_path);
+    let (done, _) = record_mock(&mut a, "a");
+    // `record_unfinished` shows the shape of such a run in a live store; a bundle only exports finished runs, so the
+    // run's status is cleared in the exported file by hand.
+    record_unfinished(&mut a, "b");
+    a.export_bundle(&[done], &bundle, BundleOptions { redact: false }).unwrap();
+    raw(&bundle).execute("UPDATE runs SET status = NULL, finished_at = NULL", []).unwrap();
+    let before = std::fs::read(&bundle).unwrap();
+    let s = Store::open_bundle(&bundle).unwrap();
+    let runs = s.list_runs(10).unwrap();
+    assert_eq!(runs.len(), 1);
+    assert!(runs[0].status.is_none(), "{:?}", runs[0].status);
+    drop(s);
+    assert_eq!(std::fs::read(&bundle).unwrap(), before);
+}
+
+#[test]
+fn open_bundle_picks_up_a_wal_sibling() {
+    let mut files = Files::default();
+    let (bundle, wal_src) = (files.path("sbrun"), files.path("db"));
+    // Build a WAL-mode bundle whose newest run lives only in the -wal file: keep the connection open (so no
+    // checkpoint happens on close), snapshot the main file and the -wal, then read the snapshot.
+    let mut a = open_file(&wal_src);
+    let (id, _) = record_mock(&mut a, "a");
+    a.export_bundle(&[id], &bundle, BundleOptions { redact: false }).unwrap();
+    let c = raw(&bundle);
+    let mode: String = c.query_row("PRAGMA journal_mode=WAL", [], |r| r.get(0)).unwrap();
+    assert_eq!(mode.to_lowercase(), "wal");
+    c.execute("UPDATE runs SET label = 'from-the-wal'", []).unwrap();
+    let wal = {
+        let mut w = bundle.as_os_str().to_owned();
+        w.push("-wal");
+        PathBuf::from(w)
+    };
+    assert!(wal.exists() && std::fs::metadata(&wal).unwrap().len() > 0, "the update must sit in the -wal");
+    let snap = files.path("sbrun");
+    std::fs::copy(&bundle, &snap).unwrap();
+    let mut snap_wal = snap.as_os_str().to_owned();
+    snap_wal.push("-wal");
+    std::fs::copy(&wal, PathBuf::from(snap_wal)).unwrap();
+    drop(c);
+    let s = Store::open_bundle(&snap).unwrap();
+    let runs = s.list_runs(10).unwrap();
+    assert_eq!(runs[0].label.as_deref(), Some("from-the-wal"));
 }

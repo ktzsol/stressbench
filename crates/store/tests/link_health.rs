@@ -436,3 +436,99 @@ fn cpu_compare_has_no_link_note() {
     let b = record_labelled(&mut store, "cpu.int", Some("B"), Vec::new(), true);
     assert!(link_notes(&store.compare(&cmp_req(a, b)).expect("compare").notes).is_empty());
 }
+
+// Partial per-iteration extras: a metric that only some iterations carry is aggregated over the iterations that have it.
+
+#[test]
+fn gpu_pcie_throughput_means_only_the_iterations_that_carry_the_metric() {
+    let mut store = Store::open_in_memory().unwrap();
+    let mut ev = gpu_events(Some(caps((5, 16), (5, 16))), Some(PCI));
+    ev.extend(link_ticks(&[5.0], 16.0));
+    ev.push(iteration(0, &[("result.h2d_gbs", 40.0), ("result.bidir_gbs", 50.0)]));
+    ev.push(iteration(1, &[]));
+    ev.push(iteration(2, &[("result.h2d_gbs", 60.0)]));
+    ev.push(iteration(3, &[("other", 1.0)]));
+    ev.push(iteration(4, &[("result.bidir_gbs", 54.0)]));
+    let id = record_as(&mut store, "gpu.pcie", ev, true);
+    let h = store.link_health(id).unwrap().expect("some");
+    let gbs = |name: &str| h.throughput.iter().find(|t| t.name == name).map(|t| t.gbs);
+    assert_eq!(h.throughput.len(), 2, "{:?}", h.throughput);
+    assert!((gbs("h2d").unwrap() - 50.0).abs() < 1e-9, "{:?}", h.throughput);
+    assert!((gbs("bidir").unwrap() - 52.0).abs() < 1e-9, "{:?}", h.throughput);
+    // d2h is in no iteration: no row, no panic.
+    assert_eq!(gbs("d2h"), None);
+}
+
+#[test]
+fn storage_loaded_link_is_the_max_over_the_iterations_that_carry_it() {
+    let mut store = Store::open_in_memory().unwrap();
+    let ev = vec![
+        storage_info(json!([{"pcie": {"max_gen": 4, "max_width": 4}}])),
+        iteration(0, &[("pcie_gen", 3.0)]),
+        iteration(1, &[]),
+        iteration(2, &[("pcie_gen", 4.0), ("other", 9.0)]),
+        iteration(3, &[("pcie_width", 2.0)]),
+        iteration(4, &[("pcie_width", 4.0)]),
+        iteration(5, &[("pcie_gen", 2.0)]),
+    ];
+    let id = record_as(&mut store, "storage.throughput", ev, true);
+    let h = store.link_health(id).unwrap().expect("some");
+    assert_eq!((h.loaded_gen, h.loaded_width), (Some(4), Some(4)));
+    assert_eq!(h.verdict, LinkVerdict::AtCapability);
+}
+
+/// A storage run whose link extras sit in `gen_at` / `width_at` iterations only (`n` iterations in all); every other
+/// iteration carries nothing the link code reads.
+fn storage_run(store: &mut Store, label: &str, link: (f64, f64), gen_at: &[u64], width_at: &[u64], n: u64) -> i64 {
+    let mut ev = vec![storage_info(json!([{"pcie": {"max_gen": 4, "max_width": 4}}]))];
+    for i in 0..n {
+        let mut extras: Vec<(&str, f64)> = Vec::new();
+        if gen_at.contains(&i) {
+            extras.push(("pcie_gen", link.0));
+        }
+        if width_at.contains(&i) {
+            extras.push(("pcie_width", link.1));
+        }
+        if extras.is_empty() {
+            extras.push(("nvme_temp_c", 40.0 + i as f64));
+        }
+        ev.push(iteration(i, &extras));
+    }
+    record_labelled(store, "storage.throughput", Some(label), ev, true)
+}
+
+#[test]
+fn storage_link_change_with_partial_extras_equals_the_same_runs_with_full_extras() {
+    // (link of run A, link of run B, a change is expected)
+    for (a_link, b_link, changed) in [((4.0, 4.0), (3.0, 4.0), true), ((4.0, 4.0), (4.0, 4.0), false)] {
+        let mut store = Store::open_in_memory().unwrap();
+        let every: Vec<u64> = (0..6).collect();
+        let (pa, pb) = (
+            storage_run(&mut store, "A", a_link, &[1, 4], &[0, 5], 6),
+            storage_run(&mut store, "B", b_link, &[3], &[2, 4], 6),
+        );
+        let (fa, fb) = (
+            storage_run(&mut store, "A", a_link, &every, &every, 6),
+            storage_run(&mut store, "B", b_link, &every, &every, 6),
+        );
+        let partial = store.link_change(&[pa, pb]).unwrap();
+        let full = store.link_change(&[fa, fb]).unwrap();
+        let texts = |c: &Option<store::link_health::LinkChange>| {
+            c.as_ref().map(|c| c.links.iter().map(|(t, ids)| (t.clone(), ids.len())).collect::<Vec<_>>())
+        };
+        assert_eq!(texts(&partial), texts(&full), "{partial:?} vs {full:?}");
+        assert_eq!(partial.is_some(), changed, "{partial:?}");
+        if changed {
+            assert_eq!(partial.unwrap().links, vec![("Gen4 x4".to_string(), vec![pa]), ("Gen3 x4".to_string(), vec![pb])]);
+        }
+    }
+}
+
+#[test]
+fn storage_link_change_ignores_a_run_that_has_only_one_of_gen_and_width() {
+    let mut store = Store::open_in_memory().unwrap();
+    let a = storage_run(&mut store, "A", (4.0, 4.0), &[0], &[1], 3);
+    // Gen only, no width anywhere: a partial link is never a change.
+    let b = storage_run(&mut store, "B", (3.0, 4.0), &[0, 2], &[], 3);
+    assert_eq!(store.link_change(&[a, b]).unwrap(), None);
+}

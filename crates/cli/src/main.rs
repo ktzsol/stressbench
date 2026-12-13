@@ -434,8 +434,17 @@ fn registry(plugins: &[PathBuf]) -> Result<(Registry, plugin_host::PluginReport)
     Ok((r, report))
 }
 
+/// Whether `--db` names a run bundle (`.sbrun`, any case).
+fn is_bundle_path(db: &Path) -> bool {
+    db.extension().is_some_and(|e| e.eq_ignore_ascii_case(store::BUNDLE_EXTENSION))
+}
+
 /// Open the store and mark runs left behind by dead processes as interrupted, noting each on stderr.
+/// A `.sbrun` bundle opens read-only through a private copy: nothing is swept or written, the file is untouched.
 pub(crate) fn open_store(db: &Path) -> Result<Store, store::StoreError> {
+    if is_bundle_path(db) {
+        return Store::open_bundle(db);
+    }
     let mut store = Store::open(db)?;
     let marked = match store.reconcile_interrupted(&store::OsProbe) {
         Ok(runs) => runs,
@@ -494,12 +503,46 @@ where
     })
 }
 
+/// The refusal text when `cmd` would record into `db` and `db` is a run bundle, which only opens read-only.
+/// `suite run` is refused even with `--no-store`: that flag is private to the suite module, and without a refusal the
+/// suite would record into the bundle's throw-away copy.
+fn bundle_db_refusal(cmd: &Cmd, db: &Path) -> Option<String> {
+    if !is_bundle_path(db) {
+        return None;
+    }
+    let what = match cmd {
+        Cmd::Run(a) if !a.no_store => "run",
+        Cmd::Bench(b) => {
+            let common = match b {
+                BenchCmd::Cpu(c) | BenchCmd::Memory(c) => c,
+                BenchCmd::Gpu(g) => &g.common,
+                BenchCmd::Storage(s) => &s.common,
+            };
+            if common.no_store {
+                return None;
+            }
+            "bench"
+        }
+        Cmd::Suite(suite_cmd::SuiteCmd::Run(_)) => "suite run",
+        Cmd::Bundle(bundle_cmd::BundleCmd::Import { .. }) => "bundle import",
+        _ => return None,
+    };
+    let path = db.display();
+    Some(format!(
+        "--db {path} is a run bundle (.sbrun), which opens read-only: {what} cannot write to it; \
+         import it into a database first with `stressbench bundle import {path}`"
+    ))
+}
+
 fn main() -> ExitCode {
     let cli = match parse_args(std::env::args_os()) {
         Ok(c) => c,
         Err(code) => return ExitCode::from(code),
     };
     let db = cli.db.unwrap_or_else(default_db);
+    if let Some(msg) = bundle_db_refusal(&cli.cmd, &db) {
+        return ExitCode::from(exit_value(Err(msg)));
+    }
     engine::panic_log::install(db.parent().map(|p| p.join("panic.log")));
     let res = match cli.cmd {
         Cmd::List { plugins } => cmd_list(&plugins),
@@ -3703,6 +3746,177 @@ mod tests {
         assert!((t.gbs - 51.0).abs() < 1e-9);
         assert!((t.pct.unwrap() - 51.0 / 63.0154 * 100.0).abs() < 0.01, "{:?}", t.pct);
         assert!(super::Live::default().link_health().is_none());
+    }
+
+    #[test]
+    fn live_aggregates_partial_iteration_extras_over_the_iterations_that_have_them() {
+        use engine::{IterationRecord, RunEvent};
+        use workload_api::Metric;
+        let mut live = super::Live::default();
+        let m = |name: &str, value: f64| Metric { name: name.into(), unit: "x".into(), value };
+        // result.h2d_gbs in iterations 0 and 2 only, pcie_gen in 1 and 3, pcie_width in 3 only; nvme_* is not read.
+        let extras: Vec<Vec<Metric>> = vec![
+            vec![m("result.h2d_gbs", 40.0)],
+            vec![m("pcie_gen", 3.0), m("nvme_temp_c", 41.0)],
+            vec![m("result.h2d_gbs", 60.0), m("other", 1.0)],
+            vec![m("pcie_gen", 4.0), m("pcie_width", 2.0), m("result.h2d_gbs", f64::NAN)],
+            Vec::new(),
+        ];
+        for (i, extra) in extras.into_iter().enumerate() {
+            live.on_event(&RunEvent::Iteration(IterationRecord {
+                repeat: 0,
+                worker: 0,
+                index: i as u64,
+                t_start_ns: 0,
+                duration_ns: 1,
+                ops: 1,
+                bytes: 0,
+                extra,
+                lp: None,
+            }));
+        }
+        // Mean over the two finite values, not over the five iterations.
+        assert_eq!(live.result_acc.get("result.h2d_gbs"), Some(&(100.0, 2)));
+        // Maximum over the iterations that carry the metric.
+        assert_eq!(live.extra_max.get("pcie_gen"), Some(&4.0));
+        assert_eq!(live.extra_max.get("pcie_width"), Some(&2.0));
+        assert!(!live.extra_max.contains_key("nvme_temp_c"));
+        assert_eq!(live.iterations, 5);
+        // No device was announced, so there is no link verdict; printing the results must not panic either.
+        assert!(live.link_health().is_none());
+        live.print_results();
+    }
+
+    fn cli_cmd(args: &[&str]) -> Cmd {
+        let mut v = vec!["stressbench"];
+        v.extend_from_slice(args);
+        Cli::try_parse_from(v).unwrap_or_else(|e| panic!("{args:?}: {e}")).cmd
+    }
+
+    #[test]
+    fn a_bundle_db_refuses_commands_that_would_record_into_it() {
+        for db in ["x.sbrun", "X.SBRUN", "dir/run.SbRun"] {
+            let refuse = |what: &str, args: &[&str]| {
+                let mut v = vec!["--db", db];
+                v.extend_from_slice(args);
+                let msg = super::bundle_db_refusal(&cli_cmd(&v), std::path::Path::new(db)).unwrap_or_else(|| panic!("{args:?}"));
+                assert_eq!(
+                    msg,
+                    format!(
+                        "--db {db} is a run bundle (.sbrun), which opens read-only: {what} cannot write to it; \
+                         import it into a database first with `stressbench bundle import {db}`"
+                    )
+                );
+            };
+            refuse("run", &["run", "cpu.int"]);
+            refuse("bench", &["bench", "cpu"]);
+            refuse("bench", &["bench", "gpu", "--device", "1"]);
+            refuse("bench", &["bench", "storage"]);
+            refuse("suite run", &["suite", "run", "quick"]);
+            refuse("suite run", &["suite", "run", "quick", "--no-store"]);
+            refuse("bundle import", &["bundle", "import", "other.sbrun"]);
+            let free = |args: &[&str]| {
+                let mut v = vec!["--db", db];
+                v.extend_from_slice(args);
+                assert_eq!(super::bundle_db_refusal(&cli_cmd(&v), std::path::Path::new(db)), None, "{args:?}");
+            };
+            free(&["run", "cpu.int", "--no-store"]);
+            free(&["bench", "cpu", "--no-store"]);
+            free(&["bench", "memory", "--no-store"]);
+            free(&["bench", "gpu", "--no-store"]);
+            free(&["bench", "storage", "--no-store"]);
+            free(&["compare", "1", "2"]);
+            free(&["history"]);
+            free(&["bundle", "export", "1", "--out", "o.sbrun"]);
+            free(&["bundle", "info", "other.sbrun"]);
+        }
+        for db in ["x.db", "x.sbrun.db", "sbrun", "x.sbrunx", "noext"] {
+            let args = ["--db", db, "run", "cpu.int"];
+            assert_eq!(super::bundle_db_refusal(&cli_cmd(&args), std::path::Path::new(db)), None, "{db}");
+            let args = ["--db", db, "suite", "run", "quick"];
+            assert_eq!(super::bundle_db_refusal(&cli_cmd(&args), std::path::Path::new(db)), None, "{db}");
+        }
+    }
+
+    #[test]
+    fn open_store_on_a_bundle_leaves_the_file_untouched() {
+        use engine::{RepeatSummary, RunEvent, RunSpec, RunStatus, RunSummary};
+        use workload_api::{CONTRACT_VERSION, Descriptor, Mode, Requirements, WorkloadClass};
+        let dir = std::env::temp_dir().join(format!("stressbench-cli-bundle-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let (db, bundle) = (dir.join("a.db"), dir.join("a.sbrun"));
+        {
+            let mut a = store::Store::open(&db).unwrap();
+            let mut rec = a.recorder();
+            let id = rec
+                .record(&RunEvent::Started {
+                    run_id: uuid::Uuid::new_v4(),
+                    started_at: chrono::Utc::now(),
+                    spec: RunSpec::new("t.mem", Mode::Bench),
+                    descriptor: Descriptor {
+                        id: "t.mem".into(),
+                        version: "1".into(),
+                        class: WorkloadClass::Memory,
+                        name: "m".into(),
+                        description: "m".into(),
+                        stresses: Vec::new(),
+                        params_schema: serde_json::json!({"type": "object"}),
+                        default_params: serde_json::json!({}),
+                        ops_unit: "op".into(),
+                        requirements: Requirements::default(),
+                        contract_version: CONTRACT_VERSION,
+                    },
+                    resolved_params: serde_json::json!({}),
+                    threads: 1,
+                    channels: Vec::new(),
+                    system: engine::SystemInfo::default(),
+                    affinity: Vec::new(),
+                    cycle: Vec::new(),
+                })
+                .unwrap()
+                .unwrap();
+            rec.record(&RunEvent::Finished(RunSummary {
+                status: RunStatus::Completed,
+                wall_ns: 1,
+                iterations: 1,
+                errors: 0,
+                repeats: vec![RepeatSummary {
+                    repeat: 0,
+                    wall_ns: 1,
+                    busy_ns: 1,
+                    ops: 1,
+                    bytes: 0,
+                    ops_per_sec: 1.0,
+                    iterations: 1,
+                    errors: 0,
+                    parts: Vec::new(),
+                    skipped_parts: Vec::new(),
+                }],
+                failure: None,
+                hw_errors: 0,
+                hw_memory_errors: 0,
+                hw_sources: Vec::new(),
+                abort: None,
+                abandoned_workers: 0,
+            }))
+            .unwrap();
+            rec.finish().unwrap();
+            a.export_bundle(&[id], &bundle, store::BundleOptions::default()).unwrap();
+        }
+        let before = std::fs::read(&bundle).unwrap();
+        {
+            let s = super::open_store(&bundle).unwrap();
+            assert_eq!(s.list_runs(10).unwrap().len(), 1);
+        }
+        assert_eq!(std::fs::read(&bundle).unwrap(), before);
+        let names: Vec<String> =
+            std::fs::read_dir(&dir).unwrap().map(|e| e.unwrap().file_name().to_string_lossy().into_owned()).collect();
+        assert!(!names.iter().any(|n| n.starts_with("a.sbrun-")), "{names:?}");
+        // A missing bundle is an error and creates nothing.
+        let missing = dir.join("nope.sbrun");
+        assert!(super::open_store(&missing).is_err());
+        assert!(!missing.exists());
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]
