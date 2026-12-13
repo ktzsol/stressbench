@@ -351,8 +351,17 @@ pub(crate) fn run_body(r: &RunReport, system: bool) -> Vec<Block> {
             if matches!(row.score, RunScore::Scored { .. }) || row.headlines.iter().any(|h| h.score.value().is_some()) {
                 b.push(Block::Para(store::score::reference_note()));
             }
-            if let (RunScore::Scored { .. }, Some(detail)) = (&row.score, row.score.note_detail()) {
-                b.push(Block::Para(detail));
+            // Caveat details of every headline, then of the overall score; a benchmark with an unsupported part has
+            // no overall score but its headlines still carry caveats.
+            let mut details: Vec<String> = Vec::new();
+            for caveat in row.headlines.iter().flat_map(|h| h.score.caveats()).chain(row.score.caveats()) {
+                let detail = caveat.detail();
+                if !details.contains(&detail) {
+                    details.push(detail);
+                }
+            }
+            if !details.is_empty() {
+                b.push(Block::Para(format!("Scored with caveats: {}", details.join("; "))));
             }
             // A composite run has no reference clock: its clock columns are omitted.
             let mixed = r.detail.row.workload_id.starts_with("sys.") || analysis::bench::is_benchmark(&row.workload_id);

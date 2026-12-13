@@ -16,8 +16,8 @@ Global options:
 | `-V`, `--version` | | | Print the version. |
 
 Commands: `list`, `describe`, `run`, `bench`, `history`, `compare`, `regress`, `track`, `export`, `report`, `bundle`,
-`sysinfo`, `show`, `cores`, `sensors`, `hw-errors`, `spd`, `nvme`, `pcie`. The `stressbench-gui` arguments are at the
-end.
+`suite`, `sysinfo`, `show`, `cores`, `sensors`, `hw-errors`, `spd`, `nvme`, `pcie`. The `stressbench-gui` arguments are
+at the end.
 
 ## Exit codes
 
@@ -29,9 +29,11 @@ error exits with 1.
 | 0 | Completed |
 | 2 | Completed with errors (verification failures or counted hardware errors were seen) |
 | 3 | Failed (a workload error or prepare failure) |
-| 4 | Aborted (an abort limit was reached) |
+| 4 | Aborted (an abort limit was reached). Comes from `run` and `suite run`, never from `bench`: a benchmark takes no abort limits |
 | 130 | Cancelled |
 | 1 | Command error (bad arguments, invalid parameters, and so on) |
+
+`--help` and `--version` exit 0.
 
 ## list
 
@@ -89,7 +91,7 @@ Duration and repeats:
 |---|---|---|---|
 | `--duration` | duration, e.g. `60s` | `60s` | Time per repeat. |
 | `--iterations` | N | | Iteration cap per worker per repeat. |
-| `--repeats` | N | 3 in bench mode, 1 in stress mode | Number of repeats. |
+| `--repeats` | N | 3 in bench mode, 1 in stress mode | Number of repeats. Bench mode only: a stress run always has 1 repeat and ignores the flag without a message. |
 
 For GPU and NVMe storage runs the run summary also prints a `PCIe link ...` line (plus throughput as a percentage of the link for `gpu.pcie`); see [results.md](results.md#pcie-link-health).
 
@@ -97,7 +99,7 @@ Threads and affinity:
 
 | Flag | Value | Default | Meaning |
 |---|---|---|---|
-| `--threads` | N | `0` | Worker threads (0 = all). |
+| `--threads` | N | `0` | Worker threads. `0` = one per logical processor available to the program (with `--pin cores`, one per selected core; with `--pin core-cycle`, 1). Storage workloads use 1 worker for `0`, and GPU workloads always use 1 worker, whatever the value. |
 | `--pin` | `none`, `physical-first`, `cores`, `core-cycle` | `none` | Pin worker threads to cores. |
 | `--cores` | comma-separated core ids | all cores | Core ids for `--pin cores` and `--pin core-cycle`. Single core: `--pin cores --cores N`. |
 | `--dwell` | duration | `30s` | Time per core with `--pin core-cycle`. |
@@ -170,7 +172,7 @@ stored in the database unless `--no-store` is given.
 `stressbench run bench.<x>` is refused ("`bench.<x>` is a benchmark with fixed settings: use `stressbench bench <x>`"):
 a benchmark has no options to tune, so it runs only through `bench`. The exit code is the one of `run`: a part whose
 verification fails ends the run as "Completed with errors" (exit 2) with the scores marked `*`, while any other error
-of a part fails the run (exit 3).
+of a part fails the run (exit 3). Exit 4 never occurs, because a benchmark takes no abort limits.
 
 ```
 stressbench bench <cpu|memory|gpu|storage> [options]
@@ -275,12 +277,17 @@ units): one table per headline score with one row per label (`Config`, `n`, `sco
 There is no overall score and no overall verdict. The verdict words are `baseline`, `insufficient data`, `improved`,
 `no significant change` and `regression`; a benchmark has no reference clock, so the clock-normalised kinds do not
 apply and `--clock-tol-pct` is accepted but unused. A label with a run that could not run a part of that headline reads
-`skipped (not supported)` and is never the peak or a regression. A score with caveats (errors, an incomplete run,
-custom settings) keeps its ` *` and still gets a verdict; the caveat legend and the reference note are printed once
-under the tables. The exit code is 0 as for any other report. With `--json` the output has `workload_id`, `params`
-(`drop_pct`), `headlines` (per headline: `key`, `name`, `configs` with `label`, `run_ids`, `n`, `score`,
-`score_caveats`, `ci95_half`, `vs_peak_pct`, `not_supported`, `verdict` and `verdict_text`, then `overall_peak`,
-`first_regression` and `peak_before_regression` with their `_label`, and `summary`), `runs`, `notes` and `mixed`.
+`skipped (not supported)` and is never the peak or a regression. A label gets a score only when every one of its runs
+has one for that headline. A label without a score for another reason reads `no score (<reason>)`, with the short
+reason of its first unscored run (for example `no data`): it has no verdict, is never the peak or a regression, and
+never asks for more repeats. The summary line of that headline then ends with `; no score: <label> (<reason>)`, with
+several labels separated by `, `. A score with caveats (errors, an incomplete run, custom settings) keeps its ` *` and
+still gets a verdict; the caveat legend and the reference note are printed once under the tables. The exit code is 0
+as for any other report. With `--json` the output has `workload_id`, `params` (`drop_pct`), `headlines` (per headline:
+`key`, `name`, `configs` with `label`, `run_ids`, `n`, `score`, `score_caveats`, `ci95_half`, `vs_peak_pct`,
+`not_supported`, `no_score` (the reason as a string, or null), `verdict` and `verdict_text`, then `overall_peak`,
+`first_regression` and `peak_before_regression` with their `_label`, and `summary`), `runs`, `notes` and `mixed`. The
+`verdict` key is `skipped_not_supported`, `no_score`, `regression` or the key of the other verdict words.
 
 ## track
 
@@ -458,6 +465,24 @@ Show what a bundle holds.
 stressbench bundle info my-runs.sbrun
 ```
 
+## suite
+
+Run a named sequence of workload steps, or check and show one. The subcommands:
+
+| Subcommand | What it does |
+|---|---|
+| `suite list` | List the built-in and user suites (`--json` for JSON). |
+| `suite show` | Print one suite as JSON, by name or from a file (`--file`). |
+| `suite validate` | Check a suite without running it, by name or from a file (`--file`). |
+| `suite run` | Check every step, then run them in order, by name or from a file (`--file`). |
+
+The suite file format, the flags of `suite run` and its exit codes are in [suites.md](suites.md).
+
+```
+stressbench suite list
+stressbench suite run quick-check
+```
+
 ## sysinfo
 
 Print system information as JSON. It has no options besides `--db`.
@@ -597,6 +622,8 @@ stressbench-gui [--plugin <absolute path to dll>]... [--smoke <workload-id>]
 | Flag | Value | Meaning |
 |---|---|---|
 | `--plugin` | absolute path to a DLL | Load a workload plugin (repeatable). |
-| `--smoke` | workload id | Developer/test flag: start the GUI, run this workload briefly as a self-test (stress mode, 5 seconds, 2 threads, default parameters), print a `SMOKE:` result line and exit. The exit code is 0 only if the run completed with iterations and telemetry points, otherwise 1. |
+| `--smoke` | workload id | Developer/test flag: start the GUI, run this workload briefly as a self-test (stress mode, 5 seconds, 2 threads, default parameters), print a `SMOKE:` result line and exit. The exit code is 0 only if the run completed with iterations and telemetry points, otherwise 1; bad arguments given together with `--smoke` exit 2. A fixed benchmark id (`bench.*`) runs on the Bench page's fixed setup instead. |
 
-Bad arguments without `--smoke` start the GUI normally with an "arguments ignored" notice.
+The `SMOKE:` line is printed to standard output, which the release exe (a Windows-subsystem program) has no console
+for: read it by redirecting the output, otherwise only the exit code is visible. Bad arguments without `--smoke` start
+the GUI normally with an "arguments ignored" notice.

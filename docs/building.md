@@ -5,8 +5,8 @@
 - Windows 11 x64. Stressbench is a Windows program: it uses Windows APIs for topology, affinity, event logs and
   Direct3D 12.
 - Rust 1.94 or newer (`rust-version` in the workspace `Cargo.toml`), edition 2024. Install it with `rustup`.
-- A GPU with a Vulkan driver, and for the `.d3d12` workloads a Direct3D 12 GPU, only to run the GPU workloads and the
-  live GPU tests. Building does not need them.
+- A GPU with a Vulkan driver, and for `gpu.raster` and `gpu.ray` with `api=d3d12` (their default) a Direct3D 12 GPU,
+  only to run the GPU workloads and the live GPU tests. Building does not need them.
 - To package (zip or installer): cargo-about (`cargo install --locked --features cli cargo-about`).
 - To make the installer: Inno Setup 7 (see "Packaging").
 
@@ -29,6 +29,10 @@ cargo build --release -p gui --bin stressbench-gui
 
 Both executables ask for administrator rights, so run them from an elevated terminal (or accept the prompt).
 
+The workspace's `.cargo/config.toml` links the C runtime statically (`+crt-static` for `x86_64-pc-windows-msvc`), so
+the executables need no Visual C++ redistributable on the target machine. Cargo reads that file only when it runs from
+the repository directory or below, and a `RUSTFLAGS` environment variable replaces those flags.
+
 AMD or Intel CPU sensors, SPD reads and machine-check polling need PawnIO and its module files. The executables look for
 the module files in a `pawnio-modules` folder next to the executable. Use `--pawnio-modules <dir>`, or the environment
 variable `STRESSBENCH_PAWNIO_MODULES`, to point somewhere else. The installer and the portable zip ship the modules; a
@@ -39,12 +43,17 @@ To build the current checkout and open the GUI in one step, run `dev.cmd` from t
 `stressbench-gui` (release; `-DevProfile` for a debug build) and starts it, which asks for administrator rights.
 `-Modules <dir>` copies the PawnIO module files from `<dir>` next to the development executable, so later runs find
 them; it defaults to `STRESSBENCH_PAWNIO_MODULES`. Other arguments go to the GUI. `-NoLaunch` builds without starting
-it.
+it. It refuses to start while this build's `stressbench-gui` (or an elevated copy whose path it cannot read) is running,
+because cargo cannot overwrite a running executable: close the GUI first.
 
 ```
 .\dev.cmd -Modules <dir with the PawnIO .bin files>
 .\dev.cmd
 ```
+
+A GUI started this way uses your real history database, `%LOCALAPPDATA%\Stressbench\stressbench.db`: runs are saved
+to it unless you untick "Save run to history". A development build with a newer database schema migrates that file
+when it opens it, and an older release then cannot open it ("database schema version N is newer than supported M").
 
 ## Tests
 
@@ -70,11 +79,18 @@ a test before you run it: some need administrator rights, and some write to the 
 
 ### Direct3D 12 debug layer
 
-Set `STRESSBENCH_D3D12_DEBUG=1` to turn on the D3D12 debug layer for the `.d3d12` workloads. It needs the Windows
-"Graphics Tools" optional feature. Without it the variable is ignored.
+Set `STRESSBENCH_D3D12_DEBUG=1` to turn on the D3D12 debug layer for the Direct3D 12 workloads (`gpu.raster` and
+`gpu.ray` with `api=d3d12`). It needs the Windows "Graphics Tools" optional feature. Without it the variable is
+ignored.
 
-```
+```cmd
 set STRESSBENCH_D3D12_DEBUG=1
+```
+
+In PowerShell:
+
+```powershell
+$env:STRESSBENCH_D3D12_DEBUG = "1"
 ```
 
 ### Vulkan validation layer
@@ -89,8 +105,15 @@ with a configuration error, so a validation run can never pass without validatin
 GPU submit with an `Internal` error that lists the first messages. Errors raised after the last submit are printed to
 stderr as "Vulkan validation errors at teardown" when the device is destroyed (visible with `--nocapture`).
 
-```
+```cmd
 set STRESSBENCH_VK_VALIDATION=1
+cargo test -p workloads-gpu -- --ignored --nocapture --test-threads=1
+```
+
+In PowerShell:
+
+```powershell
+$env:STRESSBENCH_VK_VALIDATION = "1"
 cargo test -p workloads-gpu -- --ignored --nocapture --test-threads=1
 ```
 

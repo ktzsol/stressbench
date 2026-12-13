@@ -476,8 +476,29 @@ pub(crate) fn open_store(db: &Path) -> Result<Store, store::StoreError> {
     Ok(store)
 }
 
+/// Exit code for a clap parse outcome that is not a [`Cli`]: bad arguments exit 1 as docs/cli.md says;
+/// `--help` and `--version` (clap prints those to stdout) exit 0.
+fn usage_exit_code(e: &clap::Error) -> u8 {
+    if e.use_stderr() { 1 } else { 0 }
+}
+
+/// Parse the command line. On `Err` clap's message is already printed and the value is the exit code.
+fn parse_args<I, T>(args: I) -> Result<Cli, u8>
+where
+    I: IntoIterator<Item = T>,
+    T: Into<std::ffi::OsString> + Clone,
+{
+    Cli::try_parse_from(args).map_err(|e| {
+        let _ = e.print();
+        usage_exit_code(&e)
+    })
+}
+
 fn main() -> ExitCode {
-    let cli = Cli::parse();
+    let cli = match parse_args(std::env::args_os()) {
+        Ok(c) => c,
+        Err(code) => return ExitCode::from(code),
+    };
     let db = cli.db.unwrap_or_else(default_db);
     engine::panic_log::install(db.parent().map(|p| p.join("panic.log")));
     let res = match cli.cmd {
@@ -2389,8 +2410,8 @@ fn part_table_lines(parts: &[store::score::PartScore]) -> Vec<String> {
 mod tests {
     use super::{
         Cli, Cmd, LoadSchedule, PcieRow, PinArg, build_rows, describe_json, exit_code, list_row, load_schedule_of,
-        nvme_health_lines, parse_ambient, parse_channel_limit, pcie_row_lines, pinning_of, soak_of, spd_port_note,
-        take_hint_with,
+        nvme_health_lines, parse_ambient, parse_args, parse_channel_limit, pcie_row_lines, pinning_of, soak_of,
+        spd_port_note, take_hint_with,
     };
     use engine::Pinning;
     use clap::{CommandFactory, Parser};
@@ -3374,6 +3395,23 @@ mod tests {
         assert!(Cli::try_parse_from(["stressbench", "suite", "run", "quick-check", "--file", "x.json"]).is_err());
         assert!(Cli::try_parse_from(["stressbench", "suite", "run"]).is_err());
         assert!(Cli::try_parse_from(["stressbench", "suite", "run", "--file", "x.json"]).is_ok());
+    }
+
+    /// Bad arguments exit 1 (not clap's 2); help and version exit 0.
+    #[test]
+    fn usage_errors_exit_1_and_help_and_version_exit_0() {
+        let code = |args: &[&str]| match parse_args(args.iter().copied()) {
+            Ok(_) => panic!("{args:?} parsed"),
+            Err(c) => c,
+        };
+        assert_eq!(code(&["stressbench", "--help"]), 0);
+        assert_eq!(code(&["stressbench", "--version"]), 0);
+        assert_eq!(code(&["stressbench", "bench", "--help"]), 0);
+        assert_eq!(code(&["stressbench"]), 1);
+        assert_eq!(code(&["stressbench", "nope"]), 1);
+        assert_eq!(code(&["stressbench", "run"]), 1);
+        assert_eq!(code(&["stressbench", "run", "cpu.heat", "--threads", "x"]), 1);
+        assert!(parse_args(["stressbench", "list"]).is_ok());
     }
 
     #[test]

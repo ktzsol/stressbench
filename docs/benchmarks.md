@@ -36,18 +36,18 @@ on one machine over time. They are not comparable with the numbers of other benc
 tier 1.1) is skipped and reads "not supported" in the part table. The headline that contains it reads "not supported"
 too, the other headlines are scored as usual, and the run has no overall score. When every part is not supported, the
 run shows the one line "This benchmark is not supported on this hardware" in place of the scores. When every headline
-is not supported but some part ran (on `bench.storage`, both write parts are not supported while the two read parts
-ran), each headline reads "not supported", there is no overall score, and the part table is shown with the results of
-the parts that ran; there is no one-line message then. `history` and `track` show "not supported" as soon as every
-headline is. A run with unsupported parts, some or all, still ends "Completed" (exit code 0). Any other reason a part
-cannot start (for example a missing folder or no space on the drive) still fails the run, and the error names the part.
-Every part checks its own output as the workloads do.
+is not supported but some part ran, each headline reads "not supported", there is no overall score, and the part table
+is shown with the results of the parts that ran; there is no one-line message then. `history` and `track` show
+"not supported" as soon as every headline is. A run with unsupported parts, some or all, still ends
+"Completed" (exit code 0). Any other reason a part cannot start (for example a missing folder or no space on the
+drive) still fails the run, and the error names the part. Every part checks its own output as the workloads do.
 
 **Comparing benchmark runs.** The summed throughput of a benchmark adds different units and means nothing, so
 `stressbench compare` masks it ("mixed units") and compares each headline score on its own: one row per headline, one
 column per label, and the change against the baseline with the usual significance mark. `regress` gives one verdict per
 headline score (never one for the summed throughput or the overall score): each label is compared with the best earlier
-one, and a headline a label could not run reads "skipped (not supported)". `track` shows the headline scores of the
+one, and a headline a label could not run reads "skipped (not supported)", and one with no score for another reason
+reads "no score (<reason>)" and has no verdict. `track` shows the headline scores of the
 latest run and a trend with its own verdict for each headline score, and draws no ops/s trend for a benchmark.
 
 ## In the app
@@ -93,7 +93,15 @@ Single-thread, integer, vector and memory loads in turn to rate the whole CPU.
 | Multi-thread | `integer`, `vector`, `memory` |
 
 The parts run in this order. Expected duration: 4 parts x 20 s x 3 repeats = 4 minutes plus preparation, about
-4 min 10 s in total. Run it with:
+4 min 10 s in total.
+
+Memory requirement: the `memory` part (`cpu.memory`) uses 256 MiB per thread, on every thread. All threads together
+must fit in 75% of the RAM that Windows reports as usable (a total exactly at the limit passes). For example, 24 threads
+need 6 GiB, and an 8 GB machine reports a little under 8 GiB usable, so it allows less than 6 GiB: the part does not fit
+and the run fails with a not-enough-memory error. Each part is prepared when it starts, so that failure comes when the
+`memory` part starts, after the three parts before it have run, not before the benchmark starts.
+
+Run it with:
 
 ```
 stressbench bench cpu
@@ -118,7 +126,14 @@ Read, write, copy and random-access loads in turn to rate memory speed.
 | Latency | `latency` |
 
 The parts run in this order. Expected duration: 4 parts x 20 s x 3 repeats = 4 minutes plus preparation, about
-4 min 25 s in total. Run it with:
+4 min 25 s in total.
+
+Memory requirement: each part (`mem.bandwidth` and `mem.latency`) uses 256 MiB per thread, on every thread. All threads
+together must fit in 75% of the RAM that Windows reports as usable (a total exactly at the limit passes). For example,
+24 threads need 6 GiB, and an 8 GB machine reports a little under 8 GiB usable, so it allows less than 6 GiB and the run
+does not fit: it fails with a not-enough-memory error when the first part starts.
+
+Run it with:
 
 ```
 stressbench bench memory
