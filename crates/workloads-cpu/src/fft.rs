@@ -121,15 +121,28 @@ fn inv_block(re: &mut [f64], im: &mut [f64], wr: &[f64], wi: &[f64]) {
     }
 }
 
+/// Per-group optimisation barrier for the narrow stages. For `H >= 4`, opaque pointers keep LLVM from vectorising
+/// across groups with strided shuffles/gathers (measured 5x slower under AVX-512); `H < 4` profits from the
+/// cross-group vectorisation, so it gets the plain references.
+///
+/// `black_box` is best-effort by documentation, not a guarantee. The ignored test `h4_stage_not_cross_vectorised`
+/// detects a compiler that sees through it.
+#[inline(always)]
+fn group_barrier<'a, const H: usize, const L: usize>(
+    r: &'a mut [f64; L],
+    i: &'a mut [f64; L],
+) -> (&'a mut [f64; L], &'a mut [f64; L]) {
+    if H >= 4 { (std::hint::black_box(r), std::hint::black_box(i)) } else { (r, i) }
+}
+
 /// Forward butterflies for stages narrower than [`LANES`] (`L == 2 * H`).
 #[inline(always)]
 fn fwd_small<const H: usize, const L: usize>(re: &mut [f64], im: &mut [f64], wr: &[f64], wi: &[f64]) {
+    const { assert!(L == 2 * H && H < LANES) };
     let wr: [f64; H] = wr.try_into().unwrap_or_else(|_| unreachable!());
     let wi: [f64; H] = wi.try_into().unwrap_or_else(|_| unreachable!());
     for (r, i) in re.as_chunks_mut::<L>().0.iter_mut().zip(im.as_chunks_mut::<L>().0.iter_mut()) {
-        // For H >= 4, opaque pointers keep LLVM from vectorising across groups with strided shuffles/gathers
-        // (measured 5x slower under AVX-512); H < 4 profits from the cross-group vectorisation.
-        let (r, i) = if H >= 4 { (std::hint::black_box(r), std::hint::black_box(i)) } else { (r, i) };
+        let (r, i) = group_barrier::<H, L>(r, i);
         let (a_r, b_r) = r.split_at_mut(H);
         let (a_i, b_i) = i.split_at_mut(H);
         let (a_r, b_r): (&mut [f64; H], &mut [f64; H]) =
@@ -153,12 +166,11 @@ fn fwd_small<const H: usize, const L: usize>(re: &mut [f64], im: &mut [f64], wr:
 /// Inverse butterflies for stages narrower than [`LANES`] (`L == 2 * H`).
 #[inline(always)]
 fn inv_small<const H: usize, const L: usize>(re: &mut [f64], im: &mut [f64], wr: &[f64], wi: &[f64]) {
+    const { assert!(L == 2 * H && H < LANES) };
     let wr: [f64; H] = wr.try_into().unwrap_or_else(|_| unreachable!());
     let wi: [f64; H] = wi.try_into().unwrap_or_else(|_| unreachable!());
     for (r, i) in re.as_chunks_mut::<L>().0.iter_mut().zip(im.as_chunks_mut::<L>().0.iter_mut()) {
-        // For H >= 4, opaque pointers keep LLVM from vectorising across groups with strided shuffles/gathers
-        // (measured 5x slower under AVX-512); H < 4 profits from the cross-group vectorisation.
-        let (r, i) = if H >= 4 { (std::hint::black_box(r), std::hint::black_box(i)) } else { (r, i) };
+        let (r, i) = group_barrier::<H, L>(r, i);
         let (a_r, b_r) = r.split_at_mut(H);
         let (a_i, b_i) = i.split_at_mut(H);
         let (a_r, b_r): (&mut [f64; H], &mut [f64; H]) =
@@ -635,6 +647,48 @@ mod tests {
                 println!();
             }
         }
+    }
+
+    /// Detects a compiler that sees through the `group_barrier` black_box: without it the H=4 stages vectorise across
+    /// groups and run 2.2-2.4x (AVX2) or 5.6x (AVX-512) slower than the H=8 stages, with it 0.8-1.0x (measured at
+    /// size_log2 13). `K` sits at the geometric mean of the two, per ISA; SSE2 does not separate (1.2x vs 0.7-0.85x
+    /// without/with) and is print-only.
+    /// Run: `cargo test -p workloads-cpu --release h4_stage -- --ignored --nocapture`.
+    #[test]
+    #[ignore]
+    fn h4_stage_not_cross_vectorised() {
+        let mut failures = Vec::new();
+        for isa in Supported::all_detected() {
+            let mut w = Fft::default();
+            w.prepare(&ctx(0), &json!({ "size_log2": 13, "rounds": 1, "isa": isa.isa().name() })).expect("prepare");
+            let mut best: Vec<(String, f64)> = Vec::new();
+            for _ in 0..5 {
+                let r = profile_dispatch(isa, &mut w.st, 100);
+                if best.is_empty() {
+                    best = r;
+                } else {
+                    for (b, n) in best.iter_mut().zip(r) {
+                        b.1 = b.1.min(n.1);
+                    }
+                }
+            }
+            let k = match isa.isa() {
+                Isa::Sse2 => None,
+                Isa::Avx2 => Some(1.4),
+                Isa::Avx512 => Some(2.4),
+            };
+            let get = |label: &str| best.iter().find(|(l, _)| l == label).map(|(_, n)| *n).expect(label);
+            for dir in ["fwd", "inv"] {
+                let ratio = get(&format!("{dir} h=4")) / get(&format!("{dir} h=8"));
+                println!("{:<7} {dir} h=4 / h=8 = {ratio:.2}  (limit {k:?})", isa.isa().name());
+                if let Some(k) = k
+                    && ratio > k
+                {
+                    failures.push(format!("{} {dir}: h=4/h=8 = {ratio:.2} > {k}", isa.isa().name()));
+                }
+            }
+        }
+        assert!(failures.is_empty(), "H=4 stage looks cross-vectorised: {failures:?}");
     }
 
     /// Throwaway calibration: `ROUNDS=.. ISA=.. cargo test -p workloads-cpu --release -- --ignored --nocapture`.
