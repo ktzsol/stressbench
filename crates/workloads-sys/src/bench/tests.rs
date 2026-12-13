@@ -274,8 +274,8 @@ fn parts_run_in_order_in_lockstep_and_single_parts_idle_the_others() {
     for o in &outs[1..] {
         assert_eq!(labels(o), ["a", "c"]);
     }
-    for k in 0..3 {
-        let key = PARTS[k].key;
+    for (k, part) in PARTS.iter().enumerate() {
+        let key = part.key;
         let t_k = start_of(&f, k);
         for (i, o) in outs.iter().enumerate() {
             let mine: Vec<&Instant> = o.parts.iter().filter(|(p, _)| p == key).map(|(_, t)| t).collect();
