@@ -622,7 +622,7 @@ fn core_quality_blocks(m: &store::CoreMap, ops_unit: &str) -> Vec<Block> {
     }
     if !m.has_req_clock {
         b.push(Block::Para(
-            "stretch n/a: needs requested-clock telemetry (AMD Zen through PawnIO)".into(),
+            "stretch n/a: needs a requested-clock sensor (AMD Zen through PawnIO)".into(),
         ));
     }
     b.push(Block::Para(format!(
@@ -1012,6 +1012,10 @@ mod tests {
         let want = store::core_suspect_text(&[0]).unwrap();
         let blocks = core_quality_blocks(&m, "ops");
         assert!(blocks.iter().any(|b| matches!(b, Block::Warn(t) if *t == want)), "{blocks:?}");
+        assert!(
+            blocks.iter().any(|b| matches!(b, Block::Para(t) if t.contains("needs a requested-clock sensor"))),
+            "{blocks:?}"
+        );
     }
 
     #[test]

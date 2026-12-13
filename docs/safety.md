@@ -202,8 +202,10 @@ delete it when the workload closes. Write tests consume drive endurance, and the
 - `file_mib` is per worker. The default is 1024 MiB for `storage.responsiveness` and `storage.throughput`, and
   65536 MiB (64 GiB) for `storage.sustained`.
 - `storage.sustained` writes that file once per repeat and runs with one worker.
-- After a crash or power loss the test file can remain in the directory. For `storage.sustained`, the unwritten tail of a
-  leftover file can hold stale disk contents when the process was elevated; delete it. See
+- After a crash or power loss the test file (`stressbench-<pid>-<worker>.tmp`) can remain in the directory. The next
+  storage run in the same directory deletes such a leftover when no running process holds it open. Until then, for
+  `storage.sustained`, the unwritten tail of a leftover file can hold stale disk contents when the process was
+  elevated; delete it yourself if no storage run will follow in that directory. See
   [workloads.md](workloads.md).
 
 Point `dir` at the drive you want to test and make sure it has enough free space for `file_mib`.

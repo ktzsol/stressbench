@@ -519,9 +519,9 @@ Limitations:
   of the mixed total points to the per-role drift lines (History, the run report and the end of a stored CLI run, not
   with `--no-store`; the live view shows the run total only). Per-role drift classifies a drop with the CPU role's
   effective clock (pinned runs only: it is the active clock of the cores the CPU role's workers ran on) and the GPU
-  role's NVML clock; the memory role has no reference clock. A pinned `sys.*` run with a CPU role gets a per-core quality map of the CPU role's workers; cores used only
-  by the other roles show no iterations. When CPU-role workers share SMT siblings with another role's workers, the per-core
-  clock and power telemetry reflects both roles.
+  role's NVML clock; the memory role has no reference clock. A pinned `sys.*` run with a CPU role gets a per-core
+  quality map of the CPU role's workers; cores used only by the other roles show no iterations. When CPU-role workers
+  share SMT siblings with another role's workers, the per-core clock and power telemetry reflects both roles.
 - Compare and regression use the run total of all roles, so a change in one role is diluted by the others. The
   configuration key uses each role's resolved sub-parameters (an omitted sub-parameter equals its default set
   explicitly), the stressed GPU's identity (`gpu_device` itself is not compared) and the memory role's effective page
@@ -640,9 +640,10 @@ GiB) is written once per repeat and counts against drive endurance. Idle the dri
 when idle; dynamic SLC caches scale with free space, so a cliff may not appear within file_mib. Runs with one worker
 only (the drive's cache is shared). The file is created with SetFileValidData when the process is elevated
 (SeManageVolumePrivilege), which skips zeroing: not-yet-written ranges then hold stale disk contents. The workload
-never reads a block it did not write and the file is deleted on close, but after a crash or power loss it survives in
-the temp directory (user-ACL'd) with that stale data in its unwritten tail. result.valid_data_preset = 1 confirms the
-preset was applied; 0 means it was not (not elevated, or the file system refused), which can roughly halve the
+never reads a block it did not write and the file is deleted on close. After a crash or power loss it stays in the
+test directory (the temp directory by default, which is user-ACL'd) with that stale data in its unwritten tail
+until the next storage run in the same directory deletes it (a leftover that no running process holds open).
+result.valid_data_preset = 1 confirms the preset was applied; 0 means it was not (not elevated, or the file system refused), which can roughly halve the
 measured write speed, so plateau and cliff results are then not representative.
 
 Stresses: SSD write cache (SLC) · sustained writes · high drive heat.
