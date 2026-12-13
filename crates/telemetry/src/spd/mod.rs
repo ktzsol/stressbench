@@ -47,4 +47,7 @@ pub enum SpdError {
     /// The mutex could not be opened.
     #[error("cannot open the SMBus mutex: {0}")]
     Mutex(String),
+    /// The console-control hook that restores the SMBus port could not be installed; the port was not switched.
+    #[error("cannot guard the SMBus port switch: {0}")]
+    PortGuard(String),
 }

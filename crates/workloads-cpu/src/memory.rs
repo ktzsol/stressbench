@@ -93,6 +93,17 @@ impl WorkloadFactory for MemoryFactory {
     fn create(&self) -> Box<dyn Workload> {
         Box::new(Memory::default())
     }
+
+    fn preflight(&self, params: &Value, workers: u32) -> Result<(), WlError> {
+        if !params.is_object() {
+            return Err(WlError::new(ErrorKind::Config, "params must be an object"));
+        }
+        let size_mib = param_u64(params, "size_mib", DEFAULT_SIZE_MIB, MIN_SIZE_MIB, MAX_SIZE_MIB)?;
+        match budget_shortfall(size_mib << 20, workers, platform::total_physical_memory()) {
+            Some(msg) => Err(WlError::new(ErrorKind::Resource, msg)),
+            None => Ok(()),
+        }
+    }
 }
 
 /// The splitmix64 finalizer.
@@ -141,13 +152,20 @@ fn fmt_amount(bytes: u64, round_up: bool) -> String {
     }
 }
 
-/// Reject runs whose combined working sets exceed 75% of physical memory. Deterministic on purpose: available memory
-/// would race with workers preparing concurrently.
-fn check_budget(size_bytes: u64, workers: u32, total: Option<u64>) -> Result<(), WlError> {
-    let Some(total) = total else { return Ok(()) };
+/// The one rule of the memory budget: (need, limit, installed RAM) when the combined working sets of all workers
+/// exceed 75% of physical memory, None when they fit or the physical memory is unknown. Deterministic on purpose:
+/// available memory would race with workers preparing concurrently.
+fn budget_overshoot(size_bytes: u64, workers: u32, total: Option<u64>) -> Option<(u64, u64, u64)> {
+    let total = total?;
     let need = size_bytes.saturating_mul(u64::from(workers));
     let limit = total / 4 * 3;
-    if need > limit {
+    (need > limit).then_some((need, limit, total))
+}
+
+/// Reject runs whose combined working sets exceed 75% of physical memory. The wording of the message is matched by the
+/// app's failure label (it parses the text): keep it stable.
+fn check_budget(size_bytes: u64, workers: u32, total: Option<u64>) -> Result<(), WlError> {
+    if let Some((need, limit, _)) = budget_overshoot(size_bytes, workers, total) {
         return Err(WlError::new(
             ErrorKind::Resource,
             format!(
@@ -159,6 +177,20 @@ fn check_budget(size_bytes: u64, workers: u32, total: Option<u64>) -> Result<(),
         ));
     }
     Ok(())
+}
+
+/// Why a run with `workers` workers of `size_bytes` each does not fit, naming the workers, the per-worker size, the
+/// limit and the installed RAM; None when it fits. Used by the preflight, which has the settings in hand.
+fn budget_shortfall(size_bytes: u64, workers: u32, total: Option<u64>) -> Option<String> {
+    let (need, limit, total) = budget_overshoot(size_bytes, workers, total)?;
+    Some(format!(
+        "Not enough memory: this run needs {} ({workers} workers x {}), but it may use at most {} (75% of the {} of RAM \
+         in this machine).",
+        fmt_amount(need, false),
+        fmt_amount(size_bytes, false),
+        fmt_amount(limit, false),
+        fmt_amount(total, false)
+    ))
 }
 
 fn alloc<T: Clone>(len: usize, fill: T, what: &str) -> Result<Vec<T>, WlError> {
@@ -740,6 +772,30 @@ mod tests {
         // A tiny overshoot never prints 0 MiB.
         let e = check_budget(4 * MIB + 1, 1, Some(4 * MIB)).expect_err("tiny");
         assert!(e.message.contains(", 2 MiB more than the 3 MiB"), "{}", e.message);
+    }
+
+    #[test]
+    fn budget_shortfall_names_workers_size_limit_and_installed_ram() {
+        const GIB: u64 = 1 << 30;
+        const MIB: u64 = 1 << 20;
+        let msg = budget_shortfall(256 * MIB, 32, Some(8 * GIB)).expect("over budget");
+        assert_eq!(
+            msg,
+            "Not enough memory: this run needs 8.0 GiB (32 workers x 256 MiB), but it may use at most 6.0 GiB (75% of the \
+             8.0 GiB of RAM in this machine)."
+        );
+        for part in [
+            fmt_amount(256 * 32 * MIB, false),
+            "32 workers x 256 MiB".to_string(),
+            fmt_amount(6 * GIB, false),
+            fmt_amount(8 * GIB, false),
+        ] {
+            assert!(msg.contains(&part), "{part}: {msg}");
+        }
+        // Exactly at the limit (24 x 256 MiB = 6 GiB) and with unknown physical memory there is no shortfall.
+        assert_eq!(budget_shortfall(256 * MIB, 24, Some(8 * GIB)), None);
+        assert!(budget_shortfall(256 * MIB, 25, Some(8 * GIB)).is_some());
+        assert_eq!(budget_shortfall(256 * MIB, 4096, None), None);
     }
 
     #[test]

@@ -343,6 +343,13 @@ impl Bench {
         e
     }
 
+    /// Records that this worker is panicking as the failure of the repeat: peers waiting for this worker in `wait()`
+    /// would otherwise loop until the repeat's time cap.
+    fn note_panic(&self) {
+        let tag = self.plan.get(self.k).map_or("", |p| p.tag.as_str());
+        self.fail(WlError::new(ErrorKind::Internal, format!("{tag}a worker panicked")));
+    }
+
     fn cancelled(&self) -> bool {
         self.ctx.as_ref().is_some_and(|c| c.cancel.is_cancelled())
     }
@@ -530,6 +537,20 @@ impl Workload for Bench {
         };
         self.shared = Some(shared);
         self.plan = resolve(def, &self.inner.candidates, params, &self.inner.first_gpu)?;
+        // A part whose working set cannot fit must fail the benchmark before the first part runs, not minutes into it.
+        for p in &self.plan {
+            let workers = match p.part.threads {
+                PartThreads::All => ctx.worker_count,
+                PartThreads::Single => 1,
+            };
+            if let Err(e) = p.factory.preflight(&p.params, workers) {
+                let msg = e.message.strip_suffix('.').unwrap_or(&e.message);
+                return Err(WlError::new(
+                    e.kind,
+                    format!("{}{msg}. The benchmark's settings are fixed and cannot be lowered.", p.tag),
+                ));
+            }
+        }
         if ctx.worker_index == 0 && def.parts.iter().any(|p| p.workload_id.starts_with("gpu.")) {
             // The plan carries the one GPU every part runs on: the recorded identity is the GPU that ran.
             let device = self.plan.iter().find_map(|p| p.params.get("device").and_then(Value::as_i64)).unwrap_or(-1);
@@ -540,12 +561,19 @@ impl Workload for Bench {
 
     fn run_iteration(&mut self, _ctx: &WorkerCtx) -> Result<IterationResult, WlError> {
         self.part_key = None;
-        match self.phase {
+        let ran = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| match self.phase {
             Phase::Enter => self.enter(),
             Phase::Wait => self.wait(),
             Phase::Measure => self.measure(),
             Phase::Leave => self.leave(),
             Phase::Done => Ok(empty()),
+        }));
+        match ran {
+            Ok(r) => r,
+            Err(payload) => {
+                self.note_panic();
+                std::panic::resume_unwind(payload)
+            }
         }
     }
 
@@ -558,9 +586,14 @@ impl Workload for Bench {
         }
         let tag = &self.plan[self.k].tag;
         let Some(s) = self.sub.as_mut() else { return VerifyOutcome::Pass };
-        match s.w.verify(&s.ctx, level) {
-            VerifyOutcome::Fail { errors, detail } => VerifyOutcome::Fail { errors, detail: format!("{tag}{detail}") },
-            pass => pass,
+        let ran = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| s.w.verify(&s.ctx, level)));
+        match ran {
+            Ok(VerifyOutcome::Fail { errors, detail }) => VerifyOutcome::Fail { errors, detail: format!("{tag}{detail}") },
+            Ok(pass) => pass,
+            Err(payload) => {
+                self.note_panic();
+                std::panic::resume_unwind(payload)
+            }
         }
     }
 
@@ -592,6 +625,26 @@ impl Workload for Bench {
 
     fn skipped_parts(&self) -> Vec<String> {
         self.skipped.clone()
+    }
+
+    fn unfinished_parts(&self) -> Vec<String> {
+        let name = |i: usize| self.plan[i].part.name.to_string();
+        let k = self.k;
+        if self.phase == Phase::Done || k >= self.plan.len() {
+            return Vec::new();
+        }
+        match self.phase {
+            // Part k was not measured (yet): it and every later part is missing.
+            Phase::Enter | Phase::Wait => (k..self.plan.len()).map(name).collect(),
+            // Part k was being measured: its score covers a shortened window.
+            Phase::Measure => {
+                let cut = format!("{} (cut short)", self.plan[k].part.name);
+                std::iter::once(cut).chain((k + 1..self.plan.len()).map(name)).collect()
+            }
+            // The window of part k was measured in full.
+            Phase::Leave => (k + 1..self.plan.len()).map(name).collect(),
+            Phase::Done => Vec::new(),
+        }
     }
 }
 

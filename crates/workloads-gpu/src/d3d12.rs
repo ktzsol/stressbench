@@ -80,6 +80,16 @@ fn hr_err(what: &str, e: &windows::core::Error) -> WlError {
     }
 }
 
+/// A failure while creating or probing the device: a GPU fault or out-of-memory keeps its kind (`hr_err`);
+/// anything else means this adapter cannot run the workload (`unsupported` is that message).
+fn create_err(what: &str, e: &windows::core::Error, unsupported: String) -> WlError {
+    let mapped = hr_err(what, e);
+    match mapped.kind {
+        ErrorKind::HardwareFault | ErrorKind::Resource => mapped,
+        _ => WlError::new(ErrorKind::Unsupported, unsupported),
+    }
+}
+
 /// Win32 event handle; owned, closed on drop.
 struct Event(HANDLE);
 
@@ -423,36 +433,46 @@ fn pci_address(luid: windows::Win32::Foundation::LUID) -> Option<(u32, u32, u32,
     Some((0, addr.BusNumber, addr.DeviceNumber, addr.FunctionNumber))
 }
 
-/// Creates the D3D12 device on `adapter` (feature level 12_0) and checks the features `need` requires. Every failure
-/// is Unsupported: this adapter cannot run the workload (the caller falls through to the next one for `device` = -1).
+/// Creates the D3D12 device on `adapter` (feature level 12_0) and checks the features `need` requires. A GPU fault
+/// (device removed / hung / reset) or out-of-memory is returned as such; every other failure is Unsupported: this
+/// adapter cannot run the workload (the caller moves on to the next one for `device` = -1).
 fn create_checked(adapter: &IDXGIAdapter1, index: u32, need: QueueNeed) -> Result<ID3D12Device5, WlError> {
     let unsupported = |m: String| WlError::new(ErrorKind::Unsupported, m);
     let missing = |what: &str| unsupported(format!("D3D12 adapter {index} lacks {what}"));
+    let lacks = |what: &str, e: &windows::core::Error| {
+        create_err("CheckFeatureSupport", e, format!("D3D12 adapter {index} lacks {what}"))
+    };
     let mut dev: Option<ID3D12Device> = None;
     // SAFETY: valid adapter and out pointer.
     unsafe { D3D12CreateDevice(adapter, D3D_FEATURE_LEVEL_12_0, &mut dev) }
-        .map_err(|e| unsupported(format!("D3D12CreateDevice (feature level 12_0): {e}")))?;
+        .map_err(|e| create_err("D3D12CreateDevice", &e, format!("D3D12CreateDevice (feature level 12_0): {e}")))?;
     let device5: ID3D12Device5 = dev
         .ok_or_else(|| unsupported("D3D12CreateDevice returned no device".into()))?
         .cast()
-        .map_err(|e| unsupported(format!("ID3D12Device5 unavailable: {e}")))?;
+        .map_err(|e| create_err("ID3D12Device5", &e, format!("ID3D12Device5 unavailable: {e}")))?;
 
     let mut sm = D3D12_FEATURE_DATA_SHADER_MODEL { HighestShaderModel: D3D_SHADER_MODEL_6_6 };
-    if check_feature(&device5, D3D12_FEATURE_SHADER_MODEL, &mut sm).is_err() || sm.HighestShaderModel.0 < D3D_SHADER_MODEL_6_6.0 {
-        return Err(missing("shader model 6.6"));
+    match check_feature(&device5, D3D12_FEATURE_SHADER_MODEL, &mut sm) {
+        Err(e) => return Err(lacks("shader model 6.6", &e)),
+        Ok(()) if sm.HighestShaderModel.0 < D3D_SHADER_MODEL_6_6.0 => return Err(missing("shader model 6.6")),
+        Ok(()) => {}
     }
     if need == QueueNeed::RayQuery {
         let mut o5 = D3D12_FEATURE_DATA_D3D12_OPTIONS5::default();
-        if check_feature(&device5, D3D12_FEATURE_D3D12_OPTIONS5, &mut o5).is_err()
-            || o5.RaytracingTier.0 < D3D12_RAYTRACING_TIER_1_1.0
-        {
-            return Err(missing("DXR tier 1.1 (inline ray queries)"));
+        match check_feature(&device5, D3D12_FEATURE_D3D12_OPTIONS5, &mut o5) {
+            Err(e) => return Err(lacks("DXR tier 1.1 (inline ray queries)", &e)),
+            Ok(()) if o5.RaytracingTier.0 < D3D12_RAYTRACING_TIER_1_1.0 => {
+                return Err(missing("DXR tier 1.1 (inline ray queries)"));
+            }
+            Ok(()) => {}
         }
     }
     if need == QueueNeed::Graphics {
         let mut o = D3D12_FEATURE_DATA_D3D12_OPTIONS::default();
-        if check_feature(&device5, D3D12_FEATURE_D3D12_OPTIONS, &mut o).is_err() || !o.OutputMergerLogicOp.as_bool() {
-            return Err(missing("output-merger logic ops"));
+        match check_feature(&device5, D3D12_FEATURE_D3D12_OPTIONS, &mut o) {
+            Err(e) => return Err(lacks("output-merger logic ops", &e)),
+            Ok(()) if !o.OutputMergerLogicOp.as_bool() => return Err(missing("output-merger logic ops")),
+            Ok(()) => {}
         }
     }
     Ok(device5)
@@ -1193,6 +1213,8 @@ impl GpuBackend for Dx {
                             found = Some((i, d));
                             break;
                         }
+                        // A faulted adapter must not be silently replaced by the next one.
+                        Err(e) if e.kind != ErrorKind::Unsupported => return Err(e),
                         Err(e) => {
                             first_reason.get_or_insert(e);
                         }
@@ -2882,5 +2904,29 @@ mod tests {
             cdx.rt_kernel(&crate::rt::TRACE, crate::rt::PUSH_BYTES, accel).err().expect("reject").kind,
             ErrorKind::Internal
         );
+    }
+
+    fn create_kind(code: windows::core::HRESULT) -> WlError {
+        create_err("D3D12CreateDevice", &windows::core::Error::from_hresult(code), "cannot run".to_string())
+    }
+
+    #[test]
+    fn create_err_keeps_a_gpu_fault_or_out_of_memory() {
+        use windows::Win32::Graphics::Dxgi::DXGI_ERROR_DEVICE_RESET;
+        for code in [DXGI_ERROR_DEVICE_REMOVED, DXGI_ERROR_DEVICE_HUNG, DXGI_ERROR_DEVICE_RESET] {
+            assert_eq!(create_kind(code).kind, ErrorKind::HardwareFault, "{code:?}");
+        }
+        assert_eq!(create_kind(E_OUTOFMEMORY).kind, ErrorKind::Resource);
+    }
+
+    #[test]
+    fn create_err_classes_any_other_failure_as_unsupported() {
+        use windows::Win32::Foundation::E_NOINTERFACE;
+        use windows::Win32::Graphics::Dxgi::DXGI_ERROR_UNSUPPORTED;
+        for code in [DXGI_ERROR_UNSUPPORTED, E_NOINTERFACE] {
+            let e = create_kind(code);
+            assert_eq!(e.kind, ErrorKind::Unsupported, "{code:?}");
+            assert_eq!(e.message, "cannot run");
+        }
     }
 }

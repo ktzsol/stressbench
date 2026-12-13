@@ -117,19 +117,42 @@ pub(crate) fn alloc_buffer(bytes: usize, policy: PagePolicy, node: Option<u16>) 
     })
 }
 
-/// Reject runs whose combined per-worker buffers exceed 75% of physical memory. Deterministic on purpose: available
+/// The one rule of the memory budget: (need, limit, installed RAM) in bytes when the combined per-worker buffers exceed
+/// 75% of physical memory, None when they fit or the physical memory is unknown. Deterministic on purpose: available
 /// memory would race with workers preparing concurrently.
+fn budget_overshoot(bytes_per_worker: u64, workers: u32, total_phys: Option<u64>) -> Option<(u64, u64, u64)> {
+    let t = total_phys?;
+    let need = bytes_per_worker.saturating_mul(u64::from(workers));
+    let limit = t / 4 * 3;
+    (need > limit).then_some((need, limit, t))
+}
+
+/// Why the combined per-worker buffers do not fit, naming need, limit and installed RAM; None when they fit or the
+/// physical memory is unknown. Used by the preflights, which have the settings in hand.
+pub(crate) fn budget_shortfall(bytes_per_worker: u64, workers: u32, total_phys: Option<u64>) -> Option<String> {
+    const MIB: u64 = 1 << 20;
+    let (need, limit, t) = budget_overshoot(bytes_per_worker, workers, total_phys)?;
+    Some(format!(
+        "Not enough memory: {workers} workers x {} MiB = {} MiB, but the run may use at most {} MiB (75% of the {} MiB \
+         of RAM in this machine)",
+        bytes_per_worker / MIB,
+        need / MIB,
+        limit / MIB,
+        t / MIB
+    ))
+}
+
+/// Reject runs whose combined per-worker buffers exceed 75% of physical memory. The wording of the message is matched
+/// by the app's failure label (it parses the text): keep it stable.
 pub(crate) fn check_budget(bytes_per_worker: u64, workers: u32, total_phys: Option<u64>) -> Result<(), WlError> {
-    let Some(t) = total_phys else { return Ok(()) };
-    let total = bytes_per_worker.saturating_mul(u64::from(workers));
-    if total > t / 4 * 3 {
+    if let Some((need, _, t)) = budget_overshoot(bytes_per_worker, workers, total_phys) {
         const MIB: u64 = 1 << 20;
         return Err(WlError::new(
             ErrorKind::Resource,
             format!(
                 "{workers} workers x {} MiB = {} MiB exceeds 75% of physical memory ({} MiB); lower size_mib or threads",
                 bytes_per_worker / MIB,
-                total / MIB,
+                need / MIB,
                 t / MIB
             ),
         ));
@@ -196,5 +219,29 @@ mod tests {
         let t = Some(1024u64 << 20);
         assert!(check_budget(256 << 20, 3, t).is_ok());
         assert_eq!(check_budget((256 << 20) + 1, 3, t).expect_err("over").kind, ErrorKind::Resource);
+    }
+
+    #[test]
+    fn shortfall_names_need_limit_and_installed_ram() {
+        let t = Some(1024u64 << 20);
+        assert_eq!(budget_shortfall(256 << 20, 3, t), None);
+        assert_eq!(budget_shortfall(256 << 20, 4, None), None);
+        assert_eq!(
+            budget_shortfall(256 << 20, 4, t).as_deref(),
+            Some(
+                "Not enough memory: 4 workers x 256 MiB = 1024 MiB, but the run may use at most 768 MiB (75% of the \
+                 1024 MiB of RAM in this machine)"
+            )
+        );
+    }
+
+    #[test]
+    fn check_budget_keeps_its_message_text() {
+        let e = check_budget(256 << 20, 4, Some(1024u64 << 20)).expect_err("over");
+        assert_eq!(e.kind, ErrorKind::Resource);
+        assert_eq!(
+            e.message,
+            "4 workers x 256 MiB = 1024 MiB exceeds 75% of physical memory (1024 MiB); lower size_mib or threads"
+        );
     }
 }

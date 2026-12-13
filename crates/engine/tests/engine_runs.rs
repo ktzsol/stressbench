@@ -1862,3 +1862,134 @@ fn a_workload_without_skipped_parts_reports_none() {
     let (_, sum, _) = run(B::Ok, s, vec![]);
     assert!(sum.repeats[0].skipped_parts.is_empty());
 }
+
+/// A workload with parts that reports `unfinished_parts()`: every iteration (5 ms) belongs to the part "Alpha";
+/// `finished()` turns true after `finish_after` iterations (never when None). `asked` counts the `unfinished_parts`
+/// calls.
+struct UnfinishedFactory {
+    finish_after: Option<u64>,
+    asked: Arc<std::sync::atomic::AtomicUsize>,
+}
+
+struct UnfinishedWl {
+    finish_after: Option<u64>,
+    asked: Arc<std::sync::atomic::AtomicUsize>,
+    at: u64,
+}
+
+impl WorkloadFactory for UnfinishedFactory {
+    fn descriptor(&self) -> Descriptor {
+        let mut d = Mock(B::Ok).descriptor();
+        d.id = "test.unfinished".into();
+        d
+    }
+    fn create(&self) -> Box<dyn Workload> {
+        Box::new(UnfinishedWl { finish_after: self.finish_after, asked: Arc::clone(&self.asked), at: 0 })
+    }
+}
+
+impl Workload for UnfinishedWl {
+    fn prepare(&mut self, _c: &WorkerCtx, _p: &serde_json::Value) -> Result<(), WlError> {
+        Ok(())
+    }
+    fn run_iteration(&mut self, _c: &WorkerCtx) -> Result<IterationResult, WlError> {
+        std::thread::sleep(Duration::from_millis(5));
+        self.at += 1;
+        Ok(IterationResult { ops: 10, bytes: 0, extra: vec![] })
+    }
+    fn verify(&mut self, _c: &WorkerCtx, _l: VerifyLevel) -> VerifyOutcome {
+        VerifyOutcome::Pass
+    }
+    fn part(&self) -> Option<&str> {
+        Some("Alpha")
+    }
+    fn finished(&self) -> bool {
+        self.finish_after.is_some_and(|n| self.at >= n)
+    }
+    fn unfinished_parts(&self) -> Vec<String> {
+        self.asked.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        vec!["Beta (cut short)".to_string(), "Gamma".to_string()]
+    }
+}
+
+fn unfinished_spec(repeats: u32) -> RunSpec {
+    let mut s = RunSpec::new("test.unfinished", Mode::Bench);
+    s.threads = 2;
+    s.repeats = repeats;
+    s.duration = Duration::from_millis(300);
+    s.telemetry_interval = Duration::from_millis(50);
+    s
+}
+
+#[test]
+fn a_repeat_cut_by_its_time_limit_with_parts_unfinished_fails_the_run() {
+    let asked = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let s = unfinished_spec(3);
+    let secs = s.duration.as_secs();
+    let f = UnfinishedFactory { finish_after: None, asked: Arc::clone(&asked) };
+    let (evs, sum, _) = {
+        let h = engine_of(Arc::new(f)).start(s, vec![]).expect("start");
+        collect(h, |_, _| {})
+    };
+    assert_eq!(sum.status, RunStatus::Failed);
+    let failure = sum.failure.as_ref().expect("a failure");
+    assert_eq!(failure.kind, ErrorKind::Resource);
+    assert!(failure.message.contains("Time limit reached"), "{}", failure.message);
+    assert!(failure.message.contains(&format!("the {secs} s allowed")), "{}", failure.message);
+    assert!(failure.message.contains("Beta (cut short), Gamma"), "{}", failure.message);
+    // Both workers name the same parts, the run reports them once.
+    assert_eq!(count(&evs, |e| matches!(e, RunEvent::WorkloadError { .. })), 1);
+    assert_eq!(asked.load(std::sync::atomic::Ordering::SeqCst), 2);
+    assert_eq!(sum.repeats.len(), 1, "the run ends after the repeat that ran out of time");
+    let names: Vec<&str> = sum.repeats[0].parts.iter().map(|p| p.part.as_str()).collect();
+    assert_eq!(names, ["Alpha"]);
+    assert!(sum.repeats[0].parts[0].ops > 0);
+}
+
+#[test]
+fn a_repeat_whose_workload_finishes_in_time_completes_without_asking_for_unfinished_parts() {
+    let asked = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let mut s = unfinished_spec(2);
+    s.duration = Duration::from_secs(30);
+    let f = UnfinishedFactory { finish_after: Some(3), asked: Arc::clone(&asked) };
+    let (_, sum, el) = {
+        let h = engine_of(Arc::new(f)).start(s, vec![]).expect("start");
+        collect(h, |_, _| {})
+    };
+    assert!(el < Duration::from_secs(3), "{el:?}");
+    assert_eq!(sum.status, RunStatus::Completed);
+    assert!(sum.failure.is_none(), "{:?}", sum.failure);
+    assert_eq!(sum.repeats.len(), 2);
+    assert_eq!(asked.load(std::sync::atomic::Ordering::SeqCst), 0);
+}
+
+#[test]
+fn a_workload_without_parts_that_runs_into_its_time_limit_still_completes() {
+    let mut s = spec(Mode::Bench, 2);
+    s.duration = Duration::from_millis(150);
+    s.repeats = 2;
+    let (_, sum, _) = run(B::Ok, s, vec![]);
+    assert_eq!(sum.status, RunStatus::Completed);
+    assert!(sum.failure.is_none(), "{:?}", sum.failure);
+    assert_eq!(sum.repeats.len(), 2);
+}
+
+#[test]
+fn a_run_cancelled_with_parts_unfinished_is_cancelled_not_failed() {
+    let asked = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let mut s = unfinished_spec(2);
+    s.duration = Duration::from_secs(60);
+    let f = UnfinishedFactory { finish_after: None, asked: Arc::clone(&asked) };
+    let h = engine_of(Arc::new(f)).start(s, vec![]).expect("start");
+    let mut cancelled = false;
+    let (evs, sum, _) = collect(h, |ev, h| {
+        if matches!(ev, RunEvent::Iteration(_)) && !cancelled {
+            cancelled = true;
+            h.cancel();
+        }
+    });
+    assert_eq!(sum.status, RunStatus::Cancelled);
+    assert!(sum.failure.is_none(), "{:?}", sum.failure);
+    assert_eq!(count(&evs, |e| matches!(e, RunEvent::WorkloadError { .. })), 0);
+    assert_eq!(asked.load(std::sync::atomic::Ordering::SeqCst), 0);
+}

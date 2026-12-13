@@ -240,9 +240,17 @@ impl Workload for Pcie {
         gpu.write(&up, &host)?;
         let timeout = copy_timeout(p.size_mib);
         // Warm-up (untimed, unverified): first-use driver and page-in costs must not land in the headline.
-        gpu.transfer(&[], &[BufCopy { src: &up, dst: &dev_a }], timeout)?;
-        gpu.transfer(&[], &[BufCopy { src: &dev_a, dst: &rb }], timeout)?;
-        gpu.transfer(&[], &[BufCopy { src: &up, dst: &dev_b }, BufCopy { src: &dev_a, dst: &rb }], timeout)?;
+        let warm = (|| -> Result<(), WlError> {
+            gpu.transfer(&[], &[BufCopy { src: &up, dst: &dev_a }], timeout)?;
+            gpu.transfer(&[], &[BufCopy { src: &dev_a, dst: &rb }], timeout)?;
+            gpu.transfer(&[], &[BufCopy { src: &up, dst: &dev_b }, BufCopy { src: &dev_a, dst: &rb }], timeout)?;
+            Ok(())
+        })();
+        if let Err(e) = warm {
+            // gpu must drop first so it idles or leaks before the buffers are destroyed.
+            drop(gpu);
+            return Err(e);
+        }
         let last = check_range(words as u64, PARTS - 1);
         let max_slice = last.end - last.start;
         self.state = Some(Prepared {

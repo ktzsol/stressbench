@@ -27,6 +27,12 @@ struct Behavior {
     unsupported: Option<Option<u32>>,
     /// `verify` always fails.
     fail_verify: bool,
+    /// `preflight` of the factory fails (kind Resource) with this message.
+    preflight_error: Option<&'static str>,
+    /// `run_iteration` panics on this worker.
+    panic_run: Option<u32>,
+    /// `prepare` panics on this worker.
+    panic_prepare: Option<u32>,
 }
 
 struct FakeFactory {
@@ -40,6 +46,8 @@ struct Fake {
     id: &'static str,
     behavior: Behavior,
     log: Arc<Log>,
+    /// Worker index given to `prepare`.
+    worker: u32,
     prepared: bool,
 }
 
@@ -64,13 +72,25 @@ impl WorkloadFactory for FakeFactory {
     }
 
     fn create(&self) -> Box<dyn Workload> {
-        Box::new(Fake { id: self.id, behavior: self.behavior, log: Arc::clone(&self.log), prepared: false })
+        Box::new(Fake { id: self.id, behavior: self.behavior, log: Arc::clone(&self.log), worker: 0, prepared: false })
+    }
+
+    fn preflight(&self, _params: &Value, workers: u32) -> Result<(), WlError> {
+        self.log.push(format!("preflight {} {workers}", self.id));
+        match self.behavior.preflight_error {
+            Some(m) => Err(WlError::new(ErrorKind::Resource, m)),
+            None => Ok(()),
+        }
     }
 }
 
 impl Workload for Fake {
     fn prepare(&mut self, ctx: &WorkerCtx, params: &Value) -> Result<(), WlError> {
         self.log.push(format!("prepare {} {}/{} {params}", self.id, ctx.worker_index, ctx.worker_count));
+        self.worker = ctx.worker_index;
+        if self.behavior.panic_prepare == Some(ctx.worker_index) {
+            panic!("fake prepare panic");
+        }
         if self.behavior.fail_prepare {
             return Err(WlError::new(ErrorKind::Resource, "no resources"));
         }
@@ -85,6 +105,9 @@ impl Workload for Fake {
 
     fn run_iteration(&mut self, _ctx: &WorkerCtx) -> Result<IterationResult, WlError> {
         assert!(self.prepared);
+        if self.behavior.panic_run == Some(self.worker) {
+            panic!("fake run_iteration panic");
+        }
         std::thread::sleep(Duration::from_millis(2));
         Ok(IterationResult { ops: 5, bytes: 0, extra: Vec::new() })
     }
@@ -396,6 +419,116 @@ fn a_failure_of_one_worker_releases_the_others_waiting_for_it() {
     assert_eq!(e.message, "[a test.a] elsewhere");
     w0.teardown();
     w1.teardown();
+}
+
+/// Runs two workers on their own threads like the engine does and returns what each thread ended with: the thread's
+/// panic, or the first error of its `run_iteration` (None when it ran to the end of the benchmark).
+fn run_two(f: &BenchFactory) -> Vec<std::thread::Result<Option<WlError>>> {
+    let cancel = CancelToken::new();
+    let gate = Arc::new(Barrier::new(2));
+    let handles: Vec<_> = (0..2)
+        .map(|i| {
+            let mut w = f.create();
+            let (gate, cancel) = (Arc::clone(&gate), cancel.clone());
+            std::thread::spawn(move || {
+                let c = ctx(i, 2, &cancel);
+                w.prepare(&c, &json!({})).unwrap();
+                gate.wait();
+                let t0 = Instant::now();
+                let mut err = None;
+                while !w.finished() && t0.elapsed() < Duration::from_secs(20) {
+                    if let Err(e) = w.run_iteration(&c) {
+                        err = Some(e);
+                        break;
+                    }
+                }
+                w.teardown();
+                err
+            })
+        })
+        .collect();
+    handles.into_iter().map(|h| h.join()).collect()
+}
+
+#[test]
+fn a_panic_in_a_sub_workload_prepare_releases_the_workers_waiting_for_it() {
+    let boom = Behavior { panic_prepare: Some(0), ..Behavior::default() };
+    let (f, _) = factory([boom, Behavior::default(), Behavior::default()]);
+    let t0 = Instant::now();
+    let mut r = run_two(&f);
+    assert!(t0.elapsed() < Duration::from_secs(5), "{:?}", t0.elapsed());
+    let peer = r.pop().unwrap().expect("worker 1 does not panic").expect("worker 1 must be released with an error");
+    assert!(r.pop().unwrap().is_err(), "worker 0 must end with its panic");
+    assert_eq!(peer.kind, ErrorKind::Internal);
+    assert!(peer.message.starts_with("[a test.a] ") && peer.message.contains("panicked"), "{}", peer.message);
+}
+
+#[test]
+fn a_panic_in_a_sub_workload_iteration_releases_the_workers_waiting_for_it() {
+    let boom = Behavior { panic_run: Some(0), ..Behavior::default() };
+    let (f, _) = factory([boom, Behavior::default(), Behavior::default()]);
+    let t0 = Instant::now();
+    let mut r = run_two(&f);
+    // The peer finishes its window of part a, then waits for the dead worker at part b: it must not wait out the
+    // repeat's time cap.
+    assert!(t0.elapsed() < Duration::from_secs(5), "{:?}", t0.elapsed());
+    let peer = r.pop().unwrap().expect("worker 1 does not panic").expect("worker 1 must be released with an error");
+    assert!(r.pop().unwrap().is_err(), "worker 0 must end with its panic");
+    assert_eq!(peer.kind, ErrorKind::Internal);
+    assert!(peer.message.starts_with("[a test.a] ") && peer.message.contains("panicked"), "{}", peer.message);
+}
+
+#[test]
+fn a_part_that_fails_its_preflight_fails_the_benchmark_before_any_part_runs() {
+    // The shortfall text of the memory workloads has no final period, the GPU ones have one: the joined message reads
+    // right either way.
+    for (fake, shown) in [
+        ("Not enough memory: need 8 GiB", "Not enough memory: need 8 GiB. The benchmark's"),
+        ("Not enough memory: need 8 GiB.", "Not enough memory: need 8 GiB. The benchmark's"),
+    ] {
+        let low_ram = Behavior { preflight_error: Some(fake), ..Behavior::default() };
+        let (f, log) = factory([Behavior::default(), Behavior::default(), low_ram]);
+        let e = f.create().prepare(&ctx(0, 3, &CancelToken::new()), &json!({})).unwrap_err();
+        assert_eq!(e.kind, ErrorKind::Resource);
+        assert!(e.message.starts_with("[c test.c] "), "{e}");
+        assert!(e.message.contains(shown), "{e}");
+        assert!(!e.message.contains(".."), "{e}");
+        assert!(e.message.ends_with(" The benchmark's settings are fixed and cannot be lowered."), "{e}");
+        // Every part was checked with the worker count it runs with (b is a Single part), none was created or prepared.
+        assert_eq!(log.count("preflight test.a 3"), 1);
+        assert_eq!(log.count("preflight test.b 1"), 1);
+        assert_eq!(log.count("preflight test.c 3"), 1);
+        assert_eq!(log.count("prepare"), 0);
+        assert_eq!(log.count("teardown"), 0);
+    }
+}
+
+#[test]
+fn unfinished_parts_follow_the_pass_of_a_single_worker() {
+    let (f, _) = factory([Behavior::default(), Behavior::default(), Behavior::default()]);
+    let names: Vec<String> = PARTS.iter().map(|p| p.name.to_string()).collect();
+    let cancel = CancelToken::new();
+    let c = ctx(0, 1, &cancel);
+    let mut w = f.create();
+    w.prepare(&c, &json!({})).unwrap();
+    // Nothing ran yet: every part is missing, in table order.
+    assert_eq!(w.unfinished_parts(), names);
+    // Iterate until the first part is being measured (an iteration attributed to a part).
+    let t0 = Instant::now();
+    while w.part().is_none() {
+        assert!(t0.elapsed() < Duration::from_secs(10), "the first part never started");
+        w.run_iteration(&c).unwrap();
+    }
+    let mut want = vec![format!("{} (cut short)", names[0])];
+    want.extend(names[1..].iter().cloned());
+    assert_eq!(w.unfinished_parts(), want);
+    // After the whole pass nothing is missing.
+    while !w.finished() {
+        assert!(t0.elapsed() < Duration::from_secs(20), "the pass never finished");
+        w.run_iteration(&c).unwrap();
+    }
+    assert!(w.unfinished_parts().is_empty());
+    w.teardown();
 }
 
 #[test]
