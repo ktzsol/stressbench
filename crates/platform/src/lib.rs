@@ -21,6 +21,7 @@ mod process;
 mod smbios;
 #[cfg(windows)]
 mod storage;
+mod sysdir;
 mod sysinfo;
 mod topology;
 
@@ -44,6 +45,7 @@ pub use smbios::parse_smbios;
 pub use storage::{
     IoFile, IoKind, IoQueue, IoReq, IoStats, OpenOpts, StorageError, VolumeEntry, VolumeInfo, list_volumes, volume_info,
 };
+pub use sysdir::system_directory;
 pub use sysinfo::{CpuInfo, FirmwareInfo, GpuInfo, MemoryDevice, OsInfo, SystemInfo, cached, decode_family_model};
 pub use topology::{CacheDomain, CacheKind, Core, GroupInfo, RawRecord, Topology, build_topology};
 

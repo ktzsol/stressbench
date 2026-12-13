@@ -7,10 +7,12 @@
 //!
 //! Pass sequence per test (a cycle is 10 passes): phase A checks the previous test's inverted pattern and writes the
 //! test's pattern; phase B checks that pattern and writes its inversion. Only the very first pass of a run is
-//! write-only. The final inverted pattern is checked by the next test's phase A; the last pass of a run is not checked
-//! again. One iteration sweeps chunks of the current pass until about `ITER_BUDGET` of wall time has passed, then
-//! resumes at the next chunk on the following iteration; the pass (and the pattern state machine) advances only after
-//! its last chunk. No parity with OCCT, MemTestG80 or memtest_vulkan is claimed.
+//! write-only; prepare runs a discarded warm-up submit (the first pass's write on chunk 0, rewritten by iteration 0)
+//! so the one-off first-submit driver stall stays out of iteration 0. The final inverted pattern is checked by the
+//! next test's phase A; the last pass of a run is not checked again. One iteration sweeps chunks of the current pass
+//! until about `ITER_BUDGET` of wall time has passed, then resumes at the next chunk on the following iteration; the
+//! pass (and the pattern state machine) advances only after its last chunk. No parity with OCCT, MemTestG80 or
+//! memtest_vulkan is claimed.
 use crate::DEVICE_TEXT;
 use crate::chain::{self, param_i64, param_u64, xorshift64star};
 use crate::check::{Report, parse_report, report_words};
@@ -391,6 +393,17 @@ fn metric(name: &str, unit: &str, value: f64) -> Metric {
 }
 
 impl Prepared {
+    /// Discarded warm-up: the first submit of a run pays a one-off driver stall (~80 ms measured on an RTX 5080 with
+    /// <1 ms of GPU time) that would otherwise land in iteration 0. It runs the first pass's write on chunk 0, which
+    /// iteration 0 rewrites identically, so the pattern state machine, cursor and verify counters are untouched and
+    /// the report is ignored.
+    fn warm_up(&mut self) -> Result<(), WlError> {
+        let plan = self.machine.plan();
+        debug_assert!(plan.check.is_none(), "the first pass of a run is write-only");
+        self.sweep_chunk(0, &plan)?;
+        Ok(())
+    }
+
     /// Runs the fused check/write kernel on chunk `c` for the pass `plan`; returns the stress GPU ns and the report.
     fn sweep_chunk(&mut self, c: usize, plan: &PassPlan) -> Result<(Option<f64>, Report), WlError> {
         let n = self.words[c];
@@ -471,7 +484,9 @@ impl Vram {
         let mib = resolve_mib(free, size_mib, vram_pct)?;
         let cap = chunk_cap(gpu.info(), cap_bytes)?;
         let plan = chunk_plan(mib << 20, cap);
-        // Early returns below are safe: prepare submits nothing, so no buffer can still be in use by the GPU.
+        // Early returns before the warm-up are safe: they submit nothing, so no buffer can still be in use by the GPU.
+        // An error in the warm-up drops `p` with `gpu` first (it idles the device or leaks per Gpu::drop), so no
+        // buffer is destroyed while in use.
         let mut chunks: Vec<Buffer> = Vec::with_capacity(plan.len());
         for (k, &bytes) in plan.iter().enumerate() {
             match gpu.buffer(bytes, BufKind::Device) {
@@ -509,7 +524,7 @@ impl Vram {
         }
         let mut rng = if ctx.seed == 0 { ZERO_SEED_STATE } else { ctx.seed };
         xorshift64star(&mut rng);
-        self.state = Some(Prepared {
+        let mut p = Prepared {
             gpu,
             kernel,
             report,
@@ -527,7 +542,9 @@ impl Vram {
             bit_mask: 0,
             recorded: 0,
             first: None,
-        });
+        };
+        p.warm_up()?;
+        self.state = Some(p);
         Ok(())
     }
 }
@@ -835,6 +852,9 @@ mod tests {
         let c = ctx();
         let mut w = start("cycle", 40, 16, Duration::MAX);
         assert_eq!(prepared(&mut w).chunks.len(), 3);
+        // The warm-up left the state machine at the write-only first pass.
+        assert_eq!(prepared(&mut w).cursor, 0);
+        assert!(prepared(&mut w).machine.plan().check.is_none());
         for i in 0..12 {
             let r = w.run_iteration(&c).expect("iteration");
             assert!(r.ops > 0, "iteration {i}");

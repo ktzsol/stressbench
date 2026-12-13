@@ -2,6 +2,8 @@
 //!
 //! Channel ids are `nvml.gpu{index}_<suffix>`; suffixes are vendor-neutral so a later ADLX/IGCL provider can reuse them
 //! under its own prefix. The channel set is fixed at open: a metric that fails its probe read is omitted for the run.
+//! A `viol_*` violation counter that is merely not supported (common on consumer GPUs) is omitted without a `skipped`
+//! entry.
 
 mod backend;
 #[cfg(test)]
@@ -72,6 +74,10 @@ pub const REASON_HW_THERMAL: u64 = 0x40;
 pub const REASON_HW_POWER_BRAKE: u64 = 0x80;
 /// nvmlClocksEventReasonDisplayClockSetting
 pub const REASON_DISPLAY_CLOCK: u64 = 0x100;
+/// nvmlClocksEventReasonBoardLimit
+pub const REASON_BOARD_LIMIT: u64 = 0x200;
+/// nvmlClocksEventReasonReliability
+pub const REASON_RELIABILITY: u64 = 0x400;
 
 /// Derived `limit_power` flag: software power cap or hardware power brake.
 const LIMIT_POWER_MASK: u64 = REASON_SW_POWER_CAP | REASON_HW_POWER_BRAKE;
@@ -79,6 +85,10 @@ const LIMIT_POWER_MASK: u64 = REASON_SW_POWER_CAP | REASON_HW_POWER_BRAKE;
 const LIMIT_THERMAL_MASK: u64 = REASON_SW_THERMAL | REASON_HW_THERMAL;
 /// Derived `limit_hw` flag: hardware slowdown.
 const LIMIT_HW_MASK: u64 = REASON_HW_SLOWDOWN;
+/// Derived `limit_board` flag: board-level voltage limit (nvidia-smi "Board Limit").
+const LIMIT_BOARD_MASK: u64 = REASON_BOARD_LIMIT;
+/// Derived `limit_reliability` flag: clocks lowered for part-lifetime reliability (nvidia-smi "Reliability").
+const LIMIT_RELIABILITY_MASK: u64 = REASON_RELIABILITY;
 
 /// Why NVML could not be opened.
 // Named NvmlOpenError (not NvmlError) so it never collides with nvml_wrapper::error::NvmlError in backend.rs.
@@ -132,7 +142,7 @@ impl NvmlInfo {
 }
 
 /// Probe order; also the channel order within a device.
-const ALL_METRICS: [GpuMetric; 16] = [
+const ALL_METRICS: [GpuMetric; 24] = [
     GpuMetric::GraphicsClock,
     GpuMetric::SmClock,
     GpuMetric::MemClock,
@@ -149,6 +159,14 @@ const ALL_METRICS: [GpuMetric; 16] = [
     GpuMetric::PcieGen,
     GpuMetric::PcieWidth,
     GpuMetric::ClockReasons,
+    GpuMetric::ViolPower,
+    GpuMetric::ViolThermal,
+    GpuMetric::ViolSyncBoost,
+    GpuMetric::ViolBoardLimit,
+    GpuMetric::ViolLowUtil,
+    GpuMetric::ViolReliability,
+    GpuMetric::ViolTotalAppClocks,
+    GpuMetric::ViolTotalBaseClocks,
 ];
 
 impl GpuMetric {
@@ -177,15 +195,30 @@ impl GpuMetric {
             GpuMetric::PcieGen => ("pcie_gen", "GPU{i} PCIe gen", "", Other),
             GpuMetric::PcieWidth => ("pcie_width", "GPU{i} PCIe width (lanes)", "", Other),
             GpuMetric::ClockReasons => ("clock_reasons", "GPU{i} clock-limit reasons (raw bits)", "bits", Other),
+            // Ids must not end in "_limit": the GUI treats those as limit lines (gui/src/monitor.rs).
+            GpuMetric::ViolPower => ("viol_power", "GPU{i} power-limited time (cumulative)", "ms", Counter),
+            GpuMetric::ViolThermal => ("viol_thermal", "GPU{i} thermal-limited time (cumulative)", "ms", Counter),
+            GpuMetric::ViolSyncBoost => ("viol_sync_boost", "GPU{i} sync-boost-limited time (cumulative)", "ms", Counter),
+            GpuMetric::ViolBoardLimit => ("viol_board", "GPU{i} board-limited time (cumulative)", "ms", Counter),
+            GpuMetric::ViolLowUtil => ("viol_low_util", "GPU{i} low-utilisation-limited time (cumulative)", "ms", Counter),
+            GpuMetric::ViolReliability => ("viol_reliability", "GPU{i} reliability-limited time (cumulative)", "ms", Counter),
+            GpuMetric::ViolTotalAppClocks => {
+                ("viol_total_app_clocks", "GPU{i} time below application clocks (cumulative)", "ms", Counter)
+            }
+            GpuMetric::ViolTotalBaseClocks => {
+                ("viol_total_base_clocks", "GPU{i} time below base clocks (cumulative)", "ms", Counter)
+            }
         }
     }
 }
 
 /// Derived 0/1 flags from the clock-reason bits: (suffix, name template, mask).
-const FLAGS: [(&str, &str, u64); 3] = [
+const FLAGS: [(&str, &str, u64); 5] = [
     ("limit_power", "GPU{i} power-limited", LIMIT_POWER_MASK),
     ("limit_thermal", "GPU{i} thermal-limited", LIMIT_THERMAL_MASK),
     ("limit_hw", "GPU{i} hardware slowdown", LIMIT_HW_MASK),
+    ("limit_board", "GPU{i} board-limited", LIMIT_BOARD_MASK),
+    ("limit_reliability", "GPU{i} reliability-limited", LIMIT_RELIABILITY_MASK),
 ];
 
 /// What is sampled on one device.
@@ -195,7 +228,7 @@ struct DeviceState {
     /// Channel id per metric, parallel to `metrics`.
     ids: Vec<String>,
     /// Ids of the derived flags, parallel to `FLAGS`.
-    flag_ids: [String; 3],
+    flag_ids: [String; 5],
 }
 
 /// NVML telemetry provider.
@@ -248,6 +281,8 @@ impl<B: NvmlBackend> NvmlProvider<B> {
             for (&m, r) in ALL_METRICS.iter().zip(probe) {
                 match r {
                     Ok(_) => metrics.push(m),
+                    // Consumer GPUs often lack the violation counters: do not flood the skipped list with them.
+                    Err(ReadError::NotSupported) if m.is_violation() => {}
                     Err(e) => skipped.push((index, m, e)),
                 }
             }

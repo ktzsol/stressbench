@@ -1723,8 +1723,14 @@ impl Gpu {
         };
         end.map_err(|e| vk_err("vkEndCommandBuffer", e))?;
         if let Err(e) = self.submit_wait(timeout) {
-            // The GPU may still be using every temporary and both AS: skip all destruction (Gpu is poisoned).
-            self.ctx.leak.store(true, Ordering::SeqCst);
+            // `submit_wait` leaves `in_flight` true only when the fence wait did not complete (timeout, device lost,
+            // any other wait error): then the GPU may still be using the temporaries and both AS, so skip all
+            // destruction (Gpu is poisoned; Gpu::drop still handles the in-flight submit). A failed vkQueueSubmit
+            // (never queued), a failed fence reset or a validation-layer error (work completed) leaves it false, so
+            // the locals are destroyed normally.
+            if self.in_flight {
+                self.ctx.leak.store(true, Ordering::SeqCst);
+            }
             return Err(e);
         }
         drop((vbuf, ibuf, instbuf, scratch));
