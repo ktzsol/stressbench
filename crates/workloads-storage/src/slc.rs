@@ -1,5 +1,6 @@
 //! `storage.sustained`: one sustained sequential write pass over a large, not prefilled file in fixed windows, with
-//! detection of the SLC-cache cliff (a sustained drop of the per-window MiB/s below a fraction of the plateau).
+//! detection of the SLC-cache cliff (a sustained drop of the per-window MiB/s below a fraction of the plateau),
+//! followed by one untimed full read-back check of the whole file, after which the workload ends.
 use crate::cliff::CliffTracker;
 use crate::common::{Common, Disk, MIB, SchemaSpec, check_sizes, io_metrics, param_str, param_u64, parse_common, schema};
 use platform::{IoKind, IoReq};
@@ -42,7 +43,7 @@ impl WorkloadFactory for SlcFactory {
         let (params_schema, default_params) = schema(&SPEC, extra_schema(), &order);
         Descriptor {
             id: "storage.sustained".into(),
-            version: "0.1.0".into(),
+            version: "0.2.0".into(),
             class: WorkloadClass::Storage,
             name: "Storage Sustained".into(),
             description: "Long sequential writes to exhaust the drive's fast write cache.".into(),
@@ -64,12 +65,13 @@ struct Slc {
     disk: Option<Disk>,
     window_blocks: u64,
     cursor: u64,
-    /// 0 before the first window; 1 = the only write pass; >= 2 = read-back passes.
-    pass: u32,
+    /// 0 until the first window picks it via `Disk::next_gen`.
     generation: u32,
-    total_bytes: u64,
     written_bytes: u64,
+    /// The whole file was written in one uncancelled pass.
     write_done: bool,
+    /// The full read-back check after the write pass has run.
+    checked: bool,
     tracker: CliffTracker,
 }
 
@@ -79,11 +81,10 @@ impl Default for Slc {
             disk: None,
             window_blocks: 0,
             cursor: 0,
-            pass: 0,
             generation: 0,
-            total_bytes: 0,
             written_bytes: 0,
             write_done: false,
+            checked: false,
             tracker: CliffTracker::new(70, 3),
         }
     }
@@ -136,54 +137,37 @@ impl Workload for Slc {
     fn run_iteration(&mut self, ctx: &WorkerCtx) -> Result<IterationResult, WlError> {
         let disk = self.disk.as_mut().ok_or_else(|| WlError::new(ErrorKind::Resource, "file not prepared"))?;
         let empty = IterationResult { ops: 0, bytes: 0, extra: vec![] };
-        if disk.aborted {
+        if disk.aborted || self.write_done {
             return Ok(empty);
         }
-        if self.cursor == 0 {
-            self.pass = self.pass.saturating_add(1);
-            if self.pass == 1 {
-                self.generation = disk.next_gen();
-            }
+        if self.generation == 0 {
+            self.generation = disk.next_gen();
         }
         let (start, end) = (self.cursor, (self.cursor + self.window_blocks).min(disk.blocks));
         let block = u64::from(disk.block);
-        let write = self.pass == 1;
-        let (stats, secs) = if write {
-            let was_dirty = disk.gens_dirty;
-            for b in start..end {
-                disk.gens[b as usize] = self.generation;
-                disk.mark_dirty(b);
-            }
-            disk.gens_dirty = true;
-            let mut reqs = (start..end).map(|b| IoReq { kind: IoKind::Write, offset: b * block });
-            let r = disk.run(&mut reqs, self.generation, ctx)?;
-            if !r.0.cancelled {
-                disk.gens_dirty = was_dirty;
-            }
-            self.written_bytes += r.0.bytes;
-            r
-        } else {
-            if disk.gens_dirty {
-                // An interrupted write pass left never-written blocks: nothing can be read back safely.
-                return Ok(empty);
-            }
-            let mut reqs = (start..end).map(|b| IoReq { kind: IoKind::Read, offset: b * block });
-            disk.run(&mut reqs, 0, ctx)?
-        };
+        let was_dirty = disk.gens_dirty;
+        for b in start..end {
+            disk.gens[b as usize] = self.generation;
+            disk.mark_dirty(b);
+        }
+        disk.gens_dirty = true;
+        let mut reqs = (start..end).map(|b| IoReq { kind: IoKind::Write, offset: b * block });
+        let (stats, secs) = disk.run(&mut reqs, self.generation, ctx)?;
+        if !stats.cancelled {
+            disk.gens_dirty = was_dirty;
+        }
+        self.written_bytes += stats.bytes;
         let mibs = if secs > 0.0 { stats.bytes as f64 / MIB as f64 / secs } else { 0.0 };
-        if write && !stats.cancelled && secs > 0.0 {
+        if !stats.cancelled && secs > 0.0 {
             self.tracker.push(start * block, mibs);
         }
-        self.total_bytes += stats.bytes;
         self.cursor = if end >= disk.blocks { 0 } else { end };
-        if write && self.cursor == 0 && !stats.cancelled && !disk.gens_dirty {
+        if self.cursor == 0 && !stats.cancelled && !disk.gens_dirty {
             self.write_done = true;
         }
         let mut extra = io_metrics(&stats, secs, disk.qd);
         let written_gib = self.written_bytes as f64 / GIB;
         extra.push(metric("window_mibs", "MiB/s", mibs));
-        extra.push(metric("phase", "", if write { 1.0 } else { 2.0 }));
-        extra.push(metric("pass", "", f64::from(self.pass)));
         extra.push(metric("written_gib", "GiB", written_gib));
         extra.push(metric("result.plateau_mibs", "MiB/s", self.tracker.plateau_mibs()));
         extra.push(metric("result.valid_data_preset", "", f64::from(u8::from(disk.valid_data_preset))));
@@ -199,13 +183,24 @@ impl Workload for Slc {
     }
 
     fn verify(&mut self, ctx: &WorkerCtx, level: VerifyLevel) -> VerifyOutcome {
-        // During the write pass only a 1-in-64 sample is re-read so the drive never idles long enough to fold its
-        // cache between windows; the read-back passes verify the rest.
-        let level = if self.pass <= 1 { VerifyLevel::Quick } else { level };
-        match self.disk.as_mut() {
-            Some(d) => d.verify(ctx, level),
-            None => VerifyOutcome::Pass,
+        let Some(d) = self.disk.as_mut() else {
+            return VerifyOutcome::Pass;
+        };
+        if self.write_done && !self.checked {
+            // The one full check: re-read and verify every block once the whole file is written (outside the timed
+            // iterations, so it never touches the headline).
+            self.checked = true;
+            d.mark_all_dirty();
+            return d.verify(ctx, VerifyLevel::Full);
         }
+        // During the write pass only a 1-in-64 sample is re-read so the drive never idles long enough to fold its
+        // cache between windows.
+        let level = if self.write_done { level } else { VerifyLevel::Quick };
+        d.verify(ctx, level)
+    }
+
+    fn finished(&self) -> bool {
+        self.write_done
     }
 
     fn teardown(&mut self) {
@@ -226,19 +221,40 @@ mod tests {
         r.extra.iter().find(|m| m.name == name).unwrap_or_else(|| panic!("{name}")).value
     }
 
-    #[test]
-    fn tampered_generation_fails_read_back_verify() {
-        let ctx = WorkerCtx { worker_index: 121, worker_count: 1, seed: 0x5EED, cancel: CancelToken::new() };
+    fn slc_ready(index: u32) -> (WorkerCtx, Slc) {
+        let ctx = WorkerCtx { worker_index: index, worker_count: 1, seed: 0x5EED, cancel: CancelToken::new() };
         let mut w = Slc::default();
         let params = json!({ "file_mib": 64, "window_mib": 16, "block_kib": 1024, "qd": 4 });
         w.prepare(&ctx, &params).expect("prepare");
-        for _ in 0..4 {
+        (ctx, w)
+    }
+
+    #[test]
+    fn full_check_rereads_blocks_the_write_pass_did_not_sample() {
+        let (ctx, mut w) = slc_ready(121);
+        for i in 0..3 {
             w.run_iteration(&ctx).expect("write window");
             assert_eq!(w.verify(&ctx, VerifyLevel::Full), VerifyOutcome::Pass);
+            assert!(!w.finished(), "window {i}");
         }
+        let r = w.run_iteration(&ctx).expect("last write window");
+        assert!(w.finished());
+        assert_eq!(metric_of(&r, "result.write_pass_complete"), 1.0);
+        // Block 2 was only covered by the 1-in-64 sample of window 1, which checks block 0.
         w.disk.as_mut().expect("disk").gens[2] += 1;
-        let r = w.run_iteration(&ctx).expect("read-back window");
-        assert_eq!(metric_of(&r, "phase"), 2.0);
         assert!(matches!(w.verify(&ctx, VerifyLevel::Full), VerifyOutcome::Fail { .. }));
+    }
+
+    #[test]
+    fn full_check_passes_once_and_the_workload_then_idles() {
+        let (ctx, mut w) = slc_ready(124);
+        for _ in 0..4 {
+            w.run_iteration(&ctx).expect("write window");
+        }
+        assert!(w.finished());
+        assert_eq!(w.verify(&ctx, VerifyLevel::Full), VerifyOutcome::Pass);
+        assert_eq!(w.verify(&ctx, VerifyLevel::Full), VerifyOutcome::Pass);
+        let r = w.run_iteration(&ctx).expect("iteration after finished");
+        assert_eq!((r.ops, r.bytes), (0, 0));
     }
 }

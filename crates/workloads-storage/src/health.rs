@@ -3,10 +3,59 @@
 use platform::nvme::NvmeHealth;
 use platform::pcie::{PcieLink, gen_of};
 use serde_json::{Value, json};
+use std::collections::HashMap;
+use std::sync::{Arc, Mutex, MutexGuard, OnceLock};
 use std::time::{Duration, Instant};
 use workload_api::{Metric, VerifyOutcome};
 
 pub(crate) type QueryFn = Box<dyn FnMut(u32) -> Result<NvmeHealth, String> + Send>;
+
+/// Per disk index: the shared media_errors watermark of every live monitor of this registry and how many live
+/// monitors watch that disk. The entry is created by the first registrant with ITS baseline media_errors as the
+/// watermark; it is removed when its last monitor drops (so the next run re-baselines).
+#[derive(Default)]
+pub(crate) struct ReportedEntry {
+    pub watermark: u64,
+    pub live: u32,
+}
+
+/// Registry shared by the monitors of one run so a drive-wide media-error rise is reported once, not once per worker.
+pub(crate) type Reported = Arc<Mutex<HashMap<u32, ReportedEntry>>>;
+
+/// The registry every production monitor of this process registers in.
+pub(crate) fn process_reported() -> Reported {
+    static REPORTED: OnceLock<Reported> = OnceLock::new();
+    REPORTED.get_or_init(Reported::default).clone()
+}
+
+fn lock_reported(r: &Reported) -> MutexGuard<'_, HashMap<u32, ReportedEntry>> {
+    r.lock().unwrap_or_else(|e| e.into_inner())
+}
+
+fn register(r: &Reported, drives: &[Monitored]) {
+    if drives.is_empty() {
+        return;
+    }
+    let mut map = lock_reported(r);
+    for d in drives {
+        map.entry(d.index).or_insert(ReportedEntry { watermark: d.baseline.media_errors, live: 0 }).live += 1;
+    }
+}
+
+fn unregister(r: &Reported, drives: &[Monitored]) {
+    if drives.is_empty() {
+        return;
+    }
+    let mut map = lock_reported(r);
+    for d in drives {
+        if let Some(e) = map.get_mut(&d.index) {
+            e.live = e.live.saturating_sub(1);
+            if e.live == 0 {
+                map.remove(&d.index);
+            }
+        }
+    }
+}
 
 /// PCIe link of a drive's controller (PnP): current and device-max generation / width; None = unknown.
 #[derive(Debug, Clone, Copy, Default, PartialEq)]
@@ -36,8 +85,6 @@ struct Monitored {
     model: String,
     firmware: String,
     baseline: NvmeHealth,
-    /// media_errors as of the last verify (starts at the baseline).
-    checked_media_errors: u64,
     /// PCI instance id of the storage controller (never put into describe/metrics).
     controller: Option<String>,
     /// Link as of open.
@@ -52,6 +99,13 @@ pub(crate) struct HealthMon {
     min_interval: Duration,
     last_sample: Option<Instant>,
     cached: Vec<Metric>,
+    reported: Reported,
+}
+
+impl Drop for HealthMon {
+    fn drop(&mut self) {
+        unregister(&self.reported, &self.drives);
+    }
 }
 
 fn metric(name: &str, unit: &str, value: f64) -> Metric {
@@ -101,7 +155,17 @@ impl HealthMon {
             }
         }
         let query: QueryFn = Box::new(|i| platform::nvme::query_health(i).map_err(|e| e.to_string()));
-        HealthMon::with_drives(drives, notes, query, Self::SAMPLE_INTERVAL).with_links(links, link_fn)
+        HealthMon::with_drives(drives, notes, query, Self::SAMPLE_INTERVAL)
+            .with_links(links, link_fn)
+            .with_reported(process_reported())
+    }
+
+    /// Move this monitor's registrations to `reported`, the registry shared with the other workers of the run.
+    pub(crate) fn with_reported(mut self, reported: Reported) -> Self {
+        unregister(&self.reported, &self.drives);
+        register(&reported, &self.drives);
+        self.reported = reported;
+        self
     }
 
     /// Attach per-drive (controller, link at open) in drive order and the live link query.
@@ -114,26 +178,37 @@ impl HealthMon {
         self
     }
 
-    /// Test/inner constructor. `drives` = (disk index, model, firmware, baseline).
+    /// Test/inner constructor. `drives` = (disk index, model, firmware, baseline). Registers in a fresh private
+    /// registry; `with_reported` moves that to a shared one.
     pub fn with_drives(
         drives: Vec<(u32, String, String, NvmeHealth)>,
         notes: Vec<String>,
         query: QueryFn,
         min_interval: Duration,
     ) -> HealthMon {
-        let drives = drives
+        let drives: Vec<Monitored> = drives
             .into_iter()
             .map(|(index, model, firmware, baseline)| Monitored {
                 index,
                 model,
                 firmware,
-                checked_media_errors: baseline.media_errors,
                 baseline,
                 controller: None,
                 link_open: None,
             })
             .collect();
-        HealthMon { drives, notes, query, link_query: None, min_interval, last_sample: None, cached: Vec::new() }
+        let reported = Reported::default();
+        register(&reported, &drives);
+        HealthMon {
+            drives,
+            notes,
+            query,
+            link_query: None,
+            min_interval,
+            last_sample: None,
+            cached: Vec::new(),
+            reported,
+        }
     }
 
     /// describe() fragment (baseline only).
@@ -204,11 +279,11 @@ impl HealthMon {
         self.cached = if answered {
             let mut v = Vec::new();
             if let Some(t) = temp {
-                v.push(metric("nvme_temp_c", "C", t));
+                v.push(metric("result.nvme_temp_c", "C", t));
             }
-            v.push(metric("nvme_media_errors_delta", "", media as f64));
-            v.push(metric("nvme_error_log_delta", "", log as f64));
-            v.push(metric("nvme_critical_warning", "", f64::from(warn)));
+            v.push(metric("result.nvme_media_errors_delta", "", media as f64));
+            v.push(metric("result.nvme_error_log_delta", "", log as f64));
+            v.push(metric("result.nvme_critical_warning", "", f64::from(warn)));
             v
         } else {
             Vec::new()
@@ -234,20 +309,23 @@ impl HealthMon {
         self.cached.clone()
     }
 
-    /// Fresh query (never throttled): Fail when any drive's media_errors rose since the last check; then resets.
+    /// Fresh query (never throttled): Fail when any drive's media_errors rose above the registry's shared watermark,
+    /// which then moves up, so a drive-wide rise is reported once across all monitors of the run.
     pub fn check(&mut self) -> VerifyOutcome {
         let mut errors = 0u64;
         let mut details = Vec::new();
-        for d in &mut self.drives {
+        for d in &self.drives {
             let Ok(h) = (self.query)(d.index) else { continue };
-            if h.media_errors > d.checked_media_errors {
-                errors += h.media_errors - d.checked_media_errors;
+            let mut map = lock_reported(&self.reported);
+            let Some(entry) = map.get_mut(&d.index) else { continue };
+            if h.media_errors > entry.watermark {
+                errors += h.media_errors - entry.watermark;
                 details.push(format!(
                     "NVMe media/data integrity errors on PhysicalDrive{} ({}) rose {} -> {}",
-                    d.index, d.model, d.checked_media_errors, h.media_errors
+                    d.index, d.model, entry.watermark, h.media_errors
                 ));
+                entry.watermark = h.media_errors;
             }
-            d.checked_media_errors = h.media_errors;
         }
         if errors > 0 { VerifyOutcome::Fail { errors, detail: details.join("; ") } } else { VerifyOutcome::Pass }
     }
@@ -357,14 +435,14 @@ mod tests {
         let (mut m, shared, _) = mon(vec![h(Some(30.0), 0, 0)], Duration::ZERO);
         shared.lock().unwrap()[0] = Ok(h(Some(30.0), 0, 4));
         assert_eq!(m.check(), VerifyOutcome::Pass);
-        assert_eq!(val(&m.sample(), "nvme_error_log_delta"), Some(4.0));
+        assert_eq!(val(&m.sample(), "result.nvme_error_log_delta"), Some(4.0));
     }
 
     #[test]
     fn sample_is_throttled() {
         let (mut m, _, calls) = mon(vec![h(Some(41.5), 0, 0)], Duration::from_secs(3600));
         let a = m.sample();
-        assert_eq!(val(&a, "nvme_temp_c"), Some(41.5));
+        assert_eq!(val(&a, "result.nvme_temp_c"), Some(41.5));
         assert_eq!(*calls.lock().unwrap(), 1);
         let b = m.sample();
         assert_eq!(*calls.lock().unwrap(), 1);
@@ -375,9 +453,9 @@ mod tests {
     #[test]
     fn multi_drive_sampling() {
         let (mut m, shared, _) = mon(vec![h(Some(40.0), 0, 0), h(Some(55.0), 0, 0)], Duration::ZERO);
-        assert_eq!(val(&m.sample(), "nvme_temp_c"), Some(55.0));
+        assert_eq!(val(&m.sample(), "result.nvme_temp_c"), Some(55.0));
         shared.lock().unwrap()[1] = Err("gone".into());
-        assert_eq!(val(&m.sample(), "nvme_temp_c"), Some(40.0));
+        assert_eq!(val(&m.sample(), "result.nvme_temp_c"), Some(40.0));
         shared.lock().unwrap()[0] = Err("gone".into());
         assert!(m.sample().is_empty());
     }
@@ -473,7 +551,7 @@ mod tests {
         let a = m.sample();
         assert_eq!(val(&a, "pcie_gen"), None);
         assert_eq!(val(&a, "pcie_width"), None);
-        assert_eq!(val(&a, "nvme_temp_c"), Some(40.0));
+        assert_eq!(val(&a, "result.nvme_temp_c"), Some(40.0));
     }
 
     #[test]
@@ -483,7 +561,7 @@ mod tests {
         let lc = Arc::new(Mutex::new(0u32));
         let mut m = m.with_links(vec![(Some("PCI\\A".into()), None)], link_fake(vec![Some(link(2, 1))], &lc));
         let a = m.sample();
-        assert_eq!(val(&a, "nvme_temp_c"), None);
+        assert_eq!(val(&a, "result.nvme_temp_c"), None);
         assert_eq!(val(&a, "pcie_gen"), Some(2.0));
         assert_eq!(val(&a, "pcie_width"), Some(1.0));
     }
@@ -497,6 +575,88 @@ mod tests {
         assert_eq!(d["drives"][0]["pcie"], json!({"cur_gen": 4, "cur_width": 4, "max_gen": 4, "max_width": 4}));
         assert_eq!(d["drives"][1]["pcie"], Value::Null);
         assert!(!d.to_string().contains("PCI\\\\"));
+    }
+
+    fn new_registry() -> Reported {
+        Reported::default()
+    }
+
+    /// A one-drive (disk 0) monitor with `baseline` media errors, registered in `reg`, plus its query answer.
+    fn shared_mon(reg: &Reported, baseline: u64) -> (HealthMon, Shared) {
+        let (m, shared, _) = mon(vec![h(Some(40.0), baseline, 0)], Duration::ZERO);
+        (m.with_reported(reg.clone()), shared)
+    }
+
+    fn set_media(shared: &Shared, media: u64) {
+        shared.lock().unwrap()[0] = Ok(h(Some(40.0), media, 0));
+    }
+
+    fn errors_of(o: VerifyOutcome) -> u64 {
+        match o {
+            VerifyOutcome::Fail { errors, .. } => errors,
+            VerifyOutcome::Pass => 0,
+        }
+    }
+
+    #[test]
+    fn shared_registry_counts_a_rise_once() {
+        let reg = new_registry();
+        let ((mut a, sa), (mut b, sb)) = (shared_mon(&reg, 5), shared_mon(&reg, 5));
+        set_media(&sa, 7);
+        set_media(&sb, 7);
+        assert!(matches!(a.check(), VerifyOutcome::Fail { errors: 2, .. }));
+        assert_eq!(b.check(), VerifyOutcome::Pass);
+        set_media(&sa, 8);
+        set_media(&sb, 8);
+        assert!(matches!(b.check(), VerifyOutcome::Fail { errors: 1, .. }));
+        assert_eq!(a.check(), VerifyOutcome::Pass);
+    }
+
+    #[test]
+    fn staggered_baselines_count_the_rise_once_in_any_order() {
+        for b_first in [true, false] {
+            let reg = new_registry();
+            // A baselines at 5 and registers first; its prefill raises the drive to 6; B baselines at 6.
+            let ((mut a, sa), (mut b, sb)) = (shared_mon(&reg, 5), shared_mon(&reg, 6));
+            set_media(&sa, 6);
+            set_media(&sb, 6);
+            let total = if b_first {
+                let e = errors_of(b.check());
+                e + errors_of(a.check())
+            } else {
+                let e = errors_of(a.check());
+                e + errors_of(b.check())
+            };
+            assert_eq!(total, 1, "b_first={b_first}");
+        }
+    }
+
+    #[test]
+    fn registry_rebaselines_after_the_last_monitor_drops() {
+        let reg = new_registry();
+        let ((a, _), (b, _)) = (shared_mon(&reg, 5), shared_mon(&reg, 5));
+        assert_eq!(reg.lock().unwrap().get(&0).map(|e| e.live), Some(2));
+        drop(a);
+        assert_eq!(reg.lock().unwrap().get(&0).map(|e| e.live), Some(1));
+        drop(b);
+        assert!(reg.lock().unwrap().is_empty());
+        let (mut c, sc) = shared_mon(&reg, 2);
+        set_media(&sc, 3);
+        assert!(matches!(c.check(), VerifyOutcome::Fail { errors: 1, .. }));
+    }
+
+    #[test]
+    fn with_drives_registers_privately_and_moves_on_with_reported() {
+        let (m, _, _) = mon(vec![h(None, 0, 0)], Duration::ZERO);
+        let reg = new_registry();
+        let m = m.with_reported(reg.clone());
+        assert_eq!(reg.lock().unwrap().get(&0).map(|e| e.live), Some(1));
+        drop(m);
+        assert!(reg.lock().unwrap().is_empty());
+        let (m, _, _) = mon(vec![], Duration::ZERO);
+        let m = m.with_reported(reg.clone());
+        assert!(reg.lock().unwrap().is_empty());
+        drop(m);
     }
 
     #[test]

@@ -628,12 +628,14 @@ Writes a large test file that is NOT prefilled sequentially exactly ONCE, in win
 window), and records the MiB/s of every window to find the SLC-cache cliff: the first sustained drop (confirm
 consecutive windows) below drop_pct percent of the plateau, where the plateau is the maximum median of the last three
 windows, first set at the 3rd window, so caches smaller than three windows are missed (use a smaller window_mib).
-After the write pass the remaining iterations only read the file back, verifying everything (no further endurance
-use). The results are the result.* metrics of the latest iteration (plateau_mibs, cliff_detected, cliff_gib,
-post_cliff_mibs, write_pass_complete, first_pass_gib); the engine's headline MiB/s mixes write windows and read-back
-windows, so it is NOT the write speed. Use --repeats 1 or stress mode: each repeat re-creates the file, with a cache
-drained by the previous repeat. During the write pass verification re-reads only 1 in 64 blocks; full verification
-needs one complete read-back pass (for example --iterations = 2 x file_mib / window_mib). file_mib (default 65536 = 64
+When the whole file is written, one untimed check reads it all back and verifies every block (no further
+endurance use), and the workload ends there, even if a timed or stress run's time limit has not been reached. The
+headline MiB/s is the write speed of the windows written. The results are the result.* metrics of the latest
+iteration (plateau_mibs, cliff_detected, cliff_gib, post_cliff_mibs, write_pass_complete, first_pass_gib). A run
+stopped, or cut by its time limit or --iterations, before the file is fully written reports the speed of what it
+wrote, with write_pass_complete = 0 and without the full check. Use --repeats 1 or stress mode: each repeat
+re-creates the file, with a cache drained by the previous repeat. During the write pass verification re-reads only 1
+in 64 blocks; the final check re-reads all of them. file_mib (default 65536 = 64
 GiB) is written once per repeat and counts against drive endurance. Idle the drive first, since SLC caches recover
 when idle; dynamic SLC caches scale with free space, so a cliff may not appear within file_mib. Runs with one worker
 only (the drive's cache is shared). The file is created with SetFileValidData when the process is elevated
