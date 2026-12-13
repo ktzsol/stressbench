@@ -702,6 +702,7 @@ fn bench_regress_json(r: &store::BenchRegressionReport) -> Value {
                         "ci95_half": c.ops.map(|o| o.ci95_half),
                         "vs_peak_pct": c.vs_peak.map(|w| w.diff_pct),
                         "not_supported": h.configs[i].not_supported,
+                        "no_score": h.configs[i].no_score,
                         "verdict": regression::headline_verdict_key(h, i),
                         "verdict_text": regression::headline_verdict_text(h, i),
                     })
@@ -2819,6 +2820,7 @@ Multi-thread\n\
         assert_eq!(single["configs"][1]["run_ids"], json!([2]));
         assert_eq!(single["configs"][0]["vs_peak_pct"], Value::Null);
         assert_eq!(single["configs"][2]["not_supported"], true);
+        assert_eq!((single["configs"][1]["no_score"].clone(), single["configs"][2]["no_score"].clone()), (Value::Null, Value::Null));
         assert_eq!((single["configs"][2]["score"].clone(), single["configs"][2]["n"].clone()), (Value::Null, json!(0)));
         assert_eq!(single["configs"][2]["ci95_half"], Value::Null);
         assert_eq!((single["first_regression"].as_u64(), single["peak_before_regression_label"].as_str()), (Some(1), Some("before")));
@@ -2828,6 +2830,26 @@ Multi-thread\n\
         assert_eq!(v["runs"][2], json!({"run_id": 3, "label": "skipped"}));
         assert_eq!(v["mixed"], Value::Null);
         assert_eq!(v["notes"], json!([]));
+    }
+
+    #[test]
+    fn bench_regress_names_a_label_without_a_score_in_text_and_json() {
+        let multi = || scored_of(&MULTI_FLAT, Vec::new());
+        let no_data = RunScore::NotScored(NotScored::NoData);
+        let reason = NotScored::NoData.short();
+        let r = bench_regress_report(vec![
+            bench_run(1, "a", scored_of(&[9_980.0, 10_000.0, 10_020.0], Vec::new()), multi()),
+            bench_run(2, "b", no_data, multi()),
+        ]);
+        let t = bench_regress_text(&r);
+        assert!(t.lines().any(|l| l.ends_with(&format!("  no score ({reason})"))), "{t}");
+        assert!(t.contains(&format!("  No regression detected; peak: a; no score: b ({reason})\n")), "{t}");
+        let v = bench_regress_json(&r);
+        let single = &v["headlines"][0];
+        assert_eq!((single["configs"][0]["no_score"].clone(), single["configs"][1]["no_score"].clone()), (Value::Null, json!(reason)));
+        assert_eq!((single["configs"][1]["verdict"].as_str(), single["configs"][1]["n"].as_u64()), (Some("no_score"), Some(0)));
+        assert_eq!(single["configs"][1]["verdict_text"], format!("no score ({reason})"));
+        assert_eq!(single["summary"], format!("No regression detected; peak: a; no score: b ({reason})"));
     }
 
     fn regress_args(labels: &[&str], json: bool) -> RegressArgs {

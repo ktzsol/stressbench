@@ -258,7 +258,7 @@ fn redact_run(r: &mut RunRec, profile: Option<&str>) {
     r.summary_json = r.summary_json.as_deref().map(scrub);
     r.system_json = r.system_json.as_deref().map(|s| scrub(&rewrite_json(s, redact_lib_path)));
     r.affinity_json = r.affinity_json.as_deref().map(scrub);
-    r.devices_json = r.devices_json.as_deref().map(scrub);
+    r.devices_json = r.devices_json.as_deref().map(|s| scrub(&rewrite_json(s, redact_dirs)));
     r.crash_json = r.crash_json.as_deref().map(scrub);
 }
 
