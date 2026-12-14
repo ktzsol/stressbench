@@ -77,6 +77,8 @@ pub struct RunReport {
     pub frame_times_unavailable: bool,
     /// The run's `result.*` values per repeat; empty when it has none or on error.
     pub results: Vec<store::RepeatResults>,
+    /// "Failures by preceding idle" of a run with a load schedule; None when there is none or on error.
+    pub idle_failures: Option<store::IdleFailures>,
 }
 
 /// Loads a run. `get_run` and the summary are fatal on error; the repeat points are optional.
@@ -96,6 +98,7 @@ pub fn gather_run(store: &store::Store, id: RunId) -> Result<RunReport, store::S
         && summary.as_ref().is_some_and(|s| s.iterations > 0)
         && store::is_scene_workload(&detail.row.workload_id);
     let results = store.run_results(id).unwrap_or_default();
+    let idle_failures = store.idle_failures(id).unwrap_or(None);
     Ok(RunReport {
         detail,
         summary,
@@ -108,6 +111,7 @@ pub fn gather_run(store: &store::Store, id: RunId) -> Result<RunReport, store::S
         frame_times,
         frame_times_unavailable,
         results,
+        idle_failures,
     })
 }
 
@@ -209,6 +213,7 @@ pub fn gather_suite(store: &store::Store, id: i64, with_runs: bool) -> Result<Su
                 frame_times: None,
                 frame_times_unavailable: false,
                 results: Vec::new(),
+                idle_failures: store.idle_failures(row.id).unwrap_or(None),
             }),
             None => None,
         };
@@ -1330,6 +1335,73 @@ mod tests {
     }
 
     #[test]
+    fn gather_run_fills_the_failures_by_preceding_idle_of_a_scheduled_run() {
+        let mut store = store::Store::open_in_memory().unwrap();
+        let mut ev = started("idle", engine::SystemInfo::default());
+        if let RunEvent::Started { spec, .. } = &mut ev {
+            spec.load_schedule = Some(engine::LoadSchedule { load_ms: 250, idle_ms: vec![2, 20] });
+        }
+        let mut rec = store.recorder();
+        let id = rec.record(&ev).unwrap().unwrap();
+        let it = |index: u64, t_ms: u64, idle: Option<f64>| {
+            RunEvent::Iteration(engine::IterationRecord {
+                repeat: 0,
+                worker: 0,
+                index,
+                t_start_ns: t_ms * 1_000_000,
+                duration_ns: 10_000_000,
+                ops: 1,
+                bytes: 0,
+                extra: idle
+                    .map(|v| workload_api::Metric { name: "idle_before".into(), unit: "ms".into(), value: v })
+                    .into_iter()
+                    .collect(),
+                lp: None,
+            })
+        };
+        for e in [it(0, 10, None), it(1, 100, Some(45.0)), it(2, 200, Some(61.0))] {
+            rec.record(&e).unwrap();
+        }
+        rec.record(&RunEvent::VerifyFailed {
+            repeat: 0,
+            worker: 0,
+            index: 2,
+            t_ns: 210_000_000,
+            errors: 2,
+            detail: "2 mismatches (load window after 61 ms idle)".into(),
+            lp: None,
+        })
+        .unwrap();
+        rec.record(&RunEvent::Finished(RunSummary {
+            status: RunStatus::CompletedWithErrors,
+            wall_ns: 300_000_000,
+            iterations: 3,
+            errors: 2,
+            repeats: vec![repeat(0, 100.0)],
+            failure: None,
+            hw_errors: 0,
+            hw_memory_errors: 0,
+            hw_sources: Vec::new(),
+            abort: None,
+            abandoned_workers: 0,
+        }))
+        .unwrap();
+        rec.finish().unwrap();
+        let r = gather_run(&store, id).unwrap();
+        assert!(r.idle_failures.is_some());
+        for fmt in [Format::Markdown, Format::Html] {
+            let out = render_run(&r, fmt, &meta());
+            assert!(out.contains("Failures by preceding idle"), "{out}");
+            assert!(out.contains("after 2 ms idle: no failures in 1 load window"), "{out}");
+            assert!(out.contains("after 20 ms idle: 1 failure in 1 load window (1 verify)"), "{out}");
+        }
+        // A run without a schedule has no section.
+        let plain = gather_run(&seeded_store(), 1).unwrap();
+        assert!(plain.idle_failures.is_none());
+        assert!(!render_run(&plain, Format::Markdown, &meta()).contains("Failures by preceding idle"));
+    }
+
+    #[test]
     fn run_report_without_system_info_and_unfinished() {
         let mut store = store::Store::open_in_memory().unwrap();
         let mut rec = store.recorder();
@@ -1487,6 +1559,27 @@ mod tests {
 
     fn step_record(step: u32, run_id: Option<RunId>, outcome: suite::StepOutcome) -> suite::StepRecord {
         suite::StepRecord { step, workload: "t.x".into(), run_id, outcome }
+    }
+
+    #[test]
+    fn suite_report_shows_the_failures_by_preceding_idle_of_a_step() {
+        let mut store = store::Store::open_in_memory().unwrap();
+        let id = begin_suite(&mut store, SUITE_JSON, 3);
+        let r1 = record_step(&mut store, id, 1, run_summary(RunStatus::Completed, None, 2), None);
+        finish_suite(&mut store, id, vec![step_record(1, Some(r1), suite::StepOutcome::Completed)]);
+        let mut r = gather_suite(&store, id, true).unwrap();
+        let md = render_suite(&r, Format::Markdown, &meta());
+        assert!(!md.contains("Failures by preceding idle"), "{md}");
+        r.steps[0].run.as_mut().unwrap().idle_failures = Some(store::IdleFailures {
+            rows: vec![store::IdleFailureRow { idle_ms: 200, windows: 4, verify: 1, workload: 0 }],
+            without_idle: 0,
+            hardware_errors: false,
+        });
+        for fmt in [Format::Markdown, Format::Html] {
+            let out = render_suite(&r, fmt, &meta());
+            assert!(out.contains("Step 1 · Failures by preceding idle"), "{out}");
+            assert!(out.contains("after 200 ms idle: 1 failure in 4 load windows (1 verify)"), "{out}");
+        }
     }
 
     #[test]

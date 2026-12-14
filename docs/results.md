@@ -214,6 +214,14 @@ figure.
 The first iteration after each idle carries an `idle_before` metric: the idle that worker measured, in ms. A verify
 failure or workload error in a load window that follows an idle ends with `(load window after N ms idle)`.
 
+When at least one verify failure or workload error came in a load window after an idle, the CLI end-of-run summary,
+the exported run and suite reports and the GUI run detail show a section "Failures by preceding idle". It has one line
+per idle length of the schedule, with the failures and the number of load windows that followed that idle. Failures in
+the first load window or during setup are counted apart. A failure is counted in the load window where it was
+detected, so with verify every N > 1 it may come from an earlier window. Hardware errors are not split by idle. The
+section counts failure events, one per failed verify or workload error, so its totals can differ from the run's
+"Errors" count, which adds up the errors each verify found.
+
 Telemetry does not resolve transients. The default interval is 500 ms and the minimum 50 ms, each value is averaged
 over a tick, and the sampler briefly wakes every core at each tick. So the test catches faults (verify, WHEA, crash)
 at the transitions. It does not plot them. A longer telemetry interval disturbs idle cores less.
@@ -499,6 +507,8 @@ selection flags as `compare` and the regression thresholds of `regress`. When a 
 has thermal results, the comparison report also contains a Thermal table.
 `report suite <id>` writes one report for a stored suite: a header, a step table and the run section of each step
 (`--summary-only` keeps only the header and the table).
+A run report and the run section of a suite step also have a Failures by preceding idle section when the run had a
+load schedule and failures after an idle.
 
 - `--format html` (default) writes one self-contained HTML file. `--format md` writes Markdown.
 - Without `--out`, the report goes to a new file in `%LOCALAPPDATA%\Stressbench\reports` and its path is printed.

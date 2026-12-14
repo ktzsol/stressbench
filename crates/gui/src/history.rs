@@ -204,6 +204,8 @@ struct Detail {
     repeats: Vec<RepeatSummary>,
     /// `result.*` values per repeat (store text); filled by `poll_results` once the worker finishes, empty until then.
     results: Vec<store::RepeatResults>,
+    /// "Failures by preceding idle" of a scheduled run; filled by `poll_results` together with `results`.
+    idle_failures: Option<store::IdleFailures>,
     /// Run score (shown above the stats).
     score: store::score::RunScore,
     /// Headline scores and per-part results of a benchmark run (shown in place of the score line).
@@ -449,6 +451,7 @@ fn load_detail(db: &Path, id: i64) -> Result<Detail, store::StoreError> {
         frame_times,
         repeats,
         results: Vec::new(),
+        idle_failures: None,
         score: r.score.clone(),
         bench: store::score::part_scores_json(&r.workload_id, &r.workload_version, d.summary_json.as_deref())
             .map(|parts| (r.headlines.clone(), parts)),
@@ -685,15 +688,23 @@ pub struct HistoryView {
     import_from_box: bool,
     /// Why a second import was refused while one runs; cleared when the running one is applied.
     import_refusal: Option<String>,
-    /// Worker reading the open detail's result values: (run id, handle). Replaced when another detail is opened.
+    /// Worker reading the open detail's result values and idle failures: (run id, handle). Replaced when another
+    /// detail is opened.
     results_job: Option<(i64, ResultsHandle)>,
     /// Slept at the top of the import worker, to prove the import runs off the calling thread.
     #[cfg(test)]
     pub(crate) import_delay: std::time::Duration,
 }
 
-/// The worker that reads one run's `result.*` values.
-type ResultsHandle = std::thread::JoinHandle<Result<Vec<store::RepeatResults>, String>>;
+/// What the background read of an open run delivers: the `result.*` values and the idle failures.
+#[derive(Default)]
+struct DetailExtras {
+    results: Vec<store::RepeatResults>,
+    idle_failures: Option<store::IdleFailures>,
+}
+
+/// The worker that reads one run's `result.*` values and its "Failures by preceding idle".
+type ResultsHandle = std::thread::JoinHandle<Result<DetailExtras, String>>;
 
 const IMPORT_BLOCKED: &str = "Can't import during a run.";
 const IMPORT_RUNNING: &str = "An import is already running.";
@@ -880,7 +891,7 @@ impl HistoryView {
         true
     }
 
-    /// Whether a results read is running.
+    /// Whether the background read of the results and idle failures is running.
     pub fn is_loading_results(&self) -> bool {
         self.results_job.is_some()
     }
@@ -897,7 +908,10 @@ impl HistoryView {
         let outcome = handle.join().unwrap_or_else(|_| Err("internal error".to_string()));
         if let Some((_, d)) = self.detail.as_mut().filter(|(did, _)| *did == id) {
             match outcome {
-                Ok(v) => d.results = v,
+                Ok(x) => {
+                    d.results = x.results;
+                    d.idle_failures = x.idle_failures;
+                }
                 Err(e) => d.warnings.push(format!("Results unavailable: {e}")),
             }
         }
@@ -973,7 +987,13 @@ impl HistoryView {
                 self.results_job = Some((
                     id,
                     std::thread::spawn(move || {
-                        Store::open(&db).and_then(|s| s.run_results(id)).map_err(|e| e.to_string())
+                        Store::open(&db)
+                            .and_then(|s| {
+                                let results = s.run_results(id)?;
+                                // A failed idle read must not discard the results.
+                                Ok(DetailExtras { results, idle_failures: s.idle_failures(id).unwrap_or(None) })
+                            })
+                            .map_err(|e| e.to_string())
                     }),
                 ));
                 self.export_result = None;
@@ -1275,6 +1295,14 @@ impl HistoryView {
         }
         if let Some(f) = &d.failure {
             ui.colored_label(theme::error(ui), f);
+        }
+        if let Some(f) = &d.idle_failures {
+            ui.weak(store::IdleFailures::HEADING);
+            ui.indent("history-idle-failures", |ui| {
+                for l in f.lines() {
+                    ui.label(l);
+                }
+            });
         }
         for w in &d.warnings {
             ui.colored_label(theme::warn(ui), w);
@@ -2131,11 +2159,29 @@ mod tests {
         repeats: Vec<engine::RepeatSummary>,
         iterations: Vec<engine::IterationRecord>,
     ) -> i64 {
+        let events = iterations.into_iter().map(engine::RunEvent::Iteration).collect();
+        record_run_events(db, workload, mode, pinning, None, ended, hw_sources, repeats, events)
+    }
+
+    /// Like `record_mode_iterations`, with a load schedule and any events recorded between the start and the end.
+    #[allow(clippy::too_many_arguments)]
+    fn record_run_events(
+        db: &Path,
+        workload: &str,
+        mode: Mode,
+        pinning: engine::Pinning,
+        schedule: Option<Vec<u64>>,
+        ended: Option<Ended>,
+        hw_sources: &[&str],
+        repeats: Vec<engine::RepeatSummary>,
+        events: Vec<engine::RunEvent>,
+    ) -> i64 {
         use engine::{RunEvent, RunSpec, RunSummary};
         use serde_json::json;
         let mut store = Store::open(db).unwrap();
         let mut spec = RunSpec::new(workload, mode);
         spec.pinning = pinning;
+        spec.load_schedule = schedule.map(|idle_ms| engine::LoadSchedule { load_ms: 250, idle_ms });
         let core = |id: u32, a: u8| json!({"id": id, "lps": [{"group": 0, "number": a}]});
         let system = serde_json::from_value(json!({"topology": {"cores": [core(0, 0), core(1, 1)]}})).unwrap();
         let descriptor = workload_api::Descriptor {
@@ -2167,8 +2213,8 @@ mod tests {
             })
             .unwrap()
             .unwrap();
-        for it in iterations {
-            rec.record(&RunEvent::Iteration(it)).unwrap();
+        for ev in &events {
+            rec.record(ev).unwrap();
         }
         if let Some(e) = ended {
             rec.record(&RunEvent::Finished(RunSummary {
@@ -2820,6 +2866,83 @@ mod tests {
         let _ = std::fs::remove_file(&db);
     }
 
+    /// Events of a scheduled run (idles 2 ms, 20 ms): one worker with two `idle_before` marks and a verify failure in
+    /// the window of the second (k = 1, 20 ms).
+    fn idle_events() -> Vec<engine::RunEvent> {
+        const MS: u64 = 1_000_000;
+        let it = |index: u64, t_ms: u64, idle: Option<f64>| {
+            engine::RunEvent::Iteration(engine::IterationRecord {
+                repeat: 0,
+                worker: 0,
+                index,
+                t_start_ns: t_ms * MS,
+                duration_ns: 1,
+                ops: 1,
+                bytes: 0,
+                extra: idle
+                    .map(|v| workload_api::Metric { name: "idle_before".into(), unit: "ms".into(), value: v })
+                    .into_iter()
+                    .collect(),
+                lp: None,
+            })
+        };
+        vec![
+            it(0, 10, None),
+            it(1, 100, Some(45.0)),
+            it(2, 200, Some(61.0)),
+            engine::RunEvent::VerifyFailed {
+                repeat: 0,
+                worker: 0,
+                index: 2,
+                t_ns: 210 * MS,
+                errors: 2,
+                detail: "2 mismatches (load window after 61 ms idle)".into(),
+                lp: None,
+            },
+        ]
+    }
+
+    fn record_scheduled(db: &Path, schedule: Option<Vec<u64>>) -> i64 {
+        let ended = Some(Ended { status: engine::RunStatus::CompletedWithErrors, errors: 2, failure: None });
+        let events = idle_events();
+        record_run_events(db, "cpu.mock", Mode::Stress, engine::Pinning::None, schedule, ended, &[], Vec::new(), events)
+    }
+
+    #[test]
+    fn run_detail_shows_failures_by_preceding_idle_of_a_scheduled_run() {
+        let db = temp_db();
+        let id = record_scheduled(&db, Some(vec![2, 20]));
+        // load_detail is synchronous and never reads the iterations.
+        assert!(load_detail(&db, id).unwrap().idle_failures.is_none());
+        let mut h = HistoryView::new();
+        h.open_detail(&db, id);
+        assert!(h.wait_results(Duration::from_secs(10)));
+        let expected = Store::open(&db).unwrap().idle_failures(id).unwrap().expect("section");
+        assert_eq!(h.detail.as_ref().expect("detail").1.idle_failures.as_ref(), Some(&expected));
+        let lines = detail_lines(&h);
+        assert!(has(&lines, store::IdleFailures::HEADING), "{lines:?}");
+        assert!(has(&lines, "after 2 ms idle: no failures in 1 load window"), "{lines:?}");
+        assert!(has(&lines, "after 20 ms idle: 1 failure in 1 load window (1 verify)"), "{lines:?}");
+        let h_at = lines.iter().position(|l| l == store::IdleFailures::HEADING).unwrap();
+        assert!(h_at + 2 < lines.len() && lines[h_at + 1].starts_with("after 2 ms idle"), "{lines:?}");
+        let _ = std::fs::remove_file(&db);
+    }
+
+    #[test]
+    fn run_detail_without_a_schedule_shows_no_idle_failures() {
+        let db = temp_db();
+        let id = record_scheduled(&db, None);
+        let mut h = HistoryView::new();
+        h.open_detail(&db, id);
+        assert!(h.wait_results(Duration::from_secs(10)));
+        let d = &h.detail.as_ref().expect("detail").1;
+        assert!(d.idle_failures.is_none());
+        assert!(!d.warnings.iter().any(|w| w.starts_with("Results unavailable")), "{:?}", d.warnings);
+        let lines = detail_lines(&h);
+        assert!(!has(&lines, store::IdleFailures::HEADING), "{lines:?}");
+        let _ = std::fs::remove_file(&db);
+    }
+
     #[test]
     fn stale_results_job_is_ignored() {
         let db = temp_db();
@@ -2835,7 +2958,7 @@ mod tests {
         assert_eq!(d.results, expected_b);
         assert_eq!(d.results[0].values[0].value, 2000.0);
         // A finished job of another run is taken and reported, but changes nothing.
-        h.results_job = Some((a, std::thread::spawn(|| Ok(Vec::new()))));
+        h.results_job = Some((a, std::thread::spawn(|| Ok(DetailExtras::default()))));
         assert!(h.wait_results(Duration::from_secs(10)));
         assert!(!h.is_loading_results());
         assert_eq!(h.detail.as_ref().expect("detail").1.results, expected_b);
