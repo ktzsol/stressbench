@@ -414,6 +414,11 @@ pub(crate) fn run_once(
 /// longer than MAX_SUBMIT_MS. The estimate gates each ramp step and the last measurement is checked too, so a
 /// single-step calibration (inner <= 16) is guarded as well. Returns the dispatches per submit:
 /// (target_ms / ms).round().clamp(1, 4096).
+/// A tripped guard re-measures the iteration count that caused it once and keeps the lower value, because the device's
+/// first submit can be slow (driver/pipeline warm-up on the wall clock, idle clocks with timestamps); a genuinely
+/// too-slow setting trips twice and is refused. The final-guard retry deliberately re-runs a submit already measured
+/// over MAX_SUBMIT_MS (one retry only, bounded by the workload's submit timeout), while the estimate guard still blocks
+/// every x8 step before it is submitted.
 /// `settings` names the workload's own knobs that shorten one dispatch ("lower {settings}" in the error).
 /// `measure(iters)` returns the milliseconds of a 1-dispatch submit of `iters` iterations.
 pub(crate) fn calibrate(
@@ -426,7 +431,11 @@ pub(crate) fn calibrate(
     let mut ms = measure(iters)?;
     while iters < inner {
         let next = inner.min(iters.saturating_mul(8));
-        let est = ms * f64::from(next) / f64::from(iters);
+        let mut est = ms * f64::from(next) / f64::from(iters);
+        if est > MAX_SUBMIT_MS {
+            ms = ms.min(measure(iters)?);
+            est = ms * f64::from(next) / f64::from(iters);
+        }
         if est > MAX_SUBMIT_MS {
             return Err(WlError::new(
                 ErrorKind::Config,
@@ -438,6 +447,9 @@ pub(crate) fn calibrate(
         }
         ms = measure(next)?;
         iters = next;
+    }
+    if ms > MAX_SUBMIT_MS {
+        ms = ms.min(measure(iters)?);
     }
     if ms > MAX_SUBMIT_MS {
         return Err(WlError::new(
@@ -567,6 +579,7 @@ impl Workload for ChainWorkload {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::cell::Cell;
 
     #[test]
     fn fault_injection_detected() {
@@ -628,7 +641,8 @@ mod tests {
         assert_eq!(e.kind, ErrorKind::Config);
         assert!(e.message.contains("measured 300 ms"), "{}", e.message);
         assert!(e.message.contains("inner_iters=8"), "{}", e.message);
-        assert_eq!(calls, [8]);
+        // The tripped guard re-measures once before refusing.
+        assert_eq!(calls, [8, 8]);
         // Exactly MAX_SUBMIT_MS passes: (50 / 250).round() = 0, clamped to 1.
         let (r, calls) = drive(8, 50, |_| 250.0);
         assert_eq!(r.expect("250 ms is allowed"), 1);
@@ -657,7 +671,7 @@ mod tests {
         assert_eq!(e.kind, ErrorKind::Config);
         assert!(e.message.contains("measured 300 ms"), "{}", e.message);
         assert!(e.message.contains("inner_iters=1024"), "{}", e.message);
-        assert_eq!(calls, [16, 128, 1024]);
+        assert_eq!(calls, [16, 128, 1024, 1024]);
     }
 
     #[test]
@@ -667,7 +681,36 @@ mod tests {
         assert_eq!(e.kind, ErrorKind::Config);
         assert!(e.message.contains("estimated 320 ms"), "{}", e.message);
         assert!(e.message.contains("inner_iters=1024"), "{}", e.message);
-        assert_eq!(calls, [16, 128]);
+        assert_eq!(calls, [16, 128, 128]);
+    }
+
+    #[test]
+    fn calibrate_retries_a_slow_first_submit() {
+        // The first submit is inflated by warm-up (300 ms), the second is the real cost (40 ms).
+        let n = Cell::new(0u32);
+        let (r, calls) = drive_with(8, 100, "inner_iters, alu_steps or lanes", |_| {
+            n.set(n.get() + 1);
+            if n.get() == 1 { 300.0 } else { 40.0 }
+        });
+        assert_eq!(r.expect("the retry measures 40 ms"), 3);
+        assert_eq!(calls, [8, 8]);
+    }
+
+    #[test]
+    fn calibrate_retries_a_slow_first_ramp_step() {
+        // The first estimate (40 * 8 = 320 ms) trips only because of the inflated first measurement.
+        let n = Cell::new(0u32);
+        let (r, calls) = drive(1024, 50, |iters| {
+            n.set(n.get() + 1);
+            match iters {
+                16 if n.get() == 1 => 40.0,
+                16 => 0.5,
+                128 => 4.0,
+                _ => 30.0,
+            }
+        });
+        assert_eq!(r.expect("the retry measures 0.5 ms"), 2);
+        assert_eq!(calls, [16, 16, 128, 1024]);
     }
 
     #[test]

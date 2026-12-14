@@ -1,7 +1,7 @@
 //! Read-only NVIDIA core voltage through the undocumented NVAPI `NvAPI_GPU_ClientVoltRailsGetStatus` (the call
-//! LibreHardwareMonitor uses; NVML has no voltage API). `nvapi64.dll` is loaded by absolute path from System32 and only
-//! queried: nothing here ever sets or changes a GPU setting. On non-Windows every function returns
-//! [`NvapiError::Unsupported`].
+//! LibreHardwareMonitor uses; NVML has no voltage API). `nvapi64.dll` is loaded by absolute path from the Windows system
+//! directory (GetSystemDirectoryW) and only queried: nothing here ever sets or changes a GPU setting. On non-Windows
+//! every function returns [`NvapiError::Unsupported`].
 
 /// Why an NVAPI read failed.
 #[derive(Debug, Clone, thiserror::Error)]
@@ -113,7 +113,7 @@ mod imp {
 #[cfg(windows)]
 mod imp {
     use super::{NvapiError, NvapiGpu, VoltRails};
-    use std::ffi::{OsString, c_void};
+    use std::ffi::c_void;
     use std::os::windows::ffi::OsStrExt;
     use std::path::PathBuf;
     use std::sync::{Mutex, OnceLock};
@@ -168,9 +168,15 @@ mod imp {
         if code == 0 { Ok(()) } else { Err(NvapiError::Status { call, code }) }
     }
 
+    /// `nvapi64.dll` in the OS-reported system directory (GetSystemDirectoryW), not an environment-derived path.
+    pub(super) fn dll_path() -> Option<PathBuf> {
+        crate::system_directory().map(|d| d.join("nvapi64.dll"))
+    }
+
     fn load() -> Result<Api, NvapiError> {
-        let root = std::env::var_os("SystemRoot").unwrap_or_else(|| OsString::from("C:\\Windows"));
-        let path: PathBuf = PathBuf::from(root).join("System32").join("nvapi64.dll");
+        let Some(path) = dll_path() else {
+            return Err(NvapiError::Load("Windows system directory unavailable".into()));
+        };
         if !path.exists() {
             return Err(NvapiError::Load(format!("{} not found", path.display())));
         }
@@ -263,6 +269,15 @@ mod tests {
     fn nvapi_unsupported_off_windows() {
         assert!(matches!(gpus(), Err(NvapiError::Unsupported)));
         assert!(matches!(core_voltage(1), Err(NvapiError::Unsupported)));
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn nvapi_dll_path_is_in_system_directory() {
+        let p = imp::dll_path().expect("system directory");
+        let dir = crate::system_directory().expect("system directory");
+        assert_eq!(p.parent(), Some(dir.as_path()));
+        assert!(p.file_name().unwrap().eq_ignore_ascii_case("nvapi64.dll"), "{p:?}");
     }
 
     #[test]
