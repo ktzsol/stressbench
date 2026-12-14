@@ -2001,6 +2001,12 @@ struct Live {
     cooldown: Option<(u64, u64)>,
     /// (workload id, version, spec, resolved params) of the run, for its score.
     score_ctx: Option<(String, String, RunSpec, serde_json::Value)>,
+    /// First successful iteration of each worker after an idle (`idle_before`), for "Failures by preceding idle".
+    idle_marks: Vec<store::IdleMark>,
+    /// Verify failures and workload errors with the idle named in their suffix.
+    idle_fail: Vec<store::FailureMark>,
+    /// A hardware error that is not pre-existing was seen.
+    live_hw_error: bool,
 }
 
 #[derive(Clone, Copy)]
@@ -2152,6 +2158,14 @@ impl Live {
                     eprintln!("{}", workloads_mem::fallback_note());
                     self.lp_noted = true;
                 }
+                if let Some(m) = it.extra.iter().find(|m| m.name == engine::IDLE_BEFORE_METRIC) {
+                    self.idle_marks.push(store::IdleMark {
+                        repeat: it.repeat,
+                        worker: it.worker,
+                        t_ns: it.t_start_ns,
+                        ms: m.value,
+                    });
+                }
                 if it.extra.iter().any(|m| m.name.starts_with("result.")) {
                     store::merge_iteration_results(self.results.entry((it.repeat, it.worker)).or_default(), &it.extra);
                 }
@@ -2171,17 +2185,32 @@ impl Live {
                 self.iterations += 1;
                 self.window.push_back((Instant::now(), it.ops));
             }
-            RunEvent::VerifyFailed { repeat, worker, index, errors, detail, lp, .. } => {
+            RunEvent::VerifyFailed { repeat, worker, index, t_ns, errors, detail, lp } => {
                 self.errors += errors;
+                self.idle_fail.push(store::FailureMark {
+                    repeat: *repeat,
+                    worker: *worker,
+                    t_ns: *t_ns,
+                    kind: store::FailureKind::Verify,
+                    idle_ms: store::parse_idle_suffix(detail),
+                });
                 let on = lp.map(|l| format!(" on cpu {}:{}", l.group, l.number)).unwrap_or_default();
                 eprintln!("VERIFY FAILED rep {} worker {worker} iter {index}: {errors} error(s): {detail}{on}", repeat + 1);
             }
-            RunEvent::WorkloadError { repeat, worker, error, lp, .. } => {
+            RunEvent::WorkloadError { repeat, worker, t_ns, error, lp } => {
+                self.idle_fail.push(store::FailureMark {
+                    repeat: *repeat,
+                    worker: *worker,
+                    t_ns: *t_ns,
+                    kind: store::FailureKind::Workload,
+                    idle_ms: store::parse_idle_suffix(&error.message),
+                });
                 let on = lp.map(|l| format!(" on cpu {}:{}", l.group, l.number)).unwrap_or_default();
                 eprintln!("WORKLOAD ERROR rep {} worker {worker}: {error}{on}", repeat + 1);
             }
             RunEvent::AbortLimit { abort, .. } => eprintln!("ABORT: {}", abort.detail),
             RunEvent::HardwareError { error, .. } => {
+                self.live_hw_error |= !error.preexisting;
                 let prefix = if error.preexisting {
                     "HW (pre-existing)".to_string()
                 } else if error.counts() {
@@ -2260,6 +2289,23 @@ impl Live {
         for r in store::results_from_latest(&self.results) {
             println!("results (repeat {}):", r.repeat + 1);
             for l in r.lines() {
+                println!("  {l}");
+            }
+        }
+    }
+
+    /// The "Failures by preceding idle" section from what was seen live; None without a load schedule or without a
+    /// failure that carries an idle suffix.
+    fn idle_failures(&self) -> Option<store::IdleFailures> {
+        let (_, _, spec, _) = self.score_ctx.as_ref()?;
+        let schedule = &spec.load_schedule.as_ref()?.idle_ms;
+        store::idle_failures(schedule, &self.idle_marks, &self.idle_fail, self.live_hw_error)
+    }
+
+    fn print_idle_failures(&self) {
+        if let Some(f) = self.idle_failures() {
+            println!("{}:", store::IdleFailures::HEADING);
+            for l in f.lines() {
                 println!("  {l}");
             }
         }
@@ -2405,6 +2451,7 @@ impl Live {
         if let Some(f) = &s.failure {
             println!("failure: {f}");
         }
+        self.print_idle_failures();
         if let Some(a) = &s.abort {
             println!("aborted: {}", a.detail);
         }
@@ -3922,6 +3969,136 @@ mod tests {
         let r = store::results_from_latest(&one);
         let printed: Vec<String> = r[0].lines().iter().map(|l| format!("  {l}")).collect();
         assert_eq!(printed, vec!["  plateau_mibs = 3120.50 MiB/s", "  flag = 1.00"]);
+    }
+
+    /// Events of a run with the load schedule `schedule`: one worker, 3 idles; a verify failure in the window of the
+    /// 2nd mark (k = 1) and a workload error whose suffix matches no mark (k = 2).
+    fn idle_stream(schedule: Option<Vec<u64>>) -> Vec<engine::RunEvent> {
+        use engine::{IterationRecord, RunEvent, RunSpec};
+        use workload_api::{CONTRACT_VERSION, Descriptor, ErrorKind, Metric, Mode, Requirements, WlError, WorkloadClass};
+        const MS: u64 = 1_000_000;
+        let mut spec = RunSpec::new("cpu.mock", Mode::Bench);
+        spec.load_schedule = schedule.map(|idle_ms| LoadSchedule { load_ms: 250, idle_ms });
+        let it = |index: u64, t_ms: u64, idle: Option<f64>| {
+            RunEvent::Iteration(IterationRecord {
+                repeat: 0,
+                worker: 0,
+                index,
+                t_start_ns: t_ms * MS,
+                duration_ns: 10 * MS,
+                ops: 1,
+                bytes: 0,
+                extra: idle
+                    .map(|v| Metric { name: "idle_before".into(), unit: "ms".into(), value: v })
+                    .into_iter()
+                    .collect(),
+                lp: None,
+            })
+        };
+        vec![
+            RunEvent::Started {
+                run_id: uuid::Uuid::new_v4(),
+                started_at: chrono::Utc::now(),
+                spec,
+                descriptor: Descriptor {
+                    id: "cpu.mock".into(),
+                    version: "1".into(),
+                    class: WorkloadClass::Cpu,
+                    name: "mock".into(),
+                    description: "mock".into(),
+                    stresses: Vec::new(),
+                    params_schema: serde_json::json!({"type": "object"}),
+                    default_params: serde_json::json!({}),
+                    ops_unit: "ops".into(),
+                    requirements: Requirements::default(),
+                    contract_version: CONTRACT_VERSION,
+                },
+                resolved_params: serde_json::json!({}),
+                threads: 1,
+                channels: Vec::new(),
+                system: engine::SystemInfo::default(),
+                affinity: Vec::new(),
+                cycle: Vec::new(),
+            },
+            it(0, 10, None),
+            it(1, 100, Some(45.0)),
+            it(2, 200, Some(61.0)),
+            RunEvent::VerifyFailed {
+                repeat: 0,
+                worker: 0,
+                index: 2,
+                t_ns: 210 * MS,
+                errors: 2,
+                detail: "2 mismatches (load window after 61 ms idle)".into(),
+                lp: None,
+            },
+            RunEvent::WorkloadError {
+                repeat: 0,
+                worker: 0,
+                t_ns: 300 * MS,
+                error: WlError::new(ErrorKind::Internal, "worker panicked: x (load window after 70 ms idle)"),
+                lp: None,
+            },
+        ]
+    }
+
+    #[test]
+    fn live_idle_failures_are_counted_per_scheduled_idle_and_absent_without_a_schedule() {
+        let mut live = super::Live::default();
+        for ev in idle_stream(Some(vec![2, 20])) {
+            live.on_event(&ev);
+        }
+        let f = live.idle_failures().expect("section");
+        assert_eq!(store::IdleFailures::HEADING, "Failures by preceding idle");
+        assert_eq!(
+            f.lines(),
+            vec![
+                "after 2 ms idle: 1 failure in 2 load windows (1 workload error)",
+                "after 20 ms idle: 1 failure in 1 load window (1 verify)",
+            ]
+        );
+        live.print_idle_failures();
+
+        let mut live = super::Live::default();
+        for ev in idle_stream(None) {
+            live.on_event(&ev);
+        }
+        assert_eq!(live.idle_failures(), None);
+        assert!(super::Live::default().idle_failures().is_none());
+    }
+
+    #[test]
+    fn live_idle_failures_equal_the_stored_run_for_the_same_events() {
+        use engine::{RunEvent, RunStatus, RunSummary};
+        let events = idle_stream(Some(vec![2, 20]));
+        let mut live = super::Live::default();
+        let mut st = store::Store::open_in_memory().expect("store");
+        let mut rec = st.recorder();
+        let mut id = None;
+        for ev in &events {
+            live.on_event(ev);
+            if let Some(new) = rec.record(ev).expect("record") {
+                id = Some(new);
+            }
+        }
+        rec.record(&RunEvent::Finished(RunSummary {
+            status: RunStatus::CompletedWithErrors,
+            wall_ns: 1,
+            iterations: 3,
+            errors: 2,
+            repeats: Vec::new(),
+            failure: None,
+            hw_errors: 0,
+            hw_memory_errors: 0,
+            hw_sources: Vec::new(),
+            abort: None,
+            abandoned_workers: 0,
+        }))
+        .expect("finished");
+        rec.finish().expect("finish");
+        let stored = st.idle_failures(id.expect("run id")).expect("read").expect("stored section");
+        assert_eq!(live.idle_failures().expect("live section").lines(), stored.lines());
+        assert_eq!(live.idle_failures(), Some(stored));
     }
 
     #[test]

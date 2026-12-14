@@ -14,6 +14,10 @@ pub mod drift;
 mod frametime;
 pub use frametime::{FRAME_TIMES_NOTE, FRAME_TIMES_UNAVAILABLE, FrameTimes, is_scene_workload, runs_scene};
 pub mod link_health;
+mod idle_failures;
+pub use idle_failures::{
+    FailureKind, FailureMark, IdleFailureRow, IdleFailures, IdleMark, idle_failures, idle_label, parse_idle_suffix,
+};
 mod longitudinal;
 mod max_temp;
 pub use max_temp::MaxTemp;

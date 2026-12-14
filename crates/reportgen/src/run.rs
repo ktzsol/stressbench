@@ -288,6 +288,10 @@ pub(crate) fn run_body(r: &RunReport, system: bool) -> Vec<Block> {
             "{n} worker(s) did not stop and were abandoned; restart stressbench before the next run"
         )));
     }
+    if let Some(f) = &r.idle_failures {
+        b.push(Block::Heading(store::IdleFailures::HEADING.into()));
+        b.push(Block::List(f.lines()));
+    }
 
     if system {
         b.push(Block::Heading("System".into()));
@@ -793,6 +797,7 @@ mod tests {
             frame_times: None,
             frame_times_unavailable: false,
             results: Vec::new(),
+            idle_failures: None,
         };
         let md = crate::render_run(&r, crate::Format::Markdown, &crate::Meta::now());
         assert!(md.contains("## Thermal"), "{md}");
@@ -812,6 +817,36 @@ mod tests {
         r.thermal = None;
         let md = crate::render_run(&r, crate::Format::Markdown, &crate::Meta::now());
         assert!(!md.contains("## Thermal"), "{md}");
+    }
+
+    #[test]
+    fn idle_failures_section_follows_the_failure_warning() {
+        let mut r = rated_run("cpu.heat", "{}", &[1.0, 2.0]);
+        let md = crate::render_run(&r, crate::Format::Markdown, &crate::Meta::now());
+        assert!(!md.contains("Failures by preceding idle"), "{md}");
+        let failure = workload_api::WlError::new(workload_api::ErrorKind::Internal, "worker 0 stopped");
+        r.summary.as_mut().unwrap().failure = Some(failure);
+        r.idle_failures = Some(store::IdleFailures {
+            rows: vec![
+                store::IdleFailureRow { idle_ms: 2, windows: 3, verify: 0, workload: 0 },
+                store::IdleFailureRow { idle_ms: 2000, windows: 3, verify: 2, workload: 1 },
+            ],
+            without_idle: 1,
+            hardware_errors: false,
+        });
+        let md = crate::render_run(&r, crate::Format::Markdown, &crate::Meta::now());
+        assert!(md.contains("## Failures by preceding idle"), "{md}");
+        let at = |needle: &str| md.find(needle).unwrap_or_else(|| panic!("{needle} missing in {md}"));
+        assert!(at("Failure: Internal: worker 0 stopped") < at("## Failures by preceding idle"), "{md}");
+        assert!(at("## Failures by preceding idle") < at("## System"), "{md}");
+        assert!(at("after 2 ms idle: no failures in 3 load windows") > at("## Failures by preceding idle"), "{md}");
+        assert!(md.contains("after 2 s idle: 3 failures in 3 load windows (2 verify, 1 workload error)"), "{md}");
+        assert!(md.contains("no idle before (first load window or setup): 1 failure"), "{md}");
+        let html = crate::render_run(&r, crate::Format::Html, &crate::Meta::now());
+        assert!(html.contains("Failures by preceding idle"), "{html}");
+        r.idle_failures = None;
+        let md = crate::render_run(&r, crate::Format::Markdown, &crate::Meta::now());
+        assert!(!md.contains("Failures by preceding idle"), "{md}");
     }
 
     #[test]
@@ -898,6 +933,7 @@ mod tests {
             frame_times: None,
             frame_times_unavailable: false,
             results: Vec::new(),
+            idle_failures: None,
         };
         let md = crate::render_run(&r, crate::Format::Markdown, &crate::Meta::now());
         assert!(md.contains("Score") && md.contains(&nd.detail()), "{md}");
@@ -963,6 +999,7 @@ mod tests {
             frame_times: Some(ft),
             frame_times_unavailable: false,
             results: Vec::new(),
+            idle_failures: None,
         };
         let md = crate::render_run(&r, crate::Format::Markdown, &crate::Meta::now());
         assert!(md.contains("## Frame times"), "{md}");
@@ -1146,6 +1183,7 @@ mod tests {
             frame_times: None,
             frame_times_unavailable: false,
             results: Vec::new(),
+            idle_failures: None,
         }
     }
 
