@@ -79,6 +79,11 @@ All notable changes to Stressbench are documented here. The format follows Keep 
 - NVIDIA sensors: cumulative throttle-time counters per GPU (`nvml.gpu{N}_viol_*`, in ms) from NVML violation status,
   shown in the app as "GPU · Throttle time"; unsupported ones are left out. The Board Limit and Reliability
   clock-limit reasons are kept in `clock_reasons` and reported as new `limit_board` / `limit_reliability` flags.
+- "Failures by preceding idle" for runs with load transitions (idle↔load schedule): for each idle length, how many
+  verify failures and workload errors came in the load windows after that idle, out of how many windows. Failures in
+  the first load window or during setup are counted separately; hardware errors are not split by idle. It appears in
+  the end-of-run summary of `stressbench run` and `suite run`, in exported run and suite reports (HTML and Markdown)
+  and in the History run detail in the app. Databases and bundles from 0.3.0 show it with no conversion.
 - Built-in suites have titles: Quick, Overnight, Transitions and Thermal, shown in the app, CLI messages and suite
   reports. Their ids (`quick-check` and so on) and the `thermal-soak` label are unchanged. `suite list` shows the
   titles in a new Title column; `suite list --json` has a `title` key.
@@ -128,7 +133,8 @@ All notable changes to Stressbench are documented here. The format follows Keep 
   VRAM used as usage; both are still on the Graphs and Table pages.
 - The executables link the C runtime statically, so they no longer need the Visual C++ redistributable.
 - NVIDIA: `nvml.dll` is loaded only from the Windows system directory; the NVSMI-folder fallback for pre-DCH drivers
-  is gone.
+  is gone. The NVIDIA voltage reading loads `nvapi64.dll` from the folder Windows reports as its system directory,
+  instead of from an environment variable.
 - `storage.sustained` (version 0.2.0) writes its file once, then reads all of it back and checks it, outside the
   timing; its headline MiB/s is the write speed only. A timed or stress run ends when the file is written and checked.
   A run stopped before the file is fully written reports the speed of what it wrote, with `write_pass_complete = 0`.
@@ -138,7 +144,8 @@ All notable changes to Stressbench are documented here. The format follows Keep 
 - When link health says "not recorded", it says why.
 - GPU stress settings that would make one dispatch run longer than 250 ms are refused for small iteration counts too
   (for example `gpu.heat` at its default), instead of risking a GPU reset. `gpu.heat`'s "too slow" error names its own
-  settings: `inner_iters`, `alu_steps` or `lanes`.
+  settings: `inner_iters`, `alu_steps` or `lanes`. A slow first submit on the GPU no longer causes a false "exceeds
+  250 ms" settings error; a setting that is really too slow is still refused with the same message.
 - `cpu.heat`: guards around the narrow (H=4) FFT stage's optimisation barrier, plus an opt-in timing test that detects
   a compiler that defeats it. The engine's tests cover a worker thread that cannot be pinned to its core, at start and
   when moving to the next core in core-cycle mode. Machine code and scores are unchanged.
