@@ -38,6 +38,7 @@ Compression=lzma2
 SolidCompression=yes
 WizardStyle=modern
 UninstallDisplayIcon={app}\stressbench-gui.exe
+SetupIconFile={#RepoRoot}\crates\gui\assets\app-icon.ico
 CloseApplications=yes
 
 [Files]

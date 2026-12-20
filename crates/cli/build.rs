@@ -8,16 +8,29 @@ fn main() {
             .requested_execution_level(ExecutionLevel::RequireAdministrator)
             .remove_dependency("Microsoft.Windows.Common-Controls");
         embed_manifest(manifest).expect("unable to embed manifest");
+        // The icon lives next to its single source image in the gui crate.
+        let manifest_dir =
+            std::path::PathBuf::from(std::env::var_os("CARGO_MANIFEST_DIR").expect("CARGO_MANIFEST_DIR not set"));
+        let icon = manifest_dir.join("..").join("gui/assets/app-icon.ico");
         emit_version_info(
             "stressbench",
             "Stressbench command-line stress and benchmark tool",
             "stressbench.exe",
+            &icon,
         );
     }
 }
 
-/// Writes a VERSIONINFO .rc into OUT_DIR and links the compiled resource into `bin` only.
-fn emit_version_info(bin: &str, description: &str, original_filename: &str) {
+/// Writes an icon + VERSIONINFO .rc into OUT_DIR and links the compiled resource into `bin` only.
+fn emit_version_info(bin: &str, description: &str, original_filename: &str, icon: &std::path::Path) {
+    println!("cargo:rerun-if-changed={}", icon.display());
+    if !icon.is_file() {
+        panic!(
+            "application icon not found: {} (restore it from git or run `cargo run -p gui --example make_icon`)",
+            icon.display()
+        );
+    }
+    let icon_rc = icon.display().to_string().replace('\\', "\\\\");
     let part = |name: &str| -> u16 {
         std::env::var(name)
             .unwrap_or_else(|_| panic!("{name} not set"))
@@ -31,7 +44,8 @@ fn emit_version_info(bin: &str, description: &str, original_filename: &str) {
     );
     let version = std::env::var("CARGO_PKG_VERSION").expect("CARGO_PKG_VERSION not set");
     let rc = format!(
-        "1 VERSIONINFO\n\
+        "1 ICON \"{icon_rc}\"\n\
+         1 VERSIONINFO\n\
          FILEVERSION {major},{minor},{patch},0\n\
          PRODUCTVERSION {major},{minor},{patch},0\n\
          FILEFLAGSMASK 0x3f\n\

@@ -55,11 +55,16 @@ fn main() {
     notices.extend(st.notices);
     let labels = st.labels;
     let ctrl = RunController::new(st.registry);
+    let mut viewport = egui::ViewportBuilder::default()
+        .with_inner_size([1400.0, 900.0])
+        .with_min_inner_size([960.0, 600.0])
+        .with_title("Stressbench");
+    match gui::app_icon::window_icon() {
+        Ok(icon) => viewport = viewport.with_icon(icon),
+        Err(e) => eprintln!("app icon: {e}"),
+    }
     let opts = eframe::NativeOptions {
-        viewport: egui::ViewportBuilder::default()
-            .with_inner_size([1400.0, 900.0])
-            .with_min_inner_size([960.0, 600.0])
-            .with_title("Stressbench"),
+        viewport,
         ..Default::default()
     };
     if let Err(e) = eframe::run_native(
