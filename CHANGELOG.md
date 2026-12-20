@@ -5,6 +5,13 @@ All notable changes to Stressbench are documented here. The format follows Keep 
 
 ## [Unreleased]
 
+### Added
+
+- Run view: a Sensors menu on the Graphs and Table pages shows or hides each sensor type on both pages at once (for
+  example only the CPU's active and effective clock), with 'Show all' and 'Hide all'. The choice is remembered across
+  restarts (`hidden_sensors` in `gui-settings.json`) and changes only what is drawn: recording, stored runs, the
+  headline figures, the Overview and reports are unaffected.
+
 ### Changed
 
 - Stress page: each part's workload list and its Cycle follow a fixed order instead of the order of the internal

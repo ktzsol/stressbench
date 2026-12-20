@@ -77,6 +77,9 @@ pub struct GuiSettings {
     /// Workload ids (gpu.raster, gpu.ray) whose "Show window" is ticked; sorted, no duplicates. Unknown ids are
     /// ignored.
     pub show_window: Vec<String>,
+    /// Sensor types hidden on the run view's Graphs and Table pages (keys of `monitor::sensor_key`); sorted, no
+    /// duplicates. A list, not a map: `merge_fields` only loads keys the default object has.
+    pub hidden_sensors: Vec<String>,
     /// Bench page "Stop on error" checkbox; default on.
     pub bench_stop_on_error: bool,
     /// Hardware part whose "Cycle" entry was selected on the Stress page ("cpu", "memory", "gpu" or "storage"); None
@@ -211,6 +214,7 @@ impl Default for GuiSettings {
             idle_before_secs: 120,
             cooldown_secs: 300,
             show_window: Vec::new(),
+            hidden_sensors: Vec::new(),
             bench_stop_on_error: true,
             stress_cycle_part: None,
             stress_cycle_count: crate::cycle::DEFAULT_COUNT,
@@ -218,6 +222,11 @@ impl Default for GuiSettings {
         }
     }
 }
+
+/// Longest accepted hidden-sensor key, in bytes.
+const MAX_SENSOR_KEY_LEN: usize = 96;
+/// Most hidden-sensor keys kept.
+const MAX_HIDDEN_SENSORS: usize = 256;
 
 impl GuiSettings {
     /// Clamps values to the UI ranges.
@@ -245,6 +254,11 @@ impl GuiSettings {
         self.cooldown_secs = self.cooldown_secs.min(3600);
         self.show_window.sort();
         self.show_window.dedup();
+        // Keys of sensors this machine does not have stay (a GPU choice survives a CPU run).
+        self.hidden_sensors.retain(|k| !k.is_empty() && k.len() <= MAX_SENSOR_KEY_LEN);
+        self.hidden_sensors.sort();
+        self.hidden_sensors.dedup();
+        self.hidden_sensors.truncate(MAX_HIDDEN_SENSORS);
         self.stress_cycle_count = self.stress_cycle_count.clamp(1, crate::cycle::MAX_COUNT);
         self.stress_cycle_secs = self.stress_cycle_secs.clamp(1, 86_400);
         self
@@ -536,6 +550,60 @@ mod tests {
             assert_eq!(l.settings.duration_secs, 70, "{text}");
             assert!(l.settings.show_window.is_empty(), "{text}");
             assert_eq!(l.dropped, vec!["show_window".to_string()], "{text}");
+            let _ = std::fs::remove_dir_all(&dir);
+        }
+    }
+
+    #[test]
+    fn hidden_sensors_round_trip_are_cleaned_and_load_from_old_files() {
+        let dir = temp_dir();
+        let path = dir.join("gui-settings.json");
+        let s = GuiSettings { hidden_sensors: vec!["cpu/ClockMhz/MHz/active_clock".into()], ..GuiSettings::default() };
+        save(&path, &s).unwrap();
+        assert_eq!(loaded(&path).hidden_sensors, ["cpu/ClockMhz/MHz/active_clock"]);
+        assert_eq!(loaded(&path), s);
+        let _ = std::fs::remove_dir_all(&dir);
+        // Sorted, no duplicates, no empty or overlong key; keys of sensors the machine lacks stay.
+        let long = "x".repeat(97);
+        let ok = "y".repeat(96);
+        let messy = GuiSettings {
+            hidden_sensors: vec![
+                "gpu/PowerW/W/power".into(),
+                String::new(),
+                "cpu/ClockMhz/MHz/active_clock".into(),
+                long,
+                "gpu/PowerW/W/power".into(),
+                ok.clone(),
+            ],
+            ..GuiSettings::default()
+        };
+        assert_eq!(
+            messy.sanitized().hidden_sensors,
+            ["cpu/ClockMhz/MHz/active_clock".to_string(), "gpu/PowerW/W/power".to_string(), ok]
+        );
+        let keys = (0..300).map(|i| format!("k{i:03}")).collect();
+        let kept = GuiSettings { hidden_sensors: keys, ..GuiSettings::default() }.sanitized().hidden_sensors;
+        assert_eq!((kept.len(), kept[0].as_str(), kept[255].as_str()), (256, "k000", "k255"));
+        // An old file has no such key.
+        let (dir, r) = load_text(r#"{"version":1,"duration_secs":60}"#);
+        let l = r.unwrap().unwrap();
+        assert!(l.settings.hidden_sensors.is_empty() && l.dropped.is_empty(), "{l:?}");
+        let _ = std::fs::remove_dir_all(&dir);
+        assert!(GuiSettings::default().hidden_sensors.is_empty());
+    }
+
+    #[test]
+    fn a_bad_hidden_sensors_drops_only_that_field() {
+        let bad = [
+            r#"{"hidden_sensors": ["gpu/PowerW/W/power", 7], "duration_secs": 70}"#,
+            r#"{"hidden_sensors": 5, "duration_secs": 70}"#,
+        ];
+        for text in bad {
+            let (dir, r) = load_text(text);
+            let l = r.unwrap().unwrap();
+            assert_eq!(l.settings.duration_secs, 70, "{text}");
+            assert!(l.settings.hidden_sensors.is_empty(), "{text}");
+            assert_eq!(l.dropped, vec!["hidden_sensors".to_string()], "{text}");
             let _ = std::fs::remove_dir_all(&dir);
         }
     }

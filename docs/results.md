@@ -125,6 +125,17 @@ When a run loads more than one hardware part (`sys.power`), the Overview's senso
 page show the sensors in one block per part, the CPU first and then the GPU, each block ordered by sensor type as
 before. A run that loads one part looks as before.
 
+The Graphs and Table pages have a Sensors menu in the tab row, next to the Log tab. It lists every sensor type of the
+run (clock, effective clock, temperature, power and so on, under a CPU or GPU label when its sensors belong to more than
+one part) with a checkbox. Unticking a type hides it on both pages at once: its graph card on Graphs and its rows on
+Table (a table section with no visible row is left out). "Hide all" and "Show all" at the top of the menu change every
+type in one click; for example "Hide all" followed by ticking the CPU's active clock and effective clock leaves just
+those two. The menu stays open while you tick boxes. Its button reads "Sensors (N hidden)" while the run has N hidden types. The choice
+only changes what these two pages draw: recording, stored runs, the headline figures, the Overview page, reports and
+the command line are unaffected, and the Table's "Workload" section stays. It is remembered across restarts as
+`hidden_sensors` in `gui-settings.json` and applies to the next run too, for the sensor types that run has. If every
+type is hidden, the pages say so and point to "Show all".
+
 ## Looking at runs
 
 ```

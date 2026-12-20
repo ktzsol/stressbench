@@ -225,6 +225,8 @@ pub struct GuiApp {
     window: WindowChoice,
     /// Page of the live monitor (never persisted).
     monitor_page: monitor::MonitorPage,
+    /// Sensor types hidden on the run view's Graphs and Table pages; saved in the settings.
+    hidden_sensors: monitor::HiddenSensors,
     last_error: Option<String>,
     /// The page `last_error` belongs to: the error of a failed Start is shown under that page's action bar only.
     last_error_page: View,
@@ -713,6 +715,7 @@ impl GuiApp {
             db_path: default_db_path(),
             window: WindowChoice::Min1,
             monitor_page: monitor::MonitorPage::default(),
+            hidden_sensors: monitor::HiddenSensors::default(),
             last_error,
             last_error_page: View::Stress,
             scratch: Vec::new(),
@@ -812,6 +815,7 @@ impl GuiApp {
                 f.value = FieldValue::Bool(true);
             }
         }
+        self.hidden_sensors = monitor::HiddenSensors::from_keys(s.hidden_sensors.iter().cloned());
         self.bench.stop_on_error = s.bench_stop_on_error;
         self.settings_path = Some(path);
         self.saved = Some(self.settings_snapshot());
@@ -1012,6 +1016,7 @@ impl GuiApp {
             run_kind: self.run_kind,
             suite_name: self.suites.get(self.selected_suite).map(|l| l.def.name.clone()),
             show_window: self.show_window_ids(),
+            hidden_sensors: self.hidden_sensors.keys(),
             bench_stop_on_error: self.bench.stop_on_error,
         }
     }
@@ -1466,7 +1471,14 @@ impl GuiApp {
             }
             if let Some(live) = &live {
                 let guard = lock_live(live);
-                monitor::ui(ui, &guard, &mut self.monitor_page, &mut self.window, &mut self.scratch);
+                monitor::ui(
+                    ui,
+                    &guard,
+                    &mut self.monitor_page,
+                    &mut self.window,
+                    &mut self.hidden_sensors,
+                    &mut self.scratch,
+                );
             }
         });
     }
@@ -1486,7 +1498,14 @@ impl GuiApp {
             }
             if let Some(live) = self.ctrl.live() {
                 let guard = lock_live(&live);
-                monitor::ui(ui, &guard, &mut self.monitor_page, &mut self.window, &mut self.scratch);
+                monitor::ui(
+                    ui,
+                    &guard,
+                    &mut self.monitor_page,
+                    &mut self.window,
+                    &mut self.hidden_sensors,
+                    &mut self.scratch,
+                );
             }
         });
     }
@@ -3736,7 +3755,14 @@ mod tests {
         }));
         let mut a = app();
         let lines = page_text(1400.0, |ui| {
-            crate::monitor::ui(ui, &live, &mut a.monitor_page, &mut a.window, &mut a.scratch);
+            crate::monitor::ui(
+                ui,
+                &live,
+                &mut a.monitor_page,
+                &mut a.window,
+                &mut a.hidden_sensors,
+                &mut a.scratch,
+            );
         });
         assert!(lines.iter().any(|l| l.contains("Stopped on error: verify failed:")), "{lines:?}");
         assert!(lines.iter().any(|l| l.contains("Failed")), "{lines:?}");
@@ -4614,6 +4640,32 @@ mod tests {
         assert_eq!(a.settings_snapshot().show_window, ["gpu.raster", "gpu.ray"]);
         set_field(&mut a, "gpu.raster", "visible", FieldValue::Bool(false));
         assert_eq!(a.settings_snapshot().show_window, ["gpu.ray"]);
+        a.ctrl.shutdown();
+    }
+
+    #[test]
+    fn hidden_sensors_are_restored_snapshotted_and_saved_when_they_change() {
+        let mut d = app();
+        assert!(d.hidden_sensors.is_empty());
+        assert!(d.settings_snapshot().hidden_sensors.is_empty());
+        d.ctrl.shutdown();
+        let path = temp_settings_path();
+        let gs = GuiSettings {
+            hidden_sensors: vec!["gpu/PowerW/W/power".into(), "cpu/ClockMhz/MHz/active_clock".into()],
+            ..GuiSettings::default()
+        };
+        let mut a = app().with_settings(gs, path.clone());
+        assert_eq!(a.hidden_sensors.keys(), ["cpu/ClockMhz/MHz/active_clock", "gpu/PowerW/W/power"]);
+        assert_eq!(a.settings_snapshot().hidden_sensors, ["cpu/ClockMhz/MHz/active_clock", "gpu/PowerW/W/power"]);
+        assert!(!path.exists());
+        assert_eq!(a.saved, Some(a.settings_snapshot()), "a restore does not mark the settings changed");
+        // A change in the menu changes the snapshot, which is what gets a save going.
+        a.hidden_sensors.set_hidden("cpu/EffectiveClockMhz/MHz/eff_clock", true);
+        assert_ne!(a.saved, Some(a.settings_snapshot()));
+        assert_eq!(a.settings_snapshot().hidden_sensors.len(), 3);
+        a.hidden_sensors.show_all();
+        assert!(a.settings_snapshot().hidden_sensors.is_empty());
+        assert_ne!(a.saved, Some(a.settings_snapshot()));
         a.ctrl.shutdown();
     }
 

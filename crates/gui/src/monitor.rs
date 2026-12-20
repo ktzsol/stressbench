@@ -335,6 +335,66 @@ pub(crate) fn sort_by_part(groups: &mut [ChartGroup]) {
     groups.sort_by_key(|g| part_of(&g.provider));
 }
 
+/// Key text of a part in a sensor key.
+fn part_key(p: Part) -> &'static str {
+    match p {
+        Part::Cpu => "cpu",
+        Part::Gpu => "gpu",
+        Part::Other => "other",
+    }
+}
+
+/// Key of a group's sensor type for the visibility toggles: "<part>/<kind:?>/<unit>/<role>", part = "cpu" | "gpu" |
+/// "other" (from `part_of(&g.provider)`), e.g. "cpu/ClockMhz/MHz/active_clock", "gpu/TemperatureC/C/temp",
+/// "cpu/Counter/ms/" (a group that is not split by role has an empty role). No provider in it: a choice made on an
+/// AMD CPU holds on an Intel one where the role names match.
+pub(crate) fn sensor_key(g: &ChartGroup) -> String {
+    format!("{}/{:?}/{}/{}", part_key(part_of(&g.provider)), g.kind, g.unit, g.role)
+}
+
+/// Sensor types hidden on the Graphs and Table pages. Drawing only.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub(crate) struct HiddenSensors {
+    keys: std::collections::BTreeSet<String>,
+}
+
+impl HiddenSensors {
+    pub(crate) fn from_keys(keys: impl IntoIterator<Item = String>) -> Self {
+        Self { keys: keys.into_iter().collect() }
+    }
+
+    /// The hidden keys, sorted, no duplicates.
+    pub(crate) fn keys(&self) -> Vec<String> {
+        self.keys.iter().cloned().collect()
+    }
+
+    pub(crate) fn is_empty(&self) -> bool {
+        self.keys.is_empty()
+    }
+
+    pub(crate) fn is_hidden(&self, g: &ChartGroup) -> bool {
+        self.has(&sensor_key(g))
+    }
+
+    /// Whether `key` is hidden.
+    fn has(&self, key: &str) -> bool {
+        self.keys.contains(key)
+    }
+
+    pub(crate) fn set_hidden(&mut self, key: &str, hidden: bool) {
+        if hidden {
+            self.keys.insert(key.to_string());
+        } else {
+            self.keys.remove(key);
+        }
+    }
+
+    /// Shows everything: removes every key, also keys of sensors the current run does not have.
+    pub(crate) fn show_all(&mut self) {
+        self.keys.clear();
+    }
+}
+
 /// The runs of consecutive equal parts of a list already sorted by part, as index ranges in order.
 fn part_runs(parts: impl Iterator<Item = Part>) -> Vec<(Part, std::ops::Range<usize>)> {
     let mut runs: Vec<(Part, std::ops::Range<usize>)> = Vec::new();
@@ -656,9 +716,28 @@ struct View<'a> {
     missing: Option<&'a Notice>,
     /// Set when the run has no sensor series at all.
     no_sensors: Option<&'a Notice>,
+    /// What the run has before the visibility filter of the Graphs and Table pages.
+    had: Had,
     scratch: &'a [Vec<PlotPoint>],
     x: (f64, f64),
 }
+
+/// What a run's group lists held before hidden sensor types were taken out of them for the Graphs and Table pages: a
+/// page tests these, not the filtered lists, for "this run has nothing relevant" and "nothing to graph".
+#[derive(Clone, Copy)]
+struct Had {
+    /// The relevant list was not empty.
+    relevant: bool,
+    /// The relevant list had a group plotted on the Graphs page.
+    relevant_graphs: bool,
+    /// The other list was not empty.
+    other: bool,
+    /// The other list had a group plotted on the Graphs page.
+    other_graphs: bool,
+}
+
+/// The line shown where a non-empty list of sensors is hidden completely.
+const ALL_HIDDEN: &str = "All sensor types are hidden. Use Sensors, Show all.";
 
 /// Scratch slot of the first aggregate line of aggregate `a`; slot 0 is throughput, 1..=n are the series.
 fn agg_slot(live: &LiveRun, a: usize) -> usize {
@@ -1299,19 +1378,20 @@ fn graphs(ui: &mut egui::Ui, v: &View<'_>, n: usize) {
     if let Some(m) = v.missing {
         notice(ui, m);
     }
+    // `v.groups` and `v.other` hold the visible groups; "nothing relevant" is decided on what the run had.
     let graphs: Vec<&ChartGroup> = v.groups.iter().filter(|g| g.graph).collect();
     let other: Vec<&ChartGroup> = v.other.iter().filter(|g| g.graph).collect();
-    if v.groups.is_empty() {
+    if !v.had.relevant {
         // Nothing relevant: show what exists rather than a collapsed section under an empty page.
         if other.is_empty() {
-            ui.weak("Nothing to graph");
+            ui.weak(if v.had.other_graphs { ALL_HIDDEN } else { "Nothing to graph" });
         } else {
             graph_blocks(ui, v, n, &other);
         }
         return;
     }
     if graphs.is_empty() {
-        ui.weak("Nothing to graph");
+        ui.weak(if v.had.relevant_graphs { ALL_HIDDEN } else { "Nothing to graph" });
     } else {
         graph_blocks(ui, v, n, &graphs);
     }
@@ -1351,8 +1431,10 @@ fn table(
     live: &LiveRun,
     groups: &[ChartGroup],
     other: &[ChartGroup],
+    had: Had,
     notes: [Option<&Notice>; 2],
 ) {
+    // `groups` and `other` hold the visible groups; "nothing relevant" is decided on what the run had.
     // A benchmark's summed rate adds different units: its only workload row would be that rate, so there is no section.
     if !analysis::bench::is_benchmark(&live.workload_id) {
         egui::CollapsingHeader::new("Workload").id_salt("table-workload").default_open(true).show(ui, |ui| {
@@ -1370,11 +1452,19 @@ fn table(
     for n in notes.into_iter().flatten() {
         notice(ui, n);
     }
-    if groups.is_empty() {
-        table_blocks(ui, live, other);
+    if !had.relevant {
+        if other.is_empty() && had.other {
+            ui.weak(ALL_HIDDEN);
+        } else {
+            table_blocks(ui, live, other);
+        }
         return;
     }
-    table_blocks(ui, live, groups);
+    if groups.is_empty() {
+        ui.weak(ALL_HIDDEN);
+    } else {
+        table_blocks(ui, live, groups);
+    }
     if !other.is_empty() {
         let refs: Vec<&ChartGroup> = other.iter().collect();
         egui::CollapsingHeader::new(format!("Other sensors ({})", sensor_count(&refs)))
@@ -1477,22 +1567,97 @@ fn fill_scratch(
     }
 }
 
-/// Draws the monitor for `live`: header, page tabs and the selected page.
+/// The sensor types of a run for the Sensors menu: (part, key, title) of each distinct `sensor_key` over the relevant
+/// and the other groups (each part-sorted, then stable-sorted by part overall), titled like the first group that has
+/// the key.
+fn sensor_entries(groups: &[ChartGroup], other: &[ChartGroup]) -> Vec<(Part, String, String)> {
+    let mut all: Vec<&ChartGroup> = groups.iter().chain(other).collect();
+    all.sort_by_key(|g| part_of(&g.provider));
+    let mut entries: Vec<(Part, String, String)> = Vec::new();
+    for g in all {
+        let key = sensor_key(g);
+        if !entries.iter().any(|e| e.1 == key) {
+            entries.push((part_of(&g.provider), key, g.title.clone()));
+        }
+    }
+    entries
+}
+
+/// Body of the Sensors menu: "Show all" and "Hide all", then one checkbox per sensor type (ticked = drawn), with a
+/// part label before each part's entries when the entries span more than one part.
+fn sensor_menu_body(ui: &mut egui::Ui, entries: &[(Part, String, String)], hidden: &mut HiddenSensors) {
+    ui.horizontal(|ui| {
+        if ui.add_enabled(!hidden.is_empty(), egui::Button::new("Show all")).clicked() {
+            hidden.show_all();
+        }
+        let some_visible = entries.iter().any(|(_, key, _)| !hidden.has(key));
+        if ui.add_enabled(some_visible, egui::Button::new("Hide all")).clicked() {
+            for (_, key, _) in entries {
+                hidden.set_hidden(key, true);
+            }
+        }
+    });
+    let several_parts = entries.iter().any(|e| e.0 != entries[0].0);
+    egui::ScrollArea::vertical().max_height(420.0).show(ui, |ui| {
+        let mut last = None;
+        for (part, key, title) in entries {
+            if several_parts && last != Some(*part) {
+                ui.label(RichText::new(part_label(*part)).strong());
+            }
+            last = Some(*part);
+            let mut visible = !hidden.has(key);
+            if ui.checkbox(&mut visible, title.as_str()).changed() {
+                hidden.set_hidden(key, !visible);
+            }
+        }
+    });
+}
+
+/// Draws the monitor for `live`: header, page tabs and the selected page. `hidden` sensor types are left out of the
+/// Graphs and Table pages (the Sensors menu changes it); nothing else reads it.
 pub(crate) fn ui(
     ui: &mut egui::Ui,
     live: &LiveRun,
     page: &mut MonitorPage,
     window: &mut WindowChoice,
+    hidden: &mut HiddenSensors,
     scratch: &mut Vec<Vec<PlotPoint>>,
 ) {
     let score = live.score();
     header(ui, live, score.as_ref());
     ui.add_space(4.0);
+    let descs: Vec<&ChannelDesc> = live.series.iter().map(|s| &s.desc).collect();
+    let relevant = relevant_providers(live.workload_class, &live.workload_id);
+    // Aggregates are looked up by group id, so splitting the groups leaves them untouched.
+    let (mut groups, mut other) = split_relevant(chart_groups(&descs), &descs, relevant);
+    // One block per hardware part (CPU, then GPU) on every sensor view; one part keeps today's order (stable sort).
+    sort_by_part(&mut groups);
+    sort_by_part(&mut other);
+    let missing = missing_notice(relevant, !groups.is_empty(), !descs.is_empty(), &live.notes);
+    let no_sensors = no_sensors_notice(live.spec.is_some(), !descs.is_empty(), relevant, &live.notes);
+    let had = Had {
+        relevant: !groups.is_empty(),
+        relevant_graphs: groups.iter().any(|g| g.graph),
+        other: !other.is_empty(),
+        other_graphs: other.iter().any(|g| g.graph),
+    };
+    let entries = sensor_entries(&groups, &other);
     ui.horizontal(|ui| {
         ui.selectable_value(page, MonitorPage::Overview, "Overview");
         ui.selectable_value(page, MonitorPage::Graphs, "Graphs");
         ui.selectable_value(page, MonitorPage::Table, "Table");
         ui.selectable_value(page, MonitorPage::Log, "Log");
+        if matches!(*page, MonitorPage::Graphs | MonitorPage::Table) && !entries.is_empty() {
+            ui.separator();
+            let n = entries.iter().filter(|e| hidden.has(&e.1)).count();
+            let text = if n == 0 { "Sensors".to_string() } else { format!("Sensors ({n} hidden)") };
+            // Stays open while boxes are ticked; a click outside closes it.
+            let config = egui::containers::menu::MenuConfig::new()
+                .close_behavior(egui::PopupCloseBehavior::CloseOnClickOutside);
+            egui::containers::menu::MenuButton::new(text)
+                .config(config)
+                .ui(ui, |ui| sensor_menu_body(ui, &entries, hidden));
+        }
         if matches!(page, MonitorPage::Overview | MonitorPage::Graphs) {
             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                 ui.selectable_value(window, WindowChoice::All, "All");
@@ -1505,15 +1670,11 @@ pub(crate) fn ui(
     });
     ui.separator();
 
-    let descs: Vec<&ChannelDesc> = live.series.iter().map(|s| &s.desc).collect();
-    let relevant = relevant_providers(live.workload_class, &live.workload_id);
-    // Aggregates are looked up by group id, so splitting the groups leaves them untouched.
-    let (mut groups, mut other) = split_relevant(chart_groups(&descs), &descs, relevant);
-    // One block per hardware part (CPU, then GPU) on every sensor view; one part keeps today's order (stable sort).
-    sort_by_part(&mut groups);
-    sort_by_part(&mut other);
-    let missing = missing_notice(relevant, !groups.is_empty(), !descs.is_empty(), &live.notes);
-    let no_sensors = no_sensors_notice(live.spec.is_some(), !descs.is_empty(), relevant, &live.notes);
+    // The Overview keeps every sensor; the Graphs and Table pages draw (and decimate) only the visible ones.
+    if matches!(*page, MonitorPage::Graphs | MonitorPage::Table) {
+        groups.retain(|g| !hidden.is_hidden(g));
+        other.retain(|g| !hidden.is_hidden(g));
+    }
     let salt = match *page {
         MonitorPage::Overview => "monitor-overview",
         MonitorPage::Graphs => "monitor-graphs",
@@ -1548,6 +1709,7 @@ pub(crate) fn ui(
                     other: &other,
                     missing: missing.as_ref(),
                     no_sensors: no_sensors.as_ref(),
+                    had,
                     scratch,
                     x,
                 };
@@ -1557,7 +1719,7 @@ pub(crate) fn ui(
                     graphs(ui, &v, n);
                 }
             }
-            MonitorPage::Table => table(ui, live, &groups, &other, [missing.as_ref(), no_sensors.as_ref()]),
+            MonitorPage::Table => table(ui, live, &groups, &other, had, [missing.as_ref(), no_sensors.as_ref()]),
             MonitorPage::Log => log(ui, live),
         });
 }
@@ -2383,8 +2545,10 @@ mod tests {
                         ..Default::default()
                     };
                     for _ in 0..2 {
-                        ctx.run_ui(input.clone(), |u| ui(u, &live, &mut page, &mut window, &mut scratch))
-                            .drop_without_applying_deltas();
+                        ctx.run_ui(input.clone(), |u| {
+                            ui(u, &live, &mut page, &mut window, &mut HiddenSensors::default(), &mut scratch)
+                        })
+                        .drop_without_applying_deltas();
                     }
                 }
             }
@@ -2805,7 +2969,8 @@ mod tests {
 
     fn page_lines(live: &LiveRun, page: MonitorPage, width: f32) -> Vec<String> {
         let (mut scratch, mut window, mut page) = (Vec::new(), WindowChoice::All, page);
-        test_text::rendered_lines(width, |u| ui(u, live, &mut page, &mut window, &mut scratch))
+        let mut hidden = HiddenSensors::default();
+        test_text::rendered_lines(width, |u| ui(u, live, &mut page, &mut window, &mut hidden, &mut scratch))
     }
 
     fn has(lines: &[String], text: &str) -> bool {
@@ -3956,5 +4121,315 @@ mod tests {
         let parts: Vec<Part> = g.iter().map(|g| part_of(&g.provider)).collect();
         let runs = part_runs(parts.into_iter());
         assert_eq!(runs.iter().map(|r| r.0).collect::<Vec<_>>(), [Part::Cpu, Part::Gpu, Part::Other]);
+    }
+
+    // ---- the Sensors menu (hidden sensor types) ----
+
+    fn group_with(channels: &[ChannelDesc], kind: ChannelKind, role: &str) -> ChartGroup {
+        groups(channels).into_iter().find(|g| g.kind == kind && g.role == role).unwrap_or_else(|| panic!("{role}"))
+    }
+
+    const ACTIVE: &str = "cpu/ClockMhz/MHz/active_clock";
+    const EFFECTIVE: &str = "cpu/EffectiveClockMhz/MHz/eff_clock";
+
+    #[test]
+    fn sensor_keys_name_part_kind_unit_and_role_but_no_provider() {
+        let amd = group_with(&amd_channels(), ChannelKind::ClockMhz, "active_clock");
+        assert_eq!(sensor_key(&amd), ACTIVE);
+        let gpu = group_with(&nvml_channels(), ChannelKind::TemperatureC, "temp");
+        assert_eq!(sensor_key(&gpu), "gpu/TemperatureC/C/temp");
+        // A group that is not split by role has an empty role.
+        let counter = groups(&[ch("amd.stall", "ms", ChannelKind::Counter)]).remove(0);
+        assert!(!counter.graph);
+        assert_eq!(sensor_key(&counter), "cpu/Counter/ms/");
+        let other = groups(&[ch("plugin.x_clock", "MHz", ChannelKind::ClockMhz)]).remove(0);
+        assert_eq!(sensor_key(&other), "other/ClockMhz/MHz/x_clock");
+        // The same sensor type of an AMD and an Intel CPU has one key.
+        let intel = group_with(&intel_channels(), ChannelKind::ClockMhz, "active_clock");
+        assert_ne!(amd.provider, intel.provider);
+        assert_eq!(sensor_key(&amd), sensor_key(&intel));
+    }
+
+    #[test]
+    fn hidden_sensors_set_unset_show_all_and_sorted_keys() {
+        let mut h = HiddenSensors::default();
+        assert!(h.is_empty() && h.keys().is_empty());
+        let active = group_with(&amd_channels(), ChannelKind::ClockMhz, "active_clock");
+        let temp = group_with(&amd_channels(), ChannelKind::TemperatureC, "tctl");
+        assert!(!h.is_hidden(&active));
+        h.set_hidden("gpu/PowerW/W/power", true);
+        h.set_hidden(ACTIVE, true);
+        h.set_hidden(ACTIVE, true);
+        assert!(h.is_hidden(&active) && !h.is_hidden(&temp), "{h:?}");
+        assert_eq!(h.keys(), [ACTIVE, "gpu/PowerW/W/power"]);
+        h.set_hidden(ACTIVE, false);
+        assert!(!h.is_hidden(&active) && !h.is_empty());
+        assert_eq!(h.keys(), ["gpu/PowerW/W/power"]);
+        // Show all removes keys of sensors this run does not have as well.
+        h.show_all();
+        assert!(h.is_empty() && h.keys().is_empty());
+        let from = HiddenSensors::from_keys(["b".to_string(), "a".to_string(), "b".to_string()]);
+        assert_eq!(from.keys(), ["a", "b"]);
+    }
+
+    fn page_with(live: &LiveRun, page: MonitorPage, hidden: &HiddenSensors) -> Vec<String> {
+        let (mut scratch, mut window, mut page, mut hidden) =
+            (Vec::new(), WindowChoice::All, page, hidden.clone());
+        let width = if page == MonitorPage::Graphs { 600.0 } else { 1400.0 };
+        test_text::rendered_lines(width, |u| ui(u, live, &mut page, &mut window, &mut hidden, &mut scratch))
+    }
+
+    fn hidden_of(keys: &[&str]) -> HiddenSensors {
+        HiddenSensors::from_keys(keys.iter().map(|k| k.to_string()))
+    }
+
+    /// The header tiles of a render: the galleys with a caption line.
+    fn tiles(lines: &[String]) -> Vec<String> {
+        lines.iter().filter(|l| l.contains('\n')).cloned().collect()
+    }
+
+    #[test]
+    fn a_hidden_type_leaves_the_graphs_and_the_table_but_not_the_overview_or_the_header() {
+        let channels = amd_channels();
+        let live = figure_run("cpu.clock", channels.clone(), Some(1.0e9), false);
+        let active = group_with(&channels, ChannelKind::ClockMhz, "active_clock");
+        let requested = group_with(&channels, ChannelKind::ClockMhz, "req_clock");
+        let none = HiddenSensors::default();
+        let hide = hidden_of(&[ACTIVE]);
+
+        let graphs = page_with(&live, MonitorPage::Graphs, &hide);
+        let graphs_all = page_with(&live, MonitorPage::Graphs, &none);
+        assert!(has(&graphs_all, &active.title), "{graphs_all:?}");
+        assert!(!has(&graphs, &active.title), "{graphs:?}");
+        assert!(has(&graphs, &requested.title), "{graphs:?}");
+
+        let table = page_with(&live, MonitorPage::Table, &hide);
+        let table_all = page_with(&live, MonitorPage::Table, &none);
+        assert!(has(&table_all, "Core 0 active clock") && has(&table_all, "Core 0 requested clock"));
+        assert!(!has(&table, "Core 0 active clock"), "{table:?}");
+        assert!(has(&table, "Core 0 requested clock") && has(&table, "CPU \u{b7} Clock"), "{table:?}");
+
+        // The Overview and the header ignore the choice.
+        let overview = page_with(&live, MonitorPage::Overview, &hide);
+        assert!(has(&overview, &active.title), "{overview:?}");
+        assert_eq!(overview, page_with(&live, MonitorPage::Overview, &none));
+        let header = tiles(&overview);
+        assert!(header.iter().any(|t| t.contains("clock")), "{header:?}");
+        assert_eq!(header, tiles(&page_with(&live, MonitorPage::Overview, &none)));
+        assert_eq!(tiles(&graphs), tiles(&graphs_all));
+        assert_eq!(tiles(&table), tiles(&table_all));
+
+        // A type that is alone in its table section takes the section with it.
+        let hide = hidden_of(&[EFFECTIVE]);
+        let table = page_with(&live, MonitorPage::Table, &hide);
+        assert!(has(&table_all, "CPU \u{b7} Effective clock") && has(&table_all, "Core 0 effective clock"));
+        assert!(!has(&table, "CPU \u{b7} Effective clock") && !has(&table, "Core 0 effective clock"), "{table:?}");
+        assert!(has(&table, "CPU \u{b7} Clock"), "{table:?}");
+        assert!(!has(&page_with(&live, MonitorPage::Graphs, &hide), "CPU \u{b7} Effective clock"));
+    }
+
+    #[test]
+    fn show_all_draws_the_pages_as_if_nothing_was_hidden() {
+        let live = run_as("cpu.heat", workload_api::WorkloadClass::Cpu, mixed_channels(), false);
+        let mut hidden = hidden_of(&[ACTIVE, EFFECTIVE, "gpu/PowerW/W/power", "cpu/Nothing/x/y"]);
+        for page in [MonitorPage::Graphs, MonitorPage::Table] {
+            assert_ne!(page_with(&live, page, &hidden), page_with(&live, page, &HiddenSensors::default()));
+        }
+        hidden.show_all();
+        for page in [MonitorPage::Graphs, MonitorPage::Table] {
+            assert_eq!(page_with(&live, page, &hidden), page_with(&live, page, &HiddenSensors::default()), "{page:?}");
+        }
+    }
+
+    #[test]
+    fn only_the_active_and_the_effective_clock_leaves_exactly_their_cards_and_sections() {
+        let channels = amd_channels();
+        let live = run_as("cpu.heat", workload_api::WorkloadClass::Cpu, channels.clone(), false);
+        let all = groups(&channels);
+        let mut hidden = HiddenSensors::default();
+        for (_, key, _) in sensor_entries(&all, &[]) {
+            hidden.set_hidden(&key, true);
+        }
+        hidden.set_hidden(ACTIVE, false);
+        hidden.set_hidden(EFFECTIVE, false);
+        assert!(hidden.keys().len() >= 4, "{:?}", hidden.keys());
+        let cards = |lines: &[String]| -> Vec<String> {
+            lines.iter().filter(|l| l.starts_with("CPU \u{b7} ")).cloned().collect()
+        };
+        let active = group_with(&channels, ChannelKind::ClockMhz, "active_clock");
+        let graphs = page_with(&live, MonitorPage::Graphs, &hidden);
+        assert_eq!(cards(&graphs), [active.title, "CPU \u{b7} Effective clock".to_string()], "{graphs:?}");
+        let table = page_with(&live, MonitorPage::Table, &hidden);
+        assert_eq!(cards(&table), ["CPU \u{b7} Clock", "CPU \u{b7} Effective clock"], "{table:?}");
+        // The rows of the shown sensors are there, those of the hidden ones are not.
+        assert!(has(&table, "Core 0 active clock") && has(&table, "Core 0 effective clock"), "{table:?}");
+        assert!(!has(&table, "Core 0 requested clock") && !has(&table, "Package power"), "{table:?}");
+    }
+
+    #[test]
+    fn hiding_everything_says_so_and_never_promotes_the_other_sensors() {
+        // A CPU workload: the GPU sensors are "other" ones.
+        let live = run_as("cpu.heat", workload_api::WorkloadClass::Cpu, mixed_channels(), false);
+        let entries = sensor_entries(&groups(&mixed_channels()), &[]);
+        let all = HiddenSensors::from_keys(entries.iter().map(|e| e.1.clone()));
+        let cpu = HiddenSensors::from_keys(entries.iter().filter(|e| e.0 == Part::Cpu).map(|e| e.1.clone()));
+        let other_header = |l: &[String]| l.iter().any(|t| t.starts_with("Other sensors ("));
+        let gpu_card = |l: &[String]| l.iter().any(|t| t.starts_with("GPU \u{b7} "));
+        for page in [MonitorPage::Graphs, MonitorPage::Table] {
+            // Control: nothing hidden has the header (collapsed, so no GPU titles) and no weak line.
+            let shown = page_with(&live, page, &HiddenSensors::default());
+            assert!(other_header(&shown) && !gpu_card(&shown) && !has(&shown, ALL_HIDDEN), "{page:?}: {shown:?}");
+            assert!(has(&shown, "CPU \u{b7} Effective clock"), "{page:?}: {shown:?}");
+
+            let lines = page_with(&live, page, &all);
+            assert!(has(&lines, ALL_HIDDEN), "{page:?}: {lines:?}");
+            assert!(!other_header(&lines) && !gpu_card(&lines), "{page:?}: {lines:?}");
+            assert!(!has(&lines, "Nothing to graph") && !has(&lines, "CPU \u{b7} Effective clock"), "{lines:?}");
+            if page == MonitorPage::Table {
+                assert!(has(&lines, "Workload") && has(&lines, "Throughput"), "{lines:?}");
+            }
+
+            // Only the relevant (CPU) types hidden: the GPU types stay under their collapsed header.
+            let lines = page_with(&live, page, &cpu);
+            assert!(has(&lines, ALL_HIDDEN) && other_header(&lines), "{page:?}: {lines:?}");
+            assert!(!gpu_card(&lines) && !has(&lines, "Nothing to graph"), "{page:?}: {lines:?}");
+        }
+        // A run with nothing to graph keeps its own line.
+        let stall = vec![ch("amd.stall", "ms", ChannelKind::Counter)];
+        let live = run_as("cpu.heat", workload_api::WorkloadClass::Cpu, stall, false);
+        let lines = page_with(&live, MonitorPage::Graphs, &HiddenSensors::default());
+        assert!(has(&lines, "Nothing to graph") && !has(&lines, ALL_HIDDEN), "{lines:?}");
+    }
+
+    #[test]
+    fn hiding_every_gpu_type_of_a_mixed_run_leaves_one_part_without_headings() {
+        let live = run_as("sys.power", workload_api::WorkloadClass::Cpu, mixed_channels(), false);
+        let entries = sensor_entries(&groups(&mixed_channels()), &[]);
+        let gpu = HiddenSensors::from_keys(entries.iter().filter(|e| e.0 == Part::Gpu).map(|e| e.1.clone()));
+        assert!(entries.iter().any(|e| e.0 == Part::Gpu));
+        for page in [MonitorPage::Graphs, MonitorPage::Table] {
+            // Control: both headings with nothing hidden.
+            let lines = part_page(&live, page);
+            assert!(has(&lines, "CPU") && has(&lines, "GPU"), "{page:?}: {lines:?}");
+            let lines = page_with(&live, page, &gpu);
+            assert!(!has(&lines, "CPU") && !has(&lines, "GPU"), "{page:?}: {lines:?}");
+            let shown = part_lines(&lines);
+            assert!(shown.len() >= 2 && shown.iter().all(|t| t.starts_with("CPU \u{b7} ")), "{page:?}: {lines:?}");
+        }
+    }
+
+    #[test]
+    fn the_sensors_menu_lists_every_type_once_by_part_and_counts_hidden_ones_of_the_run() {
+        let channels = mixed_channels();
+        let all = groups(&channels);
+        let entries = sensor_entries(&all, &[]);
+        // Distinct keys, parts in order, titles of the first group with the key.
+        let mut keys: Vec<String> = all.iter().map(sensor_key).collect();
+        keys.sort();
+        keys.dedup();
+        assert_eq!(entries.len(), keys.len());
+        assert!(entries.windows(2).all(|w| w[0].0 <= w[1].0));
+        let mut hidden = hidden_of(&[ACTIVE]);
+        let lines = test_text::rendered_lines(500.0, |u| sensor_menu_body(u, &entries, &mut hidden));
+        for t in ["Show all", "Hide all", "CPU", "GPU"] {
+            assert_eq!(lines.iter().filter(|l| *l == t).count(), 1, "{t}: {lines:?}");
+        }
+        let active = group_with(&channels, ChannelKind::ClockMhz, "active_clock");
+        assert!(entries.len() >= 6);
+        for (_, key, title) in &entries {
+            let first = all.iter().find(|g| &sensor_key(g) == key).unwrap();
+            assert_eq!(&first.title, title);
+            assert_eq!(lines.iter().filter(|l| *l == title).count(), 1, "{title}: {lines:?}");
+        }
+        assert!(has(&lines, &active.title));
+        // One part: no part labels.
+        let cpu: Vec<_> = entries.iter().filter(|e| e.0 == Part::Cpu).cloned().collect();
+        let lines = test_text::rendered_lines(500.0, |u| sensor_menu_body(u, &cpu, &mut hidden));
+        assert!(has(&lines, "Show all") && has(&lines, &active.title), "{lines:?}");
+        assert!(!has(&lines, "CPU") && !has(&lines, "GPU"), "{lines:?}");
+
+        // The button text counts the hidden types the run has; a key it does not have is not counted.
+        let live = run_as("cpu.heat", workload_api::WorkloadClass::Cpu, amd_channels(), false);
+        for page in [MonitorPage::Graphs, MonitorPage::Table] {
+            let lines = page_with(&live, page, &HiddenSensors::default());
+            assert!(has(&lines, "Sensors") && !lines.iter().any(|l| l.contains("hidden")), "{page:?}: {lines:?}");
+            let lines = page_with(&live, page, &hidden_of(&[ACTIVE, EFFECTIVE, "gpu/PowerW/W/power"]));
+            assert!(has(&lines, "Sensors (2 hidden)") && !has(&lines, "Sensors"), "{page:?}: {lines:?}");
+        }
+        // No menu on the Overview and the Log, nor for a run without sensors.
+        for page in [MonitorPage::Overview, MonitorPage::Log] {
+            let lines = page_with(&live, page, &HiddenSensors::default());
+            assert!(has(&lines, "Overview") && !lines.iter().any(|l| l.starts_with("Sensors")), "{page:?}: {lines:?}");
+        }
+        let bare = run_as("cpu.heat", workload_api::WorkloadClass::Cpu, Vec::new(), false);
+        let lines = page_with(&bare, MonitorPage::Graphs, &HiddenSensors::default());
+        assert!(has(&lines, "Graphs") && !lines.iter().any(|l| l.starts_with("Sensors")), "{lines:?}");
+    }
+
+    /// Clicking the Sensors button opens the menu, ticking a box hides that type and keeps the menu open, and a click
+    /// outside closes it.
+    #[test]
+    fn the_sensors_menu_opens_stays_open_while_ticking_and_closes_outside() {
+        fn texts(out: &egui::FullOutput) -> Vec<(String, egui::Rect)> {
+            fn walk(shape: &egui::Shape, out: &mut Vec<(String, egui::Rect)>) {
+                match shape {
+                    egui::Shape::Text(t) => {
+                        out.push((t.galley.text().to_string(), t.galley.rect.translate(t.pos.to_vec2())));
+                    }
+                    egui::Shape::Vec(v) => v.iter().for_each(|s| walk(s, out)),
+                    _ => {}
+                }
+            }
+            let mut found = Vec::new();
+            out.shapes.iter().for_each(|c| walk(&c.shape, &mut found));
+            found
+        }
+        let live = run_as("cpu.heat", workload_api::WorkloadClass::Cpu, amd_channels(), false);
+        let ctx = egui::Context::default();
+        let (mut scratch, mut window, mut page) = (Vec::new(), WindowChoice::All, MonitorPage::Graphs);
+        let hidden = std::cell::RefCell::new(HiddenSensors::default());
+        let mut frame = |events: Vec<egui::Event>| {
+            let input = egui::RawInput {
+                screen_rect: Some(egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(900.0, 1600.0))),
+                events,
+                ..Default::default()
+            };
+            let out = ctx.run_ui(input, |u| {
+                ui(u, &live, &mut page, &mut window, &mut hidden.borrow_mut(), &mut scratch)
+            });
+            let found = texts(&out);
+            out.drop_without_applying_deltas();
+            found
+        };
+        let click = |frame: &mut dyn FnMut(Vec<egui::Event>) -> Vec<(String, egui::Rect)>, at: egui::Pos2| {
+            let button = |pressed| egui::Event::PointerButton {
+                pos: at,
+                button: egui::PointerButton::Primary,
+                pressed,
+                modifiers: egui::Modifiers::NONE,
+            };
+            frame(vec![egui::Event::PointerMoved(at)]);
+            frame(vec![button(true)]);
+            frame(vec![button(false)]);
+            frame(Vec::new());
+            frame(Vec::new())
+        };
+        frame(Vec::new());
+        let before = frame(Vec::new());
+        assert!(!before.iter().any(|(t, _)| t == "Hide all"));
+        let button = before.iter().find(|(t, _)| t == "Sensors").expect("button").1.center();
+        let opened = click(&mut frame, button);
+        assert!(opened.iter().any(|(t, _)| t == "Hide all"), "{opened:?}");
+        // Tick "Effective clock" off (its entry in the menu is painted after the card of the same title): the type
+        // is hidden and the menu is still open.
+        let at = opened.iter().rev().find(|(t, _)| t == "CPU \u{b7} Effective clock").expect("entry").1.center();
+        let after = click(&mut frame, at);
+        assert!(after.iter().any(|(t, _)| t == "Hide all"), "closed by a click inside: {after:?}");
+        assert_eq!(hidden.borrow().keys(), [EFFECTIVE]);
+        assert!(after.iter().any(|(t, _)| t == "Sensors (1 hidden)"), "{after:?}");
+        // A click far outside closes it.
+        let closed = click(&mut frame, egui::pos2(800.0, 1500.0));
+        assert!(!closed.iter().any(|(t, _)| t == "Hide all"), "{closed:?}");
+        assert_eq!(hidden.borrow().keys(), [EFFECTIVE]);
     }
 }
