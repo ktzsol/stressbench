@@ -163,9 +163,13 @@ repeats. `stressbench suite run` honours `mode` and `repeats`.
 
 Each hardware tile of the Stress page (CPU, Memory, GPU, Storage) lists "Cycle" first in its workload list, and it is
 the selected entry by default (the app opens on CPU with Cycle). A cycle runs every stress workload of that part, as
-listed under it, one after another, then again for each further cycle. "Cycles" (1 to 99, default 1) and "Workload
-duration" (default 15 min, the same presets and Custom as Duration) set how many times each workload runs and for how
-long; the form shows the total. System has no Cycle, because its workloads span several parts.
+listed under it, one after another, then again for each further cycle. The order is fixed per part: CPU runs CPU
+Clock, then CPU Heat; Memory runs Memory Bandwidth, Memory Latency, Memory Stability; GPU runs the core loads (GPU
+Compute, GPU Raster, GPU Ray, GPU 3D Mixed, GPU Heat), then the two VRAM tests (GPU VRAM Bandwidth, GPU VRAM
+Stability), then GPU PCIe Link; Storage runs Storage Responsiveness, Storage Throughput, Storage Sustained. Plugin
+workloads of a part come after these. "Cycles" (1 to 99, default 1) and "Workload duration" (default 15 min, the same
+presets and Custom as Duration) set how many times each workload runs and for how long; the form shows the total.
+System has no Cycle, because its workloads span several parts.
 
 A cycle is an ad-hoc suite named `cycle-<part>` (for example `cycle-gpu`): it is stored as one suite with one run per
 workload and cycle, so History lists each run under its workload and `report suite <id>` and the header's Export menu

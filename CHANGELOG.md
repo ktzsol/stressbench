@@ -3,6 +3,15 @@
 All notable changes to Stressbench are documented here. The format follows Keep a Changelog
 (https://keepachangelog.com/en/1.1.0/) and the project uses Semantic Versioning.
 
+## [Unreleased]
+
+### Changed
+
+- Stress page: each part's workload list and its Cycle follow a fixed order instead of the order of the internal
+  ids: GPU runs its core loads first, then VRAM Bandwidth and VRAM Stability together, then PCIe Link; Storage runs
+  Responsiveness, Throughput, then Sustained. CPU and Memory keep their order. History's workload list shows each
+  part's workloads in the same order.
+
 ## [0.4.0] - 2026-12-20
 
 ### Upgrading from 0.3.x

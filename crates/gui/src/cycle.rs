@@ -226,17 +226,18 @@ mod tests {
         let ds = descriptors();
         assert_eq!(ids(&plan(Category::Cpu, &ds, 1, 60)), ["cpu.clock", "cpu.heat"]);
         assert_eq!(ids(&plan(Category::Memory, &ds, 1, 60)), ["mem.bandwidth", "mem.latency", "mem.stability"]);
-        // GPU and Storage: whatever the picker lists (the registry decides what exists on this platform).
-        for part in [Category::Gpu, Category::Storage] {
-            let want = listed(&ds, part);
-            match plan_for(part, &ds, &BTreeMap::new(), 1, 60, no_params) {
-                Some(Ok(p)) => {
-                    assert!(!want.is_empty());
-                    assert_eq!(ids(&p), want.iter().map(String::as_str).collect::<Vec<_>>());
-                }
-                None => assert!(want.is_empty(), "{part:?}"),
-                Some(Err(e)) => panic!("{e}"),
-            }
+        assert_eq!(
+            ids(&plan(Category::Gpu, &ds, 1, 60)),
+            ["gpu.compute", "gpu.raster", "gpu.ray", "gpu.mixed", "gpu.heat", "gpu.bandwidth", "gpu.vram", "gpu.pcie"]
+        );
+        // Storage exists on Windows only (workloads-storage registers nothing elsewhere).
+        if cfg!(windows) {
+            assert_eq!(
+                ids(&plan(Category::Storage, &ds, 1, 60)),
+                ["storage.responsiveness", "storage.throughput", "storage.sustained"]
+            );
+        } else {
+            assert!(plan_for(Category::Storage, &ds, &BTreeMap::new(), 1, 60, no_params).is_none());
         }
         // Every cycle workload is a listed one: no benchmark and none of System.
         for part in [Category::Cpu, Category::Memory, Category::Gpu, Category::Storage] {
@@ -247,6 +248,20 @@ mod tests {
             }
         }
         assert!(plan_for(Category::System, &ds, &BTreeMap::new(), 1, 60, no_params).is_none());
+    }
+
+    #[test]
+    fn cycle_suite_steps_run_in_part_order() {
+        let ds = descriptors();
+        for part in [Category::Cpu, Category::Memory, Category::Gpu, Category::Storage] {
+            let Some(Ok(p)) = plan_for(part, &ds, &BTreeMap::new(), 2, 60, no_params) else {
+                continue;
+            };
+            let want: Vec<&str> = picker::part_order(part).iter().chain(picker::part_order(part)).copied().collect();
+            let def = p.suite_def();
+            let got: Vec<&str> = def.steps.iter().map(|s| s.workload.as_str()).collect();
+            assert_eq!(got, want, "{part:?}: cycle 1, then cycle 2, each in part order");
+        }
     }
 
     #[test]

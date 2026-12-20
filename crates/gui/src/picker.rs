@@ -16,6 +16,43 @@ pub(crate) enum Category {
 pub(crate) const CATEGORIES: [Category; 5] =
     [Category::Cpu, Category::Memory, Category::Gpu, Category::Storage, Category::System];
 
+/// Stress page order of the built-in workloads of each category: the dropdown lists them in this order and a Cycle runs
+/// them in it. One line of reason per part:
+/// - CPU: per-core boost clocks under changing load first, then the all-core heat maximum.
+/// - Memory: the two measuring loads first, then the long pattern stability test on warmed-up memory.
+/// - GPU: core loads from single units to combined to full power (compute, raster, ray, 3D mixed, heat), so the VRAM
+///   tests (bandwidth, then pattern stability) run next to each other on a heat-soaked card; the PCIe Link test comes
+///   last because it loads the bus between system RAM and the card, neither the core nor the VRAM.
+/// - Storage: lightest first; sustained writes last because they exhaust the drive's write cache and heat it, which
+///   would skew the others.
+///
+/// A built-in workload missing from this table still lists, after the listed ones of its category in registry order (a
+/// test fails until it is placed); plugin workloads always come after all built-ins, in registry order.
+pub(crate) const PART_ORDER: [(Category, &[&str]); 5] = [
+    (Category::Cpu, &["cpu.clock", "cpu.heat"]),
+    (Category::Memory, &["mem.bandwidth", "mem.latency", "mem.stability"]),
+    (
+        Category::Gpu,
+        &[
+            "gpu.compute",
+            "gpu.raster",
+            "gpu.ray",
+            "gpu.mixed",
+            "gpu.heat",
+            "gpu.bandwidth",
+            "gpu.vram",
+            "gpu.pcie",
+        ],
+    ),
+    (Category::Storage, &["storage.responsiveness", "storage.throughput", "storage.sustained"]),
+    (Category::System, &["cpu.memory", "sys.power"]),
+];
+
+/// The built-in order of `cat` from `PART_ORDER` (empty when absent).
+pub(crate) fn part_order(cat: Category) -> &'static [&'static str] {
+    PART_ORDER.iter().find(|(c, _)| *c == cat).map(|(_, ids)| *ids).unwrap_or(&[])
+}
+
 impl Category {
     /// Short label: "CPU", "Memory", "GPU", "Storage", "System".
     pub(crate) fn label(self) -> &'static str {
@@ -77,8 +114,9 @@ pub(crate) fn workload_category(id: &str, class: WorkloadClass) -> Category {
 }
 
 /// Descriptor indices per category in `CATEGORIES` order; categories without workloads are omitted. Inside a category,
-/// built-ins (ids not in `plugin_labels`) come first, then plugin workloads, each part in registry order. Every index
-/// appears exactly once, except the fixed benchmarks (`bench.*`), which the Stress page does not list.
+/// built-ins (ids not in `plugin_labels`) in `PART_ORDER` order (unplaced built-ins after them in registry order), then
+/// plugin workloads in registry order. Every index appears exactly once, except the fixed benchmarks (`bench.*`), which
+/// the Stress page does not list.
 pub(crate) fn group_workloads(
     descriptors: &[Descriptor],
     plugin_labels: &BTreeMap<String, String>,
@@ -89,8 +127,11 @@ pub(crate) fn group_workloads(
             .filter(|&i| !analysis::bench::is_benchmark(&descriptors[i].id))
             .filter(|&i| workload_category(&descriptors[i].id, descriptors[i].class) == cat)
             .collect();
-        let (builtin, plugin): (Vec<usize>, Vec<usize>) =
+        let (mut builtin, plugin): (Vec<usize>, Vec<usize>) =
             in_cat.into_iter().partition(|&i| !plugin_labels.contains_key(&descriptors[i].id));
+        // Stable: built-ins missing from the table keep registry order after the placed ones.
+        let order = part_order(cat);
+        builtin.sort_by_key(|&i| order.iter().position(|id| *id == descriptors[i].id).unwrap_or(usize::MAX));
         let idxs: Vec<usize> = builtin.into_iter().chain(plugin).collect();
         if !idxs.is_empty() {
             groups.push((cat, idxs));
@@ -203,8 +244,90 @@ mod tests {
         assert!(pos.windows(2).all(|w| w[0] < w[1]), "{pos:?}");
         for (_, idxs) in &groups {
             assert!(!idxs.is_empty());
-            assert!(idxs.windows(2).all(|w| w[0] < w[1]));
         }
+    }
+
+    #[test]
+    fn real_registry_follows_part_order() {
+        let ds = registry();
+        let groups = group_workloads(&ds, &BTreeMap::new());
+        let ids = |cat: Category| -> Vec<&str> {
+            groups
+                .iter()
+                .filter(|(c, _)| *c == cat)
+                .flat_map(|(_, idxs)| idxs.iter().map(|&i| ds[i].id.as_str()))
+                .collect()
+        };
+        assert_eq!(ids(Category::Cpu), ["cpu.clock", "cpu.heat"]);
+        assert_eq!(ids(Category::Memory), ["mem.bandwidth", "mem.latency", "mem.stability"]);
+        assert_eq!(
+            ids(Category::Gpu),
+            [
+                "gpu.compute",
+                "gpu.raster",
+                "gpu.ray",
+                "gpu.mixed",
+                "gpu.heat",
+                "gpu.bandwidth",
+                "gpu.vram",
+                "gpu.pcie"
+            ]
+        );
+        // workloads-storage registers nothing off Windows.
+        let storage: Vec<&str> = if cfg!(windows) {
+            vec!["storage.responsiveness", "storage.throughput", "storage.sustained"]
+        } else {
+            Vec::new()
+        };
+        assert_eq!(ids(Category::Storage), storage);
+        assert_eq!(ids(Category::System), ["cpu.memory", "sys.power"]);
+    }
+
+    #[test]
+    fn every_builtin_workload_is_placed_in_part_order() {
+        let ds = registry();
+        for d in ds.iter().filter(|d| !analysis::bench::is_benchmark(&d.id)) {
+            let cat = workload_category(&d.id, d.class);
+            assert!(
+                part_order(cat).contains(&d.id.as_str()),
+                "workload {} is not placed in PART_ORDER: add its id to the {} row of PART_ORDER in \
+                 crates/gui/src/picker.rs",
+                d.id,
+                cat.label()
+            );
+        }
+        let cats: Vec<Category> = PART_ORDER.iter().map(|(c, _)| *c).collect();
+        assert_eq!(cats, CATEGORIES);
+        let mut seen: Vec<&str> = Vec::new();
+        for (cat, ids) in PART_ORDER {
+            for id in ids {
+                assert!(!seen.contains(id), "{id} appears twice in PART_ORDER");
+                seen.push(id);
+                let registered = ds.iter().find(|d| d.id == *id);
+                // The class only matters for an unknown prefix; use the registered one when there is one.
+                let class = registered.map_or(WorkloadClass::Cpu, |d| d.class);
+                assert_eq!(workload_category(id, class), cat, "{id} sits in the wrong PART_ORDER row");
+                assert!(
+                    registered.is_some() || (id.starts_with("storage.") && !cfg!(windows)),
+                    "{id} in PART_ORDER is not a registered workload"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn unplaced_builtins_follow_placed_ones_and_plugins_come_last() {
+        let reg = registry();
+        let t = &reg[0];
+        let ds = vec![
+            desc(t, "gpu.zzz", "Z", WorkloadClass::Gpu),
+            desc(t, "gpu.vram", "V", WorkloadClass::Gpu),
+            desc(t, "gpu.plug", "P", WorkloadClass::Gpu),
+            desc(t, "gpu.compute", "C", WorkloadClass::Gpu),
+        ];
+        let mut labels = BTreeMap::new();
+        labels.insert("gpu.plug".to_string(), "plugin".to_string());
+        assert_eq!(group_workloads(&ds, &labels), vec![(Category::Gpu, vec![3, 1, 0, 2])]);
     }
 
     #[test]

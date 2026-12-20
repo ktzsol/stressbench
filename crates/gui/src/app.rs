@@ -366,12 +366,19 @@ fn duration_editor(
     }
 }
 
+/// The Stress page's opening choice from ONE grouping: (index of the first listed workload or 0, the first part when it
+/// has a Cycle). The benchmarks are not listed.
+fn default_stress_choice(descriptors: &[Descriptor]) -> (usize, Option<picker::Category>) {
+    let groups = picker::group_workloads(descriptors, &BTreeMap::new());
+    let first = groups.first();
+    let selected = first.and_then(|(_, rows)| rows.first().copied()).unwrap_or(0);
+    (selected, first.map(|(c, _)| *c).filter(|c| c.has_cycle()))
+}
+
 /// Index of the first workload the Stress page lists (the benchmarks are not listed); 0 when there is none.
+#[cfg(test)]
 fn first_listed(descriptors: &[Descriptor]) -> usize {
-    picker::group_workloads(descriptors, &BTreeMap::new())
-        .first()
-        .and_then(|(_, rows)| rows.first().copied())
-        .unwrap_or(0)
+    default_stress_choice(descriptors).0
 }
 
 /// `def` as the Stress page runs it: every step in stress mode and without repeats. The page has no bench mode, so a
@@ -670,12 +677,8 @@ impl GuiApp {
         let core_ids: Vec<u32> =
             platform::cached().topology.cores.iter().filter(|c| !c.lps.is_empty()).map(|c| c.id).collect();
         let (suites, suite_notices) = load_offered(suite::user_dir().as_deref());
-        let selected = first_listed(&descriptors);
         // The Stress page opens on the Cycle entry of its first part (the CPU tile) when that part has one.
-        let stress_cycle_part = picker::group_workloads(&descriptors, &BTreeMap::new())
-            .first()
-            .map(|(c, _)| *c)
-            .filter(|c| c.has_cycle());
+        let (selected, stress_cycle_part) = default_stress_choice(&descriptors);
         Self {
             ctrl,
             descriptors,
@@ -4967,6 +4970,50 @@ mod tests {
         assert_eq!(a.start_blocker(), None);
         let lines = page_text(1000.0, |ui| a.setup_form(ui));
         assert!(has_line(&lines, "Cycle"), "the dropdown shows Cycle: {lines:?}");
+        a.ctrl.shutdown();
+    }
+
+    #[test]
+    fn dropdown_order_matches_the_cycle_of_every_part() {
+        use picker::Category;
+        let mut a = fresh_app();
+        let want = |part: Category| -> Vec<&'static str> {
+            match part {
+                Category::Cpu => vec!["cpu.clock", "cpu.heat"],
+                Category::Memory => vec!["mem.bandwidth", "mem.latency", "mem.stability"],
+                Category::Gpu => vec![
+                    "gpu.compute",
+                    "gpu.raster",
+                    "gpu.ray",
+                    "gpu.mixed",
+                    "gpu.heat",
+                    "gpu.bandwidth",
+                    "gpu.vram",
+                    "gpu.pcie",
+                ],
+                Category::Storage if cfg!(windows) => {
+                    vec!["storage.responsiveness", "storage.throughput", "storage.sustained"]
+                }
+                _ => Vec::new(),
+            }
+        };
+        for part in [Category::Cpu, Category::Memory, Category::Gpu, Category::Storage] {
+            let ids = want(part);
+            if ids.is_empty() {
+                assert!(a.cycle_plan(part).is_none(), "{part:?}");
+                continue;
+            }
+            a.pick_category(part);
+            a.select_cycle(part);
+            let plan = a.cycle_plan(part).expect("a part with workloads").expect("params");
+            let plan_ids: Vec<&str> = plan.workloads.iter().map(|w| w.id.as_str()).collect();
+            assert_eq!(plan_ids, ids, "{part:?}");
+            let mut names = vec!["Cycle".to_string()];
+            names.extend(plan.workloads.iter().map(|w| w.name.clone()));
+            assert_eq!(entry_names(&a), names, "{part:?}: the dropdown and the Cycle share one order");
+        }
+        a.pick_category(Category::System);
+        assert_eq!(entry_names(&a), [name_of(&a, "cpu.memory"), name_of(&a, "sys.power")]);
         a.ctrl.shutdown();
     }
 
