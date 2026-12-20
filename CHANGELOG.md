@@ -3,7 +3,24 @@
 All notable changes to Stressbench are documented here. The format follows Keep a Changelog
 (https://keepachangelog.com/en/1.1.0/) and the project uses Semantic Versioning.
 
-## [Unreleased]
+## [0.4.0] - 2026-12-20
+
+### Upgrading from 0.3.x
+
+- No workload id was renamed or removed. `gpu.bandwidth` and `gpu.mixed` are new (18 workloads). Saved suites and
+  scripts need no change.
+- Scores are comparable with 0.3.0: every 0.3.0 reference is unchanged. The GPU benchmark's new VRAM and 3D mixed
+  scores are not part of its overall score, so overall GPU benchmark scores and runs already stored stay comparable.
+- The database schema (version 10) and the `.sbrun` bundle format are unchanged: a 0.3.0 database opens without an
+  upgrade step.
+- Compare and regress no longer pool unlabelled runs into one "(unlabelled)" group: each unlabelled run is its own
+  group, named `#<run number>` (see Added). `compare --json` gives each group a `name` next to its `label` and
+  `baseline_name` next to `baseline`, and adds `power` (see Added); `regress --json` gives each configuration a `name`.
+- In the app, a benchmark now stops at the first error and is saved as Failed, because Stop on error is on by default
+  (see Added); turn it off to run to the end and count the errors as before. The CLI `bench` command is unchanged.
+- Run labels follow one rule: up to 64 characters, no control characters, not `#` followed by digits. A `--label`
+  (`run`, `bench`, `suite run`) or a suite file's `label` that breaks it is refused when the run starts, and
+  `suite run --label ''` means no label.
 
 ### Added
 
@@ -15,6 +32,23 @@ All notable changes to Stressbench are documented here. The format follows Keep 
   benchmark runs it as a fifth part with its own "3D mixed" score. That score is not part of the overall score, so
   overall scores and runs already stored stay comparable; the GPU benchmark now takes about 5 minutes. Needs Direct3D
   12 with ray tracing and 1.7 GiB of free VRAM.
+- **Stress page: Cycle.** CPU, Memory, GPU and Storage have a Cycle entry (the default) that runs each of the part's
+  workloads in turn (Cycles, Workload duration; default 1 × 15 min); when the run stops, the message names the
+  workload.
+- **Relabel stored runs.** History can set, change or clear a stored run's label, and so can
+  `stressbench label <runs> --set <text>` / `--clear`. Compare and regress treat each unlabelled run as its own group
+  named `#<run number>`, so labelled and unlabelled runs can be compared together; pick an unlabelled run as the
+  baseline with `--baseline-run`, and name runs as `12` or `#12`.
+- Bench page: a Stop on error checkbox (on by default). A benchmark stops at the first error and is saved as Failed,
+  naming the error.
+- History: the Filter section has status toggles (Completed … Unfinished) and hardware-part toggles (CPU, Memory, GPU,
+  Storage) that hide runs; the count line reads "N of M runs" when runs are left out.
+- Compare shows each group's average CPU package or GPU power and its change against the baseline under the score
+  lines, in the app, `compare` and exported reports; `compare --json` adds a `power` array to each group.
+- The Live overview shows the GPU core voltage (NVIDIA) next to the other GPU readings, for GPU workloads and the GPU
+  benchmark.
+- Stressbench has an app icon (the egui logo) in File Explorer, the taskbar, Alt-Tab, shortcuts, the installer and
+  Installed apps; before, Windows showed a generic icon.
 
 ### Changed
 
@@ -416,7 +450,7 @@ First public release.
 - Scores are not comparable with Cinebench, 3DMark or other tools. Compare only runs made with Stressbench on the
   same options.
 
-[Unreleased]: https://github.com/ktzsol/stressbench/compare/v0.3.0...HEAD
+[0.4.0]: https://github.com/ktzsol/stressbench/releases/tag/v0.4.0
 [0.3.0]: https://github.com/ktzsol/stressbench/releases/tag/v0.3.0
 [0.2.0]: https://github.com/ktzsol/stressbench/releases/tag/v0.2.0
 [0.1.1]: https://github.com/ktzsol/stressbench/releases/tag/v0.1.1
