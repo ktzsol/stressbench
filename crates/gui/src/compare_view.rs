@@ -8,7 +8,7 @@ use egui_plot::{GridMark, HLine, Line, Plot, PlotPoints, Points};
 use std::path::{Path, PathBuf};
 use store::compare::{
     BASELINE_NOT_FOUND, BASELINE_RUN_NOT_FOUND, CompareNote, CompareReport, CompareRequest, GROUP_COLUMNS,
-    MULTIPLE_WORKLOADS, group_cells, thermal_cells,
+    MULTIPLE_WORKLOADS, POWER_HOVER, POWER_NOTE, group_cells, power_table, thermal_cells,
 };
 use store::{
     AnyRegressionInput, BenchRegressionInput, BenchRegressionReport, RegressionInput, RegressionReport, Store,
@@ -147,6 +147,10 @@ pub struct CompareView {
     frame_cache: std::collections::HashMap<i64, Option<store::FrameTimes>>,
     /// Rows of the frame-time table: (group index, run id, frame times), in group then run order; rebuilt by recompute.
     frame_rows: Vec<(usize, i64, store::FrameTimes)>,
+    /// Average power per compared run id (`Store::run_power`; a failed read is not cached): expensive to read (it
+    /// scans the run's iterations), so cleared by `set_runs` only. A label, baseline or filter change never changes
+    /// a run's power.
+    power_cache: std::collections::HashMap<i64, Vec<store::RunPower>>,
 }
 
 impl Default for CompareView {
@@ -175,6 +179,7 @@ impl CompareView {
             mixed_refusal: None,
             frame_cache: std::collections::HashMap::new(),
             frame_rows: Vec::new(),
+            power_cache: std::collections::HashMap::new(),
         }
     }
 
@@ -187,6 +192,7 @@ impl CompareView {
         self.bench_reg_input = None;
         self.frame_cache.clear();
         self.frame_rows.clear();
+        self.power_cache.clear();
         self.stale = true;
     }
 
@@ -211,7 +217,7 @@ impl CompareView {
     }
 
     /// Result, notes, whether the requested baseline was not found, and the description of a mixed-config refusal.
-    fn run_once(&self, store: &Store) -> (Result<CompareReport, String>, Vec<CompareNote>, bool, Option<String>) {
+    fn run_once(&mut self, store: &Store) -> (Result<CompareReport, String>, Vec<CompareNote>, bool, Option<String>) {
         let req = CompareRequest {
             run_ids: self.run_ids.clone(),
             baseline: None,
@@ -220,7 +226,7 @@ impl CompareView {
             allow_mixed: self.allow_mixed,
             ..CompareRequest::default()
         };
-        match store.compare(&req) {
+        match store.compare_cached(&req, &mut self.power_cache) {
             Ok(r) => {
                 let notes = r.notes.clone();
                 (Ok(r), notes, false, None)
@@ -562,6 +568,34 @@ impl CompareView {
     }
 }
 
+/// Hover of cell `col` of power line `k` (the cells of `store::compare::power_cells`: 0 the label, then one per group,
+/// then the changes vs the baseline): the reason of a group cell without a reading, the readings of a group of
+/// several runs ("Run #12: 231 W, Run #13: 229 W") or the sensor channel of a single run, and a note on the changes.
+fn power_cell_hover(r: &CompareReport, k: usize, col: usize) -> Option<String> {
+    let n = r.groups.len();
+    if col == 0 || r.groups.first()?.power.get(k).is_none() {
+        return None;
+    }
+    if col > n {
+        return Some(POWER_HOVER.to_string());
+    }
+    let p = r.groups[col - 1].power.get(k)?;
+    match &p.watts {
+        Err(why) => Some(why.clone()),
+        Ok(_) if p.runs.len() > 1 => Some(
+            p.runs
+                .iter()
+                .map(|(id, rp)| match &rp.watts {
+                    Ok(w) => format!("Run #{id}: {}", analysis::units::fmt_value(*w, "W")),
+                    Err(why) => format!("Run #{id}: {why}"),
+                })
+                .collect::<Vec<_>>()
+                .join(", "),
+        ),
+        Ok(_) => p.runs.first().and_then(|(_, rp)| rp.channel.clone()),
+    }
+}
+
 /// Draws the comparison.
 fn report_ui(ui: &mut egui::Ui, r: &CompareReport, workloads: &[(String, String)]) {
     if r.groups.len() == 1 {
@@ -585,13 +619,23 @@ fn report_ui(ui: &mut egui::Ui, r: &CompareReport, workloads: &[(String, String)
                 ui.strong(if j == 0 { "Headline" } else { h.as_str() });
             }
             ui.end_row();
-            for row in &rows {
-                for cell in row {
-                    ui.label(cell);
+            let n_headlines = r.groups.first().map_or(0, |g| g.headlines.len());
+            for (ri, row) in rows.iter().enumerate() {
+                for (j, cell) in row.iter().enumerate() {
+                    let resp = ui.label(cell);
+                    // The rows after the headlines are power lines (no colour: lower power is not "better").
+                    if ri >= n_headlines
+                        && let Some(hover) = power_cell_hover(r, ri - n_headlines, j)
+                    {
+                        resp.on_hover_text(hover);
+                    }
                 }
                 ui.end_row();
             }
         });
+        if r.groups.iter().any(|g| !g.power.is_empty()) {
+            ui.weak(POWER_NOTE);
+        }
     }
     egui::Grid::new("compare-table").striped(true).show(ui, |ui| {
         debug_assert_eq!(GROUP_HEADERS.len(), GROUP_COLUMNS.len());
@@ -630,6 +674,24 @@ fn report_ui(ui: &mut egui::Ui, r: &CompareReport, workloads: &[(String, String)
             ui.end_row();
         }
     });
+    if let Some((header, rows)) = power_table(r) {
+        egui::Grid::new("compare-power").striped(true).show(ui, |ui| {
+            for (j, h) in header.iter().enumerate() {
+                ui.strong(if j == 0 { "Power" } else { h.as_str() });
+            }
+            ui.end_row();
+            for (k, row) in rows.iter().enumerate() {
+                for (j, cell) in row.iter().enumerate() {
+                    let resp = ui.label(cell);
+                    if let Some(hover) = power_cell_hover(r, k, j) {
+                        resp.on_hover_text(hover);
+                    }
+                }
+                ui.end_row();
+            }
+        });
+        ui.weak(POWER_NOTE);
+    }
     if r.groups.iter().any(|g| g.score.is_some() || g.headlines.iter().any(|h| h.score.is_some())) {
         ui.weak(store::score::reference_note());
     }
@@ -886,6 +948,7 @@ mod tests {
                 score_caveats: Vec::new(),
                 ops_unit: "ops".into(),
                 headlines: Vec::new(),
+                power: Vec::new(),
             }],
             notes: Vec::new(),
             mixed: None,
@@ -1484,6 +1547,111 @@ mod tests {
             p.push(ext);
             let _ = std::fs::remove_file(p);
         }
+    }
+
+    /// A two-group report of workload `w` (so a CPU package line) whose runs 7 and 8 read 100 W and 90 W; the first
+    /// group gets a second run (9) of 110 W when `pair` is set.
+    fn power_report(pair: bool) -> CompareReport {
+        use store::{PowerSubject, RunPower};
+        let mut r = thermal_report();
+        r.thermal.clear();
+        let mut b = r.groups[0].clone();
+        b.group.label = Some("b".into());
+        b.group.name = "b".into();
+        b.group.run_ids = vec![8];
+        r.groups.push(b);
+        if pair {
+            r.groups[0].group.run_ids.push(9);
+        }
+        let reading = |w: f64| {
+            vec![RunPower { subject: PowerSubject::CpuPackage, channel: Some("amd.package_power".into()), watts: Ok(w) }]
+        };
+        let mut map: std::collections::HashMap<i64, Vec<RunPower>> =
+            [(7, reading(100.0)), (8, reading(90.0))].into();
+        if pair {
+            map.insert(9, reading(110.0));
+        }
+        store::compare::attach_power(&mut r, &map);
+        r
+    }
+
+    #[test]
+    fn power_cell_hover_names_why_a_cell_is_empty_the_runs_of_a_group_or_the_sensor() {
+        let mut r = power_report(false);
+        assert_eq!(power_cell_hover(&r, 0, 0), None);
+        assert_eq!(power_cell_hover(&r, 0, 1).as_deref(), Some("amd.package_power"));
+        assert_eq!(power_cell_hover(&r, 0, 3).as_deref(), Some(POWER_HOVER));
+        // A group without a reading says why; the change next to it is still the change hover.
+        r.groups[1].power[0].watts = Err(store::POWER_NO_SENSOR.into());
+        assert_eq!(power_cell_hover(&r, 0, 2).as_deref(), Some(store::POWER_NO_SENSOR));
+        assert_eq!(power_cell_hover(&r, 0, 3).as_deref(), Some(POWER_HOVER));
+        // A group of several runs lists them.
+        let r = power_report(true);
+        assert_eq!(power_cell_hover(&r, 0, 1).as_deref(), Some("Run #7: 100 W, Run #9: 110 W"));
+        assert_eq!(power_cell_hover(&r, 0, 2).as_deref(), Some("amd.package_power"));
+        // No such line, no hover.
+        assert_eq!(power_cell_hover(&r, 1, 1), None);
+        assert_eq!(power_cell_hover(&thermal_report(), 0, 1), None);
+    }
+
+    #[test]
+    fn a_stress_report_shows_its_power_table_and_a_benchmark_one_a_power_row() {
+        let r = power_report(false);
+        let lines = crate::monitor::test_text::rendered_lines(1400.0, |ui| report_ui(ui, &r, &[]));
+        let has = |t: &str| lines.iter().any(|l| l == t);
+        assert!(has("Power") && has("CPU package") && has("100 W") && has("90.0 W") && has("-10.00%"), "{lines:?}");
+        assert!(has("vs baseline (b)"), "{lines:?}");
+        assert_eq!(lines.iter().filter(|l| *l == POWER_NOTE).count(), 1, "{lines:?}");
+        // No power lines, no table and no note.
+        let none = thermal_report();
+        let lines = crate::monitor::test_text::rendered_lines(1400.0, |ui| report_ui(ui, &none, &[]));
+        assert!(!lines.iter().any(|l| l == "Power" || l == POWER_NOTE), "{lines:?}");
+        // A benchmark carries it as the last row of its headline grid, with one note.
+        let mut b = bench_report();
+        store::compare::attach_power(
+            &mut b,
+            &[7, 8]
+                .map(|id| {
+                    let p = store::RunPower {
+                        subject: store::PowerSubject::Gpu,
+                        channel: Some("nvml.gpu0_power".into()),
+                        watts: Ok(200.0 + id as f64),
+                    };
+                    (id, vec![p])
+                })
+                .into(),
+        );
+        let lines = crate::monitor::test_text::rendered_lines(1400.0, |ui| report_ui(ui, &b, &[]));
+        let has = |t: &str| lines.iter().any(|l| l == t);
+        assert!(has("Power (GPU)") && has("207 W") && has("208 W"), "{lines:?}");
+        assert!(!has("Power"), "{lines:?}");
+        assert_eq!(lines.iter().filter(|l| *l == POWER_NOTE).count(), 1, "{lines:?}");
+    }
+
+    #[test]
+    fn the_power_cache_survives_a_baseline_change_and_is_cleared_by_set_runs() {
+        let db = std::env::temp_dir().join(format!("sb-gui-compare-{}.db", uuid::Uuid::new_v4()));
+        let ids = vec![record_stress(&db, "a", 100.0), record_stress(&db, "b", 80.0)];
+        let mut v = CompareView::new();
+        v.set_runs(ids.clone());
+        v.recompute(&db);
+        assert_eq!(v.power_cache.len(), 2, "{:?}", v.result);
+        let Some(Ok(r)) = &v.result else { panic!("{:?}", v.result) };
+        // The test runs have no power sensor: a line with a reason, not a missing line.
+        assert_eq!(r.groups[0].power[0].watts, Err(store::POWER_NO_SENSOR.to_string()));
+        // A different baseline, a label change and a filter change read nothing again.
+        v.power_cache.get_mut(&ids[0]).unwrap()[0].watts = Ok(12.0);
+        v.baseline_run = Some(ids[1]);
+        v.recompute(&db);
+        v.mark_stale();
+        v.set_include_failed(true);
+        v.recompute(&db);
+        assert_eq!(v.power_cache.len(), 2);
+        let Some(Ok(r)) = &v.result else { panic!("{:?}", v.result) };
+        assert_eq!(r.groups.iter().find(|g| g.group.run_ids == [ids[0]]).unwrap().power[0].watts, Ok(12.0));
+        v.set_runs(ids);
+        assert!(v.power_cache.is_empty());
+        remove_db(&db);
     }
 
     #[test]

@@ -23,6 +23,11 @@ pub use idle_failures::{
 mod longitudinal;
 mod max_temp;
 pub use max_temp::MaxTemp;
+mod power;
+pub use power::{
+    POWER_GPU_NOT_MATCHED, POWER_NO_GPU, POWER_NO_SENSOR, POWER_NO_WORK, POWER_READ_FAILED, POWER_TOO_FEW, PowerSubject,
+    RunPower, power_subjects,
+};
 mod regression;
 mod results;
 pub use results::{RepeatResults, ResultValue, merge_iteration_results, results_from_latest};

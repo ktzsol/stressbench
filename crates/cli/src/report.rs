@@ -263,6 +263,14 @@ fn render_text(r: &CompareReport) -> String {
     for i in 0..r.groups.len() {
         s.push_str(&line(&group_cells(r, i)));
     }
+    if let Some((header, rows)) = store::compare::power_table(r) {
+        let mut table = vec![header];
+        table.extend(rows);
+        s.push_str("\npower:\n");
+        s.push_str(&aligned(&table));
+        s.push_str(store::compare::POWER_NOTE);
+        s.push_str("\n\n");
+    }
     s.push_str(CAVEAT);
     s.push('\n');
     if r.groups.iter().any(|g| g.score.is_some()) {
@@ -288,6 +296,10 @@ fn render_text(r: &CompareReport) -> String {
         table.extend(rows);
         s.push_str("\nheadlines:\n");
         s.push_str(&aligned(&table));
+        if r.groups.iter().any(|g| !g.power.is_empty()) {
+            s.push_str(store::compare::POWER_NOTE);
+            s.push('\n');
+        }
         let any_scored = r.groups.iter().any(|g| g.headlines.iter().any(|h| h.score.is_some()));
         if any_scored && !r.groups.iter().any(|g| g.score.is_some()) {
             s.push_str(&store::score::reference_note());
@@ -318,6 +330,34 @@ fn aligned(table: &[Vec<String>]) -> String {
         s.push('\n');
     }
     s
+}
+
+/// One power line of a group: its average W (null with the reason in `missing`), the change vs the baseline and the
+/// reading of each member run.
+fn power_json(p: &store::compare::GroupPower) -> Value {
+    let (watts, missing) = match &p.watts {
+        Ok(w) => (json!(w), Value::Null),
+        Err(why) => (Value::Null, json!(why)),
+    };
+    let runs: Vec<Value> = p
+        .runs
+        .iter()
+        .map(|(id, rp)| {
+            let (watts, missing) = match &rp.watts {
+                Ok(w) => (json!(w), Value::Null),
+                Err(why) => (Value::Null, json!(why)),
+            };
+            json!({"run_id": id, "channel": rp.channel, "watts": watts, "missing": missing})
+        })
+        .collect();
+    json!({
+        "subject": p.subject,
+        "name": p.subject.name(),
+        "watts": watts,
+        "missing": missing,
+        "vs_baseline_pct": p.vs_baseline_pct,
+        "runs": runs,
+    })
 }
 
 fn render_json(r: &CompareReport) -> Value {
@@ -362,6 +402,9 @@ fn render_json(r: &CompareReport) -> Value {
                         })
                     })
                     .collect();
+            }
+            if !g.power.is_empty() {
+                v["power"] = g.power.iter().map(power_json).collect();
             }
             v
         })
@@ -1517,6 +1560,7 @@ mod tests {
                 score_caveats: Vec::new(),
                 ops_unit: "MiB".into(),
                 headlines: Vec::new(),
+                power: Vec::new(),
             })
             .collect();
         CompareReport {
@@ -1647,6 +1691,85 @@ mod tests {
         // A workload that is not a benchmark has no headline table and no headlines key.
         let plain = report(&[(1, "x", &[1.0, 2.0]), (2, "y", &[1.0, 2.0])]);
         assert!(!render_text(&plain).contains("headlines:") && render_json(&plain)["groups"][0].get("headlines").is_none());
+    }
+
+    /// Attaches one reading per run id (`Err` = the reason it has none) as the CPU package or GPU line of `r`.
+    fn with_power(r: &mut CompareReport, gpu: bool, watts: &[(i64, Result<f64, &str>)]) {
+        use store::{PowerSubject, RunPower};
+        let (subject, channel) =
+            if gpu { (PowerSubject::Gpu, "nvml.gpu0_power") } else { (PowerSubject::CpuPackage, "amd.package_power") };
+        let map = watts
+            .iter()
+            .map(|(id, w)| {
+                let p = RunPower { subject, channel: Some(channel.into()), watts: w.clone().map_err(str::to_string) };
+                (*id, vec![p])
+            })
+            .collect();
+        store::compare::attach_power(r, &map);
+    }
+
+    #[test]
+    fn a_stress_comparison_prints_its_power_table_before_the_caveat_and_serializes_it() {
+        let mut r = report(&[(1, "x", &[1.0, 2.0]), (2, "y", &[1.0, 2.0]), (3, "z", &[1.0, 2.0])]);
+        with_power(&mut r, false, &[(1, Ok(100.0)), (2, Ok(90.0)), (3, Err("no power sensor"))]);
+        let text = render_text(&r);
+        let power = text.split("\npower:\n").nth(1).unwrap_or_else(|| panic!("no power table: {text}"));
+        let table = power.split(store::compare::CAVEAT).next().unwrap();
+        assert_eq!(
+            table,
+            format!(
+                "power        x      y       z  vs baseline (y)  vs baseline (z)\n\
+                 CPU package  100 W  90.0 W  —  -10.00%          —\n{}\n\n",
+                store::compare::POWER_NOTE
+            ),
+            "{text}"
+        );
+        assert!(text.find("\npower:\n").unwrap() < text.find(store::compare::CAVEAT).unwrap());
+        assert_eq!(text.matches(store::compare::POWER_NOTE).count(), 1, "{text}");
+        let j = render_json(&r);
+        let p = &j["groups"][1]["power"][0];
+        assert_eq!((p["subject"].clone(), p["name"].clone()), (json!("cpu_package"), json!("CPU package")));
+        assert_eq!(p["watts"], json!(90.0));
+        assert!(p["missing"].is_null());
+        assert!((p["vs_baseline_pct"].as_f64().unwrap() + 10.0).abs() < 1e-9);
+        assert_eq!(p["runs"], json!([{"run_id": 2, "channel": "amd.package_power", "watts": 90.0, "missing": null}]));
+        assert!(j["groups"][0]["power"][0]["vs_baseline_pct"].is_null());
+        let m = &j["groups"][2]["power"][0];
+        assert!(m["watts"].is_null() && m["vs_baseline_pct"].is_null());
+        assert_eq!(m["missing"], json!("no power sensor"));
+        assert_eq!(m["runs"][0]["missing"], json!("no power sensor"));
+        assert!(m["runs"][0]["watts"].is_null());
+    }
+
+    #[test]
+    fn a_comparison_without_power_lines_prints_and_serializes_as_before() {
+        // A report with no power lines (storage, or one built without them) has no table, no note and no key.
+        let mut r = report(&[(1, "x", &[1.0, 2.0]), (2, "y", &[1.0, 2.0])]);
+        r.workload_id = "storage.seq".into();
+        with_power(&mut r, false, &[(1, Ok(100.0)), (2, Ok(90.0))]);
+        let text = render_text(&r);
+        assert!(!text.contains("power:") && !text.contains(store::compare::POWER_NOTE), "{text}");
+        assert!(render_json(&r)["groups"].as_array().unwrap().iter().all(|g| g.get("power").is_none()));
+    }
+
+    #[test]
+    fn a_benchmark_comparison_ends_its_headline_table_with_the_power_row_and_has_one_note() {
+        let mut r = report(&[(1, "x", &[1.0, 2.0]), (2, "y", &[1.0, 2.0])]);
+        r.workload_id = "bench.gpu".into();
+        r.groups[0].headlines = vec![headline_report("compute", "Compute", Some(10_000.0), &[10_000.0, 10_100.0, 9_900.0])];
+        r.groups[1].headlines = vec![headline_report("compute", "Compute", Some(11_000.0), &[11_000.0, 11_100.0, 10_900.0])];
+        with_power(&mut r, true, &[(1, Ok(200.0)), (2, Ok(230.0))]);
+        let text = render_text(&r);
+        let table = text.split("headlines:\n").nth(1).unwrap_or_else(|| panic!("no headline table: {text}"));
+        let lines: Vec<&str> = table.lines().collect();
+        assert_eq!(lines[2], "Power (GPU)  200 W   230 W   +15.00%", "{text}");
+        assert_eq!(lines[3], store::compare::POWER_NOTE, "{text}");
+        assert_eq!(text.matches(store::compare::POWER_NOTE).count(), 1, "{text}");
+        // The stress power table is not printed for a benchmark.
+        assert!(!text.contains("\npower:\n"), "{text}");
+        let j = render_json(&r);
+        assert_eq!(j["groups"][1]["power"][0]["subject"], json!("gpu"));
+        assert!((j["groups"][1]["power"][0]["vs_baseline_pct"].as_f64().unwrap() - 15.0).abs() < 1e-9);
     }
 
     #[test]

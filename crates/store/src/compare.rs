@@ -1,12 +1,16 @@
 //! Comparison of stored runs: grouping by label, mean/CI per configuration and Welch tests against a baseline.
 //! Shared by the CLI `compare` command and the GUI Compare view.
 
-use crate::{RunFilter, RunId, RunRow, Store, StoreError};
+use crate::{
+    POWER_NO_GPU, POWER_NO_SENSOR, POWER_READ_FAILED, PowerSubject, RunFilter, RunId, RunPower, RunRow, Store,
+    StoreError, power_subjects,
+};
 use crate::score::{NotScored, RunScore, pooled_caveats, pooled_score, score_cell};
-use analysis::units::fmt_rate;
+use analysis::units::{fmt_rate, fmt_value};
 use analysis::{ConfigGroup, Welch, group_by_label, sample_stats, welch};
 use engine::RunSpec;
 use serde_json::{Value, json};
+use std::collections::HashMap;
 
 /// Start of the `StoreError::Compare` text raised when the selected runs span several workloads.
 pub const MULTIPLE_WORKLOADS: &str = "runs span multiple workloads";
@@ -75,7 +79,9 @@ pub fn group_cells(r: &CompareReport, i: usize) -> Vec<String> {
 /// followed by `outside_overall_suffix` for a headline that is not in the overall score of the group table), one column
 /// per compared group (its pooled headline score, "not supported" or "—") and one "vs baseline (<label>)" column per
 /// group other than the baseline ("+1.50% *" with the significance mark, "n<2" when a side has a single repeat, "—"
-/// when a side has no score). None for a workload that is not a benchmark.
+/// when a side has no score). The headline rows are followed by one "Power (<part>)" row per power line, with the
+/// average W of each group and the change vs the baseline instead of a score (see [`power_cells`]). None for a
+/// workload that is not a benchmark.
 pub fn headline_table(r: &CompareReport) -> Option<(Vec<String>, Vec<Vec<String>>)> {
     let first = r.groups.first().filter(|g| !g.headlines.is_empty())?;
     let label = |i: usize| r.groups[i].group.name.clone();
@@ -83,7 +89,7 @@ pub fn headline_table(r: &CompareReport) -> Option<(Vec<String>, Vec<Vec<String>
     let mut header = vec!["headline".to_string()];
     header.extend((0..r.groups.len()).map(label));
     header.extend(others.iter().map(|&i| format!("vs baseline ({})", label(i))));
-    let rows = (0..first.headlines.len())
+    let mut rows: Vec<Vec<String>> = (0..first.headlines.len())
         .map(|k| {
             let h = &first.headlines[k];
             let mut row = vec![format!("{}{}", h.name, crate::score::outside_overall_suffix(h.in_overall))];
@@ -107,7 +113,119 @@ pub fn headline_table(r: &CompareReport) -> Option<(Vec<String>, Vec<Vec<String>
             row
         })
         .collect();
+    for (k, p) in first.power.iter().enumerate() {
+        rows.push(power_cells(r, k, &format!("Power ({})", p.subject.name())));
+    }
     Some((header, rows))
+}
+
+/// Footnote of a table with power lines.
+pub const POWER_NOTE: &str = "Power: average sensor reading (not wall power) of the loaded part during measured work; \
+a negative change uses less power.";
+
+/// Hover of a power line's change cell.
+pub const POWER_HOVER: &str = "Change in average power vs the baseline; lower uses less power";
+
+/// Cells of power line `k`: the row label, the average W of each group in group order ("—" when a group has no
+/// reading), then the change vs the baseline ("-10.00%", "—" when either side has no reading) of each group other
+/// than the baseline. There is no significance mark: a power reading has no repeats to test.
+pub fn power_cells(r: &CompareReport, k: usize, label: &str) -> Vec<String> {
+    let dash = || "—".to_string();
+    let mut row = vec![label.to_string()];
+    for g in &r.groups {
+        row.push(match g.power.get(k).map(|p| &p.watts) {
+            Some(Ok(w)) => fmt_value(*w, "W"),
+            _ => dash(),
+        });
+    }
+    for (i, g) in r.groups.iter().enumerate() {
+        if i == r.baseline {
+            continue;
+        }
+        row.push(match g.power.get(k).and_then(|p| p.vs_baseline_pct) {
+            Some(pct) => format!("{pct:+.2}%"),
+            None => dash(),
+        });
+    }
+    row
+}
+
+/// The power table of a stress (non-benchmark) comparison: header ["power", group names..., "vs baseline (<name>)" per
+/// group other than the baseline], one row per power line labelled with its subject. None for a benchmark (its power
+/// rows are in [`headline_table`]) or when the report has no power lines.
+pub fn power_table(r: &CompareReport) -> Option<(Vec<String>, Vec<Vec<String>>)> {
+    if analysis::bench::is_benchmark(&r.workload_id) {
+        return None;
+    }
+    let first = r.groups.first().filter(|g| !g.power.is_empty())?;
+    let name = |i: usize| r.groups[i].group.name.clone();
+    let mut header = vec!["power".to_string()];
+    header.extend((0..r.groups.len()).map(name));
+    header.extend((0..r.groups.len()).filter(|&i| i != r.baseline).map(|i| format!("vs baseline ({})", name(i))));
+    let rows = first.power.iter().enumerate().map(|(k, p)| power_cells(r, k, p.subject.name())).collect();
+    Some((header, rows))
+}
+
+/// Fills every group's `power` from per-run readings (`per_run` is the compare cache). A compared run missing from
+/// the map (its read failed) counts as [`POWER_READ_FAILED`] for every subject; a group's W is the mean of its runs'.
+pub fn attach_power(r: &mut CompareReport, per_run: &HashMap<RunId, Vec<RunPower>>) {
+    let mut subjects: Vec<PowerSubject> = power_subjects(&r.workload_id).to_vec();
+    if r.workload_id.starts_with("sys.") {
+        // A composite run has a GPU line only when some compared run has a GPU role.
+        let any_gpu = r
+            .groups
+            .iter()
+            .flat_map(|g| &g.group.run_ids)
+            .any(|id| per_run.get(id).is_some_and(|v| v.iter().any(|p| p.subject == PowerSubject::Gpu)));
+        if !any_gpu {
+            subjects.retain(|s| *s != PowerSubject::Gpu);
+        }
+    }
+    let mut lines: Vec<Vec<GroupPower>> = Vec::with_capacity(r.groups.len());
+    for g in &r.groups {
+        let mut group_lines = Vec::with_capacity(subjects.len());
+        for &subject in &subjects {
+            let runs: Vec<(RunId, RunPower)> = g
+                .group
+                .run_ids
+                .iter()
+                .map(|&id| {
+                    let reading = match per_run.get(&id) {
+                        None => RunPower { subject, channel: None, watts: Err(POWER_READ_FAILED.to_string()) },
+                        Some(v) => v.iter().find(|p| p.subject == subject).cloned().unwrap_or_else(|| {
+                            let why = if subject == PowerSubject::Gpu { POWER_NO_GPU } else { POWER_NO_SENSOR };
+                            RunPower { subject, channel: None, watts: Err(why.to_string()) }
+                        }),
+                    };
+                    (id, reading)
+                })
+                .collect();
+            let watts = match runs.iter().find_map(|(_, p)| p.watts.as_ref().err()) {
+                Some(why) => Err(why.clone()),
+                None if runs.is_empty() => Err(POWER_NO_SENSOR.to_string()),
+                None => Ok(runs.iter().filter_map(|(_, p)| p.watts.as_ref().ok()).sum::<f64>() / runs.len() as f64),
+            };
+            group_lines.push(GroupPower { subject, runs, watts, vs_baseline_pct: None });
+        }
+        lines.push(group_lines);
+    }
+    let base = r.baseline;
+    for gi in 0..lines.len() {
+        if gi == base {
+            continue;
+        }
+        for k in 0..subjects.len() {
+            let b = lines[base][k].watts.as_ref().ok().copied();
+            let g = lines[gi][k].watts.as_ref().ok().copied();
+            lines[gi][k].vs_baseline_pct = match (g, b) {
+                (Some(g), Some(b)) if b > 0.0 && b.is_finite() && g.is_finite() => Some((g - b) / b * 100.0),
+                _ => None,
+            };
+        }
+    }
+    for (g, l) in r.groups.iter_mut().zip(lines) {
+        g.power = l;
+    }
 }
 
 /// The caveat shorts to explain for a compared group: those of its overall score, or, when it has none (a benchmark
@@ -254,6 +372,23 @@ pub struct GroupReport {
     pub ops_unit: String,
     /// The group's benchmark headline scores, in the benchmark's group order; empty for any other workload.
     pub headlines: Vec<HeadlineReport>,
+    /// Power lines, the same subjects in the same order for every group of the report; empty when the workload has
+    /// none.
+    pub power: Vec<GroupPower>,
+}
+
+/// One power line of a compared group.
+#[derive(Debug, Clone, PartialEq)]
+pub struct GroupPower {
+    /// What is measured.
+    pub subject: PowerSubject,
+    /// Each member run's reading, in `group.run_ids` order.
+    pub runs: Vec<(RunId, RunPower)>,
+    /// Mean of the members' W; Err(the first failing member's reason) when any member has none.
+    pub watts: Result<f64, String>,
+    /// (g - b) / b * 100 vs the baseline group's same subject; None for the baseline group, when either side is
+    /// Err, or when b <= 0 / non-finite.
+    pub vs_baseline_pct: Option<f64>,
 }
 
 /// One headline score of a benchmark across the runs of a group.
@@ -703,7 +838,7 @@ fn build_report(
             let score = pooled_score(members.iter().map(|r| &r.score));
             let score_caveats = if score.is_some() { pooled_caveats(members.iter().map(|r| &r.score)) } else { Vec::new() };
             let headlines = std::mem::take(&mut headlines[i]);
-            GroupReport { group: g, run_means, errors, vs_baseline, score, score_caveats, ops_unit: units[i].clone(), headlines }
+            GroupReport { group: g, run_means, errors, vs_baseline, score, score_caveats, ops_unit: units[i].clone(), headlines, power: Vec::new() }
         })
         .collect();
     Ok((rows[0].workload_id.clone(), base, groups, notes))
@@ -882,6 +1017,17 @@ impl Store {
 
     /// Selects, validates, groups and tests runs as described by `req`.
     pub fn compare(&self, req: &CompareRequest) -> Result<CompareReport, CompareError> {
+        self.compare_cached(req, &mut HashMap::new())
+    }
+
+    /// [`Store::compare`] with a caller-owned cache of [`Store::run_power`] results: a run is read only when it is not
+    /// in `cache`. A failed read counts as [`POWER_READ_FAILED`] for that run and is not cached (the next call tries
+    /// again); it never fails the comparison.
+    pub fn compare_cached(
+        &self,
+        req: &CompareRequest,
+        cache: &mut HashMap<RunId, Vec<RunPower>>,
+    ) -> Result<CompareReport, CompareError> {
         let Loaded { rows, mut notes, mixed, .. } = self.load_rows(req)?;
         let (workload_id, baseline, groups, label_notes) =
             build_report(&rows, &req.labels, req.baseline.as_deref(), req.baseline_run)
@@ -895,7 +1041,16 @@ impl Store {
         }
         let thermal = self.thermal_rows(&groups, baseline);
         let ops_unit = common_ops_unit(&rows);
-        Ok(CompareReport { workload_id, baseline, groups, notes, mixed, thermal, ops_unit })
+        for &id in &ids {
+            if !cache.contains_key(&id)
+                && let Ok(v) = self.run_power(id)
+            {
+                cache.insert(id, v);
+            }
+        }
+        let mut report = CompareReport { workload_id, baseline, groups, notes, mixed, thermal, ops_unit };
+        attach_power(&mut report, cache);
+        Ok(report)
     }
 
     /// Soak-run thermal fits of the groups' runs with the delta of each steady °C/W vs the baseline group.
@@ -1565,5 +1720,78 @@ mod tests {
         let bad2 = config_key("not json", "{}", "bench", 4);
         assert_ne!(bad1, bad2);
         assert_ne!(bad1, a);
+    }
+
+    fn reading(subject: PowerSubject, watts: Result<f64, &str>) -> RunPower {
+        RunPower { subject, channel: Some("c".into()), watts: watts.map_err(str::to_string) }
+    }
+
+    fn cpu(watts: Result<f64, &str>) -> Vec<RunPower> {
+        vec![reading(PowerSubject::CpuPackage, watts)]
+    }
+
+    #[test]
+    fn power_is_the_mean_of_a_groups_runs_and_the_change_vs_the_baseline() {
+        let mut r = report_of(&[
+            row(1, Some("a"), &[1.0]),
+            row(2, Some("a"), &[1.0]),
+            row(3, Some("b"), &[1.0]),
+            row(4, Some("c"), &[1.0]),
+        ]);
+        let map: HashMap<RunId, Vec<RunPower>> =
+            [(1, cpu(Ok(100.0))), (2, cpu(Ok(120.0))), (3, cpu(Ok(99.0))), (4, cpu(Err(POWER_NO_SENSOR)))].into();
+        attach_power(&mut r, &map);
+        let p = |i: usize| &r.groups[i].power[0];
+        assert_eq!(p(0).watts, Ok(110.0));
+        assert_eq!(p(0).runs.iter().map(|(id, _)| *id).collect::<Vec<_>>(), [1, 2]);
+        assert_eq!(p(0).vs_baseline_pct, None);
+        assert!((p(1).vs_baseline_pct.unwrap() + 10.0).abs() < 1e-9);
+        assert_eq!((p(2).watts.clone(), p(2).vs_baseline_pct), (Err(POWER_NO_SENSOR.to_string()), None));
+        assert_eq!(power_cells(&r, 0, "CPU"), ["CPU", "110 W", "99.0 W", "—", "-10.00%", "—"]);
+        let (head, rows) = power_table(&r).unwrap();
+        assert_eq!(head, ["power", "a", "b", "c", "vs baseline (b)", "vs baseline (c)"]);
+        assert_eq!(rows[0][0], "CPU package");
+    }
+
+    #[test]
+    fn power_edge_cases_never_give_a_made_up_change() {
+        let mut r = report_of(&[row(1, Some("a"), &[1.0]), row(2, Some("b"), &[1.0])]);
+        // A baseline of 0 W (or less) has no percentage; a run absent from the map is a failed read.
+        attach_power(&mut r, &[(1, cpu(Ok(0.0))), (2, cpu(Ok(5.0)))].into());
+        assert_eq!(r.groups[1].power[0].vs_baseline_pct, None);
+        assert_eq!(power_cells(&r, 0, "x"), ["x", "0.0 W", "5.0 W", "—"]);
+        attach_power(&mut r, &[(1, cpu(Ok(-3.0))), (2, cpu(Ok(5.0)))].into());
+        assert_eq!(r.groups[1].power[0].vs_baseline_pct, None);
+        attach_power(&mut r, &[(1, cpu(Ok(10.0)))].into());
+        assert_eq!(r.groups[1].power[0].watts, Err(POWER_READ_FAILED.to_string()));
+        assert_eq!(r.groups[1].power[0].runs[0].1.channel, None);
+        assert_eq!(r.groups[1].power[0].vs_baseline_pct, None);
+        // A run that lacks the subject: no sensor, or no GPU for the GPU line of a composite run.
+        attach_power(&mut r, &[(1, cpu(Ok(10.0))), (2, Vec::new())].into());
+        assert_eq!(r.groups[1].power[0].watts, Err(POWER_NO_SENSOR.to_string()));
+        // One group: its W and no change column.
+        let mut one = report_of(&[row(1, Some("a"), &[1.0])]);
+        attach_power(&mut one, &[(1, cpu(Ok(42.0)))].into());
+        assert_eq!(power_cells(&one, 0, "x"), ["x", "42.0 W"]);
+    }
+
+    #[test]
+    fn a_composite_comparison_has_a_gpu_line_when_some_run_has_a_gpu_role() {
+        let mut r = report_of(&[row(1, Some("a"), &[1.0]), row(2, Some("b"), &[1.0])]);
+        r.workload_id = "sys.mix".into();
+        let both = vec![reading(PowerSubject::CpuPackage, Ok(100.0)), reading(PowerSubject::Gpu, Ok(200.0))];
+        attach_power(&mut r, &[(1, both), (2, cpu(Ok(90.0)))].into());
+        let subjects = |r: &CompareReport| r.groups[0].power.iter().map(|p| p.subject).collect::<Vec<_>>();
+        assert_eq!(subjects(&r), [PowerSubject::CpuPackage, PowerSubject::Gpu]);
+        assert_eq!(r.groups[1].power[1].watts, Err(POWER_NO_GPU.to_string()));
+        assert_eq!(power_cells(&r, 1, "GPU"), ["GPU", "200 W", "—", "—"]);
+        // No run has a GPU role: only the CPU line.
+        attach_power(&mut r, &[(1, cpu(Ok(100.0))), (2, cpu(Ok(90.0)))].into());
+        assert_eq!(r.groups[0].power.len(), 1);
+        // A storage report has no lines at all, and no table.
+        r.workload_id = "storage.seq".into();
+        attach_power(&mut r, &[(1, cpu(Ok(100.0))), (2, cpu(Ok(90.0)))].into());
+        assert!(r.groups.iter().all(|g| g.power.is_empty()));
+        assert!(power_table(&r).is_none());
     }
 }

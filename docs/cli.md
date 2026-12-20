@@ -257,6 +257,10 @@ headline, one column per label, and the change against the baseline), and the th
 For a benchmark, `compare --json` carries the headline scores and their `vs_baseline`; the summed-rate fields of each
 group (`run_means[].mean`, `samples`, `stats`, `vs_baseline`) are `null`.
 
+`compare` also prints the average power of each group (CPU package, or the GPU for GPU workloads, while the workload
+ran) and its change against the baseline, in a `power:` table or as `Power (...)` rows of a benchmark's headline table;
+`--json` adds a `power` array to each group. A negative change uses less power.
+
 When a compared run has thermal results (a soak run), `compare` prints a thermal table under the comparison table, one row
 per run and subject with the °C/W change against the baseline group; `--json` adds a `thermal` key with the same rows.
 
