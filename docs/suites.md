@@ -159,6 +159,36 @@ The Stress page has no bench mode, so a suite run from the app runs every step i
 `mode` and `repeats` say: a suite you made with steps written for bench mode still runs, as stress steps without
 repeats. `stressbench suite run` honours `mode` and `repeats`.
 
+### Cycle on the Stress page
+
+Each hardware tile of the Stress page (CPU, Memory, GPU, Storage) lists "Cycle" first in its workload list, and it is
+the selected entry by default (the app opens on CPU with Cycle). A cycle runs every stress workload of that part, as
+listed under it, one after another, then again for each further cycle. "Cycles" (1 to 99, default 1) and "Workload
+duration" (default 15 min, the same presets and Custom as Duration) set how many times each workload runs and for how
+long; the form shows the total. System has no Cycle, because its workloads span several parts.
+
+A cycle is an ad-hoc suite named `cycle-<part>` (for example `cycle-gpu`): it is stored as one suite with one run per
+workload and cycle, so History lists each run under its workload and `report suite <id>` and the header's Export menu
+write the suite report. A cycle has no suite score. The limits of the Abort limits section, the Label, Room temperature
+and "Save run to history" apply to every workload; a limit that has no sensor on this PC stops the cycle before the
+first workload starts, as it does for a suite. A cycle runs at most 256 workloads in total, so Cycles is limited by
+the number of workloads of the part.
+
+- **Options.** Each workload runs with the options set on its own entry of the list (for example the drive of a
+  storage workload); those options are not remembered after a restart, so a cycle then uses every workload's defaults.
+  Core selection, load transitions and soak phases do not apply to a cycle.
+- **Unsupported workloads.** A workload this PC cannot run (for example a GPU workload without a suitable GPU) is
+  skipped and the cycle goes on. It is tried once per cycle run, so a skipped workload shows as skipped in every later
+  cycle without being started again. The header lists the skipped workloads, and says so when nothing ran. The first
+  attempt leaves a failed run in History that keeps the workload's own message.
+- **Errors.** A cycle stops at the first workload that fails, is aborted by a limit, or finds a verify or hardware
+  error; the remaining steps are `not_run`. Here a verify or hardware error stops the workload as a failure ("Stopped on
+  error: ..."), where a single Stress run of the same workload would finish as completed with errors. The workload's
+  name is put in front of the message in square brackets, in the header ("Stopped during CPU Heat (cycle 1 of 2,
+  workload 2 of 2): ..."), in the live monitor, in History and in exported reports (`[CPU Heat] Stopped on error:
+  ...`).
+- **Stop.** Stop cancels the running workload and ends the cycle.
+
 ## Suite report
 
 `stressbench report suite <suite id>` writes one HTML or Markdown report for a stored suite (`suite run` prints the

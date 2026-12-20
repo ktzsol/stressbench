@@ -51,6 +51,21 @@ pub struct SuiteProgress {
     pub error: Option<String>,
     /// Score of each step that ran to a summary, keyed by 1-based step (`StepRecord.step`).
     pub step_scores: BTreeMap<u32, store::score::RunScore>,
+    /// Some only for a Stress page cycle (a suite the page built from a hardware part's workloads).
+    pub cycle: Option<CycleInfo>,
+    /// Why a step stopped or was skipped, keyed by 1-based step (the run's own text, without a cycle's workload tag).
+    pub step_messages: BTreeMap<u32, String>,
+}
+
+/// What a cycle's progress shows besides the suite's own: the part and the plan's shape.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct CycleInfo {
+    /// Display label of the part, e.g. "GPU".
+    pub part: String,
+    /// Workloads per cycle.
+    pub workloads: u32,
+    /// Number of cycles.
+    pub count: u32,
 }
 
 // `LiveRun` has no Debug impl, so this one leaves its contents out.
@@ -67,6 +82,8 @@ impl std::fmt::Debug for SuiteProgress {
             .field("summary", &self.summary)
             .field("error", &self.error)
             .field("step_scores", &self.step_scores)
+            .field("cycle", &self.cycle)
+            .field("step_messages", &self.step_messages)
             .finish_non_exhaustive()
     }
 }
@@ -164,6 +181,9 @@ pub(crate) struct Driver {
     pub suite_id: Option<i64>,
     pub cancel: Arc<SuiteCancel>,
     pub progress: SharedSuite,
+    /// True only for a Stress page cycle: every step stops on its first error and a stop on error is a failure, the
+    /// run's end text names the workload, and a workload skipped as unsupported is not tried again.
+    pub cycle: bool,
 }
 
 /// What the driver thread owns and mutates.
@@ -202,6 +222,7 @@ pub(crate) fn open_suite(d: &mut Driver, overlay: Option<&suite::AbortDef>) -> R
     };
     let mut limits: Vec<Option<AbortLimits>> = vec![None; n];
     let mut bad: Vec<String> = Vec::new();
+    let mut cycle_warns: Vec<String> = Vec::new();
     for (i, slot) in limits.iter_mut().enumerate() {
         if d.checks[i] != StepCheck::Ok {
             continue;
@@ -209,11 +230,27 @@ pub(crate) fn open_suite(d: &mut Driver, overlay: Option<&suite::AbortDef>) -> R
         match d.def.effective_abort_detail(i, overlay).resolve(&channels, pre_hw) {
             Ok((l, warns)) => {
                 *slot = Some(l);
-                notes.extend(warns.into_iter().map(|w| format!("Step {}: {w}", i + 1)));
+                if d.cycle {
+                    // Every step of a cycle has the same limits: each distinct warning once, in first-seen order.
+                    for w in warns {
+                        if !cycle_warns.contains(&w) {
+                            cycle_warns.push(w);
+                        }
+                    }
+                } else {
+                    notes.extend(warns.into_iter().map(|w| format!("Step {}: {w}", i + 1)));
+                }
+            }
+            Err(m) if d.cycle => {
+                let line = format!("Abort limits: {m}");
+                if !bad.contains(&line) {
+                    bad.push(line);
+                }
             }
             Err(m) => bad.push(format!("Step {} ({}): abort limits: {m}", i + 1, step_title(&d.def.steps[i]))),
         }
     }
+    notes.extend(cycle_warns);
     if !bad.is_empty() {
         return Err(StartFailure::Error(bad.join("\n")));
     }
@@ -320,15 +357,51 @@ pub(crate) fn drive(d: &Driver, st: &mut DriverState) {
     }
 }
 
-/// Runs step `i` (1-based `k`): sources, engine, event pump with the recorder linked to the suite.
+/// Why a run ended the way it did, in the run's own words (None for a clean finish or a cancel): the workload failure,
+/// the abort reason, or the count of verify and hardware errors.
+fn step_message(summary: &engine::RunSummary) -> Option<String> {
+    if matches!(summary.status, RunStatus::Completed | RunStatus::Cancelled) {
+        return None;
+    }
+    if let Some(f) = &summary.failure {
+        return Some(crate::live::failure_label(f));
+    }
+    if let Some(a) = &summary.abort {
+        return Some(format!("Aborted: {}", a.detail));
+    }
+    (summary.status == RunStatus::CompletedWithErrors)
+        .then(|| format!("Completed with errors ({} errors)", summary.errors.saturating_add(summary.hw_errors)))
+}
+
+/// Runs step `i` (1-based `k`): sources, engine, event pump with the recorder linked to the suite. A cycle step tries
+/// a workload that an earlier step found unsupported no more, stops its run on the first error as a failure and has
+/// the workload's name put in front of the failure and abort text it stores.
 fn run_step(d: &Driver, st: &mut DriverState, k: u32, i: usize) -> StepRun {
     let step = &d.def.steps[i];
+    if d.cycle {
+        // Own statement: the guard is gone before the message is stored under a second lock.
+        let earlier = lock_suite(&d.progress).steps.iter().find_map(|r| match &r.outcome {
+            StepOutcome::Skipped(m) if r.workload == step.workload => Some(m.clone()),
+            _ => None,
+        });
+        if let Some(msg) = earlier {
+            lock_suite(&d.progress).step_messages.insert(k, msg.clone());
+            return StepRun { outcome: StepOutcome::Skipped(msg), run_id: None };
+        }
+    }
     let mut spec = d.def.run_spec(i, d.label.as_deref());
     spec.ambient_c = d.ambient_c;
     if let Some(l) = &d.limits[i] {
         spec.abort = l.clone();
     }
-    let start_failed = |e: String| StepRun { outcome: StepOutcome::StartFailed(e), run_id: None };
+    if d.cycle {
+        spec.stop_on_error = true;
+        spec.error_stop_fails = true;
+    }
+    let start_failed = |e: String| {
+        lock_suite(&d.progress).step_messages.insert(k, e.clone());
+        StepRun { outcome: StepOutcome::StartFailed(e), run_id: None }
+    };
     let mut step_notes: Vec<String> = Vec::new();
     let sources = match st.first.take() {
         Some((s, notes)) => {
@@ -362,18 +435,30 @@ fn run_step(d: &Driver, st: &mut DriverState, k: u32, i: usize) -> StepRun {
     let live: SharedLive = Arc::new(Mutex::new(initial));
     lock_suite(&d.progress).live = Some(Arc::clone(&live));
     let rec = st.store.as_mut().zip(d.suite_id).map(|(s, id)| s.recorder_for_suite(id, k));
-    let run_id = pump_events(handle.events(), rec, &live);
+    let tag = d.cycle.then(|| step_title(step));
+    let run_id = pump_events(handle.events(), rec, &live, tag.as_deref());
     let summary = handle.join();
     {
         // The channel closed without Finished (coordinator gone): apply it as the single-run path does.
         let mut g = lock_live(&live);
         if matches!(g.status, LiveStatus::Running) {
-            g.apply(&RunEvent::Finished(summary.clone()));
+            let mut shown = summary.clone();
+            if let Some(t) = &tag {
+                crate::cycle::tag_summary(&mut shown, t);
+            }
+            g.apply(&RunEvent::Finished(shown));
         }
     }
     let score = lock_live(&live).score();
-    if let Some(s) = score {
-        lock_suite(&d.progress).step_scores.insert(k, s);
+    {
+        let mut p = lock_suite(&d.progress);
+        if let Some(s) = score {
+            p.step_scores.insert(k, s);
+        }
+        // The untagged summary: the page names the workload itself.
+        if let Some(m) = step_message(&summary) {
+            p.step_messages.insert(k, m);
+        }
     }
     d.cancel.clear();
     StepRun { outcome: suite::classify(step, &summary), run_id }

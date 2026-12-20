@@ -27,6 +27,28 @@ impl Category {
             Category::System => "System",
         }
     }
+
+    /// Lowercase key used in settings and the cycle's suite name: "cpu", "memory", "gpu", "storage", "system".
+    pub(crate) fn key(self) -> &'static str {
+        match self {
+            Category::Cpu => "cpu",
+            Category::Memory => "memory",
+            Category::Gpu => "gpu",
+            Category::Storage => "storage",
+            Category::System => "system",
+        }
+    }
+
+    /// The category with this `key`; None for any other text.
+    pub(crate) fn from_key(key: &str) -> Option<Category> {
+        CATEGORIES.into_iter().find(|c| c.key() == key)
+    }
+
+    /// Hardware parts that get a Cycle entry: Cpu, Memory, Gpu, Storage. System (cpu.memory and sys.power span several
+    /// parts) gets none.
+    pub(crate) fn has_cycle(self) -> bool {
+        !matches!(self, Category::System)
+    }
 }
 
 /// Category of a workload from its id prefix (the text before the first '.', or the whole id without a '.'): "cpu" ->
@@ -98,6 +120,19 @@ mod tests {
     fn labels() {
         let got: Vec<&str> = CATEGORIES.iter().map(|c| c.label()).collect();
         assert_eq!(got, ["CPU", "Memory", "GPU", "Storage", "System"]);
+    }
+
+    #[test]
+    fn cycle_keys_round_trip_and_system_has_no_cycle() {
+        let keys: Vec<&str> = CATEGORIES.iter().map(|c| c.key()).collect();
+        assert_eq!(keys, ["cpu", "memory", "gpu", "storage", "system"]);
+        for c in CATEGORIES {
+            assert_eq!(Category::from_key(c.key()), Some(c));
+        }
+        assert_eq!(Category::from_key("Cpu"), None);
+        assert_eq!(Category::from_key(""), None);
+        let with: Vec<&str> = CATEGORIES.iter().filter(|c| c.has_cycle()).map(|c| c.key()).collect();
+        assert_eq!(with, ["cpu", "memory", "gpu", "storage"]);
     }
 
     #[test]

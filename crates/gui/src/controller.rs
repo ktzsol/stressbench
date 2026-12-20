@@ -2,7 +2,10 @@
 //! so the UI never has to (a minimized window cannot let the unbounded channel grow). A suite runs on its own driver
 //! thread (see `suite_run`) that drives one run per step through the same helpers.
 use crate::live::{LiveRun, LiveStatus, StoreStatus};
-use crate::suite_run::{Driver, SharedSuite, SuiteCancel, SuiteProgress, lock_suite, panic_text, step_title};
+use crate::cycle::CyclePlan;
+use crate::suite_run::{
+    CycleInfo, Driver, SharedSuite, SuiteCancel, SuiteProgress, lock_suite, panic_text, step_title,
+};
 use engine::{Engine, Registry, RunEvent, RunHandle, RunSpec};
 use crossbeam_channel::Receiver;
 use std::path::{Path, PathBuf};
@@ -398,7 +401,15 @@ pub(crate) fn open_store(path: &Path, notes: &mut Vec<String>) -> Option<Store> 
 /// Drains `rx` until `Finished` or disconnect: records outside the live lock (so a slow disk never stalls the UI),
 /// applies the events to `live`, then finishes (or, after a recording error, abandons) the recorder. Returns the
 /// stored run id, if a run row was created.
-pub(crate) fn pump_events(rx: &Receiver<RunEvent>, mut rec: Option<Recorder<'_>>, live: &SharedLive) -> Option<i64> {
+///
+/// With a `tag` (a Stress page cycle names the workload that ran), the failure and abort text of the `Finished`
+/// summary is prefixed with "[tag] " before it is recorded and shown; every other event passes unchanged.
+pub(crate) fn pump_events(
+    rx: &Receiver<RunEvent>,
+    mut rec: Option<Recorder<'_>>,
+    live: &SharedLive,
+    tag: Option<&str>,
+) -> Option<i64> {
     let mut stored_id: Option<i64> = None;
     while let Ok(first) = rx.recv() {
         let mut batch = vec![first];
@@ -406,6 +417,13 @@ pub(crate) fn pump_events(rx: &Receiver<RunEvent>, mut rec: Option<Recorder<'_>>
             match rx.try_recv() {
                 Ok(ev) => batch.push(ev),
                 Err(_) => break,
+            }
+        }
+        if let Some(tag) = tag {
+            for ev in &mut batch {
+                if let RunEvent::Finished(summary) = ev {
+                    crate::cycle::tag_summary(summary, tag);
+                }
             }
         }
         let done = batch.iter().any(is_finished);
@@ -489,7 +507,7 @@ fn start_worker(
     let pump = std::thread::Builder::new().name("gui-event-pump".into()).spawn(move || {
         let mut store = store;
         let rec = store.as_mut().map(Store::recorder);
-        pump_events(&rx, rec, &pump_live);
+        pump_events(&rx, rec, &pump_live, None);
     });
     match pump {
         Ok(pump) => {
@@ -668,7 +686,20 @@ impl RunController {
         overlay: Option<suite::AbortDef>,
         opts: &RunOptions,
     ) -> Result<(), String> {
-        self.start_suite_async(def, label, ambient_c, overlay, opts)?;
+        self.start_suite_blocking(def, label, ambient_c, overlay, opts, None)
+    }
+
+    /// Runs the blocking start of a suite (`cycle` Some = a Stress page cycle, see `start_cycle`).
+    fn start_suite_blocking(
+        &mut self,
+        def: suite::SuiteDef,
+        label: Option<String>,
+        ambient_c: Option<f64>,
+        overlay: Option<suite::AbortDef>,
+        opts: &RunOptions,
+        cycle: Option<CycleInfo>,
+    ) -> Result<(), String> {
+        self.start_suite_inner(def, label, ambient_c, overlay, opts, cycle)?;
         loop {
             let Some(a) = &self.suite else {
                 return Ok(());
@@ -699,6 +730,62 @@ impl RunController {
         overlay: Option<suite::AbortDef>,
         opts: &RunOptions,
     ) -> Result<(), String> {
+        self.start_suite_inner(def, label, ambient_c, overlay, opts, None)
+    }
+
+    /// Starts the Stress page's "Cycle" of a hardware part: the plan's suite (`cycle-<part>`, one stored run per
+    /// workload and cycle) on the suite driver, with a cycle's own rules: a run stops on its first error and a stop on
+    /// error is a failure, the failure and abort text of a run names its workload ("[GPU Raster] ..."), and a workload
+    /// found unsupported is skipped for the rest of the cycle. `overlay` is the page's single-run limits as a strict
+    /// suite overlay (`AbortSettings::to_overlay`); the driver resolves them against the sensors before step 1, like
+    /// a suite's. Everything else is `start_suite_async`; a plan that cannot run (`CyclePlan::blocker`) is an `Err`.
+    pub fn start_cycle_async(
+        &mut self,
+        plan: CyclePlan,
+        label: Option<String>,
+        ambient_c: Option<f64>,
+        overlay: Option<suite::AbortDef>,
+        opts: &RunOptions,
+    ) -> Result<(), String> {
+        let info = Self::cycle_info(&plan)?;
+        self.start_suite_inner(plan.suite_def(), label, ambient_c, overlay, opts, Some(info))
+    }
+
+    /// Blocking twin of `start_cycle_async`, with the contract of `start_suite`.
+    pub fn start_cycle(
+        &mut self,
+        plan: CyclePlan,
+        label: Option<String>,
+        ambient_c: Option<f64>,
+        overlay: Option<suite::AbortDef>,
+        opts: &RunOptions,
+    ) -> Result<(), String> {
+        let info = Self::cycle_info(&plan)?;
+        self.start_suite_blocking(plan.suite_def(), label, ambient_c, overlay, opts, Some(info))
+    }
+
+    /// The progress info of a runnable plan; `Err` with the blocker text otherwise.
+    fn cycle_info(plan: &CyclePlan) -> Result<CycleInfo, String> {
+        if let Some(why) = plan.blocker() {
+            return Err(why);
+        }
+        Ok(CycleInfo {
+            part: plan.part.clone(),
+            workloads: u32::try_from(plan.workloads.len()).unwrap_or(u32::MAX),
+            count: plan.count,
+        })
+    }
+
+    /// The suite start both entry points share; `cycle` Some marks a Stress page cycle.
+    fn start_suite_inner(
+        &mut self,
+        def: suite::SuiteDef,
+        label: Option<String>,
+        ambient_c: Option<f64>,
+        overlay: Option<suite::AbortDef>,
+        opts: &RunOptions,
+        cycle: Option<CycleInfo>,
+    ) -> Result<(), String> {
         self.start_error = None;
         if self.is_running() {
             return Err("a run is already active".into());
@@ -724,6 +811,7 @@ impl RunController {
             planned,
             titles: (0..n).map(title).collect(),
             checks: checks.clone(),
+            cycle: cycle.clone(),
             ..SuiteProgress::default()
         }));
         let cancel = Arc::new(SuiteCancel::default());
@@ -741,6 +829,7 @@ impl RunController {
             suite_id: None,
             cancel: Arc::clone(&cancel),
             progress: Arc::clone(&progress),
+            cycle: cycle.is_some(),
         };
         let thread_opened = Arc::clone(&opened);
         #[cfg(test)]

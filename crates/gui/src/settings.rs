@@ -79,6 +79,13 @@ pub struct GuiSettings {
     pub show_window: Vec<String>,
     /// Bench page "Stop on error" checkbox; default on.
     pub bench_stop_on_error: bool,
+    /// Hardware part whose "Cycle" entry was selected on the Stress page ("cpu", "memory", "gpu" or "storage"); None
+    /// when a single workload was selected. An unknown key is ignored on restore.
+    pub stress_cycle_part: Option<String>,
+    /// Cycles of the Stress page's Cycle (1..=99).
+    pub stress_cycle_count: u32,
+    /// Seconds each workload of the Stress page's Cycle runs per cycle (1..=86400).
+    pub stress_cycle_secs: u64,
 }
 
 /// Parses a comma-separated list of idle lengths in milliseconds ("2, 20, 200, 2000"); 1 to 16 entries of
@@ -205,6 +212,9 @@ impl Default for GuiSettings {
             cooldown_secs: 300,
             show_window: Vec::new(),
             bench_stop_on_error: true,
+            stress_cycle_part: None,
+            stress_cycle_count: crate::cycle::DEFAULT_COUNT,
+            stress_cycle_secs: crate::cycle::DEFAULT_WORKLOAD_SECS,
         }
     }
 }
@@ -235,6 +245,8 @@ impl GuiSettings {
         self.cooldown_secs = self.cooldown_secs.min(3600);
         self.show_window.sort();
         self.show_window.dedup();
+        self.stress_cycle_count = self.stress_cycle_count.clamp(1, crate::cycle::MAX_COUNT);
+        self.stress_cycle_secs = self.stress_cycle_secs.clamp(1, 86_400);
         self
     }
 }
@@ -674,6 +686,44 @@ mod tests {
         assert_eq!(d.abort, AbortSettings::default());
         assert_eq!(d.abort.enabled_count(), 0);
         assert_eq!(d.track_reminder_days, 7.0);
+        assert_eq!((d.stress_cycle_part.as_deref(), d.stress_cycle_count, d.stress_cycle_secs), (None, 1, 900));
+    }
+
+    #[test]
+    fn cycle_settings_are_sanitized_and_round_trip() {
+        let s = GuiSettings { stress_cycle_count: 0, stress_cycle_secs: 0, ..GuiSettings::default() }.sanitized();
+        assert_eq!((s.stress_cycle_count, s.stress_cycle_secs), (1, 1));
+        let s = GuiSettings { stress_cycle_count: 1000, stress_cycle_secs: 1_000_000, ..GuiSettings::default() }
+            .sanitized();
+        assert_eq!((s.stress_cycle_count, s.stress_cycle_secs), (99, 86_400));
+        let s = GuiSettings { stress_cycle_count: 7, stress_cycle_secs: 120, ..GuiSettings::default() }.sanitized();
+        assert_eq!((s.stress_cycle_count, s.stress_cycle_secs), (7, 120));
+    }
+
+    #[test]
+    fn cycle_settings_load_from_a_file_and_default_when_absent() {
+        let (dir, r) = load_text(
+            r#"{"stress_cycle_part": "gpu", "stress_cycle_count": 3, "stress_cycle_secs": 600, "duration_secs": 70}"#,
+        );
+        let l = r.unwrap().unwrap();
+        assert!(l.dropped.is_empty(), "{:?}", l.dropped);
+        let s = l.settings;
+        assert_eq!((s.stress_cycle_part.as_deref(), s.stress_cycle_count, s.stress_cycle_secs), (Some("gpu"), 3, 600));
+        let _ = std::fs::remove_dir_all(&dir);
+        // A file written before the Cycle existed keeps the defaults and drops nothing.
+        let (dir, r) = load_text(r#"{"workload_id": "mem.latency", "duration_secs": 70}"#);
+        let l = r.unwrap().unwrap();
+        assert!(l.dropped.is_empty(), "{:?}", l.dropped);
+        let s = l.settings;
+        assert_eq!((s.stress_cycle_part, s.stress_cycle_count, s.stress_cycle_secs), (None, 1, 900));
+        assert_eq!(s.workload_id.as_deref(), Some("mem.latency"));
+        let _ = std::fs::remove_dir_all(&dir);
+        // An unreadable field falls back to its own default only.
+        let (dir, r) = load_text(r#"{"stress_cycle_count": "many", "stress_cycle_secs": 60}"#);
+        let l = r.unwrap().unwrap();
+        assert_eq!(l.dropped, vec!["stress_cycle_count".to_string()]);
+        assert_eq!((l.settings.stress_cycle_count, l.settings.stress_cycle_secs), (1, 60));
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]
