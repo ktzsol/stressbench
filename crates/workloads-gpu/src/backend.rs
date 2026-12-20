@@ -28,7 +28,8 @@ pub(crate) enum QueueNeed {
     Graphics,
     /// Like `Compute`, plus VK_KHR_acceleration_structure / ray_query / deferred_host_operations and their features.
     RayQuery,
-    /// Graphics plus RayQuery on one device (Direct3D 12 only: DXR tier 1.1 and output-merger logic ops). Vulkan: Unsupported.
+    /// Graphics plus RayQuery on one device (Direct3D 12 only: DXR tier 1.1 and output-merger logic ops). Vulkan:
+    /// Unsupported.
     #[cfg_attr(not(windows), allow(dead_code))] // built by the D3D12 workload gpu.mixed only
     Hybrid,
 }

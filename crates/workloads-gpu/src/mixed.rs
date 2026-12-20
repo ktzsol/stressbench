@@ -75,7 +75,9 @@ impl WorkloadFactory for MixedFactory {
                 "$schema": "https://json-schema.org/draft/2020-12/schema",
                 "type": "object",
                 "additionalProperties": false,
-                "x-order": ["width", "height", "detail", "objects", "texture_mib", "rays", "shade_iters", "device", "target_ms"],
+                "x-order": [
+                    "width", "height", "detail", "objects", "texture_mib", "rays", "shade_iters", "device", "target_ms"
+                ],
                 "properties": {
                     "width": {
                         "type": "integer", "minimum": MIN_WIDTH, "maximum": MAX_WIDTH, "default": DEFAULT_WIDTH,
@@ -152,7 +154,11 @@ impl Workload for NeedsWindows {
         Err(WlError::new(ErrorKind::Internal, "run_iteration before prepare"))
     }
 
-    fn verify(&mut self, _ctx: &workload_api::WorkerCtx, _level: workload_api::VerifyLevel) -> workload_api::VerifyOutcome {
+    fn verify(
+        &mut self,
+        _ctx: &workload_api::WorkerCtx,
+        _level: workload_api::VerifyLevel,
+    ) -> workload_api::VerifyOutcome {
         workload_api::VerifyOutcome::Pass
     }
 
@@ -231,7 +237,9 @@ fn lowbias32(mut x: u32) -> u32 {
 
 /// A hash of an integer lattice point, in [-1, 1).
 fn lattice(x: u32, y: u32, octave: u32) -> f32 {
-    let h = lowbias32(lowbias32(x.wrapping_mul(0x9E37_79B1) ^ y.wrapping_mul(0x85EB_CA77)) ^ octave.wrapping_mul(0xC2B2_AE3D));
+    let h = lowbias32(
+        lowbias32(x.wrapping_mul(0x9E37_79B1) ^ y.wrapping_mul(0x85EB_CA77)) ^ octave.wrapping_mul(0xC2B2_AE3D),
+    );
     (h >> 8) as f32 / 8_388_608.0 - 1.0
 }
 
@@ -267,8 +275,8 @@ fn vertex_count(detail: u32) -> u64 {
 }
 
 /// The one mesh of the scene: a sphere of radius about 1 on a detail x detail longitude / latitude grid, radially
-/// displaced by smooth multi-octave value noise (seamless around the longitude) plus a per-vertex jitter smaller than the
-/// grid step, so every triangle is unique data. Returns (xyz per vertex, u32 triangle indices). The longitude wraps
+/// displaced by smooth multi-octave value noise (seamless around the longitude) plus a per-vertex jitter smaller than
+/// the grid step, so every triangle is unique data. Returns (xyz per vertex, u32 triangle indices). The longitude wraps
 /// (the last column joins the first); no triangle has zero area.
 fn shell(detail: u32) -> (Vec<f32>, Vec<u32>) {
     let d = detail as usize;
@@ -282,7 +290,8 @@ fn shell(detail: u32) -> (Vec<f32>, Vec<u32>) {
         let (slat, clat) = (pi * (v - 0.5)).sin_cos();
         for (i, &(slon, clon)) in cols.iter().enumerate() {
             let u = i as f32 / detail as f32;
-            let noise = 0.50 * value_noise(u, v, 6, 0) + 0.30 * value_noise(u, v, 12, 1) + 0.20 * value_noise(u, v, 24, 2);
+            let noise =
+                0.50 * value_noise(u, v, 6, 0) + 0.30 * value_noise(u, v, 12, 1) + 0.20 * value_noise(u, v, 24, 2);
             let jit = lattice(i as u32, j as u32, 3);
             let r = 1.0 + (RADIUS_AMP - jitter) * noise + jitter * jit;
             vertices.extend_from_slice(&[r * clat * clon, r * slat, r * clat * slon]);
@@ -292,7 +301,8 @@ fn shell(detail: u32) -> (Vec<f32>, Vec<u32>) {
     for j in 0..d.saturating_sub(1) {
         for i in 0..d {
             let i1 = (i + 1) % d;
-            let (a, b, c, e) = ((j * d + i) as u32, (j * d + i1) as u32, ((j + 1) * d + i) as u32, ((j + 1) * d + i1) as u32);
+            let (a, b, c, e) =
+                ((j * d + i) as u32, (j * d + i1) as u32, ((j + 1) * d + i) as u32, ((j + 1) * d + i1) as u32);
             indices.extend_from_slice(&[a, c, b, b, c, e]);
         }
     }
@@ -301,8 +311,8 @@ fn shell(detail: u32) -> (Vec<f32>, Vec<u32>) {
 
 /// Per instance: offset x, y, z and the uniform scale. Instance 0 is the room (scale 10 at the origin; the camera is
 /// inside it). Instances 1.. are the same mesh at a smaller scale at fixed positions inside the room, clear of the
-/// camera and of each other: three big ones (scale 1.5) 120 degrees apart, then scale-1 ones on a lattice, nearest to the
-/// camera first.
+/// camera and of each other: three big ones (scale 1.5) 120 degrees apart, then scale-1 ones on a lattice, nearest
+/// to the camera first.
 fn instances(objects: u32) -> Vec<[f32; 4]> {
     let n = objects.max(1) as usize;
     let mut v = vec![[0.0, 0.0, 0.0, ROOM_SCALE]];
@@ -468,7 +478,8 @@ mod dx {
     }
 
     /// The device and everything big prepare creates, filled step by step. `gpu` is the first field, so on every path
-    /// (also an early `?`) the device is idled before any of the buffers (or the temporaries of a timed-out upload) goes.
+    /// (also an early `?`) the device is idled before any of the buffers (or the temporaries of a timed-out upload)
+    /// goes.
     struct Scene {
         gpu: Dx,
         /// Upload buffers of the transfers in flight; dropped once the transfers are done.
@@ -498,7 +509,10 @@ mod dx {
         fn fill_texels(&mut self, words: u64, timeout: Duration) -> Result<Buffer, WlError> {
             let tex = self.gpu.buffer(words * 4, BufKind::Device)?;
             let kernel = self.gpu.kernel(&FILL, FILL_PUSH_BYTES)?;
-            let groups_x = u32::try_from(words.div_ceil(256)).unwrap_or(u32::MAX).min(self.gpu.caps().max_group_count_x).max(1);
+            let groups_x = u32::try_from(words.div_ceil(256))
+                .unwrap_or(u32::MAX)
+                .min(self.gpu.caps().max_group_count_x)
+                .max(1);
             let n = u32::try_from(words).map_err(|_| WlError::new(ErrorKind::Internal, "texel buffer too large"))?;
             let mut push = [0u8; FILL_PUSH_BYTES as usize];
             for (i, w) in [n, FILL_SEED, groups_x * 256, 0u32].iter().enumerate() {
@@ -508,7 +522,14 @@ mod dx {
             let job = Job {
                 zero: &[],
                 copies_in: &[],
-                stress: Pass { kernel: &kernel, buffers: &bufs, push: &push, groups_x, dispatches: 1, frame_times: false },
+                stress: Pass {
+                    kernel: &kernel,
+                    buffers: &bufs,
+                    push: &push,
+                    groups_x,
+                    dispatches: 1,
+                    frame_times: false,
+                },
                 check: None,
                 copies_out: &[],
             };
@@ -517,8 +538,8 @@ mod dx {
         }
     }
 
-    /// Everything prepare creates. `scene` (device first) is declared first so it drops, and idles the device, before the
-    /// rest.
+    /// Everything prepare creates. `scene` (device first) is declared first so it drops, and idles the device,
+    /// before the rest.
     #[cfg_attr(not(test), allow(dead_code))] // the measured sizes are read by the live tests
     struct Prepared {
         scene: Scene,
@@ -679,7 +700,15 @@ mod dx {
                     ),
                 ));
             }
-            let mut scene = Scene { gpu, temps: Vec::new(), accel: None, indices: None, vertices: None, instances: None, texels: None };
+            let mut scene = Scene {
+                gpu,
+                temps: Vec::new(),
+                accel: None,
+                indices: None,
+                vertices: None,
+                instances: None,
+                texels: None,
+            };
 
             // Sizes, before anything big is allocated.
             let vcount = u32::try_from(vertex_count(pr.detail)).map_err(|_| too_big())?;
@@ -704,7 +733,8 @@ mod dx {
                     custom_index: i as u32,
                 })
                 .collect();
-            scene.accel = Some(scene.gpu.build_accel(&Mesh { vertices: &verts, indices: &idx }, &accel_inst, BUILD_TIMEOUT)?);
+            scene.accel =
+                Some(scene.gpu.build_accel(&Mesh { vertices: &verts, indices: &idx }, &accel_inst, BUILD_TIMEOUT)?);
             scene.indices = Some(scene.upload(&idx, timeout)?);
             drop(idx);
             let vwords: Vec<u32> = verts.iter().map(|v| v.to_bits()).collect();
@@ -906,7 +936,12 @@ mod dx {
             }
             assert_eq!(w.verify(&c, VerifyLevel::Full), VerifyOutcome::Pass);
             let p = prepared(&mut w);
-            println!("small scene: coverage {:.1} %, frames {}, {:.3} ms/frame", p.coverage_pct, p.frames, p.ms_per_frame);
+            // Whether STRESSBENCH_D3D12_DEBUG=1 really loaded the layer for this run (run with --nocapture).
+            eprintln!("d3d12 debug layer: {}", if p.scene.gpu.debug_layer_active() { "active" } else { "not active" });
+            println!(
+                "small scene: coverage {:.1} %, frames {}, {:.3} ms/frame",
+                p.coverage_pct, p.frames, p.ms_per_frame
+            );
             assert!(p.coverage_pct > 5.0, "coverage {}", p.coverage_pct);
             w.teardown();
         }
@@ -966,8 +1001,8 @@ mod dx {
             w.teardown();
         }
 
-        /// The default scene prepares, runs and verifies; a second prepare after teardown works (the first scene's VRAM is
-        /// released) and the numbers of both prepares are printed.
+        /// The default scene prepares, runs and verifies; a second prepare after teardown works (the first scene's
+        /// VRAM is released) and the numbers of both prepares are printed.
         #[test]
         #[ignore = "needs a D3D12 GPU with DXR 1.1"]
         fn mixed_default_scene_twice() {
@@ -992,13 +1027,19 @@ mod dx {
                     p.ms_per_frame, p.frames, p.coverage_pct
                 );
                 println!(
-                    "  BLAS {:.0} MiB, TLAS {:.2} MiB, scratch {:.0} MiB, geometry {:.0} MiB, texels {:.0} MiB, need {:.0} MiB, scene {:.0} MiB",
+                    "  BLAS {:.0} MiB, TLAS {:.2} MiB, scratch {:.0} MiB, geometry {:.0} MiB, texels {:.0} MiB, \
+                     need {:.0} MiB, scene {:.0} MiB",
                     m(p.sizes.blas_bytes), m(p.sizes.tlas_bytes), m(p.sizes.scratch_bytes), m(p.geometry_bytes),
                     m(p.texture_bytes), m(p.need), m(p.scene_bytes)
                 );
                 let vr = |v: Option<VramInfo>| {
                     v.map_or("n/a".to_string(), |v| {
-                        format!("usage {:.0} MiB, budget {:.0} MiB, dedicated {:.0} MiB", m(v.usage_bytes), m(v.budget_bytes), m(v.dedicated_bytes))
+                        format!(
+                            "usage {:.0} MiB, budget {:.0} MiB, dedicated {:.0} MiB",
+                            m(v.usage_bytes),
+                            m(v.budget_bytes),
+                            m(v.dedicated_bytes)
+                        )
                     })
                 };
                 println!("  vram before: {}; after: {}", vr(p.vram_before), vr(p.vram_after));
@@ -1035,9 +1076,13 @@ mod tests {
         );
         let desc = MixedFactory.descriptor();
         assert_eq!(parse(&desc.default_params).unwrap(), d);
-        assert_eq!((desc.id.as_str(), desc.version.as_str(), desc.name.as_str(), desc.ops_unit.as_str()), ("gpu.mixed", "0.1.0", "GPU 3D Mixed", "pixel"));
+        assert_eq!(
+            (desc.id.as_str(), desc.version.as_str(), desc.name.as_str(), desc.ops_unit.as_str()),
+            ("gpu.mixed", "0.1.0", "GPU 3D Mixed", "pixel")
+        );
         // The schema's keys, x-order and the accepted keys agree, in the documented order.
-        let order: Vec<&str> = desc.params_schema["x-order"].as_array().unwrap().iter().filter_map(Value::as_str).collect();
+        let order: Vec<&str> =
+            desc.params_schema["x-order"].as_array().unwrap().iter().filter_map(Value::as_str).collect();
         assert_eq!(order, KEYS);
         let props = desc.params_schema["properties"].as_object().unwrap();
         assert!(KEYS.iter().all(|k| props.contains_key(*k)) && props.len() == KEYS.len());
@@ -1070,11 +1115,19 @@ mod tests {
             assert_eq!(parse(&bad).expect_err(&bad.to_string()).kind, ErrorKind::Config, "{bad}");
         }
         assert_eq!(
-            parse(&json!({ "width": 64, "height": 64, "detail": 16, "objects": 1, "texture_mib": 1, "rays": 0, "shade_iters": 0, "target_ms": 10, "device": -1 })).unwrap(),
+            parse(&json!({
+                "width": 64, "height": 64, "detail": 16, "objects": 1, "texture_mib": 1, "rays": 0, "shade_iters": 0,
+                "target_ms": 10, "device": -1
+            }))
+            .unwrap(),
             Params { target_ms: 10, ..p(64, 64, 16, 1, 1, 0, 0) }
         );
         assert_eq!(
-            parse(&json!({ "width": 7680, "height": 4320, "detail": 4096, "objects": 64, "texture_mib": 1024, "rays": 16, "shade_iters": 1024, "target_ms": 250, "device": 15 })).unwrap(),
+            parse(&json!({
+                "width": 7680, "height": 4320, "detail": 4096, "objects": 64, "texture_mib": 1024, "rays": 16,
+                "shade_iters": 1024, "target_ms": 250, "device": 15
+            }))
+            .unwrap(),
             Params { target_ms: 250, device: 15, ..p(7680, 4320, 4096, 64, 1024, 16, 1024) }
         );
     }
@@ -1141,7 +1194,9 @@ mod tests {
         let detail = 16u32;
         let (_, idx) = shell(detail);
         // The last column joins the first: some triangle uses both column 0 and column detail-1 of the same row band.
-        assert!(idx.chunks(3).any(|t| t.iter().any(|&i| i % detail == 0) && t.iter().any(|&i| i % detail == detail - 1)));
+        assert!(
+            idx.chunks(3).any(|t| t.iter().any(|&i| i % detail == 0) && t.iter().any(|&i| i % detail == detail - 1))
+        );
         // Triangles only join rows of the grid: no vertex outside it, none of them at a pole (y = +-1 exactly).
         let (v, _) = shell(detail);
         assert!(v.chunks(3).all(|p| p[1].abs() / (p[0] * p[0] + p[1] * p[1] + p[2] * p[2]).sqrt() < 0.999));
@@ -1159,7 +1214,9 @@ mod tests {
         }
         let v = instances(64);
         let room_wall = ROOM_SCALE * (1.0 - RADIUS_AMP);
-        let dist = |a: &[f32; 4], b: &[f32; 3]| ((a[0] - b[0]).powi(2) + (a[1] - b[1]).powi(2) + (a[2] - b[2]).powi(2)).sqrt();
+        let dist = |a: &[f32; 4], b: &[f32; 3]| {
+            ((a[0] - b[0]).powi(2) + (a[1] - b[1]).powi(2) + (a[2] - b[2]).powi(2)).sqrt()
+        };
         for (i, o) in v.iter().enumerate().skip(1) {
             assert!((1.0..=1.5).contains(&o[3]), "scale {}", o[3]);
             let reach = (1.0 + RADIUS_AMP) * o[3];
@@ -1214,7 +1271,11 @@ mod tests {
     }
 
     fn vram(dedicated_mib: u64, budget_mib: u64, usage_mib: u64) -> Option<VramInfo> {
-        Some(VramInfo { budget_bytes: budget_mib << 20, usage_bytes: usage_mib << 20, dedicated_bytes: dedicated_mib << 20 })
+        Some(VramInfo {
+            budget_bytes: budget_mib << 20,
+            usage_bytes: usage_mib << 20,
+            dedicated_bytes: dedicated_mib << 20,
+        })
     }
 
     #[test]
@@ -1228,7 +1289,10 @@ mod tests {
         assert_eq!(e.kind, ErrorKind::Unsupported, "{e}");
         let e = vram_verdict(need, vram(16_000, 14_000, 12_001)).expect_err("busy card");
         assert_eq!(e.kind, ErrorKind::Resource, "{e}");
-        assert!(e.message.contains("close programs that use the GPU") && e.message.contains("only 1999 MiB of VRAM free"), "{e}");
+        assert!(
+            e.message.contains("close programs that use the GPU") && e.message.contains("only 1999 MiB of VRAM free"),
+            "{e}"
+        );
         assert!(vram_verdict(need, vram(16_000, 14_000, 12_000)).is_ok(), "free == need fits");
         // A small card can never hold it, whatever it is doing.
         for usage in [0, 100] {
@@ -1239,7 +1303,10 @@ mod tests {
         // A shared-memory adapter: tiny dedicated memory, large budget.
         assert!(vram_verdict(need, vram(128, 8000, 1000)).is_ok());
         // Usage above the budget leaves nothing free.
-        assert_eq!(vram_verdict(need, vram(16_000, 14_000, 15_000)).expect_err("over budget").kind, ErrorKind::Resource);
+        assert_eq!(
+            vram_verdict(need, vram(16_000, 14_000, 15_000)).expect_err("over budget").kind,
+            ErrorKind::Resource
+        );
         // No budget information: the build decides.
         assert!(vram_verdict(u64::MAX, None).is_ok());
     }
@@ -1260,7 +1327,8 @@ mod tests {
         assert_eq!(e.kind, ErrorKind::Unsupported);
         assert_eq!(
             e.message,
-            "this GPU needs about 312 ms per frame of the 3D mixed scene (limit 250 ms); lower width/height, detail, objects or rays"
+            "this GPU needs about 312 ms per frame of the 3D mixed scene (limit 250 ms); lower width/height, \
+             detail, objects or rays"
         );
     }
 
@@ -1272,7 +1340,10 @@ mod tests {
         assert_eq!(b.len() as u32, PUSH_BYTES);
         let word = |i: usize| u32::from_le_bytes([b[i * 4], b[i * 4 + 1], b[i * 4 + 2], b[i * 4 + 3]]);
         // frame, objects, detail, shade_iters, width, height, rays, fault, row_log2, rows
-        assert_eq!([word(0), word(1), word(2), word(3), word(4), word(5), word(6), word(7), word(8), word(9)], [0, 7, 64, 5, 640, 360, 3, 0, log2, rows]);
+        assert_eq!(
+            [word(0), word(1), word(2), word(3), word(4), word(5), word(6), word(7), word(8), word(9)],
+            [0, 7, 64, 5, 640, 360, 3, 0, log2, rows]
+        );
         assert_eq!(u32::from_le_bytes(push_block(&pr, log2, rows, 9)[28..32].try_into().unwrap()), 9);
         // 128 bytes is the most a graphics kernel may push (32 root-constant words).
         assert!(PUSH_BYTES <= 128 && PUSH_BYTES % 4 == 0);
@@ -1285,7 +1356,8 @@ mod tests {
 
     #[test]
     fn the_scene_fits_the_graphics_limits_at_the_top_of_every_range() {
-        // Indices and vertices stay below 2^32 and each device buffer below the 2 GiB bound-buffer limit at the maximum.
+        // Indices and vertices stay below 2^32 and each device buffer below the 2 GiB bound-buffer limit at the
+        // maximum.
         let d = MAX_DETAIL as u32;
         assert!(vertex_count(d) < 1 << 32 && triangle_count(d) * 3 < 1 << 32);
         assert!(triangle_count(d) * 3 * 4 < 1 << 31 && vertex_count(d) * 12 < 1 << 31);
@@ -1298,10 +1370,13 @@ mod tests {
     fn the_shader_files_declare_the_layout_this_file_mirrors() {
         let common = include_str!("../shaders/mixed_common.hlsli");
         // Push words in the order of push_block.
-        let order = ["frame", "objects", "detail", "shade_iters", "width", "height", "rays", "fault", "row_log2", "rows"];
+        let order =
+            ["frame", "objects", "detail", "shade_iters", "width", "height", "rays", "fault", "row_log2", "rows"];
         let mut at = 0;
         for name in order {
-            let found = common[at..].find(&format!("uint {name};")).unwrap_or_else(|| panic!("push word {name} missing or out of order"));
+            let found = common[at..]
+                .find(&format!("uint {name};"))
+                .unwrap_or_else(|| panic!("push word {name} missing or out of order"));
             at += found + 1;
         }
         for decl in ["register(t0)", "register(t1)", "register(t2)", "register(t3)", "register(b0)"] {

@@ -1251,7 +1251,10 @@ impl Dx {
         backend::check_dxil(vs.dxil)?;
         backend::check_dxil(ps.dxil)?;
         if buffers.len() > MAX_GFX_BUFFERS {
-            return Err(internal(format!("gfx_kernel_bound: {} buffers exceed the limit of {MAX_GFX_BUFFERS}", buffers.len())));
+            return Err(internal(format!(
+                "gfx_kernel_bound: {} buffers exceed the limit of {MAX_GFX_BUFFERS}",
+                buffers.len()
+            )));
         }
         let want = vec![Bind::Read; buffers.len()];
         if vs.bindings != want.as_slice() || ps.bindings != want.as_slice() {
@@ -1323,8 +1326,14 @@ impl Dx {
         };
         let mut desc = D3D12_GRAPHICS_PIPELINE_STATE_DESC {
             pRootSignature: ManuallyDrop::new(Some(root.clone())),
-            VS: D3D12_SHADER_BYTECODE { pShaderBytecode: vs.dxil.as_ptr().cast::<c_void>(), BytecodeLength: vs.dxil.len() },
-            PS: D3D12_SHADER_BYTECODE { pShaderBytecode: ps.dxil.as_ptr().cast::<c_void>(), BytecodeLength: ps.dxil.len() },
+            VS: D3D12_SHADER_BYTECODE {
+                pShaderBytecode: vs.dxil.as_ptr().cast::<c_void>(),
+                BytecodeLength: vs.dxil.len(),
+            },
+            PS: D3D12_SHADER_BYTECODE {
+                pShaderBytecode: ps.dxil.as_ptr().cast::<c_void>(),
+                BytecodeLength: ps.dxil.len(),
+            },
             SampleMask: u32::MAX,
             RasterizerState: D3D12_RASTERIZER_DESC {
                 FillMode: D3D12_FILL_MODE_SOLID,
@@ -1382,10 +1391,18 @@ impl Dx {
 }
 
 impl Dx {
-    /// Budget and CurrentUsage of DXGI_MEMORY_SEGMENT_GROUP_LOCAL (node 0) plus DedicatedVideoMemory of this Dx's adapter
-    /// (found again through `hw_adapters()` by the LUID in `ident`). None on any failure.
+    /// Whether the D3D12 debug layer is loaded for this device (STRESSBENCH_D3D12_DEBUG=1 and the layer is installed).
+    #[cfg(test)]
+    pub(crate) fn debug_layer_active(&self) -> bool {
+        self.info_queue.is_some()
+    }
+
+    /// Budget and CurrentUsage of DXGI_MEMORY_SEGMENT_GROUP_LOCAL (node 0) plus DedicatedVideoMemory of this Dx's
+    /// adapter (found again through `hw_adapters()` by the LUID in `ident`). None on any failure.
     pub(crate) fn vram_info(&self) -> Option<backend::VramInfo> {
-        use windows::Win32::Graphics::Dxgi::{DXGI_MEMORY_SEGMENT_GROUP_LOCAL, DXGI_QUERY_VIDEO_MEMORY_INFO, IDXGIAdapter3};
+        use windows::Win32::Graphics::Dxgi::{
+            DXGI_MEMORY_SEGMENT_GROUP_LOCAL, DXGI_QUERY_VIDEO_MEMORY_INFO, IDXGIAdapter3,
+        };
         let adapters = hw_adapters().ok()?;
         let (adapter, desc) = adapters.iter().find(|(_, d)| luid_bytes(d.AdapterLuid) == self.ident.luid)?;
         let adapter3 = adapter.cast::<IDXGIAdapter3>().ok()?;
@@ -1400,8 +1417,8 @@ impl Dx {
     }
 
     /// GetRaytracingAccelerationStructurePrebuildInfo for a BLAS of one indexed triangle geometry (R32_UINT indices,
-    /// R32G32B32_FLOAT vertices, stride 12, OPAQUE) and a TLAS of `instances`, with the same build flags and rounding as
-    /// `build_accel`. Allocates nothing on the GPU heap that outlives the call.
+    /// R32G32B32_FLOAT vertices, stride 12, OPAQUE) and a TLAS of `instances`, with the same build flags and rounding
+    /// as `build_accel`. Allocates nothing on the GPU heap that outlives the call.
     pub(crate) fn accel_sizes(
         &self,
         vertex_count: u32,
@@ -1417,7 +1434,10 @@ impl Dx {
             return Err(internal("accel_sizes: empty mesh or no instances"));
         }
         if u64::from(index_count / 3) > MAX_BLAS_PRIMITIVES {
-            return Err(cfg(format!("{} triangles per object exceed the D3D12 limit ({MAX_BLAS_PRIMITIVES})", index_count / 3)));
+            return Err(cfg(format!(
+                "{} triangles per object exceed the D3D12 limit ({MAX_BLAS_PRIMITIVES})",
+                index_count / 3
+            )));
         }
         if u64::from(instances) > MAX_TLAS_INSTANCES {
             return Err(cfg(format!("{instances} instances exceed the D3D12 limit ({MAX_TLAS_INSTANCES})")));
@@ -1443,7 +1463,11 @@ impl Dx {
         Ok(backend::AccelSizes {
             blas_bytes: blas.ResultDataMaxSizeInBytes.next_multiple_of(AS_ALIGN),
             tlas_bytes: tlas.ResultDataMaxSizeInBytes.next_multiple_of(AS_ALIGN),
-            scratch_bytes: blas.ScratchDataSizeInBytes.max(tlas.ScratchDataSizeInBytes).max(1).next_multiple_of(AS_ALIGN),
+            scratch_bytes: blas
+                .ScratchDataSizeInBytes
+                .max(tlas.ScratchDataSizeInBytes)
+                .max(1)
+                .next_multiple_of(AS_ALIGN),
         })
     }
 }

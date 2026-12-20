@@ -517,11 +517,12 @@ fn run_failing_bench(stop_on_error: bool) -> (String, engine::RunSummary) {
     (status, summary)
 }
 
-/// A real `bench.gpu` run (one repeat, the spec the Bench page builds otherwise) into a temporary store: the VRAM
-/// headline is stored outside the overall score, and the overall score is there. Needs a GPU and runs about 2 minutes.
+/// A real `bench.gpu` run (one repeat, the spec the Bench page builds otherwise) into a temporary store: the VRAM and
+/// 3D mixed headlines are stored outside the overall score, and the overall score is there. Needs a GPU and runs about
+/// 2 minutes.
 #[test]
 #[ignore = "needs a GPU; about 2 minutes"]
-fn a_real_gpu_benchmark_stores_the_vram_headline_outside_the_overall() {
+fn a_real_gpu_benchmark_stores_the_vram_and_mixed_headlines_outside_the_overall() {
     use store::score::{NotScored, RunScore};
     let def = analysis::bench::bench_def("bench.gpu").expect("bench.gpu");
     let mut ctrl = RunController::new(default_registry().unwrap());
@@ -549,9 +550,10 @@ fn a_real_gpu_benchmark_stores_the_vram_headline_outside_the_overall() {
         eprintln!("  {} (in overall: {}): {}", h.name, h.in_overall, h.compact());
     }
     eprintln!("  overall: {}", row.score.text());
-    assert_eq!(row.headlines.len(), 4, "{:?}", row.headlines);
-    let vram = row.headlines.iter().find(|h| h.key == "vram").expect("a VRAM headline");
-    assert!(!vram.in_overall && row.headlines.iter().filter(|h| !h.in_overall).count() == 1);
+    let names: Vec<&str> = row.headlines.iter().map(|h| h.name.as_str()).collect();
+    assert_eq!(names, ["Compute", "Raster", "Ray tracing", "VRAM", "3D mixed"], "{:?}", row.headlines);
+    let outside: Vec<&str> = row.headlines.iter().filter(|h| !h.in_overall).map(|h| h.key.as_str()).collect();
+    assert_eq!(outside, ["vram", "mixed"], "{:?}", row.headlines);
     for h in &row.headlines {
         let supported = !matches!(h.score, RunScore::NotScored(NotScored::NotSupported { .. }));
         assert!(!supported || matches!(h.score, RunScore::Scored { .. }), "{} is not scored: {:?}", h.name, h.score);

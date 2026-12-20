@@ -165,10 +165,11 @@ stressbench run mem.bandwidth -p kernel=copy -p size_mib=512 --threads 4 --pin p
 Run one of the four fixed benchmarks: a fixed mix of workloads in one run. The run ends with one line per headline
 score, the overall score when every part that counts in it ran, and a per-part table; a part the hardware cannot run
 reads "not supported", and a machine on which every part is not supported prints one line, "This benchmark is not
-supported on this hardware", instead. A headline outside the overall score (the VRAM headline of `bench gpu`) says so
-on its line, "VRAM: 10,120 (not in the overall score)"; a GPU without the VRAM part still has an overall score. A run
-with unsupported parts, some or all, still ends "Completed" (exit code 0). See [benchmarks.md](benchmarks.md). The
-mix, the duration and the three repeats are fixed. The result is stored in the database unless `--no-store` is given.
+supported on this hardware", instead. A headline outside the overall score (the VRAM and 3D mixed headlines of
+`bench gpu`) says so on its line, "VRAM: 10,120 (not in the overall score)"; a GPU without the VRAM or the 3D mixed
+part still has an overall score. A run with unsupported parts, some or all, still ends "Completed" (exit code 0). See
+[benchmarks.md](benchmarks.md). The mix, the duration and the three repeats are fixed. The result is stored in the
+database unless `--no-store` is given.
 
 `stressbench run bench.<x>` is refused ("`bench.<x>` is a benchmark with fixed settings: use `stressbench bench <x>`"):
 a benchmark has no options to tune, so it runs only through `bench`. The exit code is the one of `run`: a part whose

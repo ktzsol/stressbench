@@ -9,7 +9,12 @@ All notable changes to Stressbench are documented here. The format follows Keep 
 
 - **VRAM bandwidth benchmark.** New workload `gpu.bandwidth` streams up to 1 GiB of VRAM in place and checks every
   word; the GPU benchmark runs it as a fourth part with its own "VRAM" score. That score is not part of the overall
-  score, so overall scores and runs already stored stay comparable; the GPU benchmark now takes about 4 minutes.
+  score, so overall scores and runs already stored stay comparable.
+- **3D mixed benchmark.** New workload `gpu.mixed` renders one scene with rasterisation and ray tracing together from
+  about 1.4 GiB of geometry and texture data, so its score follows both the GPU's speed and its VRAM's; the GPU
+  benchmark runs it as a fifth part with its own "3D mixed" score. That score is not part of the overall score, so
+  overall scores and runs already stored stay comparable; the GPU benchmark now takes about 5 minutes. Needs Direct3D
+  12 with ray tracing and 1.7 GiB of free VRAM.
 
 ### Changed
 

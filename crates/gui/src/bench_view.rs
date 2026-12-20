@@ -361,13 +361,13 @@ mod tests {
 
     #[test]
     fn nominal_length_is_parts_times_part_secs_times_repeats() {
-        let want = [("bench.cpu", 240), ("bench.memory", 240), ("bench.gpu", 240), ("bench.storage", 240)];
+        let want = [("bench.cpu", 240), ("bench.memory", 240), ("bench.gpu", 300), ("bench.storage", 240)];
         for (id, secs) in want {
             let def = analysis::bench::bench_def(id).unwrap();
             assert_eq!(nominal_secs(def), secs, "{id}");
             assert_eq!(nominal_secs(def), def.parts.len() as u64 * PART_SECS * u64::from(BENCH_REPEATS));
         }
-        assert_eq!(about_minutes(analysis::bench::bench_def("bench.gpu").unwrap()), "About 4 min");
+        assert_eq!(about_minutes(analysis::bench::bench_def("bench.gpu").unwrap()), "About 5 min");
         assert_eq!(about_minutes(analysis::bench::bench_def("bench.cpu").unwrap()), "About 4 min");
     }
 

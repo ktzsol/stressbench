@@ -1529,7 +1529,7 @@ mod tests {
     #[test]
     fn a_benchmark_plans_its_nominal_length_not_the_part_caps() {
         let mut l = LiveRun::new();
-        for (id, nominal) in [("bench.cpu", 240.0), ("bench.gpu", 240.0)] {
+        for (id, nominal) in [("bench.cpu", 240.0), ("bench.gpu", 300.0)] {
             let def = analysis::bench::bench_def(id).unwrap();
             let mut spec = crate::bench_view::bench_spec(def, &Default::default(), 1, "");
             // The stored duration is a cap per part and would triple the plan.

@@ -1246,7 +1246,7 @@ mod tests {
         for id in ["gpu.vram", "gpu.bandwidth"] {
             assert_eq!((gpu_clock_suffix(id), reference_clock_name(id)), ("mem_clock", "memory clock"), "{id}");
         }
-        for id in ["bench.gpu", "gpu.compute", "gpu.raster", "gpu.ray", "gpu.pcie", "gpu.acme.x"] {
+        for id in ["bench.gpu", "gpu.compute", "gpu.raster", "gpu.ray", "gpu.mixed", "gpu.pcie", "gpu.acme.x"] {
             assert_eq!((gpu_clock_suffix(id), reference_clock_name(id)), ("graphics_clock", "graphics clock"), "{id}");
         }
         assert_eq!(reference_clock_name("cpu.heat"), "effective clock");

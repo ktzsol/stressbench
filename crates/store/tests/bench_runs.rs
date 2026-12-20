@@ -341,12 +341,13 @@ fn a_gpu_config_that_skipped_the_ray_part_is_skipped_in_ray_tracing_and_nowhere_
     let r = bench_input(&store, &["full", "no ray", "full again"]).report(&analysis::RegressionParams::default());
     assert_eq!(
         r.headlines.iter().map(|h| h.name.as_str()).collect::<Vec<_>>(),
-        ["Compute", "Raster", "Ray tracing", "VRAM"]
+        ["Compute", "Raster", "Ray tracing", "VRAM", "3D mixed"]
     );
     let quiet = ["baseline", "no significant change", "no significant change"];
     assert_eq!(verdicts(&r.headlines[0]), quiet);
     assert_eq!(verdicts(&r.headlines[1]), quiet);
     assert_eq!(verdicts(&r.headlines[3]), quiet);
+    assert_eq!(verdicts(&r.headlines[4]), quiet);
     let ray = &r.headlines[2];
     assert_eq!(verdicts(ray), ["baseline", "skipped (not supported)", "no significant change"]);
     assert!(ray.configs[1].not_supported && ray.configs[1].score.is_none());
@@ -361,13 +362,14 @@ fn gpu_factor(key: &str) -> f64 {
         "raster" => 2.0,
         "ray" => 4.0,
         "vram" => 3.0,
+        "mixed" => 5.0,
         other => panic!("unexpected part {other}"),
     }
 }
 
 /// The overall score of a bench.gpu run recorded with `gpu_factor` through `record_by` (repeat `i` at `gpu_factor +
-/// i x 0.001`): per repeat the geometric mean of the three counted headlines (the VRAM one is not in it), then the
-/// mean over the three repeats, against reference scores of 10,000.
+/// i x 0.001`): per repeat the geometric mean of the three counted headlines (the VRAM and 3D mixed ones are not in
+/// it), then the mean over the three repeats, against reference scores of 10,000.
 fn expected_gpu_overall() -> f64 {
     let per_repeat = |i: f64| {
         let f = |key: &str| gpu_factor(key) + i * 0.001;
@@ -376,24 +378,32 @@ fn expected_gpu_overall() -> f64 {
     (0..3).map(|i| per_repeat(f64::from(i))).sum::<f64>() / 3.0
 }
 
-/// Records a bench.gpu run `day` days after 2026-01-01 whose repeats have no `vram` part and list no skipped part: the
-/// shape of a run stored before the VRAM headline existed.
-fn record_gpu_without_vram_data(store: &mut Store, label: &str, day: i64) -> i64 {
+/// Records a bench.gpu run `day` days after 2026-01-01 whose repeats lack the `missing` parts and list no skipped
+/// part: the shape of a run stored by a build before those headlines existed.
+fn record_gpu_without_data(store: &mut Store, label: &str, day: i64, missing: &[&str]) -> i64 {
     let repeats: Vec<RepeatSummary> = (0..3)
         .map(|i| RepeatSummary {
             skipped_parts: Vec::new(),
-            ..repeat_by("bench.gpu", i, &|key| gpu_factor(key) + f64::from(i) * 0.001, &["vram"])
+            ..repeat_by("bench.gpu", i, &|key| gpu_factor(key) + f64::from(i) * 0.001, missing)
         })
         .collect();
     record_repeats(store, "bench.gpu", label, day, RunStatus::Completed, repeats, 0)
 }
 
+/// A bench.gpu run of the 0.3.0 shape: compute, raster and ray only, before the VRAM and 3D mixed headlines existed.
+fn record_gpu_0_3_0_run(store: &mut Store, label: &str, day: i64) -> i64 {
+    record_gpu_without_data(store, label, day, &["vram", "mixed"])
+}
+
 #[test]
 fn an_older_gpu_run_without_the_vram_part_keeps_its_overall_score() {
     let mut store = Store::open_in_memory().unwrap();
-    let id = record_gpu_without_vram_data(&mut store, "old", 0);
+    let id = record_gpu_0_3_0_run(&mut store, "old", 0);
     let r = row(&store, id);
-    assert_eq!(r.headlines.iter().map(|h| h.key.as_str()).collect::<Vec<_>>(), ["compute", "raster", "ray", "vram"]);
+    assert_eq!(
+        r.headlines.iter().map(|h| h.key.as_str()).collect::<Vec<_>>(),
+        ["compute", "raster", "ray", "vram", "mixed"]
+    );
     let vram = &r.headlines[3];
     assert!(!vram.in_overall && r.headlines[..3].iter().all(|h| h.in_overall));
     assert_eq!(vram.score, RunScore::NotScored(NotScored::NoData));
@@ -405,7 +415,10 @@ fn an_older_gpu_run_without_the_vram_part_keeps_its_overall_score() {
     assert!((overall - expected_gpu_overall()).abs() < 1e-6, "{overall} vs {}", expected_gpu_overall());
     assert!(r.score.caveats().is_empty(), "{:?}", r.score.caveats());
     // The cell and the part list: no VRAM part is listed.
-    assert_eq!(store::score::headlines_cell(&r.headlines), "Compute 10,010 · Raster 20,010 · Ray tracing 40,010 · VRAM —");
+    assert_eq!(
+        store::score::headlines_cell(&r.headlines),
+        "Compute 10,010 · Raster 20,010 · Ray tracing 40,010 · VRAM — · 3D mixed —"
+    );
 }
 
 #[test]
@@ -421,7 +434,7 @@ fn a_gpu_run_that_skipped_the_vram_part_keeps_its_overall_score() {
     let overall = r.score.value().unwrap_or_else(|| panic!("{:?}", r.score));
     assert!((overall - expected_gpu_overall()).abs() < 1e-6, "{overall}");
     // The same value as the run that never had the part.
-    let old_id = record_gpu_without_vram_data(&mut store, "old", 1);
+    let old_id = record_gpu_0_3_0_run(&mut store, "old", 1);
     let older = row(&store, old_id);
     assert_eq!(older.score.value(), r.score.value());
     // A run that skipped a counted part has no overall score, and names only that part.
@@ -434,20 +447,20 @@ fn a_gpu_run_stores_the_vram_headline_outside_the_overall() {
     let mut store = Store::open_in_memory().unwrap();
     let id = record_by(&mut store, "bench.gpu", "new", 0, &gpu_factor, &[], 0);
     let r = row(&store, id);
-    assert_eq!(r.headlines.len(), 4);
+    assert_eq!(r.headlines.len(), 5);
     let vram = &r.headlines[3];
     assert_eq!((vram.key.as_str(), vram.name.as_str(), vram.in_overall), ("vram", "VRAM", false));
     let v = vram.score.value().expect("VRAM scored");
     assert!((v - 30_010.0).abs() < 1.0, "{v}");
     assert_eq!(vram.compact(), "VRAM 30,010");
     // The overall score is that of the same factors without the VRAM part, bit for bit.
-    let old_id = record_gpu_without_vram_data(&mut store, "old", 1);
+    let old_id = record_gpu_0_3_0_run(&mut store, "old", 1);
     let older = row(&store, old_id);
     assert_eq!(r.score.value(), older.score.value());
     assert!((r.score.value().unwrap() - expected_gpu_overall()).abs() < 1e-6);
     // The part list carries the VRAM part.
     let parts = store::score::part_scores_json("bench.gpu", "1.0.0", row_summary_json(&store, id).as_deref()).unwrap();
-    assert_eq!(parts.iter().map(|p| p.key.as_str()).collect::<Vec<_>>(), ["compute", "raster", "ray", "vram"]);
+    assert_eq!(parts.iter().map(|p| p.key.as_str()).collect::<Vec<_>>(), ["compute", "raster", "ray", "vram", "mixed"]);
 }
 
 /// The stored summary column of a run.
@@ -458,7 +471,7 @@ fn row_summary_json(store: &Store, id: i64) -> Option<String> {
 #[test]
 fn compare_of_an_older_and_a_new_gpu_run_needs_no_allow_mixed_and_leaves_vram_empty_on_the_old_side() {
     let mut store = Store::open_in_memory().unwrap();
-    record_gpu_without_vram_data(&mut store, "old", 0);
+    record_gpu_0_3_0_run(&mut store, "old", 0);
     record_by(&mut store, "bench.gpu", "new", 1, &gpu_factor, &[], 0);
     let req = CompareRequest { labels: vec!["old".into(), "new".into()], allow_mixed: false, ..CompareRequest::default() };
     let r = store.compare(&req).expect("an older and a new run compare without allow_mixed");
@@ -467,11 +480,112 @@ fn compare_of_an_older_and_a_new_gpu_run_needs_no_allow_mixed_and_leaves_vram_em
     assert!(old.score.is_some() && new.score.is_some());
     assert!((old.score.unwrap() - new.score.unwrap()).abs() < 1e-9, "{:?} {:?}", old.score, new.score);
     let keys: Vec<&str> = old.headlines.iter().map(|h| h.key.as_str()).collect();
-    assert_eq!(keys, ["compute", "raster", "ray", "vram"]);
+    assert_eq!(keys, ["compute", "raster", "ray", "vram", "mixed"]);
     let (v_old, v_new) = (&old.headlines[3], &new.headlines[3]);
     assert!(v_old.score.is_none() && !v_old.not_supported && !v_old.in_overall);
     assert!(v_new.score.is_some() && !v_new.not_supported && !v_new.in_overall);
     assert!(old.headlines[..3].iter().chain(&new.headlines[..3]).all(|h| h.in_overall && h.score.is_some()));
+}
+
+/// The per-part factors of `gpu_factor`, except that the 3D mixed part runs at `mixed` x its reference.
+fn gpu_factor_with_mixed(mixed: f64) -> impl Fn(&str) -> f64 {
+    move |key| if key == "mixed" { mixed } else { gpu_factor(key) }
+}
+
+#[test]
+fn an_older_gpu_run_without_the_mixed_part_keeps_its_overall_score() {
+    let mut store = Store::open_in_memory().unwrap();
+    // The build before the 3D mixed part: compute, raster, ray and vram, nothing skipped.
+    let id = record_gpu_without_data(&mut store, "four parts", 0, &["mixed"]);
+    let r = row(&store, id);
+    assert_eq!(r.headlines.len(), 5);
+    let mixed = &r.headlines[4];
+    assert_eq!((mixed.key.as_str(), mixed.name.as_str(), mixed.in_overall), ("mixed", "3D mixed", false));
+    assert_eq!(mixed.score, RunScore::NotScored(NotScored::NoData));
+    assert_eq!(mixed.compact(), "3D mixed —");
+    assert!(r.headlines[..4].iter().all(|h| h.score.value().is_some()), "{:?}", r.headlines);
+    assert!((r.headlines[3].score.value().unwrap() - 30_010.0).abs() < 1.0);
+    let overall = r.score.value().unwrap_or_else(|| panic!("{:?}", r.score));
+    assert!((overall - expected_gpu_overall()).abs() < 1e-6, "{overall} vs {}", expected_gpu_overall());
+    assert!(r.score.caveats().is_empty(), "{:?}", r.score.caveats());
+}
+
+#[test]
+fn a_0_3_0_gpu_run_without_vram_and_mixed_keeps_its_overall_score() {
+    let mut store = Store::open_in_memory().unwrap();
+    let id = record_gpu_0_3_0_run(&mut store, "0.3.0", 0);
+    let r = row(&store, id);
+    assert_eq!(r.headlines.len(), 5);
+    assert_eq!((r.headlines[3].compact().as_str(), r.headlines[4].compact().as_str()), ("VRAM —", "3D mixed —"));
+    assert!(r.headlines[3..].iter().all(|h| !h.in_overall && h.score == RunScore::NotScored(NotScored::NoData)));
+    assert!(r.headlines[..3].iter().all(|h| h.in_overall && h.score.value().is_some()));
+    let overall = r.score.value().unwrap_or_else(|| panic!("{:?}", r.score));
+    assert!((overall - expected_gpu_overall()).abs() < 1e-6, "{overall} vs {}", expected_gpu_overall());
+}
+
+#[test]
+fn a_gpu_run_that_skipped_the_mixed_part_keeps_its_overall_score() {
+    let mut store = Store::open_in_memory().unwrap();
+    let id = record_by(&mut store, "bench.gpu", "no mixed", 0, &gpu_factor, &["mixed"], 0);
+    let r = row(&store, id);
+    let mixed = &r.headlines[4];
+    assert_eq!(mixed.score, RunScore::NotScored(NotScored::NotSupported { parts: vec!["3D mixed".into()] }));
+    assert_eq!(mixed.score.note().as_deref(), Some(store::score::NOT_SUPPORTED));
+    assert_eq!(mixed.compact(), "3D mixed n/s");
+    // VRAM ran and is scored; so are the three counted headlines, and so is the overall score.
+    assert!(r.headlines[..4].iter().all(|h| h.score.value().is_some()), "{:?}", r.headlines);
+    let overall = r.score.value().unwrap_or_else(|| panic!("{:?}", r.score));
+    assert!((overall - expected_gpu_overall()).abs() < 1e-6, "{overall}");
+    // Skipping both extra parts changes nothing either.
+    let id = record_by(&mut store, "bench.gpu", "neither", 1, &gpu_factor, &["vram", "mixed"], 0);
+    assert_eq!(row(&store, id).score.value(), r.score.value());
+}
+
+#[test]
+fn a_gpu_run_stores_the_mixed_headline_outside_the_overall() {
+    let mut store = Store::open_in_memory().unwrap();
+    let id = record_by(&mut store, "bench.gpu", "new", 0, &gpu_factor, &[], 0);
+    let r = row(&store, id);
+    assert_eq!(r.headlines.len(), 5);
+    let mixed = &r.headlines[4];
+    assert_eq!((mixed.key.as_str(), mixed.name.as_str(), mixed.in_overall), ("mixed", "3D mixed", false));
+    let v = mixed.score.value().expect("3D mixed scored");
+    assert!((v - 50_010.0).abs() < 1.0, "{v}");
+    assert_eq!(mixed.compact(), "3D mixed 50,010");
+    assert!(r.headlines[..3].iter().all(|h| h.in_overall) && !r.headlines[3].in_overall);
+    // The overall score equals that of the run without the part, bit for bit, and does not follow the mixed factor.
+    let old_id = record_gpu_without_data(&mut store, "four parts", 1, &["mixed"]);
+    let older = row(&store, old_id);
+    assert_eq!(r.score.value(), older.score.value());
+    let other_id = record_by(&mut store, "bench.gpu", "other", 2, &gpu_factor_with_mixed(0.25), &[], 0);
+    let other = row(&store, other_id);
+    assert!((other.headlines[4].score.value().unwrap() - 2_510.0).abs() < 1.0, "{:?}", other.headlines[4]);
+    assert_eq!(other.score.value(), r.score.value());
+    assert!((r.score.value().unwrap() - expected_gpu_overall()).abs() < 1e-6);
+}
+
+#[test]
+fn compare_of_an_older_and_a_new_gpu_run_leaves_3d_mixed_empty_on_the_old_side() {
+    let mut store = Store::open_in_memory().unwrap();
+    record_gpu_without_data(&mut store, "four parts", 0, &["mixed"]);
+    record_by(&mut store, "bench.gpu", "five parts", 1, &gpu_factor, &[], 0);
+    let req = CompareRequest {
+        labels: vec!["four parts".into(), "five parts".into()],
+        allow_mixed: false,
+        ..CompareRequest::default()
+    };
+    let r = store.compare(&req).expect("a four-part and a five-part run compare without allow_mixed");
+    assert_eq!(r.groups.len(), 2);
+    let (old, new) = (&r.groups[0], &r.groups[1]);
+    assert!(old.score.is_some() && new.score.is_some());
+    assert!((old.score.unwrap() - new.score.unwrap()).abs() < 1e-9, "{:?} {:?}", old.score, new.score);
+    let keys: Vec<&str> = old.headlines.iter().map(|h| h.key.as_str()).collect();
+    assert_eq!(keys, ["compute", "raster", "ray", "vram", "mixed"]);
+    let (m_old, m_new) = (&old.headlines[4], &new.headlines[4]);
+    assert!(m_old.score.is_none() && !m_old.not_supported && !m_old.in_overall);
+    assert!(m_new.score.is_some() && !m_new.not_supported && !m_new.in_overall);
+    // VRAM exists on both sides.
+    assert!(old.headlines[3].score.is_some() && new.headlines[3].score.is_some());
 }
 
 #[test]

@@ -2174,7 +2174,8 @@ mod tests {
     }
 
     fn headline(name: &str, score: store::score::RunScore) -> store::score::Headline {
-        store::score::Headline { key: name.to_lowercase(), name: name.into(), in_overall: name != "VRAM", score }
+        let in_overall = !matches!(name, "VRAM" | "3D mixed");
+        store::score::Headline { key: name.to_lowercase(), name: name.into(), in_overall, score }
     }
 
     #[test]
@@ -2291,8 +2292,8 @@ mod tests {
         assert!(lines.iter().any(|l| l == store::score::CAVEAT_LEGEND), "{lines:?}");
     }
 
-    /// The worst realistic benchmark cell: the four GPU headlines, each scored 10,120 and carrying a caveat. The VRAM
-    /// headline is outside the overall score, so the list cell shows the other three.
+    /// The worst realistic benchmark cell: the five GPU headlines, each scored 10,120 and carrying a caveat. The VRAM
+    /// and 3D mixed headlines are outside the overall score, so the list cell shows the other three.
     fn worst_bench_row() -> RunRow {
         use store::score::Caveat;
         let scored = || scored_with(10_120.0, vec![Caveat::Errors]);
@@ -2302,6 +2303,7 @@ mod tests {
                 headline("Raster", scored()),
                 headline("Ray tracing", scored()),
                 headline("VRAM", scored()),
+                headline("3D mixed", scored()),
             ],
             scored(),
         )

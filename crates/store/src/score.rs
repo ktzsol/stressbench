@@ -2485,15 +2485,15 @@ mod bench_tests {
         assert_eq!(outside_overall_suffix(true), "");
         assert_eq!(outside_overall_suffix(false), format!(" ({NOT_IN_OVERALL})"));
         assert_eq!(NOT_IN_OVERALL, "not in the overall score");
-        // The real GPU benchmark: only the VRAM headline is outside.
+        // The real GPU benchmark: the VRAM and 3D mixed headlines are outside.
         let h = headlines_json("bench.gpu", "1.0.0", None, None, None);
         assert_eq!(
             h.iter().map(|h| (h.key.as_str(), h.in_overall)).collect::<Vec<_>>(),
-            [("compute", true), ("raster", true), ("ray", true), ("vram", false)]
+            [("compute", true), ("raster", true), ("ray", true), ("vram", false), ("mixed", false)]
         );
         // The uniform paths (another version, no summary) carry the flag too.
         let h = headlines_json("bench.gpu", "0.1.0", None, None, None);
-        assert_eq!(h.iter().map(|h| h.in_overall).collect::<Vec<_>>(), [true, true, true, false]);
+        assert_eq!(h.iter().map(|h| h.in_overall).collect::<Vec<_>>(), [true, true, true, false, false]);
     }
 
     #[test]

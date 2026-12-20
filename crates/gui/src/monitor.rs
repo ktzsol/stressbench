@@ -3266,14 +3266,14 @@ mod tests {
         let mut live = populated(false);
         let def = analysis::bench::bench_def("bench.gpu").unwrap();
         live.spec = Some(crate::bench_view::bench_spec(def, &Default::default(), 1, ""));
-        assert_eq!(progress_text(&live).unwrap().1, "0:04 of ~4:00");
+        assert_eq!(progress_text(&live).unwrap().1, "0:04 of ~5:00");
         // Past the plan (preparation is not in the nominal length): the clock stays at the plan.
         live.apply(&engine::RunEvent::Telemetry {
             t_ns: 400_000_000_000,
             readings: vec![Reading { channel: "amd.core0_clock".into(), value: 3000.0 }],
         });
         let (frac, text) = progress_text(&live).unwrap();
-        assert_eq!(text, "4:00 of ~4:00");
+        assert_eq!(text, "5:00 of ~5:00");
         assert!((frac - 1.0).abs() < 1e-6);
         // A stress run keeps its real elapsed time.
         let mut stress = populated(false);

@@ -608,7 +608,7 @@ mod tests {
             let out = render_bench_compare(&c, Some(Ok(&bench_reg)), fmt, &meta());
             assert_eq!(out.matches(HEADING).count(), 1, "{out}");
             let tail = &out[out.find(HEADING).unwrap()..];
-            for name in ["Compute", "Raster", "Ray tracing", "VRAM"] {
+            for name in ["Compute", "Raster", "Ray tracing", "VRAM", "3D mixed"] {
                 assert!(tail.contains(name), "{name} missing: {tail}");
             }
             assert!(tail.contains("regression") && tail.contains("skipped (not supported)"), "{tail}");
@@ -619,7 +619,7 @@ mod tests {
                 Format::Markdown => tail.matches("| Config |").count(),
                 Format::Html => tail.matches("<table").count(),
             };
-            assert_eq!(tables, 4, "{tail}");
+            assert_eq!(tables, 5, "{tail}");
             // The regression section has no overall score or verdict, and no "not in the overall score" label either.
             assert!(!tail.to_lowercase().contains("overall"), "{tail}");
             // A benchmark section still adds nothing to the page above it.
@@ -646,7 +646,7 @@ mod tests {
         let h = |key: &str, name: &str, score| Headline {
             key: key.into(),
             name: name.into(),
-            in_overall: key != "vram",
+            in_overall: !matches!(key, "vram" | "mixed"),
             score,
         };
         let run = |id: i64, label: &str, second: bool| store::BenchRun {
@@ -665,6 +665,7 @@ mod tests {
                     },
                 ),
                 h("vram", "VRAM", scored(30_000.0, Vec::new())),
+                h("mixed", "3D mixed", scored(40_000.0, Vec::new())),
             ],
         };
         store::BenchRegressionInput {

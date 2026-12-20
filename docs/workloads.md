@@ -391,7 +391,7 @@ return slightly different ray hits). Presenting adds wall time, so the score is 
 caveat. There is no vsync cap (tearing on Direct3D 12, an IMMEDIATE or MAILBOX present mode on Vulkan). Closing the
 window hides it and the run continues. Windows only; if the GPU or driver cannot present, the run fails at prepare.
 
-Stresses: GPU ray-tracing units · VRAM access · high GPU heat.
+Stresses: GPU ray-tracing units · high GPU heat.
 
 Throughput unit: `ray`.
 
@@ -486,8 +486,8 @@ triangle is rasterised and every pixel shader invocation also traces a chain of 
 ray with `RayQuery` against the same geometry, so the rasteriser, the ray-tracing units and the memory system work
 together. The pixel shader reads its colours from a large texel buffer (the primary fetch and every ray hit sample it
 at scattered places) and runs `shade_iters` rounds of ALU work. Nothing in the scene is cacheable: at the default the
-BLAS (the ray-tracing structure) is about 280 MiB, the triangle buffers about 80 MiB and the texels 1 GiB, against a
-GPU cache of tens of MiB. On the reference RTX 5080 about 31 % of the frame time goes to reading the texels from VRAM
+BLAS (the ray-tracing structure) is about 280 MiB, the triangle buffers about 80 MiB and the texels 1 GiB, far larger
+than the GPU caches. On the reference RTX 5080 about 31 % of the frame time goes to reading the texels from VRAM
 instead of from the cache (the rate at 1 GiB of texels against the rate at 1 MiB), and the BLAS read by the ray
 traversal adds to that; the rest is raster, ray-box and ray-triangle work and shading. Its share is an estimate, not a
 split of the score.

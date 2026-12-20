@@ -155,6 +155,10 @@ const GPU_PARTS: &[BenchPart] = &[
         ("gpu.bandwidth", "0.1.0", ""),
         "A large block of VRAM read and written in place: how fast the GPU's memory moves data.",
     ),
+    part(
+        "mixed", "3D mixed", "gpu.mixed", "0.1.0", "{}", PartThreads::All, "pixel", ("gpu.mixed", "0.1.0", ""),
+        "A 3D scene drawn and ray traced from over 1 GiB of data: how fast the GPU renders with its memory loaded.",
+    ),
 ];
 
 const STORAGE_PARTS: &[BenchPart] = &[
@@ -198,6 +202,7 @@ const GPU_GROUPS: &[BenchGroup] = &[
     group("raster", "Raster", &["raster"]),
     group("ray", "Ray tracing", &["ray"]),
     extra_group("vram", "VRAM", &["vram"]),
+    extra_group("mixed", "3D mixed", &["mixed"]),
 ];
 const STORAGE_GROUPS: &[BenchGroup] = &[
     group("sequential", "Sequential", &["seq_read", "seq_write"]),
@@ -228,7 +233,7 @@ pub static BENCHMARKS: &[BenchDef] = &[
         id: "bench.gpu",
         name: "GPU",
         version: "1.0.0",
-        description: "Compute, raster, ray-tracing and VRAM loads in turn to rate the whole GPU.",
+        description: "Compute, raster, ray-tracing, VRAM and 3D mixed loads to rate the whole GPU.",
         parts: GPU_PARTS,
         groups: GPU_GROUPS,
         forward_param: Some("device"),
@@ -318,6 +323,7 @@ mod tests {
                 "bench.gpu/raster/Raster: raster",
                 "bench.gpu/ray/Ray tracing: ray",
                 "bench.gpu/vram/VRAM: vram",
+                "bench.gpu/mixed/3D mixed: mixed",
                 "bench.storage/sequential/Sequential: seq_read,seq_write",
                 "bench.storage/random/Random: rand_read,rand_write",
             ]
@@ -367,15 +373,16 @@ mod tests {
     #[test]
     fn durations() {
         assert_eq!(run_duration_secs(&BENCHMARKS[0]), 240);
-        assert_eq!(run_duration_secs(&BENCHMARKS[2]), 240);
+        assert_eq!(run_duration_secs(&BENCHMARKS[2]), 5 * PART_ALLOWANCE_SECS);
+        assert_eq!(run_duration_secs(&BENCHMARKS[2]), 300);
     }
 
     #[test]
-    fn only_the_vram_headline_of_the_gpu_benchmark_is_outside_the_overall() {
+    fn only_the_vram_and_mixed_headlines_of_the_gpu_benchmark_are_outside_the_overall() {
         for d in BENCHMARKS {
             assert!(d.groups.iter().any(|g| g.in_overall), "{}: no headline counts in the overall", d.id);
             let outside: Vec<&str> = d.groups.iter().filter(|g| !g.in_overall).map(|g| g.key).collect();
-            let expected: &[&str] = if d.id == "bench.gpu" { &["vram"] } else { &[] };
+            let expected: &[&str] = if d.id == "bench.gpu" { &["vram", "mixed"] } else { &[] };
             assert_eq!(outside, expected, "{}", d.id);
         }
         assert_eq!(bench_def("bench.gpu").map(|d| d.version), Some("1.0.0"));

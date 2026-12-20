@@ -184,7 +184,15 @@ fn measure_mixed(overrides: &serde_json::Value, secs: f64) -> Result<MixedMeasur
     let t0 = Instant::now();
     w.prepare(&c, &params)?;
     let prepare_s = t0.elapsed().as_secs_f64();
-    let mut m = MixedMeasured { ops: 0, wall: 0.0, prepare_s, frames: 0.0, gpu_ms_per_frame: 0.0, triangles: 0.0, vram_mib: 0.0 };
+    let mut m = MixedMeasured {
+        ops: 0,
+        wall: 0.0,
+        prepare_s,
+        frames: 0.0,
+        gpu_ms_per_frame: 0.0,
+        triangles: 0.0,
+        vram_mib: 0.0,
+    };
     let (mut gpu_ms, mut frames) = (0.0, 0.0);
     let t1 = Instant::now();
     while t1.elapsed().as_secs_f64() < secs {
@@ -219,7 +227,10 @@ fn print_mixed_point(label: &str, m: &MixedMeasured) {
 }
 
 fn print_mixed_header(what: &str) {
-    println!("{what:>14} {:>12} {:>9} {:>7} {:>8} {:>9} {:>11} {:>9}", "pixel/s", "ms/frame", "frames", "prep s", "Mtri", "vram MiB", "wall s");
+    println!(
+        "{what:>14} {:>12} {:>9} {:>7} {:>8} {:>9} {:>11} {:>9}",
+        "pixel/s", "ms/frame", "frames", "prep s", "Mtri", "vram MiB", "wall s"
+    );
 }
 
 /// Informational: how the rate of gpu.mixed depends on the texture size (the data that only fits in VRAM). The
@@ -240,7 +251,12 @@ fn mixed_measure_texture_sweep() {
         }
     }
     if let (Some(first), Some(last)) = (rates.first(), rates.last()) {
-        println!("texture share of the rate: {:.1} % (1 - rate({} MiB) / rate({} MiB))", (1.0 - last.1 / first.1) * 100.0, last.0, first.0);
+        println!(
+            "texture share of the rate: {:.1} % (1 - rate({} MiB) / rate({} MiB))",
+            (1.0 - last.1 / first.1) * 100.0,
+            last.0,
+            first.0
+        );
     }
 }
 
@@ -287,7 +303,8 @@ fn mixed_measure_repeats() {
     for i in 0..3 {
         let m = measure_mixed(&serde_json::json!({}), 20.0).expect("measure");
         println!(
-            "repeat {i}: {:.4e} pixel/s ({:.3} ms/frame, {} frames/submit, prepare {:.1} s, {:.2} Mtri, {:.0} MiB VRAM)",
+            "repeat {i}: {:.4e} pixel/s ({:.3} ms/frame, {} frames/submit, prepare {:.1} s, {:.2} Mtri, \
+             {:.0} MiB VRAM)",
             m.rate(),
             m.gpu_ms_per_frame,
             m.frames,

@@ -1706,7 +1706,8 @@ enum BenchCmd {
     Cpu(BenchCommon),
     /// Memory: read, write, copy and random-access loads in turn.
     Memory(BenchCommon),
-    /// GPU: compute, raster, ray-tracing and VRAM loads in turn (VRAM is not in the overall score).
+    /// GPU: compute, raster, ray-tracing, VRAM and 3D mixed loads in turn (VRAM and 3D mixed are not in the overall
+    /// score).
     Gpu(GpuBench),
     /// Storage: sequential and random reads and writes in turn (the write parts write real data).
     Storage(StorageBench),
@@ -2708,6 +2709,31 @@ mod tests {
     }
 
     #[test]
+    fn the_3d_mixed_headline_says_it_is_outside_the_overall_on_its_line_in_the_end_of_a_benchmark_run() {
+        use super::bench_end_lines;
+        use store::score::{NotScored, RunScore};
+        let mixed = |score| store::score::Headline { in_overall: false, ..headline("mixed", "3D mixed", score) };
+        let overall = scored(10_000.0, Vec::new());
+        // Every part ran: the 3D mixed line says it is outside, the overall line is there.
+        let heads =
+            vec![headline("compute", "Compute", scored(10_000.0, Vec::new())), mixed(scored(9_870.0, Vec::new()))];
+        let lines = bench_end_lines(&heads, Some(&overall), &[], false);
+        assert_eq!(lines, ["Compute: 10,000", "3D mixed: 9,870 (not in the overall score)", "Overall: 10,000"]);
+        assert_eq!(lines[1], format!("3D mixed: 9,870{}", store::score::outside_overall_suffix(false)));
+        // A run stored before the 3D mixed part existed: no data, still marked, and the overall score stays.
+        let heads = vec![
+            headline("compute", "Compute", scored(10_000.0, Vec::new())),
+            mixed(RunScore::NotScored(NotScored::NoData)),
+        ];
+        let lines = bench_end_lines(&heads, Some(&overall), &[], false);
+        assert_eq!(lines, ["Compute: 10,000", "3D mixed: — (no data) (not in the overall score)", "Overall: 10,000"]);
+        // Not supported: the same suffix.
+        let ns = RunScore::NotScored(NotScored::NotSupported { parts: vec!["3D mixed".into()] });
+        let lines = bench_end_lines(&[mixed(ns)], Some(&overall), &[], false);
+        assert_eq!(lines[0], "3D mixed: not supported (not in the overall score)");
+    }
+
+    #[test]
     fn history_line_of_a_benchmark_lists_its_headlines_without_the_summed_rate() {
         use super::history_line;
         use store::score::{Caveat, NotScored, RunScore};
@@ -2979,7 +3005,7 @@ mod tests {
     const BENCH_TOOLTIPS: &[(&str, &str)] = &[
         ("bench.cpu", "Single-thread, integer, vector and memory loads in turn to rate the whole CPU."),
         ("bench.memory", "Read, write, copy and random-access loads in turn to rate memory speed."),
-        ("bench.gpu", "Compute, raster, ray-tracing and VRAM loads in turn to rate the whole GPU."),
+        ("bench.gpu", "Compute, raster, ray-tracing, VRAM and 3D mixed loads to rate the whole GPU."),
         ("bench.storage", "Sequential and random reads and writes in turn to rate the whole drive."),
     ];
 
@@ -3200,7 +3226,7 @@ mod tests {
         assert_eq!(a.id, "bench.gpu");
         assert!(matches!(a.mode, super::ModeArg::Bench));
         assert_eq!(a.repeats, Some(3));
-        assert_eq!(a.duration, std::time::Duration::from_secs(240));
+        assert_eq!(a.duration, std::time::Duration::from_secs(300));
         assert_eq!((a.threads, a.no_store, a.label.as_deref()), (0, true, Some("L")));
         assert!(matches!(a.pin, PinArg::None));
         assert_eq!(a.params, vec![("device".to_string(), serde_json::json!(2))]);
@@ -3252,11 +3278,16 @@ mod tests {
                 {"key": "multi", "name": "Multi-thread", "in_overall": true, "parts": ["integer", "vector", "memory"]},
             ])
         );
-        // The GPU benchmark's VRAM headline is outside the overall score.
+        // The GPU benchmark's VRAM and 3D mixed headlines are outside the overall score.
         let g = describe_json(&workloads_sys::bench_factories().remove(2).descriptor(), None).unwrap();
+        assert_eq!(g["run"], serde_json::json!({"repeats": 3, "part_seconds": 20, "repeat_cap_seconds": 300}));
         let heads = g["headlines"].as_array().unwrap();
-        assert_eq!(heads.len(), 4);
+        assert_eq!(heads.len(), 5);
         assert_eq!(heads[3], serde_json::json!({"key": "vram", "name": "VRAM", "in_overall": false, "parts": ["vram"]}));
+        assert_eq!(
+            heads[4],
+            serde_json::json!({"key": "mixed", "name": "3D mixed", "in_overall": false, "parts": ["mixed"]})
+        );
         assert!(heads[..3].iter().all(|h| h["in_overall"] == true));
         let w = describe_json(&workloads_cpu::factories().remove(0).descriptor(), None).unwrap();
         assert!(w.get("parts").is_none() && w.get("run").is_none());
