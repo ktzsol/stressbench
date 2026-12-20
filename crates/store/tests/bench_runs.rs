@@ -275,6 +275,21 @@ fn any_regression_input_gives_each_headline_its_own_verdict_and_none_for_the_ove
 }
 
 #[test]
+fn unlabelled_bench_runs_are_separate_configs_named_by_run_number() {
+    let mut store = Store::open_in_memory().unwrap();
+    let a = record_by(&mut store, "bench.memory", "tmp", 0, &bandwidth_only(1.0), &[], 0);
+    let b = record_by(&mut store, "bench.memory", "tmp", 1, &bandwidth_only(0.95), &[], 0);
+    store.set_labels(&[a, b], None).unwrap();
+    let r = bench_input(&store, &[]).report(&analysis::RegressionParams::default());
+    for h in &r.headlines {
+        let names: Vec<_> = h.progression.configs.iter().map(|c| c.name.clone()).collect();
+        assert_eq!(names, [format!("#{a}"), format!("#{b}")], "{}", h.name);
+        assert!(h.progression.configs.iter().all(|c| c.label.is_none() && c.run_ids.len() == 1));
+    }
+    assert!(store::headline_summary_line(&r.headlines[0]).contains(&format!("#{a}")));
+}
+
+#[test]
 fn a_config_whose_run_skipped_a_part_is_skipped_in_that_headline_only() {
     let mut store = Store::open_in_memory().unwrap();
     record(&mut store, "full", 0, 1.0, &[]);

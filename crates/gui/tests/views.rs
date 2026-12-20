@@ -144,6 +144,35 @@ fn compare_groups_notes_and_errors() {
 }
 
 #[test]
+fn relabelling_runs_regroups_the_history_list_and_the_comparison() {
+    let fx = fixture();
+    let mut h = HistoryView::new();
+    h.refresh(&fx.path);
+    h.open_compare(vec![fx.a1, fx.a2, fx.b]);
+    frame(&mut |ui| h.ui(ui, &fx.path, &[], &[]));
+    let names = |h: &HistoryView| -> Vec<String> {
+        h.compare().result().unwrap().as_ref().unwrap().groups.iter().map(|g| g.group.name.clone()).collect()
+    };
+    assert_eq!(names(&h), ["a", "b"]);
+    // b joins the group "a"; a1 loses its label and stands alone as its run number.
+    assert_eq!(h.apply_label(&fx.path, &[fx.b], " a "), Ok(Some("a".to_string())));
+    assert_eq!(h.apply_label(&fx.path, &[fx.a1], ""), Ok(None));
+    assert!(h.is_stale());
+    h.show_list();
+    h.open_compare(vec![fx.a1, fx.a2, fx.b]);
+    frame(&mut |ui| h.ui(ui, &fx.path, &[], &[]));
+    assert_eq!(names(&h), [format!("#{}", fx.a1), "a".to_string()]);
+    let label_of = |h: &HistoryView, id: i64| h.rows().iter().find(|r| r.id == id).map(|r| r.label.clone());
+    assert_eq!(label_of(&h, fx.a1), Some(None));
+    assert_eq!(label_of(&h, fx.b), Some(Some("a".to_string())));
+    // A refused label changes nothing.
+    assert!(h.apply_label(&fx.path, &[fx.a2], "#9").is_err());
+    h.refresh(&fx.path);
+    assert_eq!(label_of(&h, fx.a2), Some(Some("a".to_string())));
+    remove_db(&fx.path);
+}
+
+#[test]
 fn compare_empty_selection_does_not_touch_the_store() {
     let mut c = CompareView::new();
     let missing = std::env::temp_dir().join(format!("sb-none-{}", uuid::Uuid::new_v4())).join("x.db");

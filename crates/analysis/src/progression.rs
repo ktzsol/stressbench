@@ -20,11 +20,14 @@ impl Default for RegressionParams {
     }
 }
 
-/// One labelled config, per-repeat samples pooled over its runs (same pooling as compare).
+/// One config, per-repeat samples pooled over its runs (same pooling as compare): the runs sharing a label, or one
+/// unlabelled run on its own.
 #[derive(Debug, Clone, PartialEq, Serialize)]
 pub struct ConfigSeries {
-    /// Shared label.
+    /// Shared label (None = unlabelled).
     pub label: Option<String>,
+    /// Display name: the label, or `#<run id>` for an unlabelled run.
+    pub name: String,
     /// Runs of the config.
     pub run_ids: Vec<i64>,
     /// Ops/s of every repeat.
@@ -84,8 +87,10 @@ impl Verdict {
 /// Analysis of one config.
 #[derive(Debug, Clone, PartialEq, Serialize)]
 pub struct ConfigVerdict {
-    /// Shared label.
+    /// Shared label (None = unlabelled).
     pub label: Option<String>,
+    /// Display name: the label, or `#<run id>` for an unlabelled run.
+    pub name: String,
     /// Runs of the config.
     pub run_ids: Vec<i64>,
     /// Ops/s statistics.
@@ -136,6 +141,7 @@ pub fn analyze_progression(configs: &[ConfigSeries], p: &RegressionParams) -> Pr
         let ops_per_mhz = sample_stats(&c.ops_per_mhz);
         let mut v = ConfigVerdict {
             label: c.label.clone(),
+            name: c.name.clone(),
             run_ids: c.run_ids.clone(),
             ops,
             clock,
@@ -221,7 +227,14 @@ mod tests {
             Some(c) => (vec![c; ops.len()], ops.iter().map(|o| o / c).collect()),
             None => (Vec::new(), Vec::new()),
         };
-        ConfigSeries { label: Some(label.into()), run_ids: vec![1], ops_per_sec: ops.to_vec(), clock_mhz, ops_per_mhz }
+        ConfigSeries {
+            label: Some(label.into()),
+            name: label.into(),
+            run_ids: vec![1],
+            ops_per_sec: ops.to_vec(),
+            clock_mhz,
+            ops_per_mhz,
+        }
     }
 
     fn jitter(base: f64) -> Vec<f64> {

@@ -15,7 +15,7 @@ Global options:
 | `-h`, `--help` | | | Print help. |
 | `-V`, `--version` | | | Print the version. |
 
-Commands: `list`, `describe`, `run`, `bench`, `history`, `compare`, `regress`, `track`, `export`, `report`, `bundle`,
+Commands: `list`, `describe`, `run`, `bench`, `history`, `compare`, `regress`, `label`, `track`, `export`, `report`, `bundle`,
 `suite`, `sysinfo`, `show`, `cores`, `sensors`, `hw-errors`, `spd`, `nvme`, `pcie`. The `stressbench-gui` arguments are
 at the end.
 
@@ -151,7 +151,7 @@ Store and label:
 
 | Flag | Value | Default | Meaning |
 |---|---|---|---|
-| `--label` | text | | Label for this run. `compare` and `regress` group runs by label. |
+| `--label` | text | | Label for this run (up to 64 characters, no control characters, not `#` followed by digits; blank = no label). `compare` and `regress` group runs by label. |
 | `--no-store` | | | Do not store the run. |
 
 ```
@@ -180,7 +180,7 @@ stressbench bench <cpu|memory|gpu|storage> [options]
 
 | Flag | Value | Default | Meaning |
 |---|---|---|---|
-| `--label` | text | | Label for this run. `compare`, `regress` and `track` group runs by label. |
+| `--label` | text | | Label for this run (same rule as for `run`). `compare`, `regress` and `track` group runs by label. |
 | `--no-store` | | | Do not store the run. |
 | `--telemetry` | `auto`, `pawnio`, `nvml`, `synthetic`, `none` | `auto` | Sensor source, as for `run`. |
 | `--no-telemetry` | | | Same as `--telemetry none`. |
@@ -218,16 +218,18 @@ A benchmark run shows its headline scores instead of a summed rate (`Compute 10,
 
 ## compare
 
-Compare labelled configurations: mean, 95% confidence interval, change against a baseline and significance. Give run
-ids as arguments, or select runs with filters.
+Compare runs, grouped by label: mean, 95% confidence interval, change against a baseline and significance. Give run
+numbers as arguments, or select runs with filters. A run without a label is compared on its own and shown as
+`#<run number>`.
 
 | Flag | Value | Default | Meaning |
 |---|---|---|---|
-| `[RUN_IDS]...` | run ids | | Run ids to compare (omit to select by filters). |
+| `[RUN_IDS]...` | run numbers | | Run numbers to compare (omit to select by filters). An unlabelled run is compared on its own and shown as `#<run number>`. `#12` is accepted too; quote it in a shell. |
 | `--workload` | id | | Only runs of this workload. |
 | `--label` | text | | Only runs with this label (repeatable; also sets the group order). |
 | `--mode` | `stress`, `bench` | | Only runs of this mode. |
 | `--baseline` | label | the first group | Baseline label. |
+| `--baseline-run` | N | | Baseline: the group that holds this run (for unlabelled runs). Not with `--baseline`. |
 | `--include-failed` | | | Include failed and cancelled runs. |
 | `--allow-mixed` | | | Compare runs whose settings differ (mode, threads, pinning, cores or params). |
 | `--json` | | | Print JSON instead of a table. |
@@ -235,9 +237,16 @@ ids as arguments, or select runs with filters.
 ```
 stressbench compare --label A --label B
 stressbench compare --workload cpu.heat --label A --label B --baseline A
+stressbench compare 12 14 15 --baseline-run 12
 ```
 
-`compare --json` includes a `notes` array of strings (as `regress --json` does). When the compared GPU or NVMe runs saw
+`--label` and `--baseline` always mean a label; a run is named by number only through the positional run numbers and
+`--baseline-run`. New labels cannot have the shape `#<number>`, so `#12` on screen means run 12 (a label of that shape
+from an older version is shown as it is; relabel it with `stressbench label`).
+
+`compare --json` gives every group a `name` (its label, or `#<run number>` for an unlabelled run) next to its `label`
+(null for an unlabelled run), and `baseline_name` next to `baseline`; thermal rows carry `name` too. It includes a `notes`
+array of strings (as `regress --json` does). When the compared GPU or NVMe runs saw
 different PCIe links under load, one of the notes says so; `regress` and `track` add the same note.
 
 A benchmark is compared by its headline scores: under the table, `compare` prints a headline table (one row per
@@ -252,12 +261,12 @@ per run and subject with the °C/W change against the baseline group; `--json` a
 
 ## regress
 
-Find where throughput started dropping across labelled runs, normalised by reference clock. The order of the `--label`
-flags is the progression order.
+Find where throughput started dropping across runs, grouped by label, normalised by reference clock. The order of the
+`--label` flags is the progression order. A run without a label is its own configuration, shown as `#<run number>`.
 
 | Flag | Value | Default | Meaning |
 |---|---|---|---|
-| `[RUN_IDS]...` | run ids | | Run ids to analyse (omit to select by filters). |
+| `[RUN_IDS]...` | run numbers | | Run numbers to analyse (omit to select by filters). `#12` is accepted too; quote it in a shell. |
 | `--workload` | id | | Only runs of this workload. |
 | `--label` | text | | Only runs with this label (repeatable; the order is the progression order). |
 | `--mode` | `stress`, `bench` | | Only runs of this mode. |
@@ -284,10 +293,37 @@ never asks for more repeats. The summary line of that headline then ends with `;
 several labels separated by `, `. A score with caveats (errors, an incomplete run, custom settings) keeps its ` *` and
 still gets a verdict; the caveat legend and the reference note are printed once under the tables. The exit code is 0
 as for any other report. With `--json` the output has `workload_id`, `params` (`drop_pct`), `headlines` (per headline:
-`key`, `name`, `configs` with `label`, `run_ids`, `n`, `score`, `score_caveats`, `ci95_half`, `vs_peak_pct`,
+`key`, `name`, `configs` with `label`, `name`, `run_ids`, `n`, `score`, `score_caveats`, `ci95_half`, `vs_peak_pct`,
 `not_supported`, `no_score` (the reason as a string, or null), `verdict` and `verdict_text`, then `overall_peak`,
 `first_regression` and `peak_before_regression` with their `_label`, and `summary`), `runs`, `notes` and `mixed`. The
 `verdict` key is `skipped_not_supported`, `no_score`, `regression` or the key of the other verdict words.
+
+## label
+
+Set or clear the label of stored runs. One call changes all the runs listed or none: an unknown run number or a label
+that breaks the rule changes nothing. The label of a run's recorded settings changes with it; nothing else about the
+run does.
+
+```
+stressbench label <RUNS>... (--set <LABEL> | --clear)
+```
+
+| Flag | Value | Default | Meaning |
+|---|---|---|---|
+| `<RUNS>...` | run numbers | | Required. Runs to label (`12` or `#12`; quote the latter in a shell). |
+| `--set` | text | | The new label: up to 64 characters, no control characters, not `#` followed by digits. Surrounding spaces are trimmed; a blank label clears it. |
+| `--clear` | | | Remove the label. |
+
+Exactly one of `--set` and `--clear` is required. One line is printed per run, `run 12: label set to 'stock'` or
+`run 12: label cleared`.
+
+```
+stressbench label 12 14 --set stock
+stressbench label 12 --clear
+```
+
+A run bundle (`.sbrun`) opens read-only: import it into a database first. Runs that share a label are compared as one
+group by `compare` and `regress`; a run without a label is compared on its own.
 
 ## track
 
@@ -405,11 +441,12 @@ scores)" section with one table per headline score (the same words and rules as 
 
 | Flag | Value | Default | Meaning |
 |---|---|---|---|
-| `[RUN_IDS]...` | run ids | | Run ids to compare (omit to select by filters). |
+| `[RUN_IDS]...` | run numbers | | Run numbers to compare (omit to select by filters). An unlabelled run is compared on its own and shown as `#<run number>`. |
 | `--workload` | id | | Only runs of this workload. |
 | `--label` | text | | Only runs with this label (repeatable; also sets the group order). |
 | `--mode` | `stress`, `bench` | | Only runs of this mode. |
 | `--baseline` | label | the first group | Baseline label. |
+| `--baseline-run` | N | | Baseline: the group that holds this run (for unlabelled runs). Not with `--baseline`. |
 | `--include-failed` | | | Include failed and cancelled runs. |
 | `--allow-mixed` | | | Compare runs whose settings differ (mode, threads, pinning, cores or params). |
 | `--drop-pct` | percent | `2` | Regression threshold, as in `regress`. |

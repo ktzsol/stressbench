@@ -354,6 +354,7 @@ fn cmp_req(a: i64, b: i64) -> CompareRequest {
         labels: Vec::new(),
         mode: None,
         baseline: None,
+        baseline_run: None,
         include_failed: false,
         allow_mixed: true,
     }

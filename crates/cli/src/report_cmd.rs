@@ -66,7 +66,9 @@ pub struct OutArgs {
 /// Arguments of `report compare`.
 #[derive(Args)]
 pub struct ReportCompareArgs {
-    /// Run ids to compare (omit to select by filters).
+    /// Run numbers to compare (omit to select by filters). An unlabelled run is compared on its own and shown as
+    /// #<run number>.
+    #[arg(value_parser = store::parse_run_ref)]
     pub run_ids: Vec<i64>,
     /// Only runs of this workload.
     #[arg(long)]
@@ -80,6 +82,9 @@ pub struct ReportCompareArgs {
     /// Baseline label (default: the first group).
     #[arg(long)]
     pub baseline: Option<String>,
+    /// Baseline: the group that holds this run (for unlabelled runs).
+    #[arg(long = "baseline-run", value_name = "N", value_parser = store::parse_run_ref, conflicts_with = "baseline")]
+    pub baseline_run: Option<i64>,
     /// Include failed and cancelled runs.
     #[arg(long)]
     pub include_failed: bool,
@@ -137,6 +142,7 @@ fn report_compare(store: &Store, a: &ReportCompareArgs) -> Result<(), ReportErro
         labels: a.labels.clone(),
         mode: a.mode.map(|m| m.as_str().to_string()),
         baseline: a.baseline.clone(),
+        baseline_run: a.baseline_run,
         include_failed: a.include_failed,
         allow_mixed: a.allow_mixed,
     };
@@ -165,7 +171,7 @@ fn report_compare(store: &Store, a: &ReportCompareArgs) -> Result<(), ReportErro
     }
     report.notes.iter().filter(is_label_note).for_each(print_note);
 
-    let reg_req = CompareRequest { baseline: None, ..req };
+    let reg_req = CompareRequest { baseline: None, baseline_run: None, ..req };
     let params = RegressionParams { drop_pct: a.drop_pct, clock_tol_pct: a.clock_tol_pct };
     let meta = Meta::now();
     let fmt = a.out.format.format();

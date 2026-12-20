@@ -219,7 +219,9 @@ pub fn history_json(runs: &[RunRow]) -> Value {
 /// Arguments of `compare`.
 #[derive(Args)]
 pub struct CompareArgs {
-    /// Run ids to compare (omit to select by filters).
+    /// Run numbers to compare (omit to select by filters). An unlabelled run is compared on its own and shown as
+    /// #<run number>.
+    #[arg(value_parser = store::parse_run_ref)]
     pub run_ids: Vec<i64>,
     /// Only runs of this workload.
     #[arg(long)]
@@ -233,6 +235,9 @@ pub struct CompareArgs {
     /// Baseline label (default: the first group).
     #[arg(long)]
     pub baseline: Option<String>,
+    /// Baseline: the group that holds this run (for unlabelled runs).
+    #[arg(long = "baseline-run", value_name = "N", value_parser = store::parse_run_ref, conflicts_with = "baseline")]
+    pub baseline_run: Option<i64>,
     /// Include failed and cancelled runs.
     #[arg(long)]
     pub include_failed: bool,
@@ -244,12 +249,8 @@ pub struct CompareArgs {
     pub json: bool,
 }
 
-fn label_str(l: &Option<String>) -> &str {
-    l.as_deref().unwrap_or("(unlabelled)")
-}
-
 fn render_text(r: &CompareReport) -> String {
-    let mut s = format!("workload: {}  baseline: {}\n", r.workload_id, label_str(&r.groups[r.baseline].group.label));
+    let mut s = format!("workload: {}  baseline: {}\n", r.workload_id, r.groups[r.baseline].group.name);
     let line = |c: &[String]| {
         format!(
             "{:<20} {:>4} {:>4} {:>6} {:>8} {:>14} {:>8} {:>8} {:>14} {:>14}  {}\n",
@@ -269,7 +270,7 @@ fn render_text(r: &CompareReport) -> String {
     let caveated: Vec<(&str, Vec<String>)> = r
         .groups
         .iter()
-        .map(|g| (label_str(&g.group.label), store::compare::group_caveats(g)))
+        .map(|g| (g.group.name.as_str(), store::compare::group_caveats(g)))
         .filter(|(_, c)| !c.is_empty())
         .collect();
     if !caveated.is_empty() {
@@ -326,6 +327,7 @@ fn render_json(r: &CompareReport) -> Value {
         .map(|g| {
             let mut v = json!({
                 "label": g.group.label,
+                "name": g.group.name,
                 "run_ids": g.group.run_ids,
                 "run_means": g.run_means.iter().map(|(id, m)| json!({"run_id": id, "mean": m})).collect::<Vec<_>>(),
                 "errors": g.errors,
@@ -365,6 +367,7 @@ fn render_json(r: &CompareReport) -> Value {
         "workload_id": r.workload_id,
         "ops_unit": r.ops_unit,
         "baseline": r.groups[r.baseline].group.label,
+        "baseline_name": r.groups[r.baseline].group.name,
         "mixed_configs": r.mixed.is_some(),
         "groups": groups,
         "notes": r.notes.iter().map(ToString::to_string).collect::<Vec<_>>(),
@@ -376,6 +379,7 @@ fn render_json(r: &CompareReport) -> Value {
             .map(|t| {
                 json!({
                     "label": r.groups[t.group].group.label,
+                    "name": r.groups[t.group].group.name,
                     "run_id": t.run_id,
                     "subject": t.subject.label,
                     "temp_channel": t.subject.temp_channel,
@@ -405,6 +409,7 @@ pub fn run_compare(store: &Store, a: &CompareArgs) -> Result<(), ReportError> {
         labels: a.labels.clone(),
         mode: a.mode.map(|m| m.as_str().to_string()),
         baseline: a.baseline.clone(),
+        baseline_run: a.baseline_run,
         include_failed: a.include_failed,
         allow_mixed: a.allow_mixed,
     };
@@ -437,7 +442,8 @@ pub fn run_compare(store: &Store, a: &CompareArgs) -> Result<(), ReportError> {
 /// Arguments of `regress`.
 #[derive(Args)]
 pub struct RegressArgs {
-    /// Run ids to analyse (omit to select by filters).
+    /// Run numbers to analyse (omit to select by filters). An unlabelled run is its own config, shown as #<run number>.
+    #[arg(value_parser = store::parse_run_ref)]
     pub run_ids: Vec<i64>,
     /// Only runs of this workload.
     #[arg(long)]
@@ -477,7 +483,7 @@ fn regress_text(r: &RegressionReport) -> String {
     let mut rows: Vec<Vec<String>> = vec![regression::COLUMNS.iter().map(|c| (*c).to_string()).collect()];
     for (i, c) in p.configs.iter().enumerate() {
         let mark = if p.peak_before_regression == Some(i) { " *" } else { "" };
-        let mut row = vec![format!("{}{mark}", regression::label_text(&c.label))];
+        let mut row = vec![format!("{}{mark}", c.name)];
         row.extend(regression::row_cells(r, i));
         rows.push(row);
     }
@@ -506,7 +512,7 @@ fn regress_text(r: &RegressionReport) -> String {
         s.push_str(CAVEAT_LEGEND);
         s.push('\n');
         for (c, caveats) in p.configs.iter().zip(&r.config_score_caveats).filter(|(_, v)| !v.is_empty()) {
-            s.push_str(&format!("  {}: with caveats: {}\n", regression::label_text(&c.label), caveats.join(", ")));
+            s.push_str(&format!("  {}: with caveats: {}\n", c.name, caveats.join(", ")));
         }
     }
     for run in &r.runs {
@@ -648,7 +654,7 @@ fn bench_regress_text(r: &store::BenchRegressionReport) -> String {
         let mut rows: Vec<Vec<String>> = vec![regression::HEADLINE_COLUMNS.iter().map(|c| (*c).to_string()).collect()];
         for (i, c) in h.progression.configs.iter().enumerate() {
             let mark = if h.progression.peak_before_regression == Some(i) { " *" } else { "" };
-            let mut row = vec![format!("{}{mark}", regression::label_text(&c.label))];
+            let mut row = vec![format!("{}{mark}", c.name)];
             row.extend(regression::headline_row_cells(h, i));
             rows.push(row);
         }
@@ -672,7 +678,7 @@ fn bench_regress_text(r: &store::BenchRegressionReport) -> String {
         s.push('\n');
         if let Some(first) = r.headlines.first() {
             for (i, c) in first.progression.configs.iter().enumerate().filter(|(i, _)| !caveats_of(*i).is_empty()) {
-                let label = regression::label_text(&c.label);
+                let label = &c.name;
                 s.push_str(&format!("  {label}: with caveats: {}\n", caveats_of(i).join(", ")));
             }
         }
@@ -695,6 +701,7 @@ fn bench_regress_json(r: &store::BenchRegressionReport) -> Value {
                 .map(|(i, c)| {
                     json!({
                         "label": c.label,
+                        "name": c.name,
                         "run_ids": c.run_ids,
                         "n": c.ops.map_or(0, |o| o.n),
                         "score": h.configs[i].score,
@@ -756,6 +763,7 @@ pub fn run_regress(store: &Store, a: &RegressArgs) -> Result<(), ReportError> {
         labels: a.labels.clone(),
         mode: a.mode.map(|m| m.as_str().to_string()),
         baseline: None,
+        baseline_run: None,
         include_failed: a.include_failed,
         allow_mixed: a.allow_mixed,
     };
@@ -2996,6 +3004,7 @@ Multi-thread\n\
                 labels: vec!["a".into(), "b".into()],
                 mode: None,
                 baseline: None,
+                baseline_run: None,
                 include_failed: false,
                 allow_mixed: false,
                 drop_pct: 2.0,

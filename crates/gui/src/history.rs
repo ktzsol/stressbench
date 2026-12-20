@@ -256,6 +256,24 @@ fn detail_header(ui: &mut egui::Ui, d: &Detail, workloads: &[(String, String)]) 
     ui.label(job);
 }
 
+/// The label line of the run page ("Label:" and the label, or a weak "none", with "Edit label") and, while it is open,
+/// the editor of this run's label under it. Returns what the user did in the editor.
+fn label_line(ui: &mut egui::Ui, d: &Detail, editor: &mut Option<LabelEditor>) -> Option<EditorOutcome> {
+    ui.horizontal_wrapped(|ui| {
+        ui.label("Label:");
+        match &d.label {
+            Some(l) => ui.label(l),
+            None => ui.weak("none"),
+        };
+        if editor.is_none() && ui.small_button("Edit label").clicked() {
+            let text = d.label.clone().unwrap_or_default();
+            *editor = Some(LabelEditor::new(EditorPlace::Detail, vec![d.run_id], text));
+        }
+    });
+    let ed = editor.as_mut().filter(|e| e.place == EditorPlace::Detail)?;
+    label_editor_ui(ui, ed, ("Save", "Clear label"), (true, d.label.is_some()))
+}
+
 /// `s` with its first letter upper-case ("role" -> "Role"); other text is unchanged.
 fn capitalise(s: &str) -> String {
     let mut c = s.chars();
@@ -653,6 +671,77 @@ fn clickable_cell(ui: &mut egui::Ui, w: f32, text: &str, selected: bool) -> bool
     .inner
 }
 
+/// Help under the label editor.
+const LABEL_HELP: &str = "Compare groups runs by label; a run without a label is compared on its own as #<run number>. \
+Up to 64 characters; '#' followed by digits is not allowed.";
+
+/// Where the label editor is drawn.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum EditorPlace {
+    /// Under the label line of the run page (one run).
+    Detail,
+    /// Under the button row of the run list (the ticked runs).
+    List,
+}
+
+/// The open label editor: the runs it labels, the text typed and why the last attempt was refused.
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct LabelEditor {
+    place: EditorPlace,
+    ids: Vec<i64>,
+    text: String,
+    /// The refusal of the last Save/Apply (the store's message); the text stays as typed.
+    error: Option<String>,
+    /// The text field takes the keyboard focus on its first frame.
+    focus: bool,
+}
+
+impl LabelEditor {
+    fn new(place: EditorPlace, ids: Vec<i64>, text: String) -> Self {
+        Self { place, ids, text, error: None, focus: true }
+    }
+}
+
+/// What the user did in the label editor this frame.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum EditorOutcome {
+    Apply,
+    Clear,
+    Cancel,
+}
+
+/// Draws the label editor: the text field, the buttons (`apply` and `clear` captions; Enter applies), the last refusal
+/// in the error colour and the weak help.
+fn label_editor_ui(
+    ui: &mut egui::Ui,
+    ed: &mut LabelEditor,
+    (apply, clear): (&str, &str),
+    (can_apply, can_clear): (bool, bool),
+) -> Option<EditorOutcome> {
+    let mut outcome = None;
+    ui.horizontal_wrapped(|ui| {
+        let r = ui.add(egui::TextEdit::singleline(&mut ed.text).hint_text("New label").desired_width(220.0));
+        if std::mem::take(&mut ed.focus) {
+            r.request_focus();
+        }
+        let enter = r.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter));
+        if ui.add_enabled(can_apply, egui::Button::new(apply)).clicked() || (enter && can_apply) {
+            outcome = Some(EditorOutcome::Apply);
+        }
+        if ui.add_enabled(can_clear, egui::Button::new(clear)).clicked() {
+            outcome = Some(EditorOutcome::Clear);
+        }
+        if ui.button("Cancel").clicked() {
+            outcome = Some(EditorOutcome::Cancel);
+        }
+    });
+    if let Some(e) = &ed.error {
+        ui.colored_label(theme::error(ui), e);
+    }
+    ui.weak(LABEL_HELP);
+    outcome
+}
+
 /// The History view state.
 pub struct HistoryView {
     page: HistoryPage,
@@ -691,6 +780,10 @@ pub struct HistoryView {
     /// Worker reading the open detail's result values and idle failures: (run id, handle). Replaced when another
     /// detail is opened.
     results_job: Option<(i64, ResultsHandle)>,
+    /// The open label editor (one at a time).
+    label_editor: Option<LabelEditor>,
+    /// A relabel succeeded since `take_labels_changed` was last called.
+    labels_changed: bool,
     /// Slept at the top of the import worker, to prove the import runs off the calling thread.
     #[cfg(test)]
     pub(crate) import_delay: std::time::Duration,
@@ -746,6 +839,8 @@ impl HistoryView {
             import_from_box: false,
             import_refusal: None,
             results_job: None,
+            label_editor: None,
+            labels_changed: false,
             #[cfg(test)]
             import_delay: std::time::Duration::ZERO,
         }
@@ -768,12 +863,14 @@ impl HistoryView {
 
     /// Shows the comparison of runs `ids` on the Compare page.
     pub fn open_compare(&mut self, ids: Vec<i64>) {
+        self.label_editor = None;
         self.compare.set_runs(ids);
         self.page = HistoryPage::Compare;
     }
 
     /// Goes back to the run list (the last opened run stays highlighted).
     pub fn show_list(&mut self) {
+        self.label_editor = None;
         self.page = HistoryPage::List;
     }
 
@@ -982,6 +1079,7 @@ impl HistoryView {
     pub fn open_detail(&mut self, db: &Path, id: i64) {
         match load_detail(db, id) {
             Ok(d) => {
+                self.label_editor = None;
                 self.detail = Some((id, d));
                 let db = db.to_path_buf();
                 self.results_job = Some((
@@ -1001,6 +1099,55 @@ impl HistoryView {
                 self.page = HistoryPage::Detail;
             }
             Err(e) => self.error = Some(format!("run {id}: {e}")),
+        }
+    }
+
+    /// Sets the label of runs `ids` to `text` (blank clears it), all or nothing, in one synchronous store call (like
+    /// `refresh` and `open_detail`). On success the list refreshes on the next frame, the open run's page and the
+    /// Compare page follow, the editor closes and the label written is returned. On failure nothing is written, the
+    /// editor (if open) stays open with its text and shows the message (the label rule's text, or the store error), and
+    /// the message is returned.
+    pub fn apply_label(&mut self, db: &Path, ids: &[i64], text: &str) -> Result<Option<String>, String> {
+        let written = Store::open(db).and_then(|s| s.set_labels(ids, Some(text))).map_err(|e| e.to_string());
+        match &written {
+            Ok(label) => {
+                self.stale = true;
+                self.labels_changed = true;
+                self.compare.mark_stale();
+                self.label_editor = None;
+                if let Some((id, d)) = self.detail.as_mut().filter(|(id, _)| ids.contains(id)) {
+                    d.label = label.clone();
+                    // The "Run spec" text carries the label too.
+                    if let Ok(run) = Store::open(db).and_then(|s| s.get_run(*id)) {
+                        d.spec = pretty(&run.spec_json);
+                    }
+                }
+            }
+            Err(e) => {
+                if let Some(ed) = &mut self.label_editor {
+                    ed.error = Some(e.clone());
+                }
+            }
+        }
+        written
+    }
+
+    /// Whether a relabel succeeded since the last call (the flag is cleared): the app refreshes what depends on the
+    /// stored labels (the Track page, the "baseline overdue" reminder).
+    pub fn take_labels_changed(&mut self) -> bool {
+        std::mem::take(&mut self.labels_changed)
+    }
+
+    /// Carries out what the user did in the label editor.
+    fn handle_editor(&mut self, db: &Path, outcome: Option<EditorOutcome>) {
+        let Some(outcome) = outcome else { return };
+        let Some(ed) = &self.label_editor else { return };
+        let (ids, text) = (ed.ids.clone(), ed.text.clone());
+        // A refusal is shown by the editor itself.
+        match outcome {
+            EditorOutcome::Apply => drop(self.apply_label(db, &ids, &text)),
+            EditorOutcome::Clear => drop(self.apply_label(db, &ids, "")),
+            EditorOutcome::Cancel => self.label_editor = None,
         }
     }
 
@@ -1174,10 +1321,17 @@ impl HistoryView {
         clicked
     }
 
-    /// Draws the detail panel; returns the Export menu entry that was clicked.
-    fn detail_ui(&self, ui: &mut egui::Ui, workloads: &[(String, String)]) -> Option<export::ExportAction> {
-        let (_, d) = self.detail.as_ref()?;
+    /// Draws the detail panel; returns the Export menu entry that was clicked and what the user did in the label
+    /// editor (`editor` is the view's, taken out while the panel is drawn).
+    fn detail_ui(
+        &self,
+        ui: &mut egui::Ui,
+        workloads: &[(String, String)],
+        editor: &mut Option<LabelEditor>,
+    ) -> (Option<export::ExportAction>, Option<EditorOutcome>) {
+        let Some((_, d)) = self.detail.as_ref() else { return (None, None) };
         detail_header(ui, d, workloads);
+        let outcome = label_line(ui, d, editor);
         match &d.bench {
             Some((headlines, parts)) => {
                 crate::bench_view::result_ui(ui, headlines, &d.score, parts);
@@ -1325,7 +1479,7 @@ impl HistoryView {
                 ui.monospace(text);
             }
         });
-        action
+        (action, outcome)
     }
 
     /// Exports the selected run's report (blocking, on the UI thread).
@@ -1376,11 +1530,14 @@ impl HistoryView {
                 self.show_list();
             } else {
                 export::bundle_result_ui(ui, &self.bundle_result);
-                let action = egui::ScrollArea::vertical()
+                let mut editor = self.label_editor.take();
+                let (action, outcome) = egui::ScrollArea::vertical()
                     .id_salt("history-detail-scroll")
-                    .show(ui, |ui| self.detail_ui(ui, workloads))
+                    .show(ui, |ui| self.detail_ui(ui, workloads, &mut editor))
                     .inner;
+                self.label_editor = editor;
                 self.handle_export(db, action);
+                self.handle_editor(db, outcome);
                 return;
             }
         }
@@ -1407,6 +1564,7 @@ impl HistoryView {
         export::bundle_result_ui(ui, &self.bundle_result);
         let mut save_ids: Option<Vec<i64>> = None;
         let mut compare_ids: Option<Vec<i64>> = None;
+        let mut outcome = None;
         if let Some(h) = self.empty_hint() {
             ui.weak(h);
         } else {
@@ -1428,8 +1586,24 @@ impl HistoryView {
                 if save.clicked() {
                     save_ids = Some(self.checked.iter().copied().collect());
                 }
+                let label = ui
+                    .add_enabled(n >= 1, egui::Button::new(format!("Label ({n})")))
+                    .on_hover_text("Set or clear the label of the ticked runs")
+                    .on_disabled_hover_text("Tick runs to label");
+                if label.clicked() {
+                    let ids = self.checked.iter().copied().collect();
+                    self.label_editor = Some(LabelEditor::new(EditorPlace::List, ids, String::new()));
+                }
             });
+            // The editor labels the runs ticked now: ticks stay and may change while it is open.
+            let ticked: Vec<i64> = self.checked.iter().copied().collect();
+            if let Some(ed) = self.label_editor.as_mut().filter(|e| e.place == EditorPlace::List) {
+                ed.ids = ticked;
+                let any = !ed.ids.is_empty();
+                outcome = label_editor_ui(ui, ed, ("Apply", "Clear labels"), (any, any));
+            }
         }
+        self.handle_editor(db, outcome);
         if let Some(ids) = save_ids {
             self.save_bundle(db, &ids);
         }
@@ -1466,6 +1640,7 @@ impl HistoryView {
 
     /// `import_paths`; `from_box` marks a paste-box import (a lone success then clears the box).
     fn start_import(&mut self, db: &Path, paths: &[PathBuf], from_box: bool) {
+        self.label_editor = None;
         self.page = HistoryPage::List;
         if self.import_blocked {
             self.import_results = vec![Err(IMPORT_BLOCKED.to_string())];
@@ -2086,7 +2261,7 @@ mod tests {
     fn detail_lines(h: &HistoryView) -> Vec<String> {
         let workloads = [("bench.cpu".to_string(), "CPU".to_string()), ("cpu.mock".to_string(), "Mock".to_string())];
         crate::monitor::test_text::rendered_lines(1600.0, |ui| {
-            h.detail_ui(ui, &workloads);
+            h.detail_ui(ui, &workloads, &mut None);
         })
     }
 
@@ -2968,6 +3143,286 @@ mod tests {
         let d = &h.detail.as_ref().expect("detail").1;
         assert!(d.warnings.iter().any(|w| w == "Results unavailable: boom"), "{:?}", d.warnings);
         assert_eq!(d.results, expected_b);
+        let _ = std::fs::remove_file(&db);
+    }
+
+    // ---- relabel ----
+
+    /// Records a completed stress run without a label (the GUI never sets one on a recorded run).
+    fn record_plain(db: &Path) -> i64 {
+        record_mode(db, "cpu.mock", Mode::Stress, engine::Pinning::None, completed(), &[], Vec::new())
+    }
+
+    /// The label and spec_json label key of run `id` as the store holds them.
+    fn stored_label(db: &Path, id: i64) -> (Option<String>, Option<String>) {
+        let d = Store::open(db).unwrap().get_run(id).unwrap();
+        let spec: serde_json::Value = serde_json::from_str(&d.spec_json).unwrap();
+        (d.row.label, spec.get("label").and_then(|v| v.as_str()).map(str::to_string))
+    }
+
+    /// Clicks on the first painted galley whose text is `target`.
+    fn click(ctx: &egui::Context, h: &mut HistoryView, db: &Path, target: &str) {
+        let texts = page_frame(ctx, h, db, Vec::new());
+        let pos = texts.iter().find(|(t, _)| t == target).map(|(_, p)| *p);
+        let pos = pos.unwrap_or_else(|| panic!("{target} is painted: {texts:?}"));
+        let press = |pressed| egui::Event::PointerButton {
+            pos,
+            button: egui::PointerButton::Primary,
+            pressed,
+            modifiers: Default::default(),
+        };
+        page_frame(ctx, h, db, vec![egui::Event::PointerMoved(pos)]);
+        page_frame(ctx, h, db, vec![press(true)]);
+        page_frame(ctx, h, db, vec![press(false)]);
+    }
+
+    /// Types `text` into the focused field.
+    fn type_text(ctx: &egui::Context, h: &mut HistoryView, db: &Path, text: &str) {
+        page_frame(ctx, h, db, vec![egui::Event::Text(text.to_string())]);
+    }
+
+    fn press_enter(ctx: &egui::Context, h: &mut HistoryView, db: &Path) {
+        let key = |pressed| egui::Event::Key {
+            key: egui::Key::Enter,
+            physical_key: Some(egui::Key::Enter),
+            pressed,
+            repeat: false,
+            modifiers: Default::default(),
+        };
+        page_frame(ctx, h, db, vec![key(true)]);
+        page_frame(ctx, h, db, vec![key(false)]);
+    }
+
+    fn lines_of(ctx: &egui::Context, h: &mut HistoryView, db: &Path) -> Vec<String> {
+        page_frame(ctx, h, db, Vec::new()).into_iter().map(|(t, _)| t).collect()
+    }
+
+    #[test]
+    fn apply_label_labels_every_ticked_run_and_the_list_follows() {
+        let db = temp_db();
+        let (a, b) = (record_plain(&db), record_plain(&db));
+        Store::open(&db).unwrap().set_labels(&[b], Some("old")).unwrap();
+        let mut h = HistoryView::new();
+        h.refresh(&db);
+        h.set_checked(a, true);
+        h.set_checked(b, true);
+        assert!(!h.is_stale());
+        assert_eq!(h.apply_label(&db, &[a, b], "  rig-1 "), Ok(Some("rig-1".to_string())));
+        assert!(h.is_stale(), "the list refreshes on the next frame");
+        for id in [a, b] {
+            assert_eq!(stored_label(&db, id), (Some("rig-1".into()), Some("rig-1".into())));
+        }
+        let lines = page_lines(&mut h, &db);
+        assert_eq!(lines.iter().filter(|l| *l == "rig-1").count(), 2, "{lines:?}");
+        assert!(!lines.iter().any(|l| l == "old"), "{lines:?}");
+        assert_eq!(h.checked().iter().copied().collect::<Vec<_>>(), [a, b], "ticks are kept");
+        let _ = std::fs::remove_file(&db);
+    }
+
+    #[test]
+    fn apply_label_updates_the_open_run_page_and_clears_with_a_blank_text() {
+        let db = temp_db();
+        let (a, b) = (record_plain(&db), record_plain(&db));
+        let mut h = HistoryView::new();
+        h.refresh(&db);
+        h.open_detail(&db, a);
+        let lines = page_lines(&mut h, &db);
+        assert!(has(&lines, "Label:") && has(&lines, "none") && has(&lines, "Edit label"), "{lines:?}");
+        // A run that is not open leaves the open page alone.
+        h.apply_label(&db, &[b], "other").unwrap();
+        assert_eq!(h.detail.as_ref().unwrap().1.label, None);
+        h.apply_label(&db, &[a, b], "rig").unwrap();
+        let d = &h.detail.as_ref().unwrap().1;
+        assert_eq!(d.label.as_deref(), Some("rig"));
+        assert!(d.spec.contains("\"label\": \"rig\""), "{}", d.spec);
+        let lines = page_lines(&mut h, &db);
+        assert!(has(&lines, "rig") && !has(&lines, "none"), "{lines:?}");
+        assert!(lines.iter().any(|l| l.starts_with(&format!("Run #{a} ")) && l.ends_with("rig")), "{lines:?}");
+        // Blank clears it, on the page and in the store.
+        assert_eq!(h.apply_label(&db, &[a], "   "), Ok(None));
+        assert_eq!(h.detail.as_ref().unwrap().1.label, None);
+        assert_eq!(stored_label(&db, a).0, None);
+        assert_eq!(stored_label(&db, b).0.as_deref(), Some("rig"));
+        assert!(has(&page_lines(&mut h, &db), "none"));
+        assert!(h.wait_results(Duration::from_secs(10)));
+        let _ = std::fs::remove_file(&db);
+    }
+
+    #[test]
+    fn a_refused_label_writes_nothing_and_the_editor_shows_why() {
+        let db = temp_db();
+        let (a, b) = (record_plain(&db), record_plain(&db));
+        Store::open(&db).unwrap().set_labels(&[b], Some("keep")).unwrap();
+        let mut h = HistoryView::new();
+        h.refresh(&db);
+        h.set_checked(a, true);
+        h.set_checked(b, true);
+        h.label_editor = Some(LabelEditor::new(EditorPlace::List, vec![a, b], "#3".into()));
+        let err = h.apply_label(&db, &[a, b], "#3").unwrap_err();
+        assert!(err.contains("'#3'") && err.contains("not allowed"), "{err}");
+        assert_eq!(stored_label(&db, a), (None, None));
+        assert_eq!(stored_label(&db, b), (Some("keep".into()), Some("keep".into())));
+        let ed = h.label_editor.as_ref().expect("the editor stays open");
+        assert_eq!((ed.text.as_str(), ed.error.as_deref()), ("#3", Some(err.as_str())));
+        let lines = page_lines(&mut h, &db);
+        assert!(has(&lines, &err), "{lines:?}");
+        for caption in ["Apply", "Clear labels", "Cancel", LABEL_HELP] {
+            assert!(has(&lines, caption), "{caption} in {lines:?}");
+        }
+        // Too long and control characters are refused with the rule's text too.
+        assert!(h.apply_label(&db, &[a], &"x".repeat(65)).unwrap_err().contains("too long"));
+        assert!(h.apply_label(&db, &[a], "a\nb").unwrap_err().contains("control characters"));
+        // An unknown run is the store's error and nothing is written.
+        assert!(h.apply_label(&db, &[a, 9999], "ok").is_err());
+        assert_eq!(stored_label(&db, a), (None, None));
+        // The same refusal is drawn on the run page.
+        h.open_detail(&db, a);
+        h.label_editor = Some(LabelEditor::new(EditorPlace::Detail, vec![a], "#3".into()));
+        let err = h.apply_label(&db, &[a], "#3").unwrap_err();
+        assert!(has(&page_lines(&mut h, &db), &err));
+        assert!(h.wait_results(Duration::from_secs(10)));
+        let _ = std::fs::remove_file(&db);
+    }
+
+    #[test]
+    fn the_label_editor_closes_when_the_page_changes() {
+        let db = temp_db();
+        let (a, b) = (record_plain(&db), record_plain(&db));
+        let mut h = HistoryView::new();
+        h.refresh(&db);
+        for close in [0, 1, 2, 3] {
+            h.open_detail(&db, a);
+            h.label_editor = Some(LabelEditor::new(EditorPlace::Detail, vec![a], String::new()));
+            match close {
+                0 => h.show_list(),
+                1 => h.open_detail(&db, b),
+                2 => h.open_compare(vec![a, b]),
+                _ => h.import_paths(&db, &[]),
+            }
+            assert!(h.label_editor.is_none(), "case {close}");
+            h.wait_import(Duration::from_secs(10));
+        }
+        assert!(h.wait_results(Duration::from_secs(10)));
+        let _ = std::fs::remove_file(&db);
+    }
+
+    #[test]
+    fn edit_label_on_the_run_page_saves_with_a_click_or_enter_and_cancels() {
+        let db = temp_db();
+        let a = record_plain(&db);
+        let mut h = HistoryView::new();
+        h.refresh(&db);
+        h.open_detail(&db, a);
+        let ctx = egui::Context::default();
+        page_frame(&ctx, &mut h, &db, Vec::new());
+        click(&ctx, &mut h, &db, "Edit label");
+        assert_eq!(h.label_editor.as_ref().map(|e| (e.place, e.ids.clone())), Some((EditorPlace::Detail, vec![a])));
+        let lines = lines_of(&ctx, &mut h, &db);
+        for caption in ["Save", "Clear label", "Cancel", LABEL_HELP] {
+            assert!(has(&lines, caption), "{caption} in {lines:?}");
+        }
+        assert!(!has(&lines, "Edit label"), "one editor at a time: {lines:?}");
+        // Cancel closes it without writing.
+        type_text(&ctx, &mut h, &db, "zzz");
+        click(&ctx, &mut h, &db, "Cancel");
+        assert!(h.label_editor.is_none());
+        assert_eq!(stored_label(&db, a).0, None);
+        // Save with the button.
+        click(&ctx, &mut h, &db, "Edit label");
+        type_text(&ctx, &mut h, &db, " rig-2 ");
+        click(&ctx, &mut h, &db, "Save");
+        assert_eq!(stored_label(&db, a).0.as_deref(), Some("rig-2"));
+        assert!(h.label_editor.is_none());
+        assert!(has(&lines_of(&ctx, &mut h, &db), "rig-2"));
+        // The editor is prefilled with the label; Enter saves the edit.
+        click(&ctx, &mut h, &db, "Edit label");
+        assert_eq!(h.label_editor.as_ref().map(|e| e.text.as_str()), Some("rig-2"));
+        type_text(&ctx, &mut h, &db, "b");
+        press_enter(&ctx, &mut h, &db);
+        assert_eq!(stored_label(&db, a).0.as_deref(), Some("rig-2b"));
+        assert!(h.label_editor.is_none());
+        // Clear label removes it.
+        click(&ctx, &mut h, &db, "Edit label");
+        click(&ctx, &mut h, &db, "Clear label");
+        assert_eq!(stored_label(&db, a), (None, None));
+        assert!(h.label_editor.is_none());
+        assert!(has(&lines_of(&ctx, &mut h, &db), "none"));
+        assert!(h.wait_results(Duration::from_secs(10)));
+        let _ = std::fs::remove_file(&db);
+    }
+
+    #[test]
+    fn the_list_label_button_labels_the_ticked_runs() {
+        let db = temp_db();
+        let (a, b, c) = (record_plain(&db), record_plain(&db), record_plain(&db));
+        let mut h = HistoryView::new();
+        let ctx = egui::Context::default();
+        page_frame(&ctx, &mut h, &db, Vec::new());
+        let lines = lines_of(&ctx, &mut h, &db);
+        assert!(has(&lines, "Label (0)") && has(&lines, "Compare (0)"), "{lines:?}");
+        // Nothing ticked: the button does nothing.
+        click(&ctx, &mut h, &db, "Label (0)");
+        assert!(h.label_editor.is_none());
+        h.set_checked(a, true);
+        h.set_checked(c, true);
+        click(&ctx, &mut h, &db, "Label (2)");
+        assert_eq!(h.label_editor.as_ref().map(|e| (e.place, e.ids.clone())), Some((EditorPlace::List, vec![a, c])));
+        let lines = lines_of(&ctx, &mut h, &db);
+        for caption in ["Apply", "Clear labels", "Cancel", LABEL_HELP] {
+            assert!(has(&lines, caption), "{caption} in {lines:?}");
+        }
+        type_text(&ctx, &mut h, &db, "stock");
+        click(&ctx, &mut h, &db, "Apply");
+        assert!(h.label_editor.is_none());
+        assert_eq!(stored_label(&db, a).0.as_deref(), Some("stock"));
+        assert_eq!(stored_label(&db, c).0.as_deref(), Some("stock"));
+        assert_eq!(stored_label(&db, b).0, None);
+        let lines = lines_of(&ctx, &mut h, &db);
+        assert_eq!(lines.iter().filter(|l| *l == "stock").count(), 2, "{lines:?}");
+        assert!(has(&lines, "Label (2)"), "ticks are kept: {lines:?}");
+        // Clear labels.
+        click(&ctx, &mut h, &db, "Label (2)");
+        click(&ctx, &mut h, &db, "Clear labels");
+        assert_eq!((stored_label(&db, a), stored_label(&db, c)), ((None, None), (None, None)));
+        // Cancel keeps everything.
+        click(&ctx, &mut h, &db, "Label (2)");
+        click(&ctx, &mut h, &db, "Cancel");
+        assert!(h.label_editor.is_none());
+        let _ = std::fs::remove_file(&db);
+    }
+
+    #[test]
+    fn a_successful_relabel_sets_the_labels_changed_flag_once() {
+        let db = temp_db();
+        let a = record_plain(&db);
+        let mut h = HistoryView::new();
+        assert!(!h.take_labels_changed());
+        assert!(h.apply_label(&db, &[a], "#3").is_err());
+        assert!(h.apply_label(&db, &[a, 9999], "ok").is_err());
+        assert!(!h.take_labels_changed(), "a refused label changes nothing");
+        h.apply_label(&db, &[a], "rig").unwrap();
+        assert!(h.take_labels_changed());
+        assert!(!h.take_labels_changed());
+        h.apply_label(&db, &[a], "").unwrap();
+        assert!(h.take_labels_changed());
+        let _ = std::fs::remove_file(&db);
+    }
+
+    #[test]
+    fn a_relabel_marks_the_compare_page_stale() {
+        let db = temp_db();
+        let (a, b) = (record_plain(&db), record_plain(&db));
+        let mut h = HistoryView::new();
+        h.open_compare(vec![a, b]);
+        h.compare.recompute(&db);
+        let names = |h: &HistoryView| match h.compare().result() {
+            Some(Ok(r)) => r.groups.iter().map(|g| g.group.name.clone()).collect::<Vec<_>>(),
+            other => panic!("{other:?}"),
+        };
+        assert_eq!(names(&h), [format!("#{a}"), format!("#{b}")]);
+        h.apply_label(&db, &[a, b], "same").unwrap();
+        h.compare.recompute(&db);
+        assert_eq!(names(&h), ["same"]);
         let _ = std::fs::remove_file(&db);
     }
 }

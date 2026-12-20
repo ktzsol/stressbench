@@ -24,7 +24,7 @@ fn regression_blocks(reg: Result<&RegressionReport, &str>, shown: &[String]) -> 
     let mut rows = Vec::new();
     for (i, c) in p.configs.iter().enumerate() {
         let mark = if p.peak_before_regression == Some(i) { " (peak)" } else { "" };
-        let mut row = vec![format!("{}{mark}", store::label_text(&c.label))];
+        let mut row = vec![format!("{}{mark}", c.name)];
         row.extend(store::row_cells(r, i));
         rows.push(row);
     }
@@ -73,7 +73,7 @@ fn bench_regression_blocks(reg: Result<&BenchRegressionReport, &str>, shown: &[S
             .enumerate()
             .map(|(i, c)| {
                 let mark = if h.progression.peak_before_regression == Some(i) { " (peak)" } else { "" };
-                let mut row = vec![format!("{}{mark}", store::label_text(&c.label))];
+                let mut row = vec![format!("{}{mark}", c.name)];
                 row.extend(store::headline_row_cells(h, i));
                 row
             })
@@ -97,7 +97,7 @@ fn bench_regression_blocks(reg: Result<&BenchRegressionReport, &str>, shown: &[S
 
 pub(crate) fn compare_blocks(c: &CompareReport, reg: Option<RegSection>, meta: &Meta) -> (String, Vec<Block>) {
     let title = format!("Stressbench comparison — {}", c.workload_id);
-    let baseline = store::label_text(&c.groups[c.baseline].group.label);
+    let baseline = &c.groups[c.baseline].group.name;
     let mut b = vec![Block::Title(title.clone()), Block::Para(format!("Baseline: {baseline}"))];
     if let Some(m) = &c.mixed {
         b.push(Block::Warn(m.clone()));
@@ -142,7 +142,7 @@ pub(crate) fn compare_blocks(c: &CompareReport, reg: Option<RegSection>, meta: &
             if !caveats.is_empty() {
                 b.push(Block::Para(format!(
                     "{}: scored with caveats: {}",
-                    store::label_text(&g.group.label),
+                    g.group.name,
                     caveats.join(", ")
                 )));
             }
@@ -152,7 +152,7 @@ pub(crate) fn compare_blocks(c: &CompareReport, reg: Option<RegSection>, meta: &
             for (cfg, caveats) in flagged {
                 b.push(Block::Para(format!(
                     "{}: scored with caveats: {}",
-                    store::label_text(&cfg.label),
+                    cfg.name,
                     caveats.join(", ")
                 )));
             }
@@ -166,7 +166,7 @@ pub(crate) fn compare_blocks(c: &CompareReport, reg: Option<RegSection>, meta: &
             .filter_map(|g| {
                 let st = g.group.stats.as_ref()?;
                 Some(Bar {
-                    label: store::label_text(&g.group.label).to_string(),
+                    label: g.group.name.clone(),
                     value: st.mean,
                     ci: (st.n >= 2).then_some((st.ci95_low, st.ci95_high)),
                 })

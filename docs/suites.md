@@ -42,7 +42,7 @@ Durations are strings in humantime syntax such as `"20s"`, `"3m"`, `"1h 30m"` or
 |---------------|---------|----------|---------|
 | `name`        | string  | required | `^[a-z0-9][a-z0-9-]{0,63}$` |
 | `description` | string  | `""`     | One line of text. |
-| `label`       | string  | none     | Configuration label for every run of the suite. |
+| `label`       | string  | none     | Configuration label for every run of the suite (up to 64 characters, no control characters, not `#` followed by digits; checked when the suite runs). |
 | `on_failure`  | string  | `"stop"` | `"stop"` ends the suite at the first failed step, `"continue"` runs the rest. |
 | `abort`       | object  | none     | Abort limits for every step (see below). |
 | `steps`       | array   | required | 1 to 256 steps, run in order. |

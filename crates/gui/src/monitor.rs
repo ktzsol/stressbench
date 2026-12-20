@@ -70,6 +70,8 @@ pub(crate) struct ChartGroup {
     /// Sensor role key of the group (the id text after the provider and instance prefix, without a trailing "_limit",
     /// e.g. "fan", "vram_used"); empty for a group that is not split by role (not plotted).
     pub role: String,
+    /// Provider of the group's sensors (the channel id text before the first '.', e.g. "nvml", "amd").
+    pub provider: String,
 }
 
 fn provider(d: &ChannelDesc) -> &str {
@@ -380,6 +382,7 @@ pub(crate) fn chart_groups(descs: &[&ChannelDesc]) -> Vec<ChartGroup> {
                     bucket,
                     bucket_title,
                     role: String::new(),
+                    provider: prov.to_string(),
                 });
                 continue;
             }
@@ -430,6 +433,7 @@ pub(crate) fn chart_groups(descs: &[&ChannelDesc]) -> Vec<ChartGroup> {
                     bucket: bucket.clone(),
                     bucket_title: bucket_title.clone(),
                     role: key.to_string(),
+                    provider: prov.to_string(),
                 });
             }
         }
@@ -1105,7 +1109,8 @@ fn repeats_card(ui: &mut egui::Ui, live: &LiveRun, s: &engine::RunSummary, score
     });
 }
 
-/// Whether the Overview sensor summary has a row for sensors of this kind: clock, temperature, power and usage.
+/// Whether the Overview sensor summary has a row for sensors of this kind: clock, temperature, power and usage. The
+/// Overview also shows the GPU core voltage (see `glance_group`); CPU voltages are not in this list.
 fn glance_kind(k: ChannelKind) -> bool {
     matches!(
         k,
@@ -1120,12 +1125,17 @@ fn glance_kind(k: ChannelKind) -> bool {
 /// Percent sensor roles that are not load: fan speed and VRAM filled. They stay on Graphs and Table.
 const GLANCE_EXCLUDED_ROLES: [&str; 2] = ["fan", "vram_used"];
 
+/// Providers whose voltage has an Overview row: the GPU core voltage (NVIDIA, through NVAPI). CPU voltages are
+/// requested VIDs and stay on the Graphs and Table pages.
+const GLANCE_VOLTAGE_PROVIDERS: [&str; 1] = ["nvml"];
+
 /// Whether the Overview sensor summary has a row for this group. The Overview shows clock, temperature, power and load
-/// ("usage") rows; fan speed and VRAM filled are not load, so they stay on the Graphs and Table pages only.
+/// ("usage") rows and the GPU core voltage; CPU voltages, fan speed and VRAM filled stay on the Graphs and Table pages.
 fn glance_group(g: &ChartGroup) -> bool {
     g.graph
-        && glance_kind(g.kind)
-        && !(g.kind == ChannelKind::Percent && GLANCE_EXCLUDED_ROLES.contains(&g.role.as_str()))
+        && ((glance_kind(g.kind)
+            && !(g.kind == ChannelKind::Percent && GLANCE_EXCLUDED_ROLES.contains(&g.role.as_str())))
+            || (g.kind == ChannelKind::VoltageV && GLANCE_VOLTAGE_PROVIDERS.contains(&g.provider.as_str())))
 }
 
 fn glance_section(ui: &mut egui::Ui, live: &LiveRun, groups: &[ChartGroup], notes: [Option<&Notice>; 2]) {
@@ -2159,10 +2169,26 @@ mod tests {
     }
 
     fn run_with(channels: Vec<ChannelDesc>, finish: bool) -> LiveRun {
+        run_as("cpu.clock", workload_api::WorkloadClass::Cpu, channels, finish)
+    }
+
+    /// `run_with` for any workload id and class; every channel gets the same generic readings.
+    fn run_as(id: &str, class: workload_api::WorkloadClass, channels: Vec<ChannelDesc>, finish: bool) -> LiveRun {
+        run_reading(id, class, channels, finish, |i, _, k| Some(3000.0 + (i as u64 * 10 + k) as f64))
+    }
+
+    /// `run_as` with the reading of channel `i` (descriptor `c`) at step `k` given by `value`; None emits no reading.
+    fn run_reading(
+        id: &str,
+        class: workload_api::WorkloadClass,
+        channels: Vec<ChannelDesc>,
+        finish: bool,
+        value: impl Fn(usize, &ChannelDesc, u64) -> Option<f64>,
+    ) -> LiveRun {
         use engine::{RunEvent, RunSpec, RunStatus, RunSummary};
         use telemetry::Reading;
-        use workload_api::{Mode, WorkloadClass};
-        let mut spec = RunSpec::new("cpu.clock", Mode::Stress);
+        use workload_api::Mode;
+        let mut spec = RunSpec::new(id, Mode::Stress);
         spec.duration = std::time::Duration::from_secs(30);
         let mut l = LiveRun::new();
         l.apply(&RunEvent::Started {
@@ -2170,9 +2196,9 @@ mod tests {
             started_at: chrono::Utc::now(),
             spec,
             descriptor: workload_api::Descriptor {
-                id: "cpu.clock".into(),
+                id: id.into(),
                 version: "1".into(),
-                class: WorkloadClass::Cpu,
+                class,
                 name: "CPU Clock".into(),
                 description: String::new(),
                 stresses: Vec::new(),
@@ -2193,7 +2219,7 @@ mod tests {
             let readings = channels
                 .iter()
                 .enumerate()
-                .map(|(i, c)| Reading { channel: c.id.clone(), value: 3000.0 + (i as u64 * 10 + k) as f64 })
+                .filter_map(|(i, c)| value(i, c, k).map(|value| Reading { channel: c.id.clone(), value }))
                 .collect();
             l.apply(&RunEvent::Telemetry { t_ns: k * 1_000_000_000, readings });
         }
@@ -2989,6 +3015,116 @@ mod tests {
         live
     }
 
+    /// A run of workload `id` with the GPU channels of `NvmlProvider` (in its order), each with a realistic reading.
+    /// The core voltage channel is declared only when `declare_voltage`, and gets the reading `voltage` (none when
+    /// None). For "bench.gpu" the run is set up like `bench_live`.
+    fn gpu_run(
+        id: &str,
+        class: workload_api::WorkloadClass,
+        voltage: Option<f64>,
+        declare_voltage: bool,
+        finish: bool,
+    ) -> LiveRun {
+        let mut channels = vec![
+            named("nvml.gpu0_graphics_clock", "GPU0 graphics clock", "MHz", ChannelKind::ClockMhz),
+            named("nvml.gpu0_power", "GPU0 power", "W", ChannelKind::PowerW),
+            named("nvml.gpu0_temp", "GPU0 temperature", "C", ChannelKind::TemperatureC),
+        ];
+        if declare_voltage {
+            let name = "GPU0 core voltage (driver-reported)";
+            channels.push(named("nvml.gpu0_core_voltage", name, "V", ChannelKind::VoltageV));
+        }
+        channels.push(named("nvml.gpu0_util", "GPU0 utilisation", "%", ChannelKind::Percent));
+        let mut live = run_reading(id, class, channels, finish, |_, c, _| match c.id.as_str() {
+            "nvml.gpu0_graphics_clock" => Some(2500.0),
+            "nvml.gpu0_power" => Some(300.0),
+            "nvml.gpu0_temp" => Some(65.0),
+            "nvml.gpu0_core_voltage" => voltage,
+            _ => Some(99.0),
+        });
+        if id == "bench.gpu" {
+            let def = analysis::bench::bench_def(id).unwrap();
+            live.workload_id = def.id.to_string();
+            live.workload_version = def.version.to_string();
+            live.spec = Some(crate::bench_view::bench_spec(def, &Default::default(), 1, ""));
+            live.throughput.push(1.0, SUMMED_RATE);
+            live.throughput_stats.push(SUMMED_RATE);
+        }
+        live
+    }
+
+    #[test]
+    fn overview_shows_gpu_voltage_for_a_gpu_workload() {
+        use workload_api::WorkloadClass::{Cpu, Gpu};
+        let pos = |lines: &[String], t: &str| {
+            lines.iter().position(|l| l == t).unwrap_or_else(|| panic!("{t}: {lines:?}"))
+        };
+        for finish in [false, true] {
+            let live = gpu_run("gpu.heat", Gpu, Some(0.875), true, finish);
+            let lines = page_lines(&live, MonitorPage::Overview, 1400.0);
+            assert!(has(&lines, "GPU \u{b7} Voltage"), "{finish}: {lines:?}");
+            assert!(has(&lines, "0.875 V"), "{finish}: {lines:?}");
+            let (power, voltage, usage) = (
+                pos(&lines, "GPU \u{b7} Power"),
+                pos(&lines, "GPU \u{b7} Voltage"),
+                pos(&lines, "GPU \u{b7} Usage"),
+            );
+            assert!(power < voltage && voltage < usage, "{finish}: {lines:?}");
+        }
+        // sys.* loads the GPU too: every provider is relevant.
+        let live = gpu_run("sys.power", Cpu, Some(0.875), true, true);
+        let lines = page_lines(&live, MonitorPage::Overview, 1400.0);
+        assert!(has(&lines, "GPU \u{b7} Voltage"), "{lines:?}");
+    }
+
+    #[test]
+    fn overview_shows_gpu_voltage_for_the_gpu_benchmark() {
+        let live = gpu_run("bench.gpu", workload_api::WorkloadClass::Gpu, Some(0.875), true, false);
+        let lines = page_lines(&live, MonitorPage::Overview, 1400.0);
+        assert!(has(&lines, "GPU \u{b7} Voltage"), "{lines:?}");
+        assert!(has(&lines, "0.875 V"), "{lines:?}");
+    }
+
+    #[test]
+    fn overview_has_no_gpu_voltage_for_a_cpu_workload() {
+        let live = gpu_run("cpu.clock", workload_api::WorkloadClass::Cpu, Some(0.875), true, true);
+        let lines = page_lines(&live, MonitorPage::Overview, 1400.0);
+        assert!(!lines.iter().any(|l| l.contains("Voltage")), "{lines:?}");
+        let table = page_lines(&live, MonitorPage::Table, 1400.0);
+        assert!(table.iter().any(|l| l.contains("core voltage")), "{table:?}");
+    }
+
+    #[test]
+    fn overview_has_no_gpu_voltage_without_the_sensor() {
+        let live = gpu_run("gpu.heat", workload_api::WorkloadClass::Gpu, None, false, true);
+        let lines = page_lines(&live, MonitorPage::Overview, 1400.0);
+        assert!(!lines.iter().any(|l| l.contains("Voltage")), "{lines:?}");
+        assert!(!lines.iter().any(|l| l.contains("unavailable")), "{lines:?}");
+        assert!(has(&lines, "GPU \u{b7} Temperature"), "{lines:?}");
+    }
+
+    #[test]
+    fn overview_gpu_voltage_without_samples_shows_a_dash_not_zero() {
+        let live = gpu_run("gpu.heat", workload_api::WorkloadClass::Gpu, None, true, true);
+        let lines = page_lines(&live, MonitorPage::Overview, 1400.0);
+        assert!(has(&lines, "GPU \u{b7} Voltage"), "{lines:?}");
+        assert!(!has(&lines, "0.000 V"), "{lines:?}");
+        assert!(!lines.iter().any(|l| l.ends_with(" V")), "{lines:?}");
+    }
+
+    #[test]
+    fn glance_group_takes_gpu_voltage_but_not_cpu_or_synthetic_voltage() {
+        let d = [
+            named("nvml.gpu0_core_voltage", "GPU0 core voltage (driver-reported)", "V", ChannelKind::VoltageV),
+            named("amd.core0_vid", "Core 0 VID", "V", ChannelKind::VoltageV),
+            named("synthetic.vcore", "Synthetic vcore", "V", ChannelKind::VoltageV),
+        ];
+        let all = groups(&d);
+        assert_eq!(all.len(), 3, "{all:?}");
+        let glance: Vec<&str> = all.iter().filter(|g| glance_group(g)).map(|g| g.provider.as_str()).collect();
+        assert_eq!(glance, ["nvml"], "{all:?}");
+    }
+
     fn bench_header(live: &LiveRun) -> Vec<String> {
         let overall = live.score().unwrap_or(RunScore::NotScored(store::score::NotScored::Incomplete));
         header_lines(live, &overall)
@@ -3185,7 +3321,7 @@ mod tests {
     }
 
     #[test]
-    fn overview_summary_has_no_voltage_or_current_rows_but_the_table_has() {
+    fn overview_summary_has_no_cpu_voltage_or_current_rows_but_the_table_has() {
         let channels = vec![
             ch("amd.core0_clock", "MHz", ChannelKind::ClockMhz),
             ch("amd.tctl", "C", ChannelKind::TemperatureC),

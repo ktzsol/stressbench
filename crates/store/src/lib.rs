@@ -14,6 +14,8 @@ pub mod drift;
 mod frametime;
 pub use frametime::{FRAME_TIMES_NOTE, FRAME_TIMES_UNAVAILABLE, FrameTimes, is_scene_workload, runs_scene};
 pub mod link_health;
+mod label;
+pub use label::{LabelError, MAX_LABEL_CHARS, group_name, normalize_label, parse_run_ref};
 mod idle_failures;
 pub use idle_failures::{
     FailureKind, FailureMark, IdleFailureRow, IdleFailures, IdleMark, idle_failures, idle_label, parse_idle_suffix,
@@ -108,6 +110,9 @@ pub enum StoreError {
     /// Portable bundle problem (invalid, corrupt or unsupported bundle, or an export that cannot be written).
     #[error("bundle: {0}")]
     Bundle(String),
+    /// A label the label rule does not allow (see [`normalize_label`]).
+    #[error("{0}")]
+    InvalidLabel(#[from] LabelError),
 }
 
 /// Name of the per-iteration page-kind metric; must match workloads-mem common.rs `large_pages_metric`.
@@ -207,6 +212,8 @@ pub struct Store {
     /// Declared AFTER `conn` so the connection closes first. Only held for its Drop (read by tests).
     #[allow(dead_code)]
     scratch: Option<bundle::TempCopy>,
+    /// Opened by `open_bundle`: reads only.
+    read_only: bool,
 }
 
 impl Store {
@@ -226,7 +233,7 @@ impl Store {
         }
         conn.pragma_update(None, "foreign_keys", true)?;
         schema::migrate(&mut conn)?;
-        Ok(Self { conn, owner: platform::current_process_identity(), scratch: None })
+        Ok(Self { conn, owner: platform::current_process_identity(), scratch: None, read_only: false })
     }
 
     /// Open a run bundle (.sbrun) for reading. The user's file is only ever opened for reading (a read-only file opens
@@ -249,7 +256,7 @@ impl Store {
             schema::migrate(&mut conn)?;
         }
         conn.pragma_update(None, "foreign_keys", true)?;
-        Ok(Self { conn, owner: platform::current_process_identity(), scratch: Some(copy) })
+        Ok(Self { conn, owner: platform::current_process_identity(), scratch: Some(copy), read_only: true })
     }
 
     /// Open a private in-memory database.
@@ -257,7 +264,7 @@ impl Store {
         let mut conn = Connection::open_in_memory()?;
         conn.pragma_update(None, "foreign_keys", true)?;
         schema::migrate(&mut conn)?;
-        Ok(Self { conn, owner: platform::current_process_identity(), scratch: None })
+        Ok(Self { conn, owner: platform::current_process_identity(), scratch: None, read_only: false })
     }
 
     /// Override the owner identity written into new runs (tests).
@@ -329,6 +336,44 @@ impl Store {
             out.push(st.query_row(params![id], row_to_run).optional()?.ok_or(StoreError::NotFound(id))?);
         }
         Ok(out)
+    }
+
+    /// Sets (`Some`) or clears (`None` or blank) the label of every run in `ids` in one transaction: all or nothing.
+    /// `label` goes through [`normalize_label`] first (`InvalidLabel`, nothing written). An unknown id gives
+    /// `NotFound(id)` and nothing is written; duplicate ids are fine and empty `ids` is a no-op. The `"label"` key of
+    /// each run's `spec_json` follows (a cleared label is stored as `null`, as `RunSpec` serialises `None`); every
+    /// other key keeps its value, and a `spec_json` that is not a JSON object is left as is. A store opened with
+    /// `open_bundle` refuses. Returns the label written.
+    pub fn set_labels(&self, ids: &[RunId], label: Option<&str>) -> Result<Option<String>, StoreError> {
+        if self.read_only {
+            return Err(StoreError::Bundle("a run bundle opens read-only; import it into a database first".into()));
+        }
+        let norm = label.map(normalize_label).transpose()?.flatten();
+        if ids.is_empty() {
+            return Ok(norm);
+        }
+        let tx = rusqlite::Transaction::new_unchecked(&self.conn, rusqlite::TransactionBehavior::Immediate)?;
+        let mut specs: Vec<(RunId, String)> = Vec::new();
+        for &id in ids {
+            if specs.iter().any(|(i, _)| *i == id) {
+                continue;
+            }
+            let spec: Option<String> =
+                tx.query_row("SELECT spec_json FROM runs WHERE id = ?1", params![id], |r| r.get(0)).optional()?;
+            specs.push((id, spec.ok_or(StoreError::NotFound(id))?));
+        }
+        for (id, spec) in specs {
+            let spec_json = match serde_json::from_str::<serde_json::Value>(&spec) {
+                Ok(serde_json::Value::Object(mut m)) => {
+                    m.insert("label".into(), norm.clone().map_or(serde_json::Value::Null, serde_json::Value::String));
+                    serde_json::to_string(&serde_json::Value::Object(m))?
+                }
+                _ => spec,
+            };
+            tx.execute("UPDATE runs SET label = ?1, spec_json = ?2 WHERE id = ?3", params![norm, spec_json, id])?;
+        }
+        tx.commit()?;
+        Ok(norm)
     }
 
     /// Parsed summary of a run: `NotFound` if there is no such run, `None` while it is unfinished.

@@ -261,6 +261,23 @@ fn regression_orders_configs_by_labels_or_first_run() {
 }
 
 #[test]
+fn unlabelled_runs_are_separate_configs_named_by_run_number() {
+    let mut store = Store::open_in_memory().unwrap();
+    let a = two_repeat_run(&mut store, "tmp", 4000.0, [100.0, 101.0]);
+    let b = two_repeat_run(&mut store, "tmp", 4000.0, [90.0, 91.0]);
+    let c = two_repeat_run(&mut store, "kept", 4000.0, [95.0, 96.0]);
+    let d = two_repeat_run(&mut store, "kept", 4000.0, [95.0, 96.0]);
+    store.set_labels(&[a, b], None).unwrap();
+    let req = CompareRequest { run_ids: vec![a, b, c, d], ..CompareRequest::default() };
+    let r = store.regression(&req, &RegressionParams::default()).unwrap();
+    let names: Vec<_> = r.progression.configs.iter().map(|c| c.name.clone()).collect();
+    assert_eq!(names, [format!("#{a}"), format!("#{b}"), "kept".to_string()]);
+    assert_eq!(r.progression.configs[0].label, None);
+    assert_eq!(r.progression.configs[2].run_ids, vec![c, d]);
+    assert!(store::summary_line(&r).contains(&format!("#{a}")), "{}", store::summary_line(&r));
+}
+
+#[test]
 fn any_regression_input_of_stress_runs_is_the_stress_regression_input() {
     let mut store = Store::open_in_memory().unwrap();
     two_repeat_run(&mut store, "a", 4000.0, [100.0, 101.0]);
