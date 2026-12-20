@@ -9,7 +9,7 @@ use std::time::Duration;
 /// Largest suite file that is read.
 const MAX_FILE_BYTES: u64 = 1024 * 1024;
 /// Maximum number of steps in one suite.
-const MAX_STEPS: usize = 256;
+pub const MAX_STEPS: usize = 256;
 
 /// Suite errors.
 #[derive(Debug, thiserror::Error)]

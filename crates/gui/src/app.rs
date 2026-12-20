@@ -2,6 +2,7 @@
 use crate::controller::{
     HwErrorsChoice, RunController, RunOptions, TelemetryChoice, default_db_path, lock_live,
 };
+use crate::cycle;
 use crate::bench_view::{self, BenchState};
 use crate::drives;
 use crate::export;
@@ -165,13 +166,32 @@ enum View {
     Track,
 }
 
+/// What a picker category last had selected: its Cycle entry or one workload (an index into the descriptors).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Choice {
+    Cycle,
+    Workload(usize),
+}
+
 /// The application.
 pub struct GuiApp {
     ctrl: RunController,
     descriptors: Vec<Descriptor>,
     selected: usize,
-    /// Workload last selected in each picker category this session (never persisted).
-    last_in_category: HashMap<picker::Category, usize>,
+    /// The part whose "Cycle" entry is selected (None: the single workload `selected` is). While it is Some,
+    /// `selected` is a workload of that part, so `shown_category` keeps naming the part.
+    stress_cycle_part: Option<picker::Category>,
+    /// Cycles of the Cycle entry.
+    stress_cycle_count: u32,
+    /// Seconds each workload of the Cycle runs per cycle.
+    stress_cycle_secs: u64,
+    /// "Custom" chip of the cycle's workload duration ticked (never persisted).
+    stress_cycle_custom: bool,
+    /// Raw h/min/s of the cycle's custom workload duration while one of its fields is being edited.
+    stress_cycle_dur_edit: Option<(u64, u64, u64)>,
+    /// What was last selected in each picker category this session: its Cycle or one of its workloads (never
+    /// persisted).
+    last_in_category: HashMap<picker::Category, Choice>,
     forms: HashMap<String, FormState>,
     duration_secs: u64,
     /// "Custom" duration chip ticked (never persisted); a duration that matches no preset also counts as custom.
@@ -256,7 +276,7 @@ pub struct GuiApp {
 }
 
 /// Text of a duration: "1 h 05 min", "12 min 30 s", "45 s".
-fn fmt_secs(secs: u64) -> String {
+pub(crate) fn fmt_secs(secs: u64) -> String {
     let (h, m, s) = (secs / 3600, secs % 3600 / 60, secs % 60);
     if h > 0 {
         format!("{h} h {m:02} min")
@@ -297,6 +317,53 @@ const DURATION_PRESETS: &[(u64, &str)] = &[
 /// Whether the h/min/s fields show: the "Custom" chip is ticked or `secs` is none of the presets.
 fn duration_is_custom(secs: u64, flag: bool) -> bool {
     flag || !DURATION_PRESETS.iter().any(|&(p, _)| p == secs)
+}
+
+/// The duration choice of a setup form: the preset chips and "Custom" with its h/min/s editor, bound to `secs`.
+/// `custom_flag` is the Custom chip and `edit` the raw h/min/s while one of the fields is being edited (the caller
+/// keeps both, never persisted); the next frame re-splits `secs`, which carries 75 min into 1 h 15 min.
+fn duration_editor(
+    ui: &mut egui::Ui,
+    label: &str,
+    secs: &mut u64,
+    custom_flag: &mut bool,
+    edit: &mut Option<(u64, u64, u64)>,
+) {
+    let custom = duration_is_custom(*secs, *custom_flag);
+    ui.horizontal_wrapped(|ui| {
+        ui.label(label);
+        for &(preset, name) in DURATION_PRESETS {
+            if ui.selectable_label(!custom && *secs == preset, name).clicked() {
+                *secs = preset;
+                *custom_flag = false;
+            }
+        }
+        if ui.selectable_label(custom, "Custom").clicked() {
+            *custom_flag = true;
+        }
+    });
+    if duration_is_custom(*secs, *custom_flag) {
+        ui.horizontal(|ui| {
+            // The raw fields while one is being edited, else the carried split of the duration.
+            let (mut h, mut m, mut s) = edit.unwrap_or_else(|| split_hms(*secs));
+            let rh = ui.add(egui::DragValue::new(&mut h).range(0..=24).suffix(" h"));
+            let rm = ui.add(egui::DragValue::new(&mut m).range(0..=1440).suffix(" min"));
+            let rs = ui.add(egui::DragValue::new(&mut s).range(0..=86_400).suffix(" s"));
+            if rh.changed() || rm.changed() || rs.changed() {
+                *edit = Some((h, m, s));
+                *secs = join_hms(h, m, s);
+                // Keep the fields on screen when the edit lands on a preset value.
+                *custom_flag = true;
+            }
+            // The edit is committed once no field is focused or dragged: the next frame re-splits (carries).
+            let editing = [&rh, &rm, &rs].iter().any(|r| r.has_focus() || r.dragged());
+            if !editing {
+                *edit = None;
+            }
+        });
+    } else {
+        *edit = None;
+    }
 }
 
 /// Index of the first workload the Stress page lists (the benchmarks are not listed); 0 when there is none.
@@ -423,42 +490,121 @@ pub(crate) fn is_info_note(n: &str) -> bool {
         || (n.starts_with("hw-errors: whea ") && n != "hw-errors: whea off, mca off" && !n.contains("likely blind"))
 }
 
+/// "cycle 2 of 3, workload 1 of 4": where step `k` of a cycle sits.
+fn cycle_place(c: &crate::suite_run::CycleInfo, k: u32) -> String {
+    let (cycle_no, at) = cycle::position_of(c.workloads, k);
+    format!("cycle {cycle_no} of {}, workload {at} of {}", c.count, c.workloads)
+}
+
+/// The lines a cycle's header adds under its heading: what stopped it (the first step that failed, aborted, could not
+/// start or ended with errors, with the run's own reason; or the workload the user stopped), the workloads this PC does
+/// not support and, when nothing at all ran, why.
+fn cycle_lines(ui: &mut egui::Ui, p: &SuiteProgress, c: &crate::suite_run::CycleInfo) {
+    use suite::StepOutcome as O;
+    let title = |k: u32| p.titles.get((k as usize).saturating_sub(1)).map_or("", String::as_str);
+    let stopper = p.steps.iter().find(|r| {
+        matches!(r.outcome, O::Failed | O::Aborted | O::StartFailed(_) | O::CompletedWithErrors | O::Cancelled)
+    });
+    if let Some(r) = stopper {
+        let place = format!("Stopped during {} ({})", title(r.step), cycle_place(c, r.step));
+        if matches!(r.outcome, O::Cancelled) {
+            ui.label(place);
+        } else {
+            let text = match p.step_messages.get(&r.step) {
+                Some(m) => format!("{place}: {m}"),
+                None => place,
+            };
+            ui.add(egui::Label::new(egui::RichText::new(text).color(theme::error(ui))).wrap());
+        }
+    }
+    let mut skipped: Vec<(&str, &str)> = Vec::new();
+    for r in &p.steps {
+        if let O::Skipped(msg) = &r.outcome {
+            let name = title(r.step);
+            if !skipped.iter().any(|(n, _)| *n == name) {
+                skipped.push((name, msg.as_str()));
+            }
+        }
+    }
+    if !skipped.is_empty() {
+        let list: Vec<String> = skipped.iter().map(|(n, m)| format!("{n} ({m})")).collect();
+        ui.add(egui::Label::new(format!("Not supported here, skipped: {}", list.join(", "))).wrap());
+    }
+    let all_skipped = !p.steps.is_empty()
+        && p.steps.len() == p.planned as usize
+        && p.steps.iter().all(|r| matches!(r.outcome, O::Skipped(_)));
+    if p.summary.is_some() && all_skipped {
+        ui.label(format!("Nothing ran: no {} workload is supported on this PC.", c.part));
+    }
+}
+
 /// The suite header of the Stress page: title line, per-step grid, warning notes. Returns the clicked export action
 /// (only offered once a stored suite has ended). Reads `p` only; the caller holds the lock for the duration of the
 /// call.
 fn suite_header(ui: &mut egui::Ui, p: &SuiteProgress, export_enabled: bool) -> Option<export::ExportAction> {
     let finished = p.summary.is_some() || p.error.is_some();
+    let cyc = p.cycle.as_ref();
     if let Some(s) = &p.summary {
         let wall = fmt_secs(s.wall_s.max(0.0).round() as u64);
         let stored = p.suite_id.map_or_else(|| "(not saved)".to_string(), |id| format!("(suite #{id})"));
-        ui.heading(format!("Suite {}: {} in {wall} {stored}", p.name, crate::live::status_word(s.status)));
+        let what = match cyc {
+            Some(c) => format!("Cycle {}", c.part),
+            None => format!("Suite {}", p.name),
+        };
+        ui.heading(format!("{what}: {} in {wall} {stored}", crate::live::status_word(s.status)));
     } else if let Some((k, title)) = &p.current {
-        ui.heading(format!("Suite {} \u{2014} step {k}/{}: {title}", p.name, p.planned));
+        match cyc {
+            Some(c) => {
+                ui.heading(format!("Cycle {} \u{2014} {}: {title}", c.part, cycle_place(c, *k)));
+            }
+            None => {
+                ui.heading(format!("Suite {} \u{2014} step {k}/{}: {title}", p.name, p.planned));
+            }
+        }
     } else if p.error.is_some() {
-        ui.heading(format!("Suite {}", p.name));
+        ui.heading(match cyc {
+            Some(c) => format!("Cycle {}", c.part),
+            None => format!("Suite {}", p.name),
+        });
     } else {
-        ui.heading(format!("Suite {} \u{2014} {}/{} steps done", p.name, p.steps.len(), p.planned));
+        let what = match cyc {
+            Some(c) => format!("Cycle {}", c.part),
+            None => format!("Suite {}", p.name),
+        };
+        ui.heading(format!("{what} \u{2014} {}/{} steps done", p.steps.len(), p.planned));
     }
     if let Some(e) = &p.error {
         ui.colored_label(theme::error(ui), e);
     }
-    match suite_score(p) {
-        Some(store::score::SuiteScore::Scored { score, caveat_steps, .. }) => {
-            ui.label(egui::RichText::new(format!("Suite score {}", fmt_score(score))).size(20.0).strong());
-            ui.weak(store::score::reference_note());
-            if !caveat_steps.is_empty() {
-                ui.weak(format!("With caveats: {}", caveat_steps.join(", ")));
+    if let Some(c) = cyc {
+        cycle_lines(ui, p, c);
+    } else {
+        match suite_score(p) {
+            Some(store::score::SuiteScore::Scored { score, caveat_steps, .. }) => {
+                ui.label(egui::RichText::new(format!("Suite score {}", fmt_score(score))).size(20.0).strong());
+                ui.weak(store::score::reference_note());
+                if !caveat_steps.is_empty() {
+                    ui.weak(format!("With caveats: {}", caveat_steps.join(", ")));
+                }
             }
+            Some(store::score::SuiteScore::NotScored(reason)) => {
+                ui.weak(format!("Suite score \u{2014} ({reason})"));
+            }
+            None => {}
         }
-        Some(store::score::SuiteScore::NotScored(reason)) => {
-            ui.weak(format!("Suite score \u{2014} ({reason})"));
-        }
-        None => {}
     }
     egui::Grid::new("suite-progress-steps").striped(true).show(ui, |ui| {
         for k in 1..=p.planned {
             let i = (k - 1) as usize;
-            ui.label(k.to_string());
+            match cyc {
+                Some(c) => {
+                    let (cycle_no, at) = cycle::position_of(c.workloads, k);
+                    ui.label(format!("{cycle_no}.{at}"));
+                }
+                None => {
+                    ui.label(k.to_string());
+                }
+            }
             ui.label(p.titles.get(i).map_or("", String::as_str));
             let rec = p.steps.iter().find(|r| r.step == k);
             match (rec, &p.current, p.checks.get(i)) {
@@ -525,10 +671,20 @@ impl GuiApp {
             platform::cached().topology.cores.iter().filter(|c| !c.lps.is_empty()).map(|c| c.id).collect();
         let (suites, suite_notices) = load_offered(suite::user_dir().as_deref());
         let selected = first_listed(&descriptors);
+        // The Stress page opens on the Cycle entry of its first part (the CPU tile) when that part has one.
+        let stress_cycle_part = picker::group_workloads(&descriptors, &BTreeMap::new())
+            .first()
+            .map(|(c, _)| *c)
+            .filter(|c| c.has_cycle());
         Self {
             ctrl,
             descriptors,
             selected,
+            stress_cycle_part,
+            stress_cycle_count: cycle::DEFAULT_COUNT,
+            stress_cycle_secs: cycle::DEFAULT_WORKLOAD_SECS,
+            stress_cycle_custom: false,
+            stress_cycle_dur_edit: None,
             last_in_category: HashMap::new(),
             forms,
             duration_secs: 60,
@@ -603,12 +759,29 @@ impl GuiApp {
     /// Applies loaded settings and enables persistence to `path`. Not used in smoke mode.
     pub fn with_settings(mut self, settings: GuiSettings, path: std::path::PathBuf) -> Self {
         let s = settings.sanitized();
-        // A persisted benchmark id (the Stress page never lists one) keeps the first listed workload.
-        if let Some(i) = s.workload_id.as_ref().and_then(|id| {
+        // A saved Cycle of a part that has one and workloads wins; else a saved workload (also in every settings file
+        // written before the Cycle existed; a benchmark id, which the Stress page never lists, is ignored); else the
+        // selection `new` made stays.
+        let cycle_rows = s
+            .stress_cycle_part
+            .as_deref()
+            .and_then(picker::Category::from_key)
+            .filter(|c| c.has_cycle())
+            .and_then(|c| {
+                let groups = picker::group_workloads(&self.descriptors, &self.plugin_labels);
+                groups.into_iter().find(|(g, rows)| *g == c && !rows.is_empty()).map(|(_, rows)| (c, rows[0]))
+            });
+        if let Some((part, first)) = cycle_rows {
+            self.selected = first;
+            self.stress_cycle_part = Some(part);
+        } else if let Some(i) = s.workload_id.as_ref().and_then(|id| {
             self.descriptors.iter().position(|d| &d.id == id && !analysis::bench::is_benchmark(&d.id))
         }) {
             self.selected = i;
+            self.stress_cycle_part = None;
         }
+        self.stress_cycle_count = s.stress_cycle_count;
+        self.stress_cycle_secs = s.stress_cycle_secs;
         // Pinning is not persisted: every restore starts on all cores.
         self.pinning = Pinning::None;
         self.duration_secs = s.duration_secs;
@@ -658,31 +831,63 @@ impl GuiApp {
     /// Records `i` as the last workload selected in its category.
     fn remember_in_category(&mut self, i: usize) {
         if let Some(d) = self.descriptors.get(i) {
-            self.last_in_category.insert(picker::workload_category(&d.id, d.class), i);
+            self.last_in_category.insert(picker::workload_category(&d.id, d.class), Choice::Workload(i));
         }
     }
 
-    /// Selects workload `i`; the pinning choice carries over unchanged. Entering a storage workload re-lists the
-    /// drives.
+    /// Records what is selected now (the Cycle of its part, else the workload) as the last choice of its category.
+    fn remember_current(&mut self) {
+        match self.stress_cycle_part {
+            Some(c) => {
+                self.last_in_category.insert(c, Choice::Cycle);
+            }
+            None => self.remember_in_category(self.selected),
+        }
+    }
+
+    /// Selects workload `i` (leaving a Cycle if one is selected); the pinning choice carries over unchanged. Entering a
+    /// storage workload re-lists the drives.
     fn select_workload(&mut self, i: usize) {
         // The Stress page never selects a fixed benchmark (those run on the Bench page).
         if self.descriptors.get(i).is_none_or(|d| analysis::bench::is_benchmark(&d.id)) {
             return;
         }
-        if i != self.selected && let Some(d) = self.descriptors.get(i) {
+        if (i != self.selected || self.stress_cycle_part.is_some()) && let Some(d) = self.descriptors.get(i) {
             // Entering a storage workload re-lists the drives (free space and removable drives change).
             if picker::workload_category(&d.id, d.class) == picker::Category::Storage {
                 self.volumes = None;
             }
         }
-        // `selected` may have been set directly (startup, settings, smoke), so the workload left is recorded here too.
-        self.remember_in_category(self.selected);
+        // `selected` may have been set directly (startup, settings, smoke), so the choice left is recorded here too.
+        self.remember_current();
+        self.stress_cycle_part = None;
         self.selected = i;
         self.remember_in_category(i);
     }
 
-    /// Selects a workload of `cat`: the current one if it is in `cat`, else the one last selected there this session,
-    /// else the category's first. Always goes through `select_workload`.
+    /// Selects the Cycle entry of `cat` (a part with workloads and a Cycle). `selected` stays a workload of the part:
+    /// the current one, else the one last selected there, else the first.
+    fn select_cycle(&mut self, cat: picker::Category) {
+        if !cat.has_cycle() {
+            return;
+        }
+        let groups = picker::group_workloads(&self.descriptors, &self.plugin_labels);
+        let Some((_, rows)) = groups.iter().find(|(c, _)| *c == cat) else {
+            return;
+        };
+        self.remember_current();
+        if !rows.contains(&self.selected) {
+            self.selected = match self.last_in_category.get(&cat) {
+                Some(Choice::Workload(i)) if rows.contains(i) => *i,
+                _ => rows[0],
+            };
+        }
+        self.stress_cycle_part = Some(cat);
+        self.last_in_category.insert(cat, Choice::Cycle);
+    }
+
+    /// Shows `cat`: stays when it is the shown part, else the choice made there this session, else its Cycle, else
+    /// (System, which has none) its first workload.
     fn select_category(&mut self, cat: picker::Category) {
         let groups = picker::group_workloads(&self.descriptors, &self.plugin_labels);
         let Some((_, rows)) = groups.iter().find(|(c, _)| *c == cat) else {
@@ -691,8 +896,11 @@ impl GuiApp {
         if rows.contains(&self.selected) {
             return;
         }
-        let target = self.last_in_category.get(&cat).copied().filter(|i| rows.contains(i)).unwrap_or(rows[0]);
-        self.select_workload(target);
+        match self.last_in_category.get(&cat).copied() {
+            Some(Choice::Workload(i)) if rows.contains(&i) => self.select_workload(i),
+            _ if cat.has_cycle() => self.select_cycle(cat),
+            _ => self.select_workload(rows[0]),
+        }
     }
 
     /// A click on a category tab: back to single-workload runs, on a workload of `cat`.
@@ -753,6 +961,17 @@ impl GuiApp {
             .map(|d| picker::workload_category(&d.id, d.class))
     }
 
+    /// The entries of the workload dropdown for the shown part: "Cycle" first when the part has one, then its
+    /// workloads in picker order.
+    fn picker_entries(&self) -> Vec<Choice> {
+        let Some(shown) = self.shown_category() else {
+            return Vec::new();
+        };
+        let rows = self.cycle_rows(shown);
+        let cycle = (shown.has_cycle() && !rows.is_empty()).then_some(Choice::Cycle);
+        cycle.into_iter().chain(rows.into_iter().map(Choice::Workload)).collect()
+    }
+
     /// Ids of the workloads whose "Show window" option is shown and ticked, sorted.
     fn show_window_ids(&self) -> Vec<String> {
         let mut ids: Vec<String> = self
@@ -773,6 +992,9 @@ impl GuiApp {
         GuiSettings {
             version: 1,
             workload_id: self.descriptors.get(self.selected).map(|d| d.id.clone()),
+            stress_cycle_part: self.stress_cycle_part.map(|c| c.key().to_string()),
+            stress_cycle_count: self.stress_cycle_count,
+            stress_cycle_secs: self.stress_cycle_secs,
             duration_secs: self.duration_secs,
             cycle_dwell_secs: self.cycle_dwell_secs,
             load_ms: self.load_ms,
@@ -872,6 +1094,43 @@ impl GuiApp {
         Ok(params)
     }
 
+    /// The plan of the selected part's Cycle: the part's dropdown workloads, each with the params its own Stress form
+    /// holds now. The Start button, the start blocker and the tests all build it here. None for a part without a Cycle
+    /// or without workloads; `Err` names the first workload whose form has errors.
+    fn cycle_plan(&self, part: picker::Category) -> Option<Result<cycle::CyclePlan, String>> {
+        cycle::plan_for(
+            part,
+            &self.descriptors,
+            &self.plugin_labels,
+            self.stress_cycle_count,
+            self.stress_cycle_secs,
+            |d| match self.forms.get(&d.id) {
+                Some(form) => self.run_params(d, form),
+                None => Err(vec!["Options unavailable".to_string()]),
+            },
+        )
+    }
+
+    /// Starts the selected Cycle (the caller checked `start_blocker`): the page's label, room temperature and abort
+    /// limits go with it, like a suite's. A plan that cannot be built is left to the blocker.
+    fn start_cycle(&mut self, part: picker::Category) {
+        let opts = self.run_options();
+        self.start_cycle_with(part, &opts);
+    }
+
+    /// `start_cycle` with the sources and storage given (tests pass synthetic telemetry and no store).
+    fn start_cycle_with(&mut self, part: picker::Category, opts: &RunOptions) {
+        let Some(Ok(plan)) = self.cycle_plan(part) else {
+            return;
+        };
+        let label = store::normalize_label(&self.label).ok().flatten();
+        let ambient_c = self.ambient_on.then_some(self.ambient_c);
+        self.suite_export_result = None;
+        self.suite_export = None;
+        self.last_error = self.ctrl.start_cycle_async(plan, label, ambient_c, self.abort.to_overlay(), opts).err();
+        self.last_error_page = View::Stress;
+    }
+
     /// Why Start is disabled by the Label field: the one label rule refuses the text (None when it is allowed or
     /// blank).
     fn label_blocker(&self) -> Option<String> {
@@ -931,6 +1190,14 @@ impl GuiApp {
         if let Some(reason) = self.label_blocker() {
             return Some(reason);
         }
+        if let Some(part) = self.stress_cycle_part {
+            // The hidden single-workload settings (pinning, cores, transitions, soak) do not apply to a cycle.
+            return match self.cycle_plan(part) {
+                None => Some(cycle::NO_WORKLOADS.to_string()),
+                Some(Err(e)) => Some(e),
+                Some(Ok(plan)) => plan.blocker(),
+            };
+        }
         let Some(d) = self.descriptors.get(self.selected) else {
             return Some("No workload selected".into());
         };
@@ -959,6 +1226,9 @@ impl GuiApp {
         let n = common.into_iter().filter(|c| *c).count();
         if self.run_kind == RunKind::Suite {
             n + usize::from(self.suite_abort.enabled_count() > 0)
+        } else if self.stress_cycle_part.is_some() {
+            // A cycle has no transitions or soak phases.
+            n + usize::from(self.abort.enabled_count() > 0)
         } else {
             n + [self.transitions, self.soak, self.abort.enabled_count() > 0].into_iter().filter(|c| *c).count()
         }
@@ -1097,7 +1367,11 @@ impl GuiApp {
         (label, self.ambient_on.then_some(self.ambient_c), self.suite_abort.to_overlay())
     }
 
+    /// The single run the page starts; None while a Cycle is selected (a cycle starts through `start_cycle`).
     fn build_spec(&self) -> Option<RunSpec> {
+        if self.stress_cycle_part.is_some() {
+            return None;
+        }
         let d = self.descriptors.get(self.selected)?;
         let params = self.run_params(d, self.forms.get(&d.id)?).ok()?;
         let mut spec = RunSpec::new(d.id.clone(), Mode::Stress);
@@ -1250,6 +1524,7 @@ impl GuiApp {
                 sm.timeout = SMOKE_TIMEOUT + Duration::from_secs(run_duration_secs(def) * u64::from(BENCH_REPEATS));
                 bench_view::bench_spec(def, &self.bench, self.gpu_names.len(), &self.label)
             } else {
+                self.stress_cycle_part = None;
                 self.selected = idx;
                 self.duration_secs = 5;
                 self.threads = 2;
@@ -1500,6 +1775,8 @@ impl GuiApp {
                         self.last_error = self.ctrl.start_suite_async(def, label, ambient_c, overlay, &opts).err();
                         self.last_error_page = View::Stress;
                     }
+                } else if let Some(part) = self.stress_cycle_part {
+                    self.start_cycle(part);
                 } else if let Some(spec) = self.build_spec() {
                     let opts = self.run_options();
                     self.start_run(spec, opts);
@@ -1607,6 +1884,33 @@ impl GuiApp {
             }
             return;
         }
+        if let Some(part) = self.stress_cycle_part {
+            let rows = self.cycle_rows(part);
+            if rows.is_empty() {
+                return;
+            }
+            let names: Vec<String> = rows.iter().map(|&i| self.workload_label(&self.descriptors[i])).collect();
+            monitor::card(ui, |ui| {
+                ui.add(
+                    egui::Label::new(
+                        egui::RichText::new(format!(
+                            "Runs each {} workload in turn: {}.",
+                            part.label(),
+                            names.join(", ")
+                        ))
+                        .weak(),
+                    )
+                    .wrap(),
+                );
+                for (&i, name) in rows.iter().zip(&names) {
+                    if let Some(w) = about_warning(&self.descriptors[i].id) {
+                        let text = egui::RichText::new(format!("{name}: {w}")).color(theme::warn(ui));
+                        ui.add(egui::Label::new(text).wrap());
+                    }
+                }
+            });
+            return;
+        }
         let Some(cur) = self.descriptors.get(self.selected) else {
             return;
         };
@@ -1626,6 +1930,60 @@ impl GuiApp {
                 ui.add(egui::Label::new(egui::RichText::new(w).color(theme::warn(ui))).wrap());
             }
         });
+    }
+
+    /// The setup form while the Cycle of `part` is selected: what runs, how many cycles, how long each workload runs,
+    /// the total, the label and the Advanced settings that apply (room temperature, saving, abort limits). The
+    /// workloads' own options, the core selection, load transitions and soak phases do not show.
+    fn cycle_form(&mut self, ui: &mut egui::Ui, part: picker::Category) {
+        self.about_tile(ui);
+        ui.horizontal(|ui| {
+            ui.label("Cycles");
+            ui.add(egui::DragValue::new(&mut self.stress_cycle_count).range(1..=cycle::MAX_COUNT));
+        });
+        duration_editor(
+            ui,
+            "Workload duration",
+            &mut self.stress_cycle_secs,
+            &mut self.stress_cycle_custom,
+            &mut self.stress_cycle_dur_edit,
+        );
+        let n = self.cycle_rows(part).len();
+        let count = self.stress_cycle_count;
+        let total = (n as u64).saturating_mul(u64::from(count)).saturating_mul(self.stress_cycle_secs);
+        ui.label(format!(
+            "Total: {n} {} \u{d7} {count} {} \u{d7} {} = {}",
+            if n == 1 { "workload" } else { "workloads" },
+            if count == 1 { "cycle" } else { "cycles" },
+            fmt_secs(self.stress_cycle_secs),
+            fmt_secs(total)
+        ));
+        ui.add(
+            egui::Label::new(
+                egui::RichText::new(
+                    "Workloads this PC does not support are skipped. \
+                     Each workload uses the options set on its own entry.",
+                )
+                .weak(),
+            )
+            .wrap(),
+        );
+        ui.separator();
+        bench_view::label_row(ui, &mut self.label);
+        let title = advanced_title(self.advanced_changed());
+        egui::CollapsingHeader::new(title).id_salt("advanced").default_open(false).show(ui, |ui| {
+            self.common_advanced(ui);
+            self.abort_section(ui, false);
+        });
+    }
+
+    /// Descriptor indices of `part`'s dropdown workloads, in dropdown order (empty without any).
+    fn cycle_rows(&self, part: picker::Category) -> Vec<usize> {
+        picker::group_workloads(&self.descriptors, &self.plugin_labels)
+            .into_iter()
+            .find(|(c, _)| *c == part)
+            .map(|(_, rows)| rows)
+            .unwrap_or_default()
     }
 
     /// Collapsed-by-default abort limit rows: temperature and power (the other limits are CLI-only).
@@ -1886,70 +2244,55 @@ impl GuiApp {
         self.run_tabs(ui);
         if self.run_kind == RunKind::Suite {
             self.dur_edit = None;
+            self.stress_cycle_dur_edit = None;
             self.suite_form(ui);
             return;
         }
         if self.descriptors.get(self.selected).is_none() {
             self.dur_edit = None;
+            self.stress_cycle_dur_edit = None;
             ui.label("No workloads registered.");
             return;
         }
         let names: Vec<String> = self.descriptors.iter().map(|d| self.workload_label(d)).collect();
-        let groups = picker::group_workloads(&self.descriptors, &self.plugin_labels);
         // A tab click above or a pick below changes the selection within this frame.
-        let shown = self.shown_category();
-        let rows = groups.iter().find(|(c, _)| Some(*c) == shown).map(|(_, v)| v.as_slice()).unwrap_or(&[]);
-        let mut picked = self.selected;
+        let entries = self.picker_entries();
+        let in_cycle = self.stress_cycle_part.is_some();
+        let mut picked = None;
         egui::ComboBox::from_id_salt("workload")
             .width(ui.available_width().min(320.0))
-            .selected_text(names[self.selected].as_str())
+            .selected_text(if in_cycle { "Cycle" } else { names[self.selected].as_str() })
             .show_ui(ui, |ui| {
-                for &i in rows {
-                    ui.selectable_value(&mut picked, i, names[i].as_str());
+                for &e in &entries {
+                    let (on, text) = match e {
+                        Choice::Cycle => (in_cycle, "Cycle"),
+                        Choice::Workload(i) => (!in_cycle && self.selected == i, names[i].as_str()),
+                    };
+                    if ui.selectable_label(on, text).clicked() {
+                        picked = Some(e);
+                    }
                 }
             });
-        if picked != self.selected {
-            self.select_workload(picked);
+        match picked {
+            Some(Choice::Cycle) => {
+                if let Some(c) = self.shown_category() {
+                    self.select_cycle(c);
+                }
+            }
+            Some(Choice::Workload(i)) => self.select_workload(i),
+            None => {}
         }
+        if let Some(part) = self.stress_cycle_part {
+            self.dur_edit = None;
+            self.cycle_form(ui, part);
+            return;
+        }
+        self.stress_cycle_dur_edit = None;
         let Some(cur) = self.descriptors.get(self.selected).cloned() else {
             return;
         };
         self.about_tile(ui);
-        let custom = duration_is_custom(self.duration_secs, self.duration_custom);
-        ui.horizontal_wrapped(|ui| {
-            ui.label("Duration");
-            for &(secs, label) in DURATION_PRESETS {
-                if ui.selectable_label(!custom && self.duration_secs == secs, label).clicked() {
-                    self.duration_secs = secs;
-                    self.duration_custom = false;
-                }
-            }
-            if ui.selectable_label(custom, "Custom").clicked() {
-                self.duration_custom = true;
-            }
-        });
-        if duration_is_custom(self.duration_secs, self.duration_custom) {
-            ui.horizontal(|ui| {
-                // The raw fields while one is being edited, else the carried split of the duration.
-                let (mut h, mut m, mut s) = self.dur_edit.unwrap_or_else(|| split_hms(self.duration_secs));
-                let rh = ui.add(egui::DragValue::new(&mut h).range(0..=24).suffix(" h"));
-                let rm = ui.add(egui::DragValue::new(&mut m).range(0..=1440).suffix(" min"));
-                let rs = ui.add(egui::DragValue::new(&mut s).range(0..=86_400).suffix(" s"));
-                if rh.changed() || rm.changed() || rs.changed() {
-                    self.dur_edit = Some((h, m, s));
-                    self.duration_secs = join_hms(h, m, s);
-                    // Keep the fields on screen when the edit lands on a preset value.
-                    self.duration_custom = true;
-                }
-                // The edit is committed once no field is focused or dragged: the next frame re-splits (carries).
-                let editing = [&rh, &rm, &rs].iter().any(|r| r.has_focus() || r.dragged());
-                if !editing {
-                    self.dur_edit = None;
-                }
-            });
-        } else {
-            self.dur_edit = None;
-        }
+        duration_editor(ui, "Duration", &mut self.duration_secs, &mut self.duration_custom, &mut self.dur_edit);
         let show_cores = pinning_applies(&cur) && !self.core_ids.is_empty();
         let curated = options::shown(&cur.id);
         let gpus = self.gpu_names.len();
@@ -2319,10 +2662,19 @@ mod tests {
         assert!(a.track_reminder.is_none());
     }
 
-    fn app() -> GuiApp {
+    /// The app as `new` builds it, apart from the host's GPUs: on the CPU tile with the Cycle entry selected.
+    fn fresh_app() -> GuiApp {
         let mut a = GuiApp::new(RunController::new(default_registry().unwrap()), None);
         // Tests do not depend on the host's GPUs.
         a.gpu_names = Vec::new();
+        a
+    }
+
+    /// `fresh_app` on its single workload (the first listed): most tests are about running one workload, which the
+    /// Cycle selection (the default of a fresh app) would hide.
+    fn app() -> GuiApp {
+        let mut a = fresh_app();
+        a.stress_cycle_part = None;
         a
     }
 
@@ -4319,6 +4671,12 @@ mod tests {
         a.volumes = Some(Vec::new());
         a.select_workload(st);
         assert!(a.volumes.is_some(), "re-selecting keeps the list");
+        // Leaving a Cycle for the storage workload that was hidden behind it re-lists the drives too.
+        a.select_cycle(picker::Category::Storage);
+        assert_eq!(a.selected, st);
+        a.volumes = Some(Vec::new());
+        a.select_workload(st);
+        assert!(a.volumes.is_none());
         a.ctrl.shutdown();
     }
 
@@ -4572,5 +4930,491 @@ mod tests {
         let lines = suite_header_lines(&p);
         assert!(lines.iter().any(|l| l == "Export \u{25be}"), "{lines:?}");
         assert!(!lines.iter().any(|l| l == "Export HTML" || l == "Export Markdown"), "{lines:?}");
+    }
+
+    // ---- the Cycle entry of the Stress page ----
+
+    fn settings_path() -> std::path::PathBuf {
+        std::env::temp_dir().join(format!("sb-gui-settings-{}.json", uuid::Uuid::new_v4()))
+    }
+
+    /// The dropdown of the shown part as the page lists it: "Cycle" (when it has one), then the workload names.
+    fn entry_names(a: &GuiApp) -> Vec<String> {
+        a.picker_entries()
+            .iter()
+            .map(|e| match e {
+                super::Choice::Cycle => "Cycle".to_string(),
+                super::Choice::Workload(i) => a.descriptors[*i].name.clone(),
+            })
+            .collect()
+    }
+
+    fn name_of(a: &GuiApp, id: &str) -> String {
+        a.descriptors[idx(a, id)].name.clone()
+    }
+
+    #[test]
+    fn cycle_is_selected_by_default_on_the_cpu_tile_and_listed_first() {
+        let mut a = fresh_app();
+        assert_eq!(a.stress_cycle_part, Some(picker::Category::Cpu));
+        assert_eq!(a.shown_category(), Some(picker::Category::Cpu));
+        assert_eq!(entry_names(&a), ["Cycle".to_string(), name_of(&a, "cpu.clock"), name_of(&a, "cpu.heat")]);
+        // The invariant: the hidden single workload is one of the part.
+        let cur = &a.descriptors[a.selected];
+        assert_eq!(picker::workload_category(&cur.id, cur.class), picker::Category::Cpu);
+        assert_eq!((a.stress_cycle_count, a.stress_cycle_secs), (1, 900));
+        assert!(a.build_spec().is_none(), "no single-run path starts a cycle");
+        assert_eq!(a.start_blocker(), None);
+        let lines = page_text(1000.0, |ui| a.setup_form(ui));
+        assert!(has_line(&lines, "Cycle"), "the dropdown shows Cycle: {lines:?}");
+        a.ctrl.shutdown();
+    }
+
+    #[test]
+    fn cycle_every_part_but_system_lists_it_first_and_system_has_none() {
+        let mut a = fresh_app();
+        let groups = picker::group_workloads(&a.descriptors, &a.plugin_labels);
+        for (c, rows) in &groups {
+            a.pick_category(*c);
+            assert_eq!(a.shown_category(), Some(*c));
+            let names = entry_names(&a);
+            if c.has_cycle() {
+                assert_eq!(a.stress_cycle_part, Some(*c), "{c:?}");
+                assert_eq!(names[0], "Cycle");
+                assert_eq!(names.len(), rows.len() + 1);
+            } else {
+                assert_eq!(*c, picker::Category::System);
+                assert_eq!(a.stress_cycle_part, None);
+                assert!(!names.iter().any(|n| n == "Cycle"), "{names:?}");
+                assert_eq!(names.len(), rows.len());
+                assert!(a.build_spec().is_some());
+            }
+        }
+        assert!(groups.iter().any(|(c, _)| *c == picker::Category::System));
+        a.ctrl.shutdown();
+    }
+
+    #[test]
+    fn cycle_saved_single_workload_is_kept_and_each_tile_remembers_its_choice() {
+        let gs = GuiSettings { workload_id: Some("mem.latency".into()), ..GuiSettings::default() };
+        let mut a = fresh_app().with_settings(gs, settings_path());
+        assert_eq!(a.descriptors[a.selected].id, "mem.latency");
+        assert_eq!(a.stress_cycle_part, None);
+        a.pick_category(picker::Category::Gpu);
+        assert_eq!(a.stress_cycle_part, Some(picker::Category::Gpu), "a tile never visited shows its Cycle");
+        a.pick_category(picker::Category::Memory);
+        assert_eq!(a.stress_cycle_part, None);
+        assert_eq!(a.descriptors[a.selected].id, "mem.latency");
+        // Cycle -> other tile -> back: the Cycle again. Workload -> other tile -> back: the workload.
+        a.pick_category(picker::Category::Cpu);
+        assert_eq!(a.stress_cycle_part, Some(picker::Category::Cpu));
+        a.pick_category(picker::Category::Memory);
+        assert_eq!(a.descriptors[a.selected].id, "mem.latency");
+        a.pick_category(picker::Category::Cpu);
+        assert_eq!(a.stress_cycle_part, Some(picker::Category::Cpu));
+        // Picking a workload from the dropdown leaves the Cycle; picking Cycle again returns to it.
+        a.select_workload(idx(&a, "cpu.heat"));
+        assert_eq!(a.stress_cycle_part, None);
+        assert!(a.build_spec().is_some());
+        a.select_cycle(picker::Category::Cpu);
+        assert_eq!(a.stress_cycle_part, Some(picker::Category::Cpu));
+        assert!(a.build_spec().is_none());
+        a.pick_category(picker::Category::Gpu);
+        a.pick_category(picker::Category::Cpu);
+        assert_eq!(a.stress_cycle_part, Some(picker::Category::Cpu));
+        a.ctrl.shutdown();
+    }
+
+    #[test]
+    fn cycle_saved_part_restores_its_cycle_and_bad_keys_are_ignored() {
+        let gs = GuiSettings { stress_cycle_part: Some("gpu".into()), ..GuiSettings::default() };
+        let mut a = fresh_app().with_settings(gs, settings_path());
+        assert_eq!(a.stress_cycle_part, Some(picker::Category::Gpu));
+        assert_eq!(a.shown_category(), Some(picker::Category::Gpu));
+        assert!(a.descriptors[a.selected].id.starts_with("gpu."));
+        assert_eq!(a.settings_snapshot().stress_cycle_part.as_deref(), Some("gpu"));
+        a.ctrl.shutdown();
+        // The Cycle wins over the saved workload id, which a snapshot writes alongside it.
+        let gs = GuiSettings {
+            stress_cycle_part: Some("memory".into()),
+            workload_id: Some("cpu.heat".into()),
+            ..GuiSettings::default()
+        };
+        let mut a = fresh_app().with_settings(gs, settings_path());
+        assert_eq!(a.stress_cycle_part, Some(picker::Category::Memory));
+        assert!(a.descriptors[a.selected].id.starts_with("mem."));
+        a.ctrl.shutdown();
+        // An unknown key, System (no Cycle) and an empty part fall back to the saved workload.
+        for key in ["nope", "system", ""] {
+            let gs = GuiSettings {
+                stress_cycle_part: Some(key.into()),
+                workload_id: Some("mem.latency".into()),
+                ..GuiSettings::default()
+            };
+            let mut a = fresh_app().with_settings(gs, settings_path());
+            assert_eq!(a.stress_cycle_part, None, "{key:?}");
+            assert_eq!(a.descriptors[a.selected].id, "mem.latency", "{key:?}");
+            a.ctrl.shutdown();
+        }
+        // Settings with neither leave the page on its default selection.
+        let mut a = fresh_app().with_settings(GuiSettings::default(), settings_path());
+        assert_eq!(a.stress_cycle_part, Some(picker::Category::Cpu));
+        a.ctrl.shutdown();
+    }
+
+    #[test]
+    fn cycle_settings_snapshot_round_trips_count_secs_and_part() {
+        let mut a = fresh_app();
+        a.stress_cycle_count = 7;
+        a.stress_cycle_secs = 125;
+        a.select_cycle(picker::Category::Memory);
+        let snap = a.settings_snapshot();
+        assert_eq!(
+            (snap.stress_cycle_part.as_deref(), snap.stress_cycle_count, snap.stress_cycle_secs),
+            (Some("memory"), 7, 125)
+        );
+        a.ctrl.shutdown();
+        let mut b = fresh_app().with_settings(snap, settings_path());
+        assert_eq!(b.stress_cycle_part, Some(picker::Category::Memory));
+        assert_eq!((b.stress_cycle_count, b.stress_cycle_secs), (7, 125));
+        // A single workload selected: no part is saved.
+        b.select_workload(idx(&b, "mem.latency"));
+        assert_eq!(b.settings_snapshot().stress_cycle_part, None);
+        // Out-of-range saved values are clamped.
+        let gs = GuiSettings { stress_cycle_count: 500, stress_cycle_secs: 0, ..GuiSettings::default() };
+        let mut c = fresh_app().with_settings(gs, settings_path());
+        assert_eq!((c.stress_cycle_count, c.stress_cycle_secs), (99, 1));
+        b.ctrl.shutdown();
+        c.ctrl.shutdown();
+    }
+
+    #[test]
+    fn cycle_form_shows_its_own_controls_and_hides_the_single_run_ones() {
+        let mut a = fresh_app();
+        a.core_ids = vec![0, 1];
+        a.core_sel = vec![true; 2];
+        let lines = page_text(1000.0, |ui| a.setup_form(ui));
+        let total = "Total: 2 workloads \u{d7} 1 cycle \u{d7} 15 min = 30 min";
+        for want in ["Cycles", "Workload duration", total, "Label"] {
+            assert!(has_line(&lines, want), "{want:?} missing: {lines:?}");
+        }
+        assert!(
+            has_line(
+                &lines,
+                "Workloads this PC does not support are skipped. Each workload uses the options set on its own entry."
+            ),
+            "{lines:?}"
+        );
+        let (clock, heat) = (name_of(&a, "cpu.clock"), name_of(&a, "cpu.heat"));
+        let about = format!("Runs each CPU workload in turn: {clock}, {heat}.");
+        assert!(has_line(&lines, &about), "{about:?} missing: {lines:?}");
+        for hidden in ["Duration", "Cores", "Reset", "Instruction set", "Load"] {
+            assert!(!has_line(&lines, hidden), "{hidden:?} is shown in a cycle: {lines:?}");
+        }
+        assert!(lines.iter().any(|l| l.starts_with("Advanced")), "{lines:?}");
+        // The total follows the count and the duration, with singular and plural.
+        a.stress_cycle_count = 3;
+        a.stress_cycle_secs = 60;
+        let lines = page_text(1000.0, |ui| a.setup_form(ui));
+        assert!(has_line(&lines, "Total: 2 workloads \u{d7} 3 cycles \u{d7} 1 min = 6 min"), "{lines:?}");
+        a.pick_category(picker::Category::Memory);
+        let lines = page_text(1000.0, |ui| a.setup_form(ui));
+        assert!(has_line(&lines, "Total: 3 workloads \u{d7} 3 cycles \u{d7} 1 min = 9 min"), "{lines:?}");
+        // The single-run form is back for a workload, and its duration is its own.
+        a.select_workload(idx(&a, "mem.latency"));
+        let lines = page_text(1000.0, |ui| a.setup_form(ui));
+        assert!(has_line(&lines, "Duration") && !has_line(&lines, "Workload duration"), "{lines:?}");
+        assert_eq!(a.duration_secs, 60);
+        a.ctrl.shutdown();
+    }
+
+    #[test]
+    fn cycle_form_renders_in_every_size_part_and_custom_duration() {
+        let mut a = fresh_app();
+        let groups = picker::group_workloads(&a.descriptors, &a.plugin_labels);
+        for (c, _) in &groups {
+            a.pick_category(*c);
+            for size in [egui::vec2(960.0, 600.0), egui::vec2(1400.0, 900.0)] {
+                render(&mut a, size);
+                render_panel(&mut a, size);
+            }
+        }
+        a.pick_category(picker::Category::Cpu);
+        a.stress_cycle_secs = 75;
+        a.stress_cycle_custom = true;
+        a.stress_cycle_dur_edit = Some((0, 1, 15));
+        render(&mut a, egui::vec2(960.0, 600.0));
+        assert_eq!(a.duration_secs, 60, "the cycle's duration is not the single run's");
+        assert!(a.dur_edit.is_none());
+        a.ctrl.shutdown();
+    }
+
+    #[test]
+    fn cycle_advanced_counts_only_what_a_cycle_has() {
+        let mut a = fresh_app();
+        a.transitions = true;
+        a.soak = true;
+        assert_eq!(a.advanced_changed(), 0, "transitions and soak do not apply to a cycle");
+        a.abort.temp_on = true;
+        a.ambient_on = true;
+        assert_eq!(a.advanced_changed(), 2);
+        a.ctrl.shutdown();
+    }
+
+    #[test]
+    fn cycle_start_blocker_names_too_many_cycles_and_invalid_workload_forms() {
+        let mut a = fresh_app();
+        a.pick_category(picker::Category::Memory);
+        assert_eq!(a.stress_cycle_part, Some(picker::Category::Memory));
+        a.stress_cycle_count = 85;
+        assert_eq!(a.start_blocker(), None);
+        a.stress_cycle_count = 99;
+        assert_eq!(
+            a.start_blocker().as_deref(),
+            Some("A cycle runs at most 256 workloads: lower Cycles to 85 or less.")
+        );
+        a.stress_cycle_count = 1;
+        // One workload's own form holds an invalid value: the blocker names that workload.
+        set_field(&mut a, "mem.stability", "memory_pct", FieldValue::Int(0));
+        let why = a.start_blocker().expect("an invalid option blocks the cycle");
+        let name = name_of(&a, "mem.stability");
+        assert!(why.starts_with(&format!("{name}: ")), "{why}");
+        assert!(!why.starts_with("Invalid option"));
+        // The single-workload checks of the hidden workload do not apply.
+        a.forms.get_mut("mem.stability").unwrap().reset();
+        a.pinning = engine::Pinning::Cores;
+        a.core_sel = vec![false; a.core_ids.len()];
+        a.transitions = true;
+        a.idle_text = "x".into();
+        assert_eq!(a.start_blocker(), None);
+        // The generic blockers still apply.
+        a.label = "x".repeat(300);
+        assert!(a.start_blocker().is_some_and(|r| r.starts_with("Invalid label")));
+        a.label.clear();
+        // A part without workloads.
+        a.descriptors.retain(|d| !d.id.starts_with("mem."));
+        a.stress_cycle_part = Some(picker::Category::Memory);
+        assert_eq!(a.start_blocker().as_deref(), Some("This part has no workloads to cycle."));
+        a.ctrl.shutdown();
+    }
+
+    #[test]
+    fn cycle_steps_carry_the_options_set_on_each_workloads_own_form() {
+        let mut a = fresh_app();
+        set_field(&mut a, "cpu.heat", "isa", FieldValue::Text("sse2".into()));
+        a.stress_cycle_count = 2;
+        a.stress_cycle_secs = 30;
+        // The plan the Start button runs.
+        let plan = a.cycle_plan(picker::Category::Cpu).expect("CPU has a cycle").expect("valid forms");
+        let def = plan.suite_def();
+        let ids: Vec<&str> = def.steps.iter().map(|s| s.workload.as_str()).collect();
+        assert_eq!(ids, ["cpu.clock", "cpu.heat", "cpu.clock", "cpu.heat"]);
+        for (i, step) in def.steps.iter().enumerate() {
+            assert_eq!(step.duration, std::time::Duration::from_secs(30));
+            let want = if step.workload == "cpu.heat" { "sse2" } else { "auto" };
+            if step.workload == "cpu.heat" {
+                assert_eq!(step.params["isa"], want, "step {}", i + 1);
+            } else {
+                assert_ne!(step.params["isa"], "sse2");
+            }
+        }
+        // The same params a single run of that workload starts with.
+        a.select_workload(idx(&a, "cpu.heat"));
+        assert_eq!(a.build_spec().unwrap().params, def.steps[1].params);
+        a.ctrl.shutdown();
+    }
+
+    fn cycle_progress() -> crate::suite_run::SuiteProgress {
+        crate::suite_run::SuiteProgress {
+            name: "cycle-gpu".into(),
+            planned: 4,
+            titles: vec!["Alpha".into(), "Beta".into(), "Alpha".into(), "Beta".into()],
+            cycle: Some(crate::suite_run::CycleInfo { part: "GPU".into(), workloads: 2, count: 2 }),
+            ..Default::default()
+        }
+    }
+
+    fn record(step: u32, workload: &str, outcome: suite::StepOutcome) -> suite::StepRecord {
+        suite::StepRecord { step, workload: workload.into(), run_id: None, outcome }
+    }
+
+    fn finish(p: &mut crate::suite_run::SuiteProgress, status: engine::RunStatus) {
+        p.summary = Some(suite::SuiteSummary { status, steps: p.steps.clone(), wall_s: 3.0 });
+    }
+
+    #[test]
+    fn cycle_header_names_the_cycle_and_workload_that_is_running() {
+        let mut p = cycle_progress();
+        p.steps =
+            vec![record(1, "gpu.a", suite::StepOutcome::Completed), record(2, "gpu.b", suite::StepOutcome::Completed)];
+        p.current = Some((3, "Alpha".into()));
+        let lines = suite_header_lines(&p);
+        assert!(
+            has_line(&lines, "Cycle GPU \u{2014} cycle 2 of 2, workload 1 of 2: Alpha"),
+            "{lines:?}"
+        );
+        assert!(!lines.iter().any(|l| l.contains("Suite")), "{lines:?}");
+        // The step column reads cycle.workload.
+        assert!(has_line(&lines, "2.1") && has_line(&lines, "1.2"), "{lines:?}");
+        p.current = Some((2, "Beta".into()));
+        let lines = suite_header_lines(&p);
+        assert!(has_line(&lines, "Cycle GPU \u{2014} cycle 1 of 2, workload 2 of 2: Beta"), "{lines:?}");
+        // An ordinary suite keeps its own heading.
+        let mut plain = cycle_progress();
+        plain.cycle = None;
+        plain.current = Some((3, "Alpha".into()));
+        let lines = suite_header_lines(&plain);
+        assert!(has_line(&lines, "Suite cycle-gpu \u{2014} step 3/4: Alpha"), "{lines:?}");
+    }
+
+    #[test]
+    fn cycle_header_names_the_workload_that_stopped_it() {
+        let mut p = cycle_progress();
+        p.steps = vec![
+            record(1, "gpu.a", suite::StepOutcome::Completed),
+            record(2, "gpu.b", suite::StepOutcome::Failed),
+            record(3, "gpu.a", suite::StepOutcome::NotRun),
+            record(4, "gpu.b", suite::StepOutcome::NotRun),
+        ];
+        p.step_messages.insert(2, "Stopped on error: verify failed: wrong result".into());
+        finish(&mut p, engine::RunStatus::Failed);
+        let lines = suite_header_lines(&p);
+        assert!(has_line(&lines, "Cycle GPU: Failed in 3 s (not saved)"), "{lines:?}");
+        assert!(
+            has_line(
+                &lines,
+                "Stopped during Beta (cycle 1 of 2, workload 2 of 2): Stopped on error: verify failed: wrong result"
+            ),
+            "{lines:?}"
+        );
+        assert!(!lines.iter().any(|l| l.starts_with("Suite score")), "{lines:?}");
+        assert!(!lines.iter().any(|l| l.starts_with("Nothing ran")), "{lines:?}");
+        // A stop in the second cycle says so; an abort carries its own words.
+        p.steps[1].outcome = suite::StepOutcome::Completed;
+        p.steps[2].outcome = suite::StepOutcome::Aborted;
+        p.step_messages.insert(3, "Aborted: temperature 90 C over 1 C".into());
+        finish(&mut p, engine::RunStatus::Aborted);
+        let lines = suite_header_lines(&p);
+        assert!(
+            has_line(
+                &lines,
+                "Stopped during Alpha (cycle 2 of 2, workload 1 of 2): Aborted: temperature 90 C over 1 C"
+            ),
+            "{lines:?}"
+        );
+        // A step without a message still names the workload.
+        p.step_messages.clear();
+        let lines = suite_header_lines(&p);
+        assert!(has_line(&lines, "Stopped during Alpha (cycle 2 of 2, workload 1 of 2)"), "{lines:?}");
+    }
+
+    #[test]
+    fn cycle_header_says_when_the_user_stopped_it_and_lists_skipped_workloads() {
+        let mut p = cycle_progress();
+        p.steps = vec![
+            record(1, "gpu.a", suite::StepOutcome::Completed),
+            record(2, "gpu.b", suite::StepOutcome::Skipped("no such device".into())),
+            record(3, "gpu.a", suite::StepOutcome::Cancelled),
+            record(4, "gpu.b", suite::StepOutcome::NotRun),
+        ];
+        finish(&mut p, engine::RunStatus::Cancelled);
+        let lines = suite_header_lines(&p);
+        assert!(has_line(&lines, "Cycle GPU: Cancelled in 3 s (not saved)"), "{lines:?}");
+        assert!(has_line(&lines, "Stopped during Alpha (cycle 2 of 2, workload 1 of 2)"), "{lines:?}");
+        assert!(has_line(&lines, "Not supported here, skipped: Beta (no such device)"), "{lines:?}");
+        assert!(!lines.iter().any(|l| l.starts_with("Nothing ran")), "{lines:?}");
+    }
+
+    #[test]
+    fn cycle_header_says_nothing_ran_when_every_workload_was_skipped() {
+        let mut p = cycle_progress();
+        p.steps = (1..=4)
+            .map(|k| {
+                let workload = if k % 2 == 1 { "gpu.a" } else { "gpu.b" };
+                record(k, workload, suite::StepOutcome::Skipped("no device".into()))
+            })
+            .collect();
+        finish(&mut p, engine::RunStatus::Completed);
+        let lines = suite_header_lines(&p);
+        assert!(has_line(&lines, "Cycle GPU: Completed in 3 s (not saved)"), "{lines:?}");
+        assert!(has_line(&lines, "Nothing ran: no GPU workload is supported on this PC."), "{lines:?}");
+        assert!(has_line(&lines, "Not supported here, skipped: Alpha (no device), Beta (no device)"), "{lines:?}");
+    }
+
+    #[test]
+    fn cycle_selected_then_the_suites_tile_starts_the_suite_not_the_cycle() {
+        let mut a = fresh_app();
+        assert_eq!(a.stress_cycle_part, Some(picker::Category::Cpu));
+        let mut single = app();
+        for x in [&mut a, &mut single] {
+            x.run_kind = RunKind::Suite;
+            x.ensure_suite_checks();
+        }
+        assert_eq!(a.start_blocker(), single.start_blocker());
+        assert_eq!(a.start_blocker(), None);
+        a.suites.push(bad_suite());
+        a.selected_suite = a.suites.len() - 1;
+        a.ensure_suite_checks();
+        let r = a.start_blocker().expect("the suite's own check blocks, not the cycle's");
+        assert!(r.starts_with("Step 1 is invalid"), "{r}");
+        // The tile row still reads Suites, and a category tile leaves the suites for the Cycle.
+        a.pick_category(picker::Category::Cpu);
+        assert_eq!(a.run_kind, RunKind::Workload);
+        assert_eq!(a.stress_cycle_part, Some(picker::Category::Cpu));
+        a.ctrl.shutdown();
+        single.ctrl.shutdown();
+    }
+
+    #[test]
+    fn cycle_start_runs_the_cpu_workloads_in_dropdown_order_to_completion() {
+        let mut a = fresh_app();
+        a.stress_cycle_secs = 1;
+        a.stress_cycle_count = 1;
+        // The shortest default load of CPU Clock; CPU Heat's one-second run still takes about 15 s in a debug build
+        // (its iteration and stop latency are the workload's own, not the cycle's).
+        set_field(&mut a, "cpu.clock", "method", FieldValue::Text("mix".into()));
+        assert_eq!(a.start_blocker(), None);
+        // The Start path with synthetic telemetry and no store (the button's options are the real sources and
+        // database).
+        a.start_cycle_with(picker::Category::Cpu, &RunOptions::default());
+        assert_eq!(a.last_error, None);
+        let t0 = Instant::now();
+        while a.ctrl.is_running() {
+            assert!(t0.elapsed() < std::time::Duration::from_secs(60), "the cycle did not finish");
+            a.ctrl.poll();
+            std::thread::sleep(std::time::Duration::from_millis(20));
+        }
+        let p = a.ctrl.suite_progress().expect("suite progress");
+        let g = crate::suite_run::lock_suite(&p);
+        assert!(g.error.is_none(), "{:?}", g.error);
+        assert!(g.cycle.is_some());
+        let got: Vec<(&str, &suite::StepOutcome)> = g.steps.iter().map(|r| (r.workload.as_str(), &r.outcome)).collect();
+        assert_eq!(
+            got,
+            [("cpu.clock", &suite::StepOutcome::Completed), ("cpu.heat", &suite::StepOutcome::Completed)]
+        );
+        drop(g);
+        a.ctrl.shutdown();
+    }
+
+    #[test]
+    fn cycle_plans_of_every_part_build_from_the_real_forms_and_validate() {
+        let mut a = fresh_app();
+        let groups = picker::group_workloads(&a.descriptors, &a.plugin_labels);
+        let mut checked = 0;
+        for (part, _) in groups.iter().filter(|(c, _)| c.has_cycle()) {
+            let plan = a.cycle_plan(*part).expect("a part with workloads has a plan");
+            let plan = plan.expect("the default forms are valid");
+            assert_eq!(plan.blocker(), None, "{part:?}");
+            let def = plan.suite_def();
+            let back = suite::SuiteDef::from_json(&def.to_json(), "cycle").expect("the definition parses");
+            assert_eq!(back, def, "{part:?}");
+            for (k, check) in a.ctrl.validate_suite(&def).iter().enumerate() {
+                assert!(!matches!(check, suite::StepCheck::Invalid(_)), "{part:?} step {}: {check:?}", k + 1);
+            }
+            checked += 1;
+        }
+        assert!(checked >= 3, "CPU, Memory and GPU at least");
+        a.ctrl.shutdown();
     }
 }

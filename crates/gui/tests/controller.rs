@@ -405,7 +405,8 @@ fn suite_overlay_is_strict() {
     let opts = RunOptions { telemetry: TelemetryChoice::None, hw_errors: HwErrorsChoice::None, ..RunOptions::default() };
     let temp = suite::AbortDef { temp_c: Some(90.0), ..Default::default() };
     let err = ctrl.start_suite(suite_def(&[cpu_step(1)]), None, None, Some(temp), &opts).unwrap_err();
-    assert!(err.contains("Step 1"), "{err}");
+    // An ordinary suite keeps its per-step refusal text (a cycle's is one line without the step).
+    assert!(err.starts_with("Step 1 (cpu.clock): abort limits: "), "{err}");
     assert!(!ctrl.is_running());
     let stall = suite::AbortDef { stall: Some(Duration::from_secs(30)), ..Default::default() };
     ctrl.start_suite(suite_def(&[cpu_step(1)]), None, None, Some(stall), &opts).unwrap();
@@ -583,4 +584,358 @@ fn a_benchmark_without_stop_on_error_runs_to_the_end_and_is_stored_with_errors()
     assert_eq!(summary.status, RunStatus::CompletedWithErrors);
     assert!(summary.failure.is_none());
     assert_eq!(summary.repeats.len(), 3);
+}
+
+// ---- the Stress page's Cycle (one suite over a part's workloads) ----
+
+/// How a mock cycle workload behaves.
+#[derive(Clone, Copy)]
+enum Behaviour {
+    /// Runs and verifies.
+    Fine,
+    /// Runs; its result check fails after every iteration.
+    VerifyFails,
+    /// `prepare` says the device is unsupported.
+    Unsupported,
+}
+
+struct Mock {
+    id: &'static str,
+    name: &'static str,
+    how: Behaviour,
+}
+
+impl WorkloadFactory for Mock {
+    fn descriptor(&self) -> Descriptor {
+        Descriptor {
+            id: self.id.into(),
+            version: "1.0.0".into(),
+            class: WorkloadClass::Cpu,
+            name: self.name.into(),
+            description: "a cycle test workload".into(),
+            stresses: Vec::new(),
+            params_schema: serde_json::json!({"type": "object", "additionalProperties": false, "properties": {}}),
+            default_params: serde_json::json!({}),
+            ops_unit: "ops".into(),
+            requirements: Requirements::default(),
+            contract_version: CONTRACT_VERSION,
+        }
+    }
+    fn create(&self) -> Box<dyn Workload> {
+        Box::new(MockWl(self.how))
+    }
+}
+
+struct MockWl(Behaviour);
+
+impl Workload for MockWl {
+    fn prepare(&mut self, _ctx: &WorkerCtx, _p: &serde_json::Value) -> Result<(), WlError> {
+        match self.0 {
+            Behaviour::Unsupported => Err(WlError::new(ErrorKind::Unsupported, "no such device on this PC")),
+            _ => Ok(()),
+        }
+    }
+    fn run_iteration(&mut self, _ctx: &WorkerCtx) -> Result<IterationResult, WlError> {
+        std::thread::sleep(Duration::from_millis(1));
+        Ok(IterationResult { ops: 10, bytes: 0, extra: vec![] })
+    }
+    fn verify(&mut self, _ctx: &WorkerCtx, _level: VerifyLevel) -> VerifyOutcome {
+        match self.0 {
+            Behaviour::VerifyFails => VerifyOutcome::Fail { errors: 1, detail: "wrong result".into() },
+            _ => VerifyOutcome::Pass,
+        }
+    }
+}
+
+fn mock_ctrl(mocks: Vec<Mock>) -> RunController {
+    let mut registry = engine::Registry::new();
+    for m in mocks {
+        registry.register(Arc::new(m)).expect("register");
+    }
+    RunController::new(registry)
+}
+
+fn plan_of(workloads: &[(&str, &str)], count: u32, secs: u64) -> gui::cycle::CyclePlan {
+    gui::cycle::CyclePlan {
+        part: "Test".into(),
+        key: "test".into(),
+        workloads: workloads
+            .iter()
+            .map(|(id, name)| gui::cycle::CycleWorkload {
+                id: (*id).into(),
+                name: (*name).into(),
+                params: serde_json::json!({}),
+            })
+            .collect(),
+        count,
+        workload_secs: secs,
+    }
+}
+
+fn stored_summary(s: &store::Store, run_id: i64) -> engine::RunSummary {
+    serde_json::from_str(s.get_run(run_id).unwrap().summary_json.as_deref().expect("a stored summary")).unwrap()
+}
+
+#[test]
+fn cycle_runs_every_workload_per_cycle_in_order_as_linked_stored_runs() {
+    let path = temp_db();
+    let mut ctrl = mock_ctrl(vec![
+        Mock { id: "test.a", name: "Alpha", how: Behaviour::Fine },
+        Mock { id: "test.b", name: "Beta", how: Behaviour::Fine },
+    ]);
+    let plan = plan_of(&[("test.a", "Alpha"), ("test.b", "Beta")], 2, 1);
+    ctrl.start_cycle(plan, None, None, None, &store_opts(Some(&path))).unwrap();
+    {
+        let p = ctrl.suite_progress().unwrap();
+        let g = lock_suite(&p);
+        let info = g.cycle.as_ref().expect("a cycle");
+        assert_eq!((info.part.as_str(), info.workloads, info.count), ("Test", 2, 2));
+        assert_eq!(g.planned, 4);
+        assert_eq!(g.titles, ["Alpha", "Beta", "Alpha", "Beta"]);
+    }
+    wait_idle(&mut ctrl, Duration::from_secs(60));
+    let sum = suite_summary(&ctrl);
+    assert_eq!(sum.status, RunStatus::Completed);
+    assert!(sum.steps.iter().all(|r| r.outcome == suite::StepOutcome::Completed && r.run_id.is_some()));
+    let id = lock_suite(&ctrl.suite_progress().unwrap()).suite_id.expect("stored suite id");
+    drop(ctrl);
+    let s = store::Store::open(&path).unwrap();
+    let row = s.get_suite(id).unwrap();
+    assert_eq!((row.name.as_str(), row.status.as_deref()), ("cycle-test", Some("completed")));
+    let def = suite::SuiteDef::from_json(&row.definition_json, "stored").expect("the stored definition parses");
+    assert_eq!(def.steps.len(), 4);
+    let runs = s.suite_runs(id).unwrap();
+    let got: Vec<(u32, &str)> = runs.iter().map(|(k, r)| (*k, r.workload_id.as_str())).collect();
+    assert_eq!(got, [(1, "test.a"), (2, "test.b"), (3, "test.a"), (4, "test.b")]);
+    for (_, run) in &runs {
+        assert_eq!(run.status.as_deref(), Some("completed"));
+        let spec: RunSpec = serde_json::from_str(&s.get_run(run.id).unwrap().spec_json).unwrap();
+        assert_eq!(spec.duration, Duration::from_secs(1));
+        assert_eq!(spec.mode, Mode::Stress);
+    }
+    drop(s);
+    remove_db(&path);
+}
+
+#[test]
+fn cycle_tries_an_unsupported_workload_once_and_skips_it_afterwards() {
+    let path = temp_db();
+    let mut ctrl = mock_ctrl(vec![
+        Mock { id: "test.a", name: "Alpha", how: Behaviour::Fine },
+        Mock { id: "test.u", name: "Gone", how: Behaviour::Unsupported },
+    ]);
+    let plan = plan_of(&[("test.a", "Alpha"), ("test.u", "Gone")], 2, 1);
+    ctrl.start_cycle(plan, None, None, None, &store_opts(Some(&path))).unwrap();
+    wait_idle(&mut ctrl, Duration::from_secs(60));
+    let sum = suite_summary(&ctrl);
+    assert_eq!(sum.status, RunStatus::Completed);
+    let outcomes: Vec<&suite::StepOutcome> = sum.steps.iter().map(|r| &r.outcome).collect();
+    assert!(matches!(outcomes[..], [
+        suite::StepOutcome::Completed,
+        suite::StepOutcome::Skipped(_),
+        suite::StepOutcome::Completed,
+        suite::StepOutcome::Skipped(_)
+    ]), "{outcomes:?}");
+    assert!(sum.steps[1].run_id.is_some(), "the first try is a stored (failed) run");
+    assert_eq!(sum.steps[3].run_id, None, "the repeat is not tried");
+    let (id, msgs) = {
+        let p = ctrl.suite_progress().unwrap();
+        let g = lock_suite(&p);
+        (g.suite_id.expect("stored"), g.step_messages.clone())
+    };
+    assert!(msgs[&2].contains("no such device"), "{msgs:?}");
+    assert_eq!(msgs[&4], msgs[&2]);
+    assert!(!msgs.contains_key(&1) && !msgs.contains_key(&3), "{msgs:?}");
+    drop(ctrl);
+    let s = store::Store::open(&path).unwrap();
+    let runs = s.suite_runs(id).unwrap();
+    assert_eq!(runs.len(), 3, "A, the first try of the unsupported one, A");
+    // The skipped workload's run keeps the workload's own words: no workload tag.
+    let skipped = stored_summary(&s, sum.steps[1].run_id.unwrap());
+    let failure = skipped.failure.expect("the unsupported failure");
+    assert_eq!(failure.kind, ErrorKind::Unsupported);
+    assert!(failure.message.contains("no such device") && !failure.message.starts_with('['), "{}", failure.message);
+    drop(s);
+    remove_db(&path);
+}
+
+#[test]
+fn cycle_stop_cancels_the_running_workload_and_leaves_the_rest_not_run() {
+    let mut ctrl = mock_ctrl(vec![
+        Mock { id: "test.a", name: "Alpha", how: Behaviour::Fine },
+        Mock { id: "test.b", name: "Beta", how: Behaviour::Fine },
+    ]);
+    let plan = plan_of(&[("test.a", "Alpha"), ("test.b", "Beta")], 2, 30);
+    ctrl.start_cycle(plan, None, None, None, &store_opts(None)).unwrap();
+    let t0 = Instant::now();
+    loop {
+        assert!(t0.elapsed() < Duration::from_secs(20), "step 1 did not start");
+        let p = ctrl.suite_progress().unwrap();
+        let g = lock_suite(&p);
+        let live_running = g.live.as_ref().is_some_and(|l| matches!(lock_live(l).status, LiveStatus::Running));
+        if g.current.as_ref().is_some_and(|(k, _)| *k == 1) && live_running {
+            break;
+        }
+        drop(g);
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    ctrl.stop();
+    wait_idle(&mut ctrl, Duration::from_secs(30));
+    assert!(t0.elapsed() < Duration::from_secs(25), "stop took {:?}", t0.elapsed());
+    let sum = suite_summary(&ctrl);
+    assert_eq!(sum.status, RunStatus::Cancelled);
+    assert_eq!(sum.steps[0].outcome, suite::StepOutcome::Cancelled);
+    assert!(sum.steps[1..].iter().all(|r| r.outcome == suite::StepOutcome::NotRun), "{:?}", sum.steps);
+}
+
+#[test]
+fn cycle_error_stops_the_cycle_and_every_stored_text_names_the_workload() {
+    let path = temp_db();
+    let mut ctrl = mock_ctrl(vec![
+        Mock { id: "test.a", name: "Alpha", how: Behaviour::Fine },
+        Mock { id: "test.f", name: "Fails Here", how: Behaviour::VerifyFails },
+        Mock { id: "test.z", name: "Never", how: Behaviour::Fine },
+    ]);
+    let plan = plan_of(&[("test.a", "Alpha"), ("test.f", "Fails Here"), ("test.z", "Never")], 1, 2);
+    ctrl.start_cycle(plan, None, None, None, &store_opts(Some(&path))).unwrap();
+    wait_idle(&mut ctrl, Duration::from_secs(60));
+    let sum = suite_summary(&ctrl);
+    assert_eq!(sum.status, RunStatus::Failed);
+    let outcomes: Vec<&suite::StepOutcome> = sum.steps.iter().map(|r| &r.outcome).collect();
+    assert_eq!(
+        outcomes,
+        [&suite::StepOutcome::Completed, &suite::StepOutcome::Failed, &suite::StepOutcome::NotRun]
+    );
+    let (id, msgs, live_failure) = {
+        let p = ctrl.suite_progress().unwrap();
+        let g = lock_suite(&p);
+        let live = g.live.clone().expect("the last step's live run");
+        let failure = match &lock_live(&live).status {
+            LiveStatus::Finished(s) => s.failure.as_ref().map(|f| f.message.clone()),
+            LiveStatus::Running => None,
+        };
+        (g.suite_id.expect("stored"), g.step_messages.clone(), failure)
+    };
+    // The page names the workload itself: its message is the run's own text.
+    assert!(msgs[&2].starts_with("Stopped on error: verify failed: "), "{msgs:?}");
+    assert!(!msgs.contains_key(&1) && !msgs.contains_key(&3));
+    // The live monitor shows the tagged text too.
+    assert!(live_failure.is_some_and(|m| m.starts_with("[Fails Here] ")));
+    drop(ctrl);
+    let s = store::Store::open(&path).unwrap();
+    let failed = stored_summary(&s, sum.steps[1].run_id.unwrap());
+    assert_eq!(failed.status, RunStatus::Failed);
+    let message = failed.failure.expect("a stored failure").message;
+    assert!(message.starts_with("[Fails Here] Stopped on error: verify failed: "), "{message}");
+    assert!(message.contains("wrong result"), "{message}");
+    // The workload that did not fail is stored untagged and completed.
+    let ok = stored_summary(&s, sum.steps[0].run_id.unwrap());
+    assert_eq!((ok.status, ok.failure.is_none()), (RunStatus::Completed, true));
+    assert_eq!(s.suite_runs(id).unwrap().len(), 2, "the third workload never started");
+    // The exported suite report carries the tagged text.
+    let report = reportgen::gather_suite(&s, id, true).expect("gather");
+    let meta = reportgen::Meta::now();
+    for fmt in [reportgen::Format::Markdown, reportgen::Format::Html] {
+        let text = reportgen::render_suite(&report, fmt, &meta);
+        // Markdown escapes the brackets.
+        let forms = ["[Fails Here] Stopped on error", "\\[Fails Here\\] Stopped on error"];
+        let tagged = forms.iter().any(|t| text.contains(t));
+        assert!(tagged, "{fmt:?}: no tagged failure in the suite report");
+    }
+    drop(s);
+    remove_db(&path);
+}
+
+#[test]
+fn cycle_abort_limit_stop_names_the_workload_in_the_stored_abort_text() {
+    let path = temp_db();
+    let mut ctrl = mock_ctrl(vec![
+        Mock { id: "test.a", name: "Alpha", how: Behaviour::Fine },
+        Mock { id: "test.b", name: "Beta", how: Behaviour::Fine },
+    ]);
+    let plan = plan_of(&[("test.a", "Alpha"), ("test.b", "Beta")], 1, 2);
+    // Synthetic telemetry has a package temperature channel; no real package is below 1 C.
+    let overlay = suite::AbortDef { temp_c: Some(1.0), ..Default::default() };
+    ctrl.start_cycle(plan, None, None, Some(overlay), &store_opts(Some(&path))).unwrap();
+    wait_idle(&mut ctrl, Duration::from_secs(60));
+    let sum = suite_summary(&ctrl);
+    assert_eq!(sum.status, RunStatus::Aborted);
+    assert_eq!(sum.steps[0].outcome, suite::StepOutcome::Aborted);
+    assert_eq!(sum.steps[1].outcome, suite::StepOutcome::NotRun);
+    let msg = lock_suite(&ctrl.suite_progress().unwrap()).step_messages.get(&1).cloned().expect("a message");
+    assert!(msg.starts_with("Aborted: "), "{msg}");
+    drop(ctrl);
+    let s = store::Store::open(&path).unwrap();
+    let aborted = stored_summary(&s, sum.steps[0].run_id.unwrap());
+    let detail = aborted.abort.expect("a stored abort").detail;
+    assert!(detail.starts_with("[Alpha] "), "{detail}");
+    drop(s);
+    remove_db(&path);
+}
+
+#[test]
+fn cycle_limit_without_a_matching_sensor_is_refused_before_step_one() {
+    let path = temp_db();
+    let mut ctrl = mock_ctrl(vec![
+        Mock { id: "test.a", name: "Alpha", how: Behaviour::Fine },
+        Mock { id: "test.b", name: "Beta", how: Behaviour::Fine },
+    ]);
+    let plan = plan_of(&[("test.a", "Alpha"), ("test.b", "Beta")], 2, 1);
+    let opts = RunOptions {
+        telemetry: TelemetryChoice::None,
+        hw_errors: HwErrorsChoice::None,
+        store_path: Some(path.clone()),
+        module_dir: None,
+    };
+    let temp = suite::AbortDef { temp_c: Some(90.0), ..Default::default() };
+    let err = ctrl.start_cycle(plan.clone(), None, None, Some(temp), &opts).unwrap_err();
+    // One line for the 4 identical steps, without a step prefix.
+    assert_eq!(err.lines().count(), 1, "{err}");
+    assert!(err.starts_with("Abort limits: ") && !err.contains("Step "), "{err}");
+    assert!(!ctrl.is_running() && !ctrl.is_suite_running());
+    // No step started: no suite row and no run row.
+    if path.exists() {
+        let s = store::Store::open(&path).unwrap();
+        assert!(s.list_suites(10).unwrap().is_empty());
+        assert!(s.list_runs(10).unwrap().is_empty());
+    }
+    // Without a limit the same plan starts.
+    ctrl.start_cycle(plan, None, None, None, &opts).unwrap();
+    wait_idle(&mut ctrl, Duration::from_secs(60));
+    assert_eq!(suite_summary(&ctrl).status, RunStatus::Completed);
+    remove_db(&path);
+}
+
+#[test]
+fn cycle_that_cannot_run_is_refused_with_its_blocker() {
+    let mut ctrl = mock_ctrl(vec![Mock { id: "test.a", name: "Alpha", how: Behaviour::Fine }]);
+    let too_many = plan_of(&[("test.a", "Alpha")], 257, 1);
+    let err = ctrl.start_cycle_async(too_many, None, None, None, &store_opts(None)).unwrap_err();
+    assert_eq!(err, "A cycle runs at most 256 workloads: lower Cycles to 256 or less.");
+    let empty = plan_of(&[], 1, 1);
+    assert_eq!(
+        ctrl.start_cycle(empty, None, None, None, &store_opts(None)).unwrap_err(),
+        "This part has no workloads to cycle."
+    );
+    assert!(!ctrl.is_running());
+}
+
+#[test]
+fn an_ordinary_suite_has_no_cycle_info_and_no_error_tag() {
+    let mut ctrl = mock_ctrl(vec![Mock { id: "test.f", name: "Fails Here", how: Behaviour::VerifyFails }]);
+    let text = r#"{"name": "plain", "description": "t", "steps": [
+        {"workload": "test.f", "mode": "stress", "duration": "1s", "threads": 1, "stop_on_error": true}]}"#;
+    let def = suite::SuiteDef::from_json(text, "test").unwrap();
+    ctrl.start_suite(def, None, None, None, &store_opts(None)).unwrap();
+    wait_idle(&mut ctrl, Duration::from_secs(60));
+    // A suite step that stops on error is still the engine's "completed with errors", with no workload tag.
+    let sum = suite_summary(&ctrl);
+    assert_eq!(sum.steps[0].outcome, suite::StepOutcome::CompletedWithErrors);
+    let p = ctrl.suite_progress().unwrap();
+    let g = lock_suite(&p);
+    assert!(g.cycle.is_none());
+    assert_eq!(g.step_messages.get(&1).map(String::as_str), Some("Completed with errors (1 errors)"));
+    let live = g.live.clone().unwrap();
+    let LiveStatus::Finished(s) = &lock_live(&live).status else { panic!("not finished") };
+    assert!(s.failure.is_none());
 }
