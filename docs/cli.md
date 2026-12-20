@@ -53,8 +53,8 @@ stressbench list
 Print one workload descriptor as JSON: name, version, class, description, `ops_unit`, `default_params` and
 `params_schema`. See [workloads.md](workloads.md). The descriptor of a benchmark (`bench.*`) adds three keys: `run`
 (`repeats`, `part_seconds` and `repeat_cap_seconds`, the most one repeat may take: 60 s per part), `parts` (key, name,
-workload, version, params, threads, unit and reason of each part, in run order) and `headlines` (key, name and the
-keys of the `parts` of each headline score, in group order).
+workload, version, params, threads, unit and reason of each part, in run order) and `headlines` (key, name,
+`in_overall` and the keys of the `parts` of each headline score, in group order).
 
 | Flag | Value | Default | Meaning |
 |---|---|---|---|
@@ -163,11 +163,12 @@ stressbench run mem.bandwidth -p kernel=copy -p size_mib=512 --threads 4 --pin p
 ## bench
 
 Run one of the four fixed benchmarks: a fixed mix of workloads in one run. The run ends with one line per headline
-score, the overall score when every part ran, and a per-part table; a part the hardware cannot run reads "not
-supported", and a machine on which every part is not supported prints one line, "This benchmark is not supported on
-this hardware", instead. A run with unsupported parts, some or all, still ends "Completed" (exit code 0). See
-[benchmarks.md](benchmarks.md). The mix, the duration and the three repeats are fixed. The result is
-stored in the database unless `--no-store` is given.
+score, the overall score when every part that counts in it ran, and a per-part table; a part the hardware cannot run
+reads "not supported", and a machine on which every part is not supported prints one line, "This benchmark is not
+supported on this hardware", instead. A headline outside the overall score (the VRAM headline of `bench gpu`) says so
+on its line, "VRAM: 10,120 (not in the overall score)"; a GPU without the VRAM part still has an overall score. A run
+with unsupported parts, some or all, still ends "Completed" (exit code 0). See [benchmarks.md](benchmarks.md). The
+mix, the duration and the three repeats are fixed. The result is stored in the database unless `--no-store` is given.
 
 `stressbench run bench.<x>` is refused ("`bench.<x>` is a benchmark with fixed settings: use `stressbench bench <x>`"):
 a benchmark has no options to tune, so it runs only through `bench`. The exit code is the one of `run`: a part whose
@@ -212,8 +213,8 @@ stressbench history --workload cpu.heat --limit 10
 ```
 
 A benchmark run shows its headline scores instead of a summed rate (`Compute 10,120 · Raster 9,980 · Ray tracing n/s`;
-`n/s` is not supported; "not supported" when every headline is, "—" when there is no usable headline).
-`--json` adds a `headlines` array (key, name, score, ci, note, caveats, not_supported). For a benchmark run the
+`n/s` is not supported; "not supported" when every headline is, "—" when there is no usable headline). `--json` adds a
+`headlines` array (key, name, in_overall, score, ci, note, caveats, not_supported). For a benchmark run the
 `ops_per_sec` field is `null`.
 
 ## compare

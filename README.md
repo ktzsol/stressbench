@@ -88,7 +88,7 @@ The 4 benchmarks each run a fixed mix of these loads and are described in [docs/
 |---|---|---|
 | CPU | `bench.cpu` | Single-thread, integer, vector and memory loads in turn to rate the whole CPU. |
 | Memory | `bench.memory` | Read, write, copy and random-access loads in turn to rate memory speed. |
-| GPU | `bench.gpu` | Compute, raster and ray-tracing loads in turn to rate the whole GPU. |
+| GPU | `bench.gpu` | Compute, raster, ray-tracing and VRAM loads in turn to rate the whole GPU. |
 | Storage | `bench.storage` | Sequential and random reads and writes in turn to rate the whole drive. |
 
 Plugins can add more workloads. See [docs/plugins.md](docs/plugins.md).

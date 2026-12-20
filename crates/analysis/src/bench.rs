@@ -51,6 +51,9 @@ pub struct BenchGroup {
     pub name: &'static str,
     /// Keys of the parts in the group.
     pub parts: &'static [&'static str],
+    /// Whether this headline counts in the overall score. A headline outside it is scored and shown on its own;
+    /// a run without its parts keeps its overall score, so such a headline can be added without a version bump.
+    pub in_overall: bool,
 }
 
 /// A benchmark.
@@ -60,7 +63,8 @@ pub struct BenchDef {
     pub id: &'static str,
     /// Display name.
     pub name: &'static str,
-    /// Version; bump when the parts or their settings change.
+    /// Version; bump when the parts that count in the overall score or their settings change (adding a headline
+    /// outside the overall needs no bump).
     pub version: &'static str,
     /// One-sentence tooltip.
     pub description: &'static str,
@@ -144,7 +148,12 @@ const GPU_PARTS: &[BenchPart] = &[
     part(
         "ray", "Ray tracing", "gpu.ray", "0.2.0", r#"{"api":"d3d12"}"#, PartThreads::All, "ray",
         ("gpu.ray", "0.2.0", "d3d12"),
-        "A DirectX 12 ray-traced scene: how fast the ray-tracing units and VRAM trace rays.",
+        "A DirectX 12 ray-traced scene: how fast the GPU's ray-tracing units trace rays.",
+    ),
+    part(
+        "vram", "VRAM bandwidth", "gpu.bandwidth", "0.1.0", "{}", PartThreads::All, "MiB",
+        ("gpu.bandwidth", "0.1.0", ""),
+        "A large block of VRAM read and written in place: how fast the GPU's memory moves data.",
     ),
 ];
 
@@ -172,7 +181,12 @@ const STORAGE_PARTS: &[BenchPart] = &[
 ];
 
 const fn group(key: &'static str, name: &'static str, parts: &'static [&'static str]) -> BenchGroup {
-    BenchGroup { key, name, parts }
+    BenchGroup { key, name, parts, in_overall: true }
+}
+
+/// A headline outside the overall score (`BenchGroup::in_overall` false).
+const fn extra_group(key: &'static str, name: &'static str, parts: &'static [&'static str]) -> BenchGroup {
+    BenchGroup { key, name, parts, in_overall: false }
 }
 
 const CPU_GROUPS: &[BenchGroup] =
@@ -183,6 +197,7 @@ const GPU_GROUPS: &[BenchGroup] = &[
     group("compute", "Compute", &["compute"]),
     group("raster", "Raster", &["raster"]),
     group("ray", "Ray tracing", &["ray"]),
+    extra_group("vram", "VRAM", &["vram"]),
 ];
 const STORAGE_GROUPS: &[BenchGroup] = &[
     group("sequential", "Sequential", &["seq_read", "seq_write"]),
@@ -213,7 +228,7 @@ pub static BENCHMARKS: &[BenchDef] = &[
         id: "bench.gpu",
         name: "GPU",
         version: "1.0.0",
-        description: "Compute, raster and ray-tracing loads in turn to rate the whole GPU.",
+        description: "Compute, raster, ray-tracing and VRAM loads in turn to rate the whole GPU.",
         parts: GPU_PARTS,
         groups: GPU_GROUPS,
         forward_param: Some("device"),
@@ -302,6 +317,7 @@ mod tests {
                 "bench.gpu/compute/Compute: compute",
                 "bench.gpu/raster/Raster: raster",
                 "bench.gpu/ray/Ray tracing: ray",
+                "bench.gpu/vram/VRAM: vram",
                 "bench.storage/sequential/Sequential: seq_read,seq_write",
                 "bench.storage/random/Random: rand_read,rand_write",
             ]
@@ -351,6 +367,17 @@ mod tests {
     #[test]
     fn durations() {
         assert_eq!(run_duration_secs(&BENCHMARKS[0]), 240);
-        assert_eq!(run_duration_secs(&BENCHMARKS[2]), 180);
+        assert_eq!(run_duration_secs(&BENCHMARKS[2]), 240);
+    }
+
+    #[test]
+    fn only_the_vram_headline_of_the_gpu_benchmark_is_outside_the_overall() {
+        for d in BENCHMARKS {
+            assert!(d.groups.iter().any(|g| g.in_overall), "{}: no headline counts in the overall", d.id);
+            let outside: Vec<&str> = d.groups.iter().filter(|g| !g.in_overall).map(|g| g.key).collect();
+            let expected: &[&str] = if d.id == "bench.gpu" { &["vram"] } else { &[] };
+            assert_eq!(outside, expected, "{}", d.id);
+        }
+        assert_eq!(bench_def("bench.gpu").map(|d| d.version), Some("1.0.0"));
     }
 }

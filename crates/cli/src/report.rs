@@ -86,8 +86,9 @@ fn score_fields(r: &RunRow) -> serde_json::Map<String, Value> {
     m
 }
 
-/// The headline scores of a benchmark run as a JSON array: key, name, score, ci (half width of the 95% interval, in
-/// score points), note (reason or caveat labels), caveats (details) and not_supported.
+/// The headline scores of a benchmark run as a JSON array: key, name, in_overall (whether it counts in the overall
+/// score), score, ci (half width of the 95% interval, in score points), note (reason or caveat labels), caveats
+/// (details) and not_supported.
 pub fn headlines_json(headlines: &[store::score::Headline]) -> Value {
     Value::Array(
         headlines
@@ -101,6 +102,7 @@ pub fn headlines_json(headlines: &[store::score::Headline]) -> Value {
                 json!({
                     "key": h.key,
                     "name": h.name,
+                    "in_overall": h.in_overall,
                     "score": h.score.value(),
                     "ci": ci,
                     "note": h.score.note(),
@@ -352,6 +354,7 @@ fn render_json(r: &CompareReport) -> Value {
                         json!({
                             "key": h.key,
                             "name": h.name,
+                            "in_overall": h.in_overall,
                             "score": h.score,
                             "caveats": h.caveats,
                             "not_supported": h.not_supported,
@@ -1589,6 +1592,7 @@ mod tests {
         store::compare::HeadlineReport {
             key: key.into(),
             name: name.into(),
+            in_overall: key != "vram",
             score,
             caveats: Vec::new(),
             not_supported: score.is_none(),
@@ -1603,10 +1607,12 @@ mod tests {
         r.groups[0].headlines = vec![
             headline_report("compute", "Compute", Some(10_000.0), &[10_000.0, 10_100.0, 9_900.0]),
             headline_report("ray", "Ray tracing", None, &[]),
+            headline_report("vram", "VRAM", Some(30_000.0), &[30_000.0, 30_100.0, 29_900.0]),
         ];
         r.groups[1].headlines = vec![
             headline_report("compute", "Compute", Some(11_000.0), &[11_000.0, 11_100.0, 10_900.0]),
             headline_report("ray", "Ray tracing", None, &[]),
+            headline_report("vram", "VRAM", Some(30_300.0), &[30_300.0, 30_400.0, 30_200.0]),
         ];
         r.groups[1].headlines[0].caveats = vec!["errors".into()];
         // A part is not supported, so no group has an overall score.
@@ -1619,6 +1625,9 @@ mod tests {
         assert!(lines[1].contains("+10.00% *"), "{text}");
         assert!(lines[2].starts_with("Ray tracing") && lines[2].matches("not supported").count() == 2, "{text}");
         assert!(lines[2].trim_end().ends_with('—'), "{text}");
+        // The headline outside the overall score says so in its row label (the other labels stay plain).
+        assert!(lines[3].starts_with("VRAM (not in the overall score)  "), "{text}");
+        assert!(!lines[1].contains("overall") && !lines[2].contains("overall"), "{text}");
         assert_eq!(text.matches(store::score::CAVEAT_LEGEND).count(), 1, "{text}");
         // The hardware cannot run a part, so there is no overall score: the " *" of the headline table is explained
         // by the caveats of the headlines.
@@ -1627,6 +1636,9 @@ mod tests {
         assert!(!text.contains("  x: with caveats"), "{text}");
         let j = render_json(&r);
         assert_eq!(j["groups"][1]["headlines"][0]["name"], json!("Compute"));
+        assert_eq!(j["groups"][1]["headlines"][0]["in_overall"], json!(true));
+        assert_eq!(j["groups"][1]["headlines"][2]["key"], json!("vram"));
+        assert_eq!(j["groups"][1]["headlines"][2]["in_overall"], json!(false));
         assert_eq!(j["groups"][1]["headlines"][0]["score"], json!(11_000.0));
         assert_eq!(j["groups"][1]["headlines"][0]["caveats"], json!(["errors"]));
         assert_eq!(j["groups"][0]["headlines"][1]["not_supported"], json!(true));
@@ -1649,21 +1661,30 @@ mod tests {
             caveats: vec![Caveat::Errors],
         };
         row.headlines = vec![
-            Headline { key: "compute".into(), name: "Compute".into(), score: scored },
+            Headline { key: "compute".into(), name: "Compute".into(), in_overall: true, score: scored },
             Headline {
                 key: "ray".into(),
                 name: "Ray tracing".into(),
+                in_overall: true,
                 score: RunScore::NotScored(NotScored::NotSupported { parts: vec!["Ray".into()] }),
+            },
+            Headline {
+                key: "vram".into(),
+                name: "VRAM".into(),
+                in_overall: false,
+                score: RunScore::Scored { score: 10_200.0, repeat_scores: vec![10_200.0], ci95_half: None, caveats: Vec::new() },
             },
         ];
         let m = score_fields(&row);
         assert!(m["score"].is_null());
         let h = m["headlines"].as_array().unwrap();
-        assert_eq!(h.len(), 2);
+        assert_eq!(h.len(), 3);
         assert_eq!((h[0]["key"].as_str(), h[0]["name"].as_str(), h[0]["score"].as_f64()), (Some("compute"), Some("Compute"), Some(10_120.0)));
         assert_eq!((h[0]["ci"].as_f64(), h[0]["note"].as_str()), (Some(1_000.0), Some("errors")));
         assert_eq!(h[0]["caveats"], json!(["the run had errors"]));
         assert_eq!(h[0]["not_supported"], json!(false));
+        assert_eq!((h[0]["in_overall"].as_bool(), h[1]["in_overall"].as_bool()), (Some(true), Some(true)));
+        assert_eq!((h[2]["key"].as_str(), h[2]["in_overall"].as_bool(), h[2]["score"].as_f64()), (Some("vram"), Some(false), Some(10_200.0)));
         assert!(h[1]["score"].is_null() && h[1]["ci"].is_null());
         assert_eq!(h[1]["note"], json!("not supported"));
         assert_eq!(h[1]["not_supported"], json!(true));
@@ -2825,7 +2846,7 @@ mod tests {
     }
 
     fn bench_head(key: &str, name: &str, score: store::score::RunScore) -> store::score::Headline {
-        store::score::Headline { key: key.into(), name: name.into(), score }
+        store::score::Headline { key: key.into(), name: name.into(), in_overall: true, score }
     }
 
     fn scored_of(repeats: &[f64], caveats: Vec<Caveat>) -> RunScore {

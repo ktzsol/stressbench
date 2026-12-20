@@ -197,7 +197,12 @@ mod tests {
             ci95_half: None,
             caveats,
         };
-        let h = |key: &str, name: &str, score| Headline { key: key.into(), name: name.into(), score };
+        let h = |key: &str, name: &str, score| Headline {
+            key: key.into(),
+            name: name.into(),
+            in_overall: key != "vram",
+            score,
+        };
         let runs = labels
             .iter()
             .enumerate()
@@ -212,8 +217,9 @@ mod tests {
                         h(
                             "ray",
                             "Ray tracing",
-                            if i == 0 { scored(500.0, c) } else { RunScore::NotScored(NotScored::NotSupported { parts: vec![] }) },
+                            if i == 0 { scored(500.0, c.clone()) } else { RunScore::NotScored(NotScored::NotSupported { parts: vec![] }) },
                         ),
+                        h("vram", "VRAM", scored(3000.0, c)),
                     ],
                 }
             })
@@ -230,24 +236,27 @@ mod tests {
     fn a_benchmark_report_draws_a_titled_table_and_summary_per_headline() {
         let lines = bench_lines(&bench_report(&["a", "b"], 3, false));
         let has = |t: &str| lines.iter().any(|l| l == t);
-        for t in ["Compute", "Raster", "Ray tracing"] {
+        for t in ["Compute", "Raster", "Ray tracing", "VRAM"] {
             assert!(has(t), "{t} in {lines:?}");
         }
         // The title precedes its summary line, in the benchmark's group order.
         let at = |t: &str| lines.iter().position(|l| l == t).unwrap();
-        assert!(at("Compute") < at("Raster") && at("Raster") < at("Ray tracing"), "{lines:?}");
+        assert!(at("Compute") < at("Raster") && at("Raster") < at("Ray tracing") && at("Ray tracing") < at("VRAM"), "{lines:?}");
         assert_eq!(lines[at("Compute") + 1], "Peak before regression: a (1,005); first regression: b — regression");
         assert_eq!(lines[at("Raster") + 1], "No regression detected; peak: a");
         assert_eq!(lines[at("Ray tracing") + 1], "No regression detected; peak: a");
+        assert_eq!(lines[at("VRAM") + 1], "No regression detected; peak: a");
         // One table per headline with the short headers; the peak is starred, the verdicts are the headline words.
         for h in BENCH_HEADERS {
-            assert_eq!(lines.iter().filter(|l| *l == h).count(), 3, "{h} in {lines:?}");
+            assert_eq!(lines.iter().filter(|l| *l == h).count(), 4, "{h} in {lines:?}");
         }
         assert_eq!(lines.iter().filter(|l| *l == "\u{2605} a").count(), 1, "{lines:?}");
         assert!(has("regression") && has("skipped (not supported)") && has("no significant change"), "{lines:?}");
         assert!(has("baseline"), "{lines:?}");
         // No clock, no throughput, no overall score; no caveat legend and no hint for a clean report.
         assert!(!lines.iter().any(|l| l.contains("Clock") || l.contains("Throughput") || l.contains("Overall")), "{lines:?}");
+        // A regression has no overall score, so its VRAM headline carries no "not in the overall score" label.
+        assert!(!lines.iter().any(|l| l.contains(store::score::NOT_IN_OVERALL)), "{lines:?}");
         assert!(!has(store::score::CAVEAT_LEGEND) && !has("Each label needs 2+ repeats."), "{lines:?}");
     }
 

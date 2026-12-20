@@ -9,7 +9,8 @@ use eframe::egui;
 use engine::RunSpec;
 use std::time::Duration;
 use store::score::{
-    BENCH_NOT_SUPPORTED, Headline, NOT_SUPPORTED, NotScored, PartScore, RunScore, all_parts_not_supported,
+    BENCH_NOT_SUPPORTED, Headline, NOT_IN_OVERALL, NOT_SUPPORTED, NotScored, PartScore, RunScore,
+    all_parts_not_supported,
 };
 use workload_api::Mode;
 
@@ -132,7 +133,8 @@ fn score_tile(caption: &str, score: &RunScore, overall: bool) -> ResultTile {
 }
 
 /// The texts of a benchmark result. A headline the hardware cannot run reads `NOT_SUPPORTED` with no note and no mark;
-/// the Overall tile exists only when the overall score is scored (for any other reason there is no tile and no note).
+/// a headline outside the overall score gets the note `NOT_IN_OVERALL` (after its own note, when it has one); the
+/// Overall tile exists only when the overall score is scored (for any other reason there is no tile and no note).
 /// When `all_parts_not_supported(parts)` the result is the one `BENCH_NOT_SUPPORTED`
 /// line and nothing else.
 pub(crate) fn result_texts(headlines: &[Headline], overall: &RunScore, parts: &[PartScore]) -> ResultTexts {
@@ -141,15 +143,25 @@ pub(crate) fn result_texts(headlines: &[Headline], overall: &RunScore, parts: &[
     }
     let mut tiles: Vec<ResultTile> = headlines
         .iter()
-        .map(|h| match &h.score {
-            RunScore::NotScored(n @ NotScored::NotSupported { .. }) => ResultTile {
-                caption: h.name.clone(),
-                value: NOT_SUPPORTED.to_string(),
-                note: None,
-                hover: Some(n.detail()),
-                overall: false,
-            },
-            other => score_tile(&h.name, other, false),
+        .map(|h| {
+            let mut tile = match &h.score {
+                RunScore::NotScored(n @ NotScored::NotSupported { .. }) => ResultTile {
+                    caption: h.name.clone(),
+                    value: NOT_SUPPORTED.to_string(),
+                    note: None,
+                    hover: Some(n.detail()),
+                    overall: false,
+                },
+                other => score_tile(&h.name, other, false),
+            };
+            if !h.in_overall {
+                // A headline outside the overall score says so in its note, after any note it already has.
+                tile.note = Some(match tile.note.take() {
+                    Some(r) => format!("{r}; {NOT_IN_OVERALL}"),
+                    None => NOT_IN_OVERALL.to_string(),
+                });
+            }
+            tile
         })
         .collect();
     if matches!(overall, RunScore::Scored { .. }) {
@@ -318,7 +330,12 @@ mod tests {
     }
 
     fn headline(key: &str, name: &str, score: RunScore) -> Headline {
-        Headline { key: key.into(), name: name.into(), score }
+        Headline { key: key.into(), name: name.into(), in_overall: true, score }
+    }
+
+    /// A headline outside the overall score (the VRAM one).
+    fn outside(key: &str, name: &str, score: RunScore) -> Headline {
+        Headline { in_overall: false, ..headline(key, name, score) }
     }
 
     fn part(key: &str, name: &str, unit: &str, ops: f64, score: Option<f64>, not_supported: bool) -> PartScore {
@@ -338,18 +355,19 @@ mod tests {
             } else {
                 part("ray", "Ray tracing", "ray", 0.0, None, true)
             },
+            part("vram", "VRAM bandwidth", "MiB", 3.0e5, Some(10_200.0), false),
         ]
     }
 
     #[test]
     fn nominal_length_is_parts_times_part_secs_times_repeats() {
-        let want = [("bench.cpu", 240), ("bench.memory", 240), ("bench.gpu", 180), ("bench.storage", 240)];
+        let want = [("bench.cpu", 240), ("bench.memory", 240), ("bench.gpu", 240), ("bench.storage", 240)];
         for (id, secs) in want {
             let def = analysis::bench::bench_def(id).unwrap();
             assert_eq!(nominal_secs(def), secs, "{id}");
             assert_eq!(nominal_secs(def), def.parts.len() as u64 * PART_SECS * u64::from(BENCH_REPEATS));
         }
-        assert_eq!(about_minutes(analysis::bench::bench_def("bench.gpu").unwrap()), "About 3 min");
+        assert_eq!(about_minutes(analysis::bench::bench_def("bench.gpu").unwrap()), "About 4 min");
         assert_eq!(about_minutes(analysis::bench::bench_def("bench.cpu").unwrap()), "About 4 min");
     }
 
@@ -386,18 +404,48 @@ mod tests {
         let heads: Vec<Headline> = def
             .groups
             .iter()
-            .zip([10_100.0, 9_900.0, 10_000.0])
-            .map(|(g, v)| headline(g.key, g.name, scored(v, Vec::new())))
+            .zip([10_100.0, 9_900.0, 10_000.0, 10_200.0])
+            .map(|(g, v)| Headline { in_overall: g.in_overall, ..headline(g.key, g.name, scored(v, Vec::new())) })
             .collect();
         let t = result_texts(&heads, &scored(10_000.0, Vec::new()), &gpu_parts(true));
         assert_eq!(t.banner, None);
         let captions: Vec<&str> = t.tiles.iter().map(|x| x.caption.as_str()).collect();
-        assert_eq!(captions, ["Compute", "Raster", "Ray tracing", "Overall"]);
+        assert_eq!(captions, ["Compute", "Raster", "Ray tracing", "VRAM", "Overall"]);
         assert!(t.tiles[..3].iter().all(|x| !x.overall && x.note.is_none() && !x.value.contains('*')));
-        assert!(t.tiles[3].overall);
-        assert_eq!(t.parts.len(), 3);
+        // The VRAM tile says it is outside the overall score; caption and value are the plain ones.
+        assert_eq!((t.tiles[3].value.as_str(), t.tiles[3].note.as_deref()), ("10,200", Some(NOT_IN_OVERALL)));
+        assert!(t.tiles[4].overall && t.tiles[4].note.is_none());
+        assert_eq!(t.parts.len(), 4);
         assert_eq!(t.parts[0][0], "Compute");
         assert_eq!(t.parts[0][2], fmt_score(10_100.0));
+    }
+
+    #[test]
+    fn a_headline_outside_the_overall_score_notes_it_on_every_kind_of_tile() {
+        // Scored: the note is the plain one.
+        let heads = [outside("vram", "VRAM", scored(10_200.0, Vec::new()))];
+        let t = result_texts(&heads, &scored(10_000.0, Vec::new()), &gpu_parts(true));
+        assert_eq!((t.tiles[0].value.as_str(), t.tiles[0].note.as_deref()), ("10,200", Some("not in the overall score")));
+        // With a caveat: appended to the caveat note, the mark stays explained.
+        let heads = [outside("vram", "VRAM", scored(10_200.0, vec![Caveat::Errors]))];
+        let t = result_texts(&heads, &scored(10_000.0, Vec::new()), &gpu_parts(true));
+        assert_eq!(t.tiles[0].value, "10,200 *");
+        assert_eq!(t.tiles[0].note.as_deref(), Some("* errors; not in the overall score"));
+        assert!(!has_unexplained_mark(&t));
+        // Not supported: the note is no longer empty, the value and the hover are unchanged.
+        let heads = [outside("vram", "VRAM", unsupported(&["VRAM bandwidth"]))];
+        let t = result_texts(&heads, &scored(10_000.0, Vec::new()), &gpu_parts(true));
+        assert_eq!(t.tiles[0].value, NOT_SUPPORTED);
+        assert_eq!(t.tiles[0].note.as_deref(), Some(NOT_IN_OVERALL));
+        assert!(t.tiles[0].hover.as_deref().is_some_and(|h| h.contains("VRAM bandwidth")));
+        // An older run: no data, a missing value with its reason first.
+        let heads = [outside("vram", "VRAM", RunScore::NotScored(NotScored::NoData))];
+        let t = result_texts(&heads, &scored(10_000.0, Vec::new()), &gpu_parts(true));
+        assert_eq!(t.tiles[0].value, "\u{2014}");
+        assert_eq!(t.tiles[0].note.as_deref(), Some("no data; not in the overall score"));
+        // A headline in the overall score never gets the note.
+        let heads = [headline("compute", "Compute", unsupported(&["Compute"]))];
+        assert_eq!(result_texts(&heads, &RunScore::NotScored(NotScored::Incomplete), &gpu_parts(true)).tiles[0].note, None);
     }
 
     #[test]

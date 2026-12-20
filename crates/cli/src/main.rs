@@ -663,7 +663,7 @@ fn bench_headlines_json(def: &analysis::bench::BenchDef) -> Value {
     Value::Array(
         def.groups
             .iter()
-            .map(|g| serde_json::json!({"key": g.key, "name": g.name, "parts": g.parts}))
+            .map(|g| serde_json::json!({"key": g.key, "name": g.name, "in_overall": g.in_overall, "parts": g.parts}))
             .collect(),
     )
 }
@@ -1706,7 +1706,7 @@ enum BenchCmd {
     Cpu(BenchCommon),
     /// Memory: read, write, copy and random-access loads in turn.
     Memory(BenchCommon),
-    /// GPU: compute, raster and ray-tracing loads in turn.
+    /// GPU: compute, raster, ray-tracing and VRAM loads in turn (VRAM is not in the overall score).
     Gpu(GpuBench),
     /// Storage: sequential and random reads and writes in turn (the write parts write real data).
     Storage(StorageBench),
@@ -2582,7 +2582,7 @@ fn bench_end_lines(
     for h in headlines {
         marked |= !h.score.caveats().is_empty();
         add_caveats(&h.score);
-        lines.push(format!("{}: {}", h.name, text(&h.score)));
+        lines.push(format!("{}: {}{}", h.name, text(&h.score), store::score::outside_overall_suffix(h.in_overall)));
     }
     if let Some(sc @ RunScore::Scored { .. }) = overall {
         marked |= !sc.caveats().is_empty();
@@ -2678,7 +2678,33 @@ mod tests {
     }
 
     fn headline(key: &str, name: &str, score: store::score::RunScore) -> store::score::Headline {
-        store::score::Headline { key: key.into(), name: name.into(), score }
+        store::score::Headline { key: key.into(), name: name.into(), in_overall: true, score }
+    }
+
+    #[test]
+    fn a_headline_outside_the_overall_says_so_on_its_line_in_the_end_of_a_benchmark_run() {
+        use super::bench_end_lines;
+        use store::score::{NotScored, RunScore};
+        let outside = |score| store::score::Headline { in_overall: false, ..headline("vram", "VRAM", score) };
+        // Every part ran: the VRAM line says it is outside, the overall line is there.
+        let heads = vec![headline("compute", "Compute", scored(10_000.0, Vec::new())), outside(scored(10_120.0, Vec::new()))];
+        let overall = scored(10_000.0, Vec::new());
+        let lines = bench_end_lines(&heads, Some(&overall), &[], false);
+        assert_eq!(lines, ["Compute: 10,000", "VRAM: 10,120 (not in the overall score)", "Overall: 10,000"]);
+        assert_eq!(lines[1], format!("VRAM: 10,120{}", store::score::outside_overall_suffix(false)));
+        // A run stored before the VRAM part existed: no data, still marked, and the overall score stays.
+        let heads = vec![
+            headline("compute", "Compute", scored(10_000.0, Vec::new())),
+            outside(RunScore::NotScored(NotScored::NoData)),
+        ];
+        let lines = bench_end_lines(&heads, Some(&overall), &[], false);
+        assert_eq!(lines, ["Compute: 10,000", "VRAM: — (no data) (not in the overall score)", "Overall: 10,000"]);
+        // Not supported: the same suffix.
+        let ns = RunScore::NotScored(NotScored::NotSupported { parts: vec!["VRAM bandwidth".into()] });
+        let lines = bench_end_lines(&[outside(ns)], Some(&overall), &[], false);
+        assert_eq!(lines[0], "VRAM: not supported (not in the overall score)");
+        // A headline in the overall score never gets it.
+        assert!(!bench_end_lines(&[headline("a", "Compute", scored(1.0, Vec::new()))], None, &[], false)[0].contains("overall"));
     }
 
     #[test]
@@ -2952,7 +2978,7 @@ mod tests {
     const BENCH_TOOLTIPS: &[(&str, &str)] = &[
         ("bench.cpu", "Single-thread, integer, vector and memory loads in turn to rate the whole CPU."),
         ("bench.memory", "Read, write, copy and random-access loads in turn to rate memory speed."),
-        ("bench.gpu", "Compute, raster and ray-tracing loads in turn to rate the whole GPU."),
+        ("bench.gpu", "Compute, raster, ray-tracing and VRAM loads in turn to rate the whole GPU."),
         ("bench.storage", "Sequential and random reads and writes in turn to rate the whole drive."),
     ];
 
@@ -3173,7 +3199,7 @@ mod tests {
         assert_eq!(a.id, "bench.gpu");
         assert!(matches!(a.mode, super::ModeArg::Bench));
         assert_eq!(a.repeats, Some(3));
-        assert_eq!(a.duration, std::time::Duration::from_secs(180));
+        assert_eq!(a.duration, std::time::Duration::from_secs(240));
         assert_eq!((a.threads, a.no_store, a.label.as_deref()), (0, true, Some("L")));
         assert!(matches!(a.pin, PinArg::None));
         assert_eq!(a.params, vec![("device".to_string(), serde_json::json!(2))]);
@@ -3221,10 +3247,16 @@ mod tests {
         assert_eq!(
             j["headlines"],
             serde_json::json!([
-                {"key": "single", "name": "Single-thread", "parts": ["single"]},
-                {"key": "multi", "name": "Multi-thread", "parts": ["integer", "vector", "memory"]},
+                {"key": "single", "name": "Single-thread", "in_overall": true, "parts": ["single"]},
+                {"key": "multi", "name": "Multi-thread", "in_overall": true, "parts": ["integer", "vector", "memory"]},
             ])
         );
+        // The GPU benchmark's VRAM headline is outside the overall score.
+        let g = describe_json(&workloads_sys::bench_factories().remove(2).descriptor(), None).unwrap();
+        let heads = g["headlines"].as_array().unwrap();
+        assert_eq!(heads.len(), 4);
+        assert_eq!(heads[3], serde_json::json!({"key": "vram", "name": "VRAM", "in_overall": false, "parts": ["vram"]}));
+        assert!(heads[..3].iter().all(|h| h["in_overall"] == true));
         let w = describe_json(&workloads_cpu::factories().remove(0).descriptor(), None).unwrap();
         assert!(w.get("parts").is_none() && w.get("run").is_none());
     }

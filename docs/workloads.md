@@ -229,16 +229,16 @@ Throughput unit: `MiB`.
 ## GPU
 
 Seven GPU workloads cover the shader cores, heat and power, 3D rendering, ray tracing, VRAM stability, VRAM bandwidth
-and the PCIe link. All of them run one worker. The `device` parameter picks the GPU by its position in the Windows high-performance order
-(Direct3D's adapter order: the fastest GPU first, software adapters skipped), the same GPU in both graphics APIs. With
-the default of `-1` the workload uses the first GPU it can run on. GPU load is not a substitute for the vendor's own
-diagnostics.
+and the PCIe link. All of them run one worker. The `device` parameter picks the GPU by its position in the Windows
+high-performance order (Direct3D's adapter order: the fastest GPU first, software adapters skipped), the same GPU in
+both graphics APIs. With the default of `-1` the workload uses the first GPU it can run on. GPU load is not a
+substitute for the vendor's own diagnostics.
 
-`gpu.compute`, `gpu.heat`, `gpu.vram`, `gpu.bandwidth` and `gpu.pcie` use Vulkan compute only. `gpu.raster` and `gpu.ray` take an
-`api` parameter: `d3d12` (DirectX 12, the default) or `vulkan`. There is no fallback: if the API you chose cannot run
-on the machine, `prepare` fails with an Unsupported error that names the other API to try (`api=vulkan`). Vulkan 1.3
-dynamic rendering is needed for `gpu.raster`, and the ray query extensions (`VK_KHR_ray_query`) or DXR 1.1 inline ray
-queries for `gpu.ray`.
+`gpu.compute`, `gpu.heat`, `gpu.vram`, `gpu.bandwidth` and `gpu.pcie` use Vulkan compute only. `gpu.raster` and
+`gpu.ray` take an `api` parameter: `d3d12` (DirectX 12, the default) or `vulkan`. There is no fallback: if the API you
+chose cannot run on the machine, `prepare` fails with an Unsupported error that names the other API to try
+(`api=vulkan`). Vulkan 1.3 dynamic rendering is needed for `gpu.raster`, and the ray query extensions
+(`VK_KHR_ray_query`) or DXR 1.1 inline ray queries for `gpu.ray`.
 
 The default raster and ray scenes render at 1920x1080 and are sized for about 60 FPS on a budget GPU (RTX 4060
 class; estimated by scaling from the reference RTX 5080, where they run at about 215 FPS (raster) and about 320

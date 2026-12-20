@@ -71,7 +71,8 @@ pub fn group_cells(r: &CompareReport, i: usize) -> Vec<String> {
     ]
 }
 
-/// The headline table of a benchmark comparison: header and rows. One row per headline; a "headline" column, one column
+/// The headline table of a benchmark comparison: header and rows. One row per headline; a "headline" column (the name,
+/// followed by `outside_overall_suffix` for a headline that is not in the overall score of the group table), one column
 /// per compared group (its pooled headline score, "not supported" or "—") and one "vs baseline (<label>)" column per
 /// group other than the baseline ("+1.50% *" with the significance mark, "n<2" when a side has a single repeat, "—"
 /// when a side has no score). None for a workload that is not a benchmark.
@@ -84,7 +85,8 @@ pub fn headline_table(r: &CompareReport) -> Option<(Vec<String>, Vec<Vec<String>
     header.extend(others.iter().map(|&i| format!("vs baseline ({})", label(i))));
     let rows = (0..first.headlines.len())
         .map(|k| {
-            let mut row = vec![first.headlines[k].name.clone()];
+            let h = &first.headlines[k];
+            let mut row = vec![format!("{}{}", h.name, crate::score::outside_overall_suffix(h.in_overall))];
             for g in &r.groups {
                 row.push(match g.headlines.get(k) {
                     Some(h) if h.not_supported => crate::score::NOT_SUPPORTED.to_string(),
@@ -261,6 +263,8 @@ pub struct HeadlineReport {
     pub key: String,
     /// Display name.
     pub name: String,
+    /// Whether the headline counts in the overall score (`analysis::bench::BenchGroup::in_overall`).
+    pub in_overall: bool,
     /// `pooled_score` of the members' headline scores (None when any member has none, or it is not supported).
     pub score: Option<f64>,
     /// Caveat shorts of the pooled score (`pooled_caveats`); empty when score is None or no member has caveats.
@@ -743,7 +747,7 @@ fn headline_reports(workload_id: &str, members: &[&RunRow], base: &[&RunRow], is
                 }
             };
             let (key, name) = (g.key.to_string(), g.name.to_string());
-            HeadlineReport { key, name, score, caveats, not_supported, vs_baseline }
+            HeadlineReport { key, name, in_overall: g.in_overall, score, caveats, not_supported, vs_baseline }
         })
         .collect()
 }
@@ -979,6 +983,7 @@ mod tests {
         let headline = |caveats: &[&str]| HeadlineReport {
             key: "k".into(),
             name: "K".into(),
+            in_overall: true,
             score: Some(1.0),
             caveats: caveats.iter().map(|c| c.to_string()).collect(),
             not_supported: false,
@@ -1226,7 +1231,7 @@ mod tests {
                     }
                     None => RunScore::NotScored(NotScored::NotSupported { parts: vec![g.name.to_string()] }),
                 };
-                Headline { key: g.key.to_string(), name: g.name.to_string(), score }
+                Headline { key: g.key.to_string(), name: g.name.to_string(), in_overall: g.in_overall, score }
             })
             .collect();
         r
@@ -1248,8 +1253,15 @@ mod tests {
         assert_eq!((c0[4].as_str(), c1[4].as_str()), ("—", "—"));
         // Headlines: one per group in table order, baseline without a test, the other tested against it.
         let keys: Vec<&str> = r.groups[0].headlines.iter().map(|h| h.key.as_str()).collect();
-        assert_eq!(keys, ["compute", "raster", "ray"]);
+        assert_eq!(keys, ["compute", "raster", "ray", "vram"]);
         let (h0, h1) = (&r.groups[0].headlines, &r.groups[1].headlines);
+        // The runs here carry no VRAM headline (an older run): no score, not "not supported", outside the overall.
+        assert!(h0[3].score.is_none() && !h0[3].not_supported && !h0[3].in_overall);
+        assert!(h0[..3].iter().all(|h| h.in_overall));
+        // The table names the headline outside the overall score as such; the others keep their plain name.
+        let (_, table) = headline_table(&r).expect("a benchmark has a headline table");
+        let names: Vec<&str> = table.iter().map(|row| row[0].as_str()).collect();
+        assert_eq!(names, ["Compute", "Raster", "Ray tracing", "VRAM (not in the overall score)"]);
         assert!((h0[0].score.unwrap() - 10_000.0).abs() < 1e-9 && h0[0].vs_baseline.is_none());
         assert!((h1[0].score.unwrap() - 11_000.0).abs() < 1e-9);
         let w = h1[0].vs_baseline.expect("n=3 on both sides");

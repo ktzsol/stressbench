@@ -523,6 +523,7 @@ mod tests {
             g.headlines = vec![HeadlineReport {
                 key: "compute".into(),
                 name: "Compute".into(),
+                in_overall: true,
                 score: Some(10_000.0),
                 caveats: if i == 1 { vec!["errors".into()] } else { Vec::new() },
                 not_supported: false,
@@ -555,6 +556,7 @@ mod tests {
                 HeadlineReport {
                     key: "compute".into(),
                     name: "Compute".into(),
+                    in_overall: true,
                     score: Some(score),
                     caveats: Vec::new(),
                     not_supported: false,
@@ -563,9 +565,19 @@ mod tests {
                 HeadlineReport {
                     key: "ray".into(),
                     name: "Ray tracing".into(),
+                    in_overall: true,
                     score: None,
                     caveats: Vec::new(),
                     not_supported: true,
+                    vs_baseline: None,
+                },
+                HeadlineReport {
+                    key: "vram".into(),
+                    name: "VRAM".into(),
+                    in_overall: false,
+                    score: Some(score * 3.0),
+                    caveats: Vec::new(),
+                    not_supported: false,
                     vs_baseline: None,
                 },
             ];
@@ -577,6 +589,8 @@ mod tests {
             let out = render_bench_compare(&c, None, fmt, &meta());
             assert!(out.contains("Headline scores") && out.contains("Ray tracing") && out.contains("not supported"), "{out}");
             assert!(out.contains("11,000"), "{out}");
+            // The headline outside the overall score says so in the headline table, next to the group table's Score.
+            assert!(out.contains("VRAM (not in the overall score)") && out.contains("33,000"), "{out}");
             let plain = render_compare(&compare_report(None), Some(Ok(&reg)), fmt, &meta());
             assert!(!plain.contains("Headline scores"), "{plain}");
             assert!(plain.contains("Peak before regression (clock-normalised)"), "{plain}");
@@ -593,7 +607,7 @@ mod tests {
             let out = render_bench_compare(&c, Some(Ok(&bench_reg)), fmt, &meta());
             assert_eq!(out.matches(HEADING).count(), 1, "{out}");
             let tail = &out[out.find(HEADING).unwrap()..];
-            for name in ["Compute", "Raster", "Ray tracing"] {
+            for name in ["Compute", "Raster", "Ray tracing", "VRAM"] {
                 assert!(tail.contains(name), "{name} missing: {tail}");
             }
             assert!(tail.contains("regression") && tail.contains("skipped (not supported)"), "{tail}");
@@ -604,7 +618,8 @@ mod tests {
                 Format::Markdown => tail.matches("| Config |").count(),
                 Format::Html => tail.matches("<table").count(),
             };
-            assert_eq!(tables, 3, "{tail}");
+            assert_eq!(tables, 4, "{tail}");
+            // The regression section has no overall score or verdict, and no "not in the overall score" label either.
             assert!(!tail.to_lowercase().contains("overall"), "{tail}");
             // A benchmark section still adds nothing to the page above it.
             let head = &out[..out.find(HEADING).unwrap()];
@@ -627,7 +642,12 @@ mod tests {
             ci95_half: None,
             caveats,
         };
-        let h = |key: &str, name: &str, score| Headline { key: key.into(), name: name.into(), score };
+        let h = |key: &str, name: &str, score| Headline {
+            key: key.into(),
+            name: name.into(),
+            in_overall: key != "vram",
+            score,
+        };
         let run = |id: i64, label: &str, second: bool| store::BenchRun {
             run_id: id,
             label: Some(label.into()),
@@ -643,6 +663,7 @@ mod tests {
                         scored(500.0, Vec::new())
                     },
                 ),
+                h("vram", "VRAM", scored(30_000.0, Vec::new())),
             ],
         };
         store::BenchRegressionInput {
@@ -662,6 +683,7 @@ mod tests {
         c.groups[0].headlines = vec![store::compare::HeadlineReport {
             key: "compute".into(),
             name: "Compute".into(),
+            in_overall: true,
             score: Some(1.0),
             caveats: Vec::new(),
             not_supported: false,
@@ -689,6 +711,7 @@ mod tests {
         bench_c.groups[0].headlines = vec![store::compare::HeadlineReport {
             key: "compute".into(),
             name: "Compute".into(),
+            in_overall: true,
             score: Some(1.0),
             caveats: Vec::new(),
             not_supported: false,

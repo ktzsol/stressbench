@@ -129,7 +129,9 @@ mean (`95% CI`), the coefficient of variation (`CV`), min, max, and the change a
 - `--json` prints JSON instead of a table.
 - For a benchmark (`bench.*`) the summed throughput is masked ("mixed units") and a second table lists the headline
   scores: one row per headline, one column per group, and the change of each headline against the baseline. A headline
-  with a part the hardware cannot run reads "not supported". `--json` adds `headlines` to each group.
+  with a part the hardware cannot run reads "not supported". A headline that is not in the overall score (the VRAM
+  headline of `bench.gpu`) says so in its row label, "VRAM (not in the overall score)". `--json` adds `headlines` to
+  each group; each headline has an `in_overall` flag.
 
 ### What counts as the same configuration
 
@@ -175,9 +177,9 @@ change in throughput and in clock against the peak, and a verdict.
   (`amd.core<N>_active_clock` or `intel.core<N>_active_clock` telemetry, so AMD or Intel telemetry through PawnIO is
   required), averaged over each repeat. It needs a pinned run (`--pin` other than `none`), because the cores come from
   the recorded logical processor of each iteration. For `gpu.*` workloads it is the NVML clock of the stressed GPU: the
-  memory clock for `gpu.vram`, the graphics clock for the other `gpu.*` workloads. A core-clock throttle that slows
-  `gpu.vram` is not seen by its memory-clock reference, so check the graphics clock and limit flags in the run's
-  telemetry before trusting a `gpu.vram` same-clock verdict.
+  memory clock for `gpu.vram` and `gpu.bandwidth`, the graphics clock for the other `gpu.*` workloads. A core-clock
+  throttle that slows `gpu.vram` or `gpu.bandwidth` is not seen by its memory-clock reference, so check the graphics
+  clock and limit flags in the run's telemetry before trusting a same-clock verdict of either.
   For a `sys.*` run the run total has no reference clock; within-run drift uses the CPU role's effective clock
   (pinned runs) and the GPU role's NVML clock (see the sys section of the workloads reference).
 - **Clock held.** The clock counts as held when it is at most `--clock-tol-pct` percent below the peak's clock

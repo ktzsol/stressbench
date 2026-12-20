@@ -3,6 +3,18 @@
 All notable changes to Stressbench are documented here. The format follows Keep a Changelog
 (https://keepachangelog.com/en/1.1.0/) and the project uses Semantic Versioning.
 
+## [Unreleased]
+
+### Added
+
+- **VRAM bandwidth benchmark.** New workload `gpu.bandwidth` streams up to 1 GiB of VRAM in place and checks every
+  word; the GPU benchmark runs it as a fourth part with its own "VRAM" score. That score is not part of the overall
+  score, so overall scores and runs already stored stay comparable; the GPU benchmark now takes about 4 minutes.
+
+### Changed
+
+- **Ray tracing part description.** No longer says the part measures VRAM.
+
 ## [0.3.0] - 2026-12-13
 
 ### Upgrading from 0.2.x
@@ -399,6 +411,7 @@ First public release.
 - Scores are not comparable with Cinebench, 3DMark or other tools. Compare only runs made with Stressbench on the
   same options.
 
+[Unreleased]: https://github.com/ktzsol/stressbench/compare/v0.3.0...HEAD
 [0.3.0]: https://github.com/ktzsol/stressbench/releases/tag/v0.3.0
 [0.2.0]: https://github.com/ktzsol/stressbench/releases/tag/v0.2.0
 [0.1.1]: https://github.com/ktzsol/stressbench/releases/tag/v0.1.1

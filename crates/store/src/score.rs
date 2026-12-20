@@ -620,9 +620,11 @@ fn scored_from(repeat_scores: Vec<f64>, caveats: Vec<Caveat>) -> RunScore {
     RunScore::Scored { score, repeat_scores, ci95_half, caveats }
 }
 
-/// Overall score of a benchmark run: per repeat the geometric mean of that repeat's headline (group) scores, the mean
-/// over the usable repeats (those that contain every part) for the run. The first matching rule wins: another version,
-/// no summary, a part the hardware cannot run (no overall score then), no usable repeat, a part without a reference
+/// Overall score of a benchmark run: per repeat the geometric mean of the scores of the headlines (groups) that count in
+/// the overall (`BenchGroup::in_overall`), the mean over the usable repeats (those that contain every part of those
+/// groups) for the run. A headline outside the overall never changes it: a run without its parts, or one whose parts
+/// the hardware cannot run, keeps its overall score. The first matching rule wins: another version, no summary, a
+/// counted part the hardware cannot run (no overall score then), no usable repeat, a counted part without a reference
 /// row. The caveats are those of any run (see `bench_caveats`).
 fn evaluate_bench(
     refs: &'static [Reference],
@@ -636,11 +638,20 @@ fn evaluate_bench(
         return RunScore::NotScored(bench_no_reference(def.id, version, None));
     }
     let Some(summary) = summary else { return RunScore::NotScored(NotScored::Incomplete) };
-    let unsupported = unsupported_parts(def, summary);
+    let counted: Vec<&BenchGroup> = def.groups.iter().filter(|g| g.in_overall).collect();
+    let unsupported: Vec<&BenchPart> = unsupported_parts(def, summary)
+        .into_iter()
+        .filter(|p| counted.iter().any(|g| g.parts.contains(&p.key)))
+        .collect();
     if !unsupported.is_empty() {
         return RunScore::NotScored(not_supported(&unsupported));
     }
-    let all: Vec<&str> = def.parts.iter().map(|p| p.key).collect();
+    let all: Vec<&str> = def
+        .parts
+        .iter()
+        .map(|p| p.key)
+        .filter(|k| counted.iter().any(|g| g.parts.contains(k)))
+        .collect();
     let usable: Vec<&engine::RepeatSummary> =
         summary.repeats.iter().filter(|rep| all.iter().all(|k| part_ops(rep, k).is_some())).collect();
     if usable.is_empty() {
@@ -653,7 +664,7 @@ fn evaluate_bench(
         .iter()
         .filter_map(|rep| {
             let groups: Option<Vec<f64>> =
-                def.groups.iter().map(|g| repeat_group_score(refs, def, rep, g.parts)).collect();
+                counted.iter().map(|g| repeat_group_score(refs, def, rep, g.parts)).collect();
             analysis::score::geomean(&groups?)
         })
         .collect();
@@ -670,6 +681,8 @@ pub struct Headline {
     pub key: String,
     /// Display name of the group.
     pub name: String,
+    /// Whether the headline counts in the overall score (`BenchGroup::in_overall`).
+    pub in_overall: bool,
     /// The score of the group's parts together, or why there is none.
     pub score: RunScore,
 }
@@ -694,6 +707,18 @@ pub fn headline_compact(name: &str, score: Option<f64>, caveats: &[String], not_
     format!("{name} {value}")
 }
 
+/// What a headline outside the overall score says next to its value.
+pub const NOT_IN_OVERALL: &str = "not in the overall score";
+
+/// "" for a headline in the overall score, " (not in the overall score)" for one outside it.
+pub fn outside_overall_suffix(in_overall: bool) -> &'static str {
+    if in_overall {
+        ""
+    } else {
+        " (not in the overall score)"
+    }
+}
+
 /// What a headline, a part or a whole benchmark reads when the hardware cannot run it.
 pub const NOT_SUPPORTED: &str = "not supported";
 
@@ -716,10 +741,23 @@ pub fn all_parts_not_supported(parts: &[PartScore]) -> bool {
 /// The headline scores as one table cell: the compact forms joined with " · " ("Compute 10,120 · Raster 9,980 * ·
 /// Ray tracing n/s"); "not supported" when `all_not_supported`; "" for an empty slice.
 pub fn headlines_cell(headlines: &[Headline]) -> String {
-    if all_not_supported(headlines) {
+    cell_of(headlines.iter())
+}
+
+/// `headlines_cell` over the headlines that count in the overall score only (`Headline::in_overall`): the short
+/// form for a table cell with a fixed width. A headline outside the overall is shown elsewhere (hover, detail).
+pub fn overall_headlines_cell(headlines: &[Headline]) -> String {
+    cell_of(headlines.iter().filter(|h| h.in_overall))
+}
+
+/// The cell text of `headlines_cell` over any selection of headlines.
+fn cell_of<'a>(headlines: impl Iterator<Item = &'a Headline>) -> String {
+    let shown: Vec<&Headline> = headlines.collect();
+    let not_supported = |h: &&Headline| matches!(h.score, RunScore::NotScored(NotScored::NotSupported { .. }));
+    if !shown.is_empty() && shown.iter().all(not_supported) {
         return NOT_SUPPORTED.to_string();
     }
-    headlines.iter().map(Headline::compact).collect::<Vec<_>>().join(" · ")
+    shown.into_iter().map(Headline::compact).collect::<Vec<_>>().join(" · ")
 }
 
 /// The headline scores of a benchmark run, in group order; empty for any other workload. Each is the geometric mean of
@@ -765,7 +803,12 @@ pub fn headlines_json(
 }
 
 fn uniform_headlines(def: &BenchDef, score: RunScore) -> Vec<Headline> {
-    let headline = |g: &BenchGroup| Headline { key: g.key.to_string(), name: g.name.to_string(), score: score.clone() };
+    let headline = |g: &BenchGroup| Headline {
+        key: g.key.to_string(),
+        name: g.name.to_string(),
+        in_overall: g.in_overall,
+        score: score.clone(),
+    };
     def.groups.iter().map(headline).collect()
 }
 
@@ -788,6 +831,7 @@ fn headlines_in(
         .map(|g| Headline {
             key: g.key.to_string(),
             name: g.name.to_string(),
+            in_overall: g.in_overall,
             score: headline_score(refs, def, g, &unsupported, summary, &caveats),
         })
         .collect()
@@ -1895,14 +1939,32 @@ mod bench_tests {
     ];
     /// One part per group: the overall score equals phase A's flat geomean of the parts.
     static SINGLES: [BenchGroup; 3] = [
-        BenchGroup { key: "g1", name: "One", parts: &["one"] },
-        BenchGroup { key: "g2", name: "Two", parts: &["two"] },
-        BenchGroup { key: "g3", name: "Three", parts: &["three"] },
+        BenchGroup { key: "g1", name: "One", parts: &["one"], in_overall: true },
+        BenchGroup { key: "g2", name: "Two", parts: &["two"], in_overall: true },
+        BenchGroup { key: "g3", name: "Three", parts: &["three"], in_overall: true },
     ];
     /// Two groups: (one, two) and (three).
     static PAIRED: [BenchGroup; 2] = [
-        BenchGroup { key: "ab", name: "A and B", parts: &["one", "two"] },
-        BenchGroup { key: "c", name: "C", parts: &["three"] },
+        BenchGroup { key: "ab", name: "A and B", parts: &["one", "two"], in_overall: true },
+        BenchGroup { key: "c", name: "C", parts: &["three"], in_overall: true },
+    ];
+    /// Like SINGLES, but the headline of `three` is outside the overall score.
+    static OUTSIDE_ONE: [BenchGroup; 3] = [
+        BenchGroup { key: "g1", name: "One", parts: &["one"], in_overall: true },
+        BenchGroup { key: "g2", name: "Two", parts: &["two"], in_overall: true },
+        BenchGroup { key: "g3", name: "Three", parts: &["three"], in_overall: false },
+    ];
+    /// Only `one` counts in the overall score; the headlines of `two` and `three` are outside it.
+    static OUTSIDE_TWO: [BenchGroup; 3] = [
+        BenchGroup { key: "g1", name: "One", parts: &["one"], in_overall: true },
+        BenchGroup { key: "g2", name: "Two", parts: &["two"], in_overall: false },
+        BenchGroup { key: "g3", name: "Three", parts: &["three"], in_overall: false },
+    ];
+    /// `two` has no reference row (PARTS_MISSING) and is the headline outside the overall score.
+    static OUTSIDE_MISSING: [BenchGroup; 3] = [
+        BenchGroup { key: "g1", name: "One", parts: &["one"], in_overall: true },
+        BenchGroup { key: "g3", name: "Three", parts: &["three"], in_overall: true },
+        BenchGroup { key: "g2", name: "Two", parts: &["two"], in_overall: false },
     ];
     static DEF: BenchDef = BenchDef {
         id: "bench.t",
@@ -1929,6 +1991,33 @@ mod bench_tests {
         description: "T.",
         parts: &PARTS_MISSING,
         groups: &SINGLES,
+        forward_param: Some("device"),
+    };
+    static DEF_OUTSIDE_ONE: BenchDef = BenchDef {
+        id: "bench.t",
+        name: "T",
+        version: "1.0.0",
+        description: "T.",
+        parts: &PARTS,
+        groups: &OUTSIDE_ONE,
+        forward_param: Some("device"),
+    };
+    static DEF_OUTSIDE_TWO: BenchDef = BenchDef {
+        id: "bench.t",
+        name: "T",
+        version: "1.0.0",
+        description: "T.",
+        parts: &PARTS,
+        groups: &OUTSIDE_TWO,
+        forward_param: Some("device"),
+    };
+    static DEF_OUTSIDE_MISSING: BenchDef = BenchDef {
+        id: "bench.t",
+        name: "T",
+        version: "1.0.0",
+        description: "T.",
+        parts: &PARTS_MISSING,
+        groups: &OUTSIDE_MISSING,
         forward_param: Some("device"),
     };
 
@@ -2240,6 +2329,173 @@ mod bench_tests {
         assert!(matches!(heads(&DEF, Some(&spec()), Some(&sum))[2].score, RunScore::NotScored(NotScored::NotSupported { .. })));
     }
 
+    /// The overall score of a run whose counted parts are `one` and `two`: per repeat their geomean (repeat 0: 20000 and
+    /// 5000, repeat 1: 40000 and 20000), then the mean.
+    fn counted_overall() -> (f64, [f64; 2]) {
+        let (o0, o1) = ((2.0e4_f64 * 5.0e3).sqrt(), (4.0e4_f64 * 2.0e4).sqrt());
+        ((o0 + o1) / 2.0, [o0, o1])
+    }
+
+    fn assert_counted_overall(s: &RunScore) {
+        let (want, reps) = counted_overall();
+        let (score, got, _) = scored(s);
+        assert!((got[0] - reps[0]).abs() < 1e-6 && (got[1] - reps[1]).abs() < 1e-6, "{got:?}");
+        assert!((score - want).abs() < 1e-6, "{score}");
+    }
+
+    #[test]
+    fn a_run_without_the_part_of_a_headline_outside_the_overall_keeps_its_overall_score() {
+        let mut sum = two_repeats();
+        for r in &mut sum.repeats {
+            r.parts.retain(|p| p.part != "three");
+        }
+        let overall = eval(&DEF_OUTSIDE_ONE, "1.0.0", Some(&spec()), Some(&sum));
+        assert_counted_overall(&overall);
+        assert!(overall.caveats().is_empty(), "{:?}", overall.caveats());
+        let h = heads(&DEF_OUTSIDE_ONE, Some(&spec()), Some(&sum));
+        assert_eq!(h.iter().map(|h| (h.key.as_str(), h.in_overall)).collect::<Vec<_>>(), [("g1", true), ("g2", true), ("g3", false)]);
+        assert_eq!(h[2].score, RunScore::NotScored(NotScored::NoData));
+        assert_eq!(h[2].compact(), "Three —");
+        assert!(h[0].score.value().is_some() && h[1].score.value().is_some());
+    }
+
+    #[test]
+    fn a_skipped_part_of_a_headline_outside_the_overall_does_not_touch_the_overall_score() {
+        let mut older = two_repeats();
+        for r in &mut older.repeats {
+            r.parts.retain(|p| p.part != "three");
+        }
+        let without = scored(&eval(&DEF_OUTSIDE_ONE, "1.0.0", Some(&spec()), Some(&older)));
+        let sum = skipping(two_repeats(), &["three"]);
+        let overall = eval(&DEF_OUTSIDE_ONE, "1.0.0", Some(&spec()), Some(&sum));
+        assert_counted_overall(&overall);
+        // Exactly the value of the run that never had the part.
+        assert_eq!(scored(&overall), without);
+        assert!(overall.caveats().is_empty(), "{:?}", overall.caveats());
+        let h = heads(&DEF_OUTSIDE_ONE, Some(&spec()), Some(&sum));
+        assert_eq!(h[2].score, RunScore::NotScored(NotScored::NotSupported { parts: vec!["three".to_string()] }));
+        assert_eq!(h[2].compact(), "Three n/s");
+        assert!(!h[2].in_overall && h[0].score.value().is_some() && h[1].score.value().is_some());
+        // One headline not supported among scored ones is not "all not supported".
+        assert!(!all_not_supported(&h));
+        // The part list still flags the part.
+        let parts = part_scores_in(T_REFS, &DEF_OUTSIDE_ONE, "1.0.0", Some(&sum)).unwrap();
+        assert!(parts.iter().any(|p| p.key == "three" && p.not_supported));
+    }
+
+    #[test]
+    fn a_headline_outside_the_overall_never_moves_it() {
+        let mut older = two_repeats();
+        for r in &mut older.repeats {
+            r.parts.retain(|p| p.part != "three");
+        }
+        let without = scored(&eval(&DEF_OUTSIDE_ONE, "1.0.0", Some(&spec()), Some(&older)));
+        let all = two_repeats();
+        let overall = eval(&DEF_OUTSIDE_ONE, "1.0.0", Some(&spec()), Some(&all));
+        assert_counted_overall(&overall);
+        assert_eq!(scored(&overall), without);
+        let h = heads(&DEF_OUTSIDE_ONE, Some(&spec()), Some(&all));
+        let (three, reps, _) = scored(&h[2].score);
+        assert!(!h[2].in_overall && (three - 2.5e4).abs() < 1e-6 && (reps[0] - 4.0e4).abs() < 1e-6, "{three}");
+        // A very different value of the outside part leaves the overall exactly where it was.
+        let mut other = two_repeats();
+        for r in &mut other.repeats {
+            r.parts.iter_mut().filter(|p| p.part == "three").for_each(|p| p.ops_per_sec = 1.0e9);
+        }
+        assert_eq!(scored(&eval(&DEF_OUTSIDE_ONE, "1.0.0", Some(&spec()), Some(&other))), without);
+        // A repeat that lacks only the outside part is still usable for the overall.
+        let mut partial = two_repeats();
+        partial.repeats[1].parts.retain(|p| p.part != "three");
+        assert_eq!(scored(&eval(&DEF_OUTSIDE_ONE, "1.0.0", Some(&spec()), Some(&partial))), without);
+        // The run-level caveats still mark every score, the overall included.
+        let mut sum = two_repeats();
+        sum.errors = 1;
+        assert_eq!(eval(&DEF_OUTSIDE_ONE, "1.0.0", Some(&spec()), Some(&sum)).caveats(), [Caveat::Errors]);
+    }
+
+    #[test]
+    fn a_counted_part_skipped_still_leaves_no_overall_and_names_only_counted_parts() {
+        let sum = skipping(two_repeats(), &["two"]);
+        let overall = eval(&DEF_OUTSIDE_ONE, "1.0.0", Some(&spec()), Some(&sum));
+        assert_eq!(overall, RunScore::NotScored(NotScored::NotSupported { parts: vec!["two".to_string()] }));
+        // With the outside part skipped as well it is still named alone.
+        let sum = skipping(two_repeats(), &["three", "two"]);
+        let overall = eval(&DEF_OUTSIDE_ONE, "1.0.0", Some(&spec()), Some(&sum));
+        assert_eq!(overall, RunScore::NotScored(NotScored::NotSupported { parts: vec!["two".to_string()] }));
+        let h = heads(&DEF_OUTSIDE_ONE, Some(&spec()), Some(&sum));
+        assert!(matches!(h[1].score, RunScore::NotScored(NotScored::NotSupported { .. })));
+        assert!(matches!(h[2].score, RunScore::NotScored(NotScored::NotSupported { .. })));
+        assert!(h[0].score.value().is_some());
+    }
+
+    #[test]
+    fn any_number_of_headlines_can_be_outside_the_overall() {
+        // Only `one` counts: its score alone is the overall (repeat 0: 20000, repeat 1: 40000).
+        let all = two_repeats();
+        let overall = eval(&DEF_OUTSIDE_TWO, "1.0.0", Some(&spec()), Some(&all));
+        let (score, reps, _) = scored(&overall);
+        assert!((reps[0] - 2.0e4).abs() < 1e-6 && (reps[1] - 4.0e4).abs() < 1e-6 && (score - 3.0e4).abs() < 1e-6, "{reps:?}");
+        let h = heads(&DEF_OUTSIDE_TWO, Some(&spec()), Some(&all));
+        assert_eq!(h.iter().map(|h| h.in_overall).collect::<Vec<_>>(), [true, false, false]);
+        assert!(h.iter().all(|h| h.score.value().is_some()));
+        // Neither outside part present: the overall is the same, both headlines have no data.
+        let mut older = two_repeats();
+        for r in &mut older.repeats {
+            r.parts.retain(|p| p.part == "one");
+        }
+        assert_eq!(scored(&eval(&DEF_OUTSIDE_TWO, "1.0.0", Some(&spec()), Some(&older))), scored(&overall));
+        let h = heads(&DEF_OUTSIDE_TWO, Some(&spec()), Some(&older));
+        assert!(h[1..].iter().all(|h| h.score == RunScore::NotScored(NotScored::NoData)));
+        // Both skipped: the overall is the same, both headlines are not supported.
+        let sum = skipping(two_repeats(), &["two", "three"]);
+        assert_eq!(scored(&eval(&DEF_OUTSIDE_TWO, "1.0.0", Some(&spec()), Some(&sum))), scored(&overall));
+        let h = heads(&DEF_OUTSIDE_TWO, Some(&spec()), Some(&sum));
+        assert!(h[1..].iter().all(|h| matches!(h.score, RunScore::NotScored(NotScored::NotSupported { .. }))));
+        // The counted part skipped: no overall.
+        let sum = skipping(two_repeats(), &["one"]);
+        assert_eq!(
+            eval(&DEF_OUTSIDE_TWO, "1.0.0", Some(&spec()), Some(&sum)),
+            RunScore::NotScored(NotScored::NotSupported { parts: vec!["one".to_string()] })
+        );
+    }
+
+    #[test]
+    fn a_headline_outside_the_overall_without_a_reference_row_leaves_the_overall_scored() {
+        // Counted: one (row) and three (row); outside: two (no row).
+        let sum = two_repeats();
+        let overall = eval(&DEF_OUTSIDE_MISSING, "1.0.0", Some(&spec()), Some(&sum));
+        // Repeat 0: one 20000, three 40000; repeat 1: 40000, 10000.
+        let (o0, o1) = ((2.0e4_f64 * 4.0e4).sqrt(), (4.0e4_f64 * 1.0e4).sqrt());
+        let (score, reps, _) = scored(&overall);
+        assert!((reps[0] - o0).abs() < 1e-6 && (reps[1] - o1).abs() < 1e-6 && (score - (o0 + o1) / 2.0).abs() < 1e-6);
+        let h = heads(&DEF_OUTSIDE_MISSING, Some(&spec()), Some(&sum));
+        assert_eq!(
+            h[2].score,
+            RunScore::NotScored(NotScored::NoReference {
+                workload_id: "bench.t".into(),
+                version: "1.0.0".into(),
+                variant: Some("part two".into())
+            })
+        );
+        assert!(!h[2].in_overall && h[0].score.value().is_some() && h[1].score.value().is_some());
+    }
+
+    #[test]
+    fn the_suffix_of_a_headline_outside_the_overall() {
+        assert_eq!(outside_overall_suffix(true), "");
+        assert_eq!(outside_overall_suffix(false), format!(" ({NOT_IN_OVERALL})"));
+        assert_eq!(NOT_IN_OVERALL, "not in the overall score");
+        // The real GPU benchmark: only the VRAM headline is outside.
+        let h = headlines_json("bench.gpu", "1.0.0", None, None, None);
+        assert_eq!(
+            h.iter().map(|h| (h.key.as_str(), h.in_overall)).collect::<Vec<_>>(),
+            [("compute", true), ("raster", true), ("ray", true), ("vram", false)]
+        );
+        // The uniform paths (another version, no summary) carry the flag too.
+        let h = headlines_json("bench.gpu", "0.1.0", None, None, None);
+        assert_eq!(h.iter().map(|h| h.in_overall).collect::<Vec<_>>(), [true, true, true, false]);
+    }
+
     #[test]
     fn headlines_share_the_run_caveats_and_the_rules_of_the_overall_score() {
         let mut sum = two_repeats();
@@ -2313,7 +2569,12 @@ mod bench_tests {
 
     #[test]
     fn headlines_cell_and_all_not_supported() {
-        let head = |name: &str, score: RunScore| Headline { key: name.to_lowercase(), name: name.to_string(), score };
+        let head = |name: &str, score: RunScore| Headline {
+            key: name.to_lowercase(),
+            name: name.to_string(),
+            in_overall: true,
+            score,
+        };
         let scored = |v: f64, caveats: Vec<Caveat>| {
             RunScore::Scored { score: v, repeat_scores: vec![v], ci95_half: None, caveats }
         };
@@ -2337,6 +2598,33 @@ mod bench_tests {
         let mixed = [head("Compute", ns("Compute")), head("Raster", RunScore::NotScored(NotScored::NoData))];
         assert!(!all_not_supported(&mixed));
         assert_eq!(headlines_cell(&mixed), "Compute n/s · Raster —");
+    }
+
+    #[test]
+    fn overall_headlines_cell_leaves_out_the_headlines_outside_the_overall_score() {
+        let head = |name: &str, in_overall: bool, score: RunScore| Headline {
+            key: name.to_lowercase(),
+            name: name.to_string(),
+            in_overall,
+            score,
+        };
+        let scored = |v: f64| RunScore::Scored { score: v, repeat_scores: vec![v], ci95_half: None, caveats: vec![] };
+        let ns = |p: &str| RunScore::NotScored(NotScored::NotSupported { parts: vec![p.to_string()] });
+        // Every headline in the overall: the same as `headlines_cell`.
+        let all = [head("Compute", true, scored(10_120.0)), head("Raster", true, ns("Raster"))];
+        assert_eq!(overall_headlines_cell(&all), headlines_cell(&all));
+        assert_eq!(overall_headlines_cell(&all), "Compute 10,120 · Raster n/s");
+        // One outside: the same as `headlines_cell` of the others.
+        let with_outside = [all[0].clone(), all[1].clone(), head("VRAM", false, scored(10_200.0))];
+        assert_eq!(overall_headlines_cell(&with_outside), headlines_cell(&all));
+        assert_eq!(headlines_cell(&with_outside), "Compute 10,120 · Raster n/s · VRAM 10,200");
+        // The "not supported" rule applies to the headlines that are shown.
+        let outside_scored = [head("Compute", true, ns("Compute")), head("VRAM", false, scored(10_200.0))];
+        assert_eq!(overall_headlines_cell(&outside_scored), NOT_SUPPORTED);
+        // Only headlines outside the overall, or none: the same as an empty slice.
+        let only_outside = [head("VRAM", false, scored(10_200.0)), head("Other", false, ns("Other"))];
+        assert_eq!(overall_headlines_cell(&only_outside), headlines_cell(&[]));
+        assert_eq!(overall_headlines_cell(&[]), "");
     }
 
     #[test]

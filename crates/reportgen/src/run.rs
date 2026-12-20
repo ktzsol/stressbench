@@ -541,7 +541,11 @@ fn bench_blocks(row: &store::RunRow, summary_json: Option<&str>) -> Vec<Block> {
         b.push(Block::Para(store::score::BENCH_NOT_SUPPORTED.into()));
         return b;
     }
-    b.push(Block::KeyValues(row.headlines.iter().map(|h| (h.name.clone(), text(&h.score))).collect()));
+    // A headline outside the overall score (shown on this page as the run's Score) says so in its label.
+    let label = |h: &store::score::Headline| {
+        format!("{}{}", h.name, store::score::outside_overall_suffix(h.in_overall))
+    };
+    b.push(Block::KeyValues(row.headlines.iter().map(|h| (label(h), text(&h.score))).collect()));
     if let Some(parts) = parts {
         let head = ["part", "throughput", "score"].map(String::from).to_vec();
         let rows: Vec<Vec<String>> = parts
@@ -1215,12 +1219,16 @@ mod tests {
             None,
             r.detail.summary_json.as_deref(),
         );
-        assert_eq!(r.detail.row.headlines.len(), 3);
+        assert_eq!(r.detail.row.headlines.len(), 4);
         assert!(matches!(r.detail.row.headlines[2].score, RunScore::NotScored(NotScored::NotSupported { .. })));
+        // The VRAM headline has no data (a run stored before it existed) and is outside the overall score.
+        assert!(matches!(r.detail.row.headlines[3].score, RunScore::NotScored(NotScored::NoData)));
         let md = crate::render_run(&r, crate::Format::Markdown, &crate::Meta::now());
         let at = |needle: &str| md.find(needle).unwrap_or_else(|| panic!("no `{needle}` in {md}"));
         assert!(at("Headline scores") < at("Parts") && at("Parts") < at("| repeat |"), "{md}");
         assert!(md.contains("Ray tracing") && md.contains("not supported"), "{md}");
+        assert!(md.contains("VRAM (not in the overall score)"), "{md}");
+        assert_eq!(md.matches(store::score::NOT_IN_OVERALL).count(), 1, "{md}");
         assert!(!md.contains("clock MHz") && !md.contains("ops/MHz"), "{md}");
         // A run that is not a benchmark has no such section.
         let plain = rated_run("cpu.mock", "{}", &[1.0, 2.0]);

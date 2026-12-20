@@ -4,8 +4,8 @@
 //! The reference clock is `{amd|intel}.core{N}_active_clock` of the cores the workload actually ran on. ALL knowledge
 //! of which channel is "the clock" lives in [`ref_clock_channel_core`] and [`reference_clock`]; they are the swap point
 //! for a future requested-clock (CPPC) channel. GPU runs (`gpu.*` workloads) bypass both: their reference clock is the
-//! stressed GPU's NVML clock chosen by [`gpu_clock_suffix`] (`mem_clock` for gpu.vram, `graphics_clock` otherwise),
-//! found via the run's `devices_json` ([`reference_clock_gpu`]).
+//! stressed GPU's NVML clock chosen by [`gpu_clock_suffix`] (`mem_clock` for gpu.vram and gpu.bandwidth,
+//! `graphics_clock` otherwise), found via the run's `devices_json` ([`reference_clock_gpu`]).
 
 use crate::compare::{CompareError, CompareNote, CompareRequest, Loaded, MIXED_UNITS, common_ops_unit, one_unit};
 use crate::core_map::{CoreMap, CoreMapScan};
@@ -670,17 +670,18 @@ impl RepeatClockScan {
     }
 }
 
-/// NVML channel suffix of the reference clock for a `gpu.*` workload: `"mem_clock"` for exactly `"gpu.vram"`,
-/// `"graphics_clock"` for every other id (incl. plugin ids `gpu.<vendor>.<name>`).
-// Changing this output? Bump DERIVED_VERSION (lib.rs).
+/// NVML channel suffix of the reference clock for a `gpu.*` workload: `"mem_clock"` for exactly `"gpu.vram"` and
+/// `"gpu.bandwidth"`, `"graphics_clock"` for every other id (incl. `"bench.gpu"` and plugin ids `gpu.<vendor>.<name>`).
+// Changing this output? Bump DERIVED_VERSION (lib.rs). Not bumped for `gpu.bandwidth`: no released build stored a run of
+// it, so no stored derived value changes.
 pub fn gpu_clock_suffix(workload_id: &str) -> &'static str {
-    if workload_id == "gpu.vram" { "mem_clock" } else { "graphics_clock" }
+    if matches!(workload_id, "gpu.vram" | "gpu.bandwidth") { "mem_clock" } else { "graphics_clock" }
 }
 
-/// Human name of the reference clock for a workload id, for warnings: `"memory clock"` for `"gpu.vram"`,
-/// `"graphics clock"` for other `gpu.*` ids, `"effective clock"` otherwise.
+/// Human name of the reference clock for a workload id, for warnings: `"memory clock"` for `"gpu.vram"` and
+/// `"gpu.bandwidth"`, `"graphics clock"` for other `gpu.*` ids, `"effective clock"` otherwise.
 pub fn reference_clock_name(workload_id: &str) -> &'static str {
-    if workload_id == "gpu.vram" {
+    if matches!(workload_id, "gpu.vram" | "gpu.bandwidth") {
         "memory clock"
     } else if is_gpu_workload(workload_id) {
         "graphics clock"
@@ -1240,6 +1241,17 @@ mod tests {
     use super::*;
     use std::collections::BTreeSet;
 
+    #[test]
+    fn the_reference_clock_of_each_gpu_workload() {
+        for id in ["gpu.vram", "gpu.bandwidth"] {
+            assert_eq!((gpu_clock_suffix(id), reference_clock_name(id)), ("mem_clock", "memory clock"), "{id}");
+        }
+        for id in ["bench.gpu", "gpu.compute", "gpu.raster", "gpu.ray", "gpu.pcie", "gpu.acme.x"] {
+            assert_eq!((gpu_clock_suffix(id), reference_clock_name(id)), ("graphics_clock", "graphics clock"), "{id}");
+        }
+        assert_eq!(reference_clock_name("cpu.heat"), "effective clock");
+    }
+
     // ---- Oracle: the pre-M10a1 algorithm, pasted verbatim (ivs buffer, BTreeSet per tick, BTreeMap clocks). ----
     struct OldWindow {
         start: i64,
@@ -1651,7 +1663,7 @@ mod tests {
     }
 
     fn bench_run(id: RunId, label: &str, single: RunScore, multi: RunScore) -> BenchRun {
-        let h = |key: &str, name: &str, score| Headline { key: key.into(), name: name.into(), score };
+        let h = |key: &str, name: &str, score| Headline { key: key.into(), name: name.into(), in_overall: true, score };
         BenchRun {
             run_id: id,
             label: Some(label.into()),

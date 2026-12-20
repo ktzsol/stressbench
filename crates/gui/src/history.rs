@@ -153,18 +153,30 @@ pub fn row_passed(row: &RunRow, summary: Option<&engine::RunSummary>) -> bool {
         && !store::score::all_not_supported(&row.headlines)
 }
 
-/// The Score cell of a run and its hover. A benchmark shows its headline scores (`headlines_cell`) and the hover lists
-/// one line per headline, then the overall score when there is one; any other run shows its score.
+/// The Score cell of a run and its hover. A benchmark's cell lists the headlines that count in the overall score
+/// (`overall_headlines_cell`). The hover has one line per headline, then the overall score when there is one; a
+/// headline outside the overall score shows its value and `outside_overall_suffix` there. Any other run shows its
+/// score.
 fn score_cell(r: &RunRow) -> (String, String) {
     if r.headlines.is_empty() {
         return (r.score.cell(), crate::monitor::score_parts(&r.score).2);
     }
-    let mut lines: Vec<String> =
-        r.headlines.iter().map(|h| format!("{}: {}", h.name, crate::monitor::score_parts(&h.score).2)).collect();
+    let mut lines: Vec<String> = r
+        .headlines
+        .iter()
+        .map(|h| {
+            let hover = crate::monitor::score_parts(&h.score).2;
+            if h.in_overall {
+                format!("{}: {hover}", h.name)
+            } else {
+                format!("{}{}: {hover}", h.compact(), store::score::outside_overall_suffix(false))
+            }
+        })
+        .collect();
     if matches!(r.score, store::score::RunScore::Scored { .. }) {
         lines.push(format!("Overall: {}", r.score.cell()));
     }
-    (store::score::headlines_cell(&r.headlines), lines.join("\n"))
+    (store::score::overall_headlines_cell(&r.headlines), lines.join("\n"))
 }
 
 /// "YYYY-MM-DD HH:MM" in local time from an RFC 3339 string; falls back to the first 16 characters with 'T' as ' '.
@@ -2162,7 +2174,46 @@ mod tests {
     }
 
     fn headline(name: &str, score: store::score::RunScore) -> store::score::Headline {
-        store::score::Headline { key: name.to_lowercase(), name: name.into(), score }
+        store::score::Headline { key: name.to_lowercase(), name: name.into(), in_overall: name != "VRAM", score }
+    }
+
+    #[test]
+    fn the_hover_of_a_headline_outside_the_overall_score_says_so() {
+        let r = bench_row(
+            vec![headline("Compute", scored_with(10_120.0, Vec::new())), headline("VRAM", scored_with(10_200.0, Vec::new()))],
+            scored_with(10_120.0, Vec::new()),
+        );
+        let (cell, hover) = score_cell(&r);
+        // The cell lists only the headlines in the overall score; the hover line of the VRAM headline carries its value
+        // and the suffix, the others do not.
+        assert_eq!(cell, "Compute 10,120");
+        let lines: Vec<&str> = hover.lines().collect();
+        let vram = lines.iter().find(|l| l.starts_with("VRAM ")).expect("a VRAM line");
+        assert!(vram.starts_with("VRAM 10,200 (not in the overall score): "), "{hover}");
+        assert!(lines.iter().filter(|l| l.contains("not in the overall score")).count() == 1, "{hover}");
+        assert!(lines.iter().any(|l| l.starts_with("Compute: ")), "{hover}");
+        assert!(hover.contains("Overall: 10,120"), "{hover}");
+        // A caveat makes the detail several lines: the suffix is still on the line that starts with the headline.
+        let caveat = scored_with(10_200.0, vec![store::score::Caveat::Errors]);
+        let r = bench_row(
+            vec![headline("Compute", scored_with(10_120.0, Vec::new())), headline("VRAM", caveat)],
+            scored_with(10_120.0, Vec::new()),
+        );
+        let (cell, hover) = score_cell(&r);
+        assert_eq!(cell, "Compute 10,120");
+        assert!(crate::monitor::score_parts(&r.headlines[1].score).2.contains('\n'), "the detail is multi-line");
+        let lines: Vec<&str> = hover.lines().collect();
+        let vram = lines.iter().find(|l| l.starts_with("VRAM ")).expect("a VRAM line");
+        assert!(vram.starts_with("VRAM 10,200 * (not in the overall score): "), "{hover}");
+        assert_eq!(lines.iter().filter(|l| l.contains("not in the overall score")).count(), 1, "{hover}");
+        // Not supported, too.
+        let r = bench_row(vec![headline("VRAM", unsupported(&["VRAM bandwidth"]))], unsupported(&["VRAM bandwidth"]));
+        let (cell, hover) = score_cell(&r);
+        assert_eq!(cell, "");
+        assert!(hover.starts_with("VRAM n/s (not in the overall score): "), "{hover}");
+        // No score at all.
+        let r = bench_row(vec![headline("VRAM", store::score::RunScore::NotScored(store::score::NotScored::NoData))], unsupported(&["x"]));
+        assert!(score_cell(&r).1.starts_with("VRAM — (not in the overall score): "), "{}", score_cell(&r).1);
     }
 
     #[test]
@@ -2240,12 +2291,18 @@ mod tests {
         assert!(lines.iter().any(|l| l == store::score::CAVEAT_LEGEND), "{lines:?}");
     }
 
-    /// The worst realistic benchmark cell: three headlines, each scored 10,120 and carrying a caveat.
+    /// The worst realistic benchmark cell: the four GPU headlines, each scored 10,120 and carrying a caveat. The VRAM
+    /// headline is outside the overall score, so the list cell shows the other three.
     fn worst_bench_row() -> RunRow {
         use store::score::Caveat;
         let scored = || scored_with(10_120.0, vec![Caveat::Errors]);
         bench_row(
-            vec![headline("Compute", scored()), headline("Raster", scored()), headline("Ray tracing", scored())],
+            vec![
+                headline("Compute", scored()),
+                headline("Raster", scored()),
+                headline("Ray tracing", scored()),
+                headline("VRAM", scored()),
+            ],
             scored(),
         )
     }
@@ -2280,7 +2337,7 @@ mod tests {
 
     #[test]
     fn the_worst_benchmark_cell_fits_the_score_and_throughput_columns() {
-        let text = store::score::headlines_cell(&worst_bench_row().headlines);
+        let text = score_cell(&worst_bench_row()).0;
         assert_eq!(text, "Compute 10,120 * · Raster 10,120 * · Ray tracing 10,120 *");
         let ctx = egui::Context::default();
         crate::fonts::install(&ctx);
@@ -2302,7 +2359,7 @@ mod tests {
     #[test]
     fn benchmark_row_score_spans_score_and_throughput() {
         let r = worst_bench_row();
-        let cell = store::score::headlines_cell(&r.headlines);
+        let cell = score_cell(&r).0;
         let mut h = HistoryView::new();
         h.texts = vec![RowText::new(&r, false)];
         h.rows = vec![r];

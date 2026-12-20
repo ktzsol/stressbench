@@ -947,6 +947,7 @@ mod tests {
         store::compare::HeadlineReport {
             key: name.to_lowercase(),
             name: name.into(),
+            in_overall: name != "VRAM",
             score,
             caveats: caveats.iter().map(|c| c.to_string()).collect(),
             not_supported,
@@ -954,7 +955,7 @@ mod tests {
         }
     }
 
-    /// A two-group `bench.gpu` report: the first group has all three headlines, the second cannot run the last one.
+    /// A two-group `bench.gpu` report: the first group has all its headlines, the second cannot run Raster.
     fn bench_report() -> CompareReport {
         let mut r = thermal_report();
         r.workload_id = "bench.gpu".into();
@@ -963,11 +964,19 @@ mod tests {
         r.groups[0].ops_unit = store::compare::MIXED_UNITS.into();
         let mut b = r.groups[0].clone();
         r.groups[0].headlines =
-            vec![head("Compute", Some(1000.0), &[], false), head("Raster", Some(2000.0), &["errors"], false)];
+            vec![
+                head("Compute", Some(1000.0), &[], false),
+                head("Raster", Some(2000.0), &["errors"], false),
+                head("VRAM", Some(3000.0), &[], false),
+            ];
         b.group.label = Some("b".into());
         b.group.name = "b".into();
         b.group.run_ids = vec![8];
-        b.headlines = vec![head("Compute", Some(1100.0), &[], false), head("Raster", None, &[], true)];
+        b.headlines = vec![
+            head("Compute", Some(1100.0), &[], false),
+            head("Raster", None, &[], true),
+            head("VRAM", Some(3100.0), &[], false),
+        ];
         r.groups.push(b);
         r
     }
@@ -978,6 +987,8 @@ mod tests {
         let lines = crate::monitor::test_text::rendered_lines(1400.0, |ui| report_ui(ui, &r, &[]));
         let has = |t: &str| lines.iter().any(|l| l == t);
         assert!(has("Headline") && has("Compute") && has("Raster"), "{lines:?}");
+        // The headline outside the overall score (the table also has a Score column) says so in its label.
+        assert!(has("VRAM (not in the overall score)") && !has("VRAM"), "{lines:?}");
         assert!(has("a") && has("b"), "{lines:?}");
         assert!(has(store::score::NOT_SUPPORTED), "{lines:?}");
         assert!(has("vs baseline (b)"), "{lines:?}");
@@ -1030,7 +1041,7 @@ mod tests {
             ci95_half: None,
             caveats: Vec::new(),
         };
-        let h = |key: &str, name: &str, score| Headline { key: key.into(), name: name.into(), score };
+        let h = |key: &str, name: &str, score| Headline { key: key.into(), name: name.into(), in_overall: true, score };
         let runs = labels
             .iter()
             .enumerate()

@@ -517,6 +517,50 @@ fn run_failing_bench(stop_on_error: bool) -> (String, engine::RunSummary) {
     (status, summary)
 }
 
+/// A real `bench.gpu` run (one repeat, the spec the Bench page builds otherwise) into a temporary store: the VRAM
+/// headline is stored outside the overall score, and the overall score is there. Needs a GPU and runs about 2 minutes.
+#[test]
+#[ignore = "needs a GPU; about 2 minutes"]
+fn a_real_gpu_benchmark_stores_the_vram_headline_outside_the_overall() {
+    use store::score::{NotScored, RunScore};
+    let def = analysis::bench::bench_def("bench.gpu").expect("bench.gpu");
+    let mut ctrl = RunController::new(default_registry().unwrap());
+    let mut s = RunSpec::new(def.id, Mode::Bench);
+    s.repeats = 1;
+    s.duration = Duration::from_secs(analysis::bench::run_duration_secs(def));
+    s.params = serde_json::json!({});
+    let path = temp_db();
+    let started = Instant::now();
+    ctrl.start_with(s, &store_opts(Some(&path))).expect("the one-repeat spec is accepted");
+    wait_idle(&mut ctrl, Duration::from_secs(600));
+    let elapsed = started.elapsed();
+    let live = ctrl.live().unwrap();
+    let StoreStatus::Stored(id) = lock_live(&live).store.clone() else { panic!("the run was not stored") };
+    drop(live);
+    drop(ctrl);
+    let st = store::Store::open(&path).unwrap();
+    let detail = st.get_run(id).unwrap();
+    let summary: engine::RunSummary = serde_json::from_str(detail.summary_json.as_deref().unwrap()).unwrap();
+    let row = st.list_runs(0).unwrap().into_iter().find(|r| r.id == id).expect("the run row");
+    drop(st);
+    remove_db(&path);
+    eprintln!("real bench.gpu run: {:.1} s wall, status {:?}", elapsed.as_secs_f64(), summary.status);
+    for h in &row.headlines {
+        eprintln!("  {} (in overall: {}): {}", h.name, h.in_overall, h.compact());
+    }
+    eprintln!("  overall: {}", row.score.text());
+    assert_eq!(row.headlines.len(), 4, "{:?}", row.headlines);
+    let vram = row.headlines.iter().find(|h| h.key == "vram").expect("a VRAM headline");
+    assert!(!vram.in_overall && row.headlines.iter().filter(|h| !h.in_overall).count() == 1);
+    for h in &row.headlines {
+        let supported = !matches!(h.score, RunScore::NotScored(NotScored::NotSupported { .. }));
+        assert!(!supported || matches!(h.score, RunScore::Scored { .. }), "{} is not scored: {:?}", h.name, h.score);
+    }
+    assert!(matches!(row.score, RunScore::Scored { .. }), "overall: {:?}", row.score);
+    assert_eq!((summary.errors, summary.hw_errors), (0, 0));
+    assert_eq!(summary.status, RunStatus::Completed);
+}
+
 #[test]
 fn a_benchmark_stopped_on_error_is_stored_as_failed_naming_the_error() {
     let (status, summary) = run_failing_bench(true);
