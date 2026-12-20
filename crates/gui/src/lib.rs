@@ -2,6 +2,7 @@
 #![forbid(unsafe_code)]
 
 pub mod app;
+pub mod app_icon;
 pub mod args;
 pub(crate) mod bench_view;
 pub mod bundles;

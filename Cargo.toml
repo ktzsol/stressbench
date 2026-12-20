@@ -55,3 +55,4 @@ reportgen = { path = "crates/reportgen" }
 suite = { path = "crates/suite" }
 eframe = { version = "0.37.0", default-features = false, features = ["glow"] }
 egui_plot = "0.38.0"
+image = { version = "0.25.10", default-features = false, features = ["png"] }

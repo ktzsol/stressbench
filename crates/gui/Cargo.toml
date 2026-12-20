@@ -28,6 +28,7 @@ jsonschema.workspace = true
 chrono.workspace = true
 suite.workspace = true
 uuid.workspace = true
+image.workspace = true
 [build-dependencies]
 embed-manifest.workspace = true
 embed-resource.workspace = true
