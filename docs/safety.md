@@ -87,8 +87,11 @@ are kept in `gui-settings.json`.
 
 ### Benchmarks
 
-`stressbench bench` and the GUI Bench page take no abort limits and no `--stop-on-error`: a benchmark has fixed settings,
-and in bench mode a run does not stop at the first verification error by default. A benchmark loads the hardware at
+`stressbench bench` takes no abort limits and no `--stop-on-error`: a benchmark has fixed settings, and the run goes
+to the end and counts the errors. The GUI Bench page takes no abort limits either, but it has a **Stop on error**
+checkbox, on by default. With it on, the benchmark ends at the first error (a failed result check, a workload error or
+a counted hardware error) and is saved as Failed, with a failure that names the error ("Stopped on error: ..."). With
+it off, the benchmark runs to the end like the CLI one. A benchmark loads the hardware at
 full load for several minutes (about 3 to 4.5 minutes, depending on the benchmark; see [benchmarks.md](benchmarks.md)),
 and nothing stops it on a temperature or power reading. Watch the temperatures yourself, or first run a stress test
 with abort limits on the same machine.

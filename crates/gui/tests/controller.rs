@@ -2,8 +2,12 @@ use engine::{Pinning, RunSpec, RunStatus};
 use gui::controller::{HwErrorsChoice, RunController, RunOptions, TelemetryChoice, default_registry, lock_live};
 use gui::live::{LiveStatus, StoreStatus};
 use gui::suite_run::lock_suite;
+use std::sync::Arc;
 use std::time::{Duration, Instant};
-use workload_api::Mode;
+use workload_api::{
+    CONTRACT_VERSION, Descriptor, ErrorKind, IterationResult, Mode, Requirements, VerifyLevel, VerifyOutcome,
+    WlError, WorkerCtx, Workload, WorkloadClass, WorkloadFactory,
+};
 
 fn spec(mode: Mode, secs: u64, repeats: Option<u32>) -> RunSpec {
     let mut s = RunSpec::new("cpu.clock", mode);
@@ -442,4 +446,95 @@ fn suite_shutdown_finishes_the_stored_suite() {
     assert_eq!(s.get_suite(id).unwrap().status.as_deref(), Some("cancelled"));
     drop(s);
     remove_db(&path);
+}
+
+// ---- "Stop on error" of the Bench page ----
+
+/// A workload whose result check fails after every iteration.
+struct VerifyFails;
+
+impl WorkloadFactory for VerifyFails {
+    fn descriptor(&self) -> Descriptor {
+        Descriptor {
+            id: "test.verify-fails".into(),
+            version: "1.0.0".into(),
+            class: WorkloadClass::Cpu,
+            name: "verify fails".into(),
+            description: "a result check that always fails".into(),
+            stresses: Vec::new(),
+            params_schema: serde_json::json!({"type": "object", "additionalProperties": false, "properties": {}}),
+            default_params: serde_json::json!({}),
+            ops_unit: "ops".into(),
+            requirements: Requirements::default(),
+            contract_version: CONTRACT_VERSION,
+        }
+    }
+    fn create(&self) -> Box<dyn Workload> {
+        Box::new(VerifyFailsWl)
+    }
+}
+
+struct VerifyFailsWl;
+
+impl Workload for VerifyFailsWl {
+    fn prepare(&mut self, _ctx: &WorkerCtx, _p: &serde_json::Value) -> Result<(), WlError> {
+        Ok(())
+    }
+    fn run_iteration(&mut self, _ctx: &WorkerCtx) -> Result<IterationResult, WlError> {
+        std::thread::sleep(Duration::from_millis(1));
+        Ok(IterationResult { ops: 10, bytes: 0, extra: vec![] })
+    }
+    fn verify(&mut self, _ctx: &WorkerCtx, _level: VerifyLevel) -> VerifyOutcome {
+        VerifyOutcome::Fail { errors: 1, detail: "[single cpu.clock] wrong result".into() }
+    }
+}
+
+/// Runs a bench spec like the Bench page builds it (3 repeats, stop on error on or off) on the failing workload
+/// against a temp store; returns the stored status and the stored summary of the run.
+fn run_failing_bench(stop_on_error: bool) -> (String, engine::RunSummary) {
+    let mut registry = engine::Registry::new();
+    registry.register(Arc::new(VerifyFails)).expect("register");
+    let mut ctrl = RunController::new(registry);
+    let mut s = RunSpec::new("test.verify-fails", Mode::Bench);
+    s.stop_on_error = stop_on_error;
+    s.error_stop_fails = stop_on_error;
+    s.threads = 1;
+    s.duration = Duration::from_secs(5);
+    s.max_iterations = Some(5);
+    s.telemetry_interval = Duration::from_millis(100);
+    assert_eq!(s.repeats, 3);
+    let path = temp_db();
+    ctrl.start_with(s, &store_opts(Some(&path))).unwrap();
+    wait_idle(&mut ctrl, Duration::from_secs(30));
+    let live = ctrl.live().unwrap();
+    let StoreStatus::Stored(id) = lock_live(&live).store.clone() else { panic!("the run was not stored") };
+    drop(live);
+    drop(ctrl);
+    let detail = store::Store::open(&path).unwrap().get_run(id).unwrap();
+    let status = detail.row.status.clone().expect("a final status");
+    let summary: engine::RunSummary = serde_json::from_str(detail.summary_json.as_deref().unwrap()).unwrap();
+    remove_db(&path);
+    (status, summary)
+}
+
+#[test]
+fn a_benchmark_stopped_on_error_is_stored_as_failed_naming_the_error() {
+    let (status, summary) = run_failing_bench(true);
+    assert_eq!(status, "failed");
+    assert_eq!(summary.status, RunStatus::Failed);
+    let failure = summary.failure.expect("a stored failure");
+    assert_eq!(failure.kind, ErrorKind::HardwareFault);
+    assert!(failure.message.starts_with("Stopped on error: verify failed: "), "{}", failure.message);
+    assert!(failure.message.contains("wrong result"), "{}", failure.message);
+    assert!(summary.errors >= 1);
+    assert!(summary.repeats.len() < 3, "the run stopped early: {} repeats", summary.repeats.len());
+}
+
+#[test]
+fn a_benchmark_without_stop_on_error_runs_to_the_end_and_is_stored_with_errors() {
+    let (status, summary) = run_failing_bench(false);
+    assert_eq!(status, "completed_with_errors");
+    assert_eq!(summary.status, RunStatus::CompletedWithErrors);
+    assert!(summary.failure.is_none());
+    assert_eq!(summary.repeats.len(), 3);
 }

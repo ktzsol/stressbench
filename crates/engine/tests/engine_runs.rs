@@ -176,8 +176,83 @@ fn c_fail_stop_on_error() {
     s.max_iterations = Some(100);
     let (_, sum, _) = run(B::FailEveryN(3), s, vec![]);
     assert_eq!(sum.status, RunStatus::CompletedWithErrors);
+    assert!(sum.failure.is_none());
     assert!(sum.iterations < 200);
     assert!(sum.errors >= 1);
+}
+
+/// A bench spec that stops at the first verify failure; `fails` also sets `error_stop_fails` (the Bench page's setup).
+fn bench_stop_spec(stop: bool, fails: bool) -> RunSpec {
+    let mut s = spec(Mode::Bench, 1);
+    s.repeats = 3;
+    s.max_iterations = Some(6);
+    s.stop_on_error = stop;
+    s.error_stop_fails = fails;
+    s
+}
+
+fn repeats_finished(evs: &[RunEvent]) -> usize {
+    count(evs, |e| matches!(e, RunEvent::RepeatFinished(_)))
+}
+
+#[test]
+fn bench_stop_on_error_verify_failure_fails_the_run() {
+    let (evs, sum, _) = run(B::FailEveryN(3), bench_stop_spec(true, true), vec![]);
+    assert_eq!(sum.status, RunStatus::Failed);
+    let f = sum.failure.as_ref().expect("failure");
+    assert_eq!(f.kind, ErrorKind::HardwareFault);
+    assert!(f.message.starts_with("Stopped on error: verify failed: "), "{}", f.message);
+    assert!(f.message.contains("every n"), "{}", f.message);
+    assert!(sum.errors >= 1);
+    assert!(repeats_finished(&evs) < 3);
+    assert!(count(&evs, |e| matches!(e, RunEvent::VerifyFailed { .. })) >= 1);
+}
+
+#[test]
+fn bench_no_stop_runs_to_the_end_and_counts_errors() {
+    let (evs, sum, _) = run(B::FailEveryN(3), bench_stop_spec(false, false), vec![]);
+    assert_eq!(sum.status, RunStatus::CompletedWithErrors);
+    assert!(sum.failure.is_none());
+    assert_eq!(repeats_finished(&evs), 3);
+    // Per repeat 6 iterations fail at indices 0 and 3 (as in d_fail_no_stop), over 3 repeats.
+    assert_eq!(sum.errors, 6);
+}
+
+#[test]
+fn bench_stop_on_error_without_errors_changes_nothing() {
+    let (evs_on, on, _) = run(B::Ok, bench_stop_spec(true, true), vec![]);
+    let (evs_off, off, _) = run(B::Ok, bench_stop_spec(false, false), vec![]);
+    for sum in [&on, &off] {
+        assert_eq!(sum.status, RunStatus::Completed);
+        assert!(sum.failure.is_none());
+        assert_eq!(sum.errors, 0);
+        assert_eq!(sum.repeats.len(), 3);
+    }
+    assert_eq!(on.iterations, off.iterations);
+    assert_eq!(repeats_finished(&evs_on), repeats_finished(&evs_off));
+}
+
+#[test]
+fn bench_error_stop_fails_alone_changes_nothing() {
+    // Without stop_on_error the new flag has no effect (it only qualifies a stop).
+    let (_, sum, _) = run(B::FailEveryN(3), bench_stop_spec(false, true), vec![]);
+    assert_eq!(sum.status, RunStatus::CompletedWithErrors);
+    assert!(sum.failure.is_none());
+}
+
+#[test]
+fn error_stop_fails_serde() {
+    let v = serde_json::to_value(RunSpec::new("x", Mode::Bench)).unwrap();
+    assert!(v.get("error_stop_fails").is_none());
+    let s: RunSpec = serde_json::from_value(v).unwrap();
+    assert!(!s.error_stop_fails);
+
+    let mut on = RunSpec::new("x", Mode::Bench);
+    on.error_stop_fails = true;
+    let v = serde_json::to_value(&on).unwrap();
+    assert_eq!(v.get("error_stop_fails"), Some(&json!(true)));
+    let back: RunSpec = serde_json::from_value(v).unwrap();
+    assert!(back.error_stop_fails);
 }
 
 #[test]
@@ -919,8 +994,55 @@ fn hw_c_stop_on_error_ends_early() {
     s.stop_on_error = true;
     let (evs, sum) = run_hw(s, vec![Box::new(src)]);
     assert_eq!(sum.status, RunStatus::CompletedWithErrors);
+    assert!(sum.failure.is_none());
     assert_eq!(sum.hw_errors, 1);
     assert!(count(&evs, |e| matches!(e, RunEvent::RepeatFinished(_))) < 3);
+}
+
+fn hw_core_error_source() -> Vec<Box<dyn HwErrorSource>> {
+    let on_poll = vec![hw(HwSeverity::Corrected, HwComponent::ProcessorCore, false)];
+    vec![Box::new(Scripted { name: "fake", on_poll, on_finish: vec![] })]
+}
+
+#[test]
+fn hw_error_stop_fails_ends_failed() {
+    let mut s = spec(Mode::Bench, 1);
+    s.repeats = 3;
+    s.duration = Duration::from_secs(30);
+    s.stop_on_error = true;
+    s.error_stop_fails = true;
+    let (evs, sum) = run_hw(s, hw_core_error_source());
+    assert_eq!(sum.status, RunStatus::Failed);
+    assert_eq!(sum.hw_errors, 1);
+    let f = sum.failure.as_ref().expect("failure");
+    assert_eq!(f.kind, ErrorKind::HardwareFault);
+    assert!(f.message.starts_with("Stopped on error: hardware error: "), "{}", f.message);
+    assert!(f.message.contains("scripted"), "{}", f.message);
+    assert!(repeats_finished(&evs) < 3);
+}
+
+#[test]
+fn hw_stress_stop_on_error_still_completes_with_errors() {
+    let mut s = spec(Mode::Stress, 1);
+    s.duration = Duration::from_secs(30);
+    s.stop_on_error = true;
+    let (_, sum) = run_hw(s, hw_core_error_source());
+    assert_eq!(sum.status, RunStatus::CompletedWithErrors);
+    assert!(sum.failure.is_none());
+    assert_eq!(sum.hw_errors, 1);
+}
+
+#[test]
+fn bench_hw_error_limit_is_not_a_failure() {
+    let mut s = spec(Mode::Bench, 1);
+    s.repeats = 3;
+    s.duration = Duration::from_secs(30);
+    s.stop_on_error = true;
+    s.error_stop_fails = true;
+    s.abort.hw_errors = Some(1);
+    let (_, sum) = run_hw(s, hw_core_error_source());
+    assert_eq!(sum.status, RunStatus::Aborted);
+    assert!(sum.failure.is_none());
 }
 
 #[test]

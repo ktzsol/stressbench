@@ -77,6 +77,8 @@ pub struct GuiSettings {
     /// Workload ids (gpu.raster, gpu.ray) whose "Show window" is ticked; sorted, no duplicates. Unknown ids are
     /// ignored.
     pub show_window: Vec<String>,
+    /// Bench page "Stop on error" checkbox; default on.
+    pub bench_stop_on_error: bool,
 }
 
 /// Parses a comma-separated list of idle lengths in milliseconds ("2, 20, 200, 2000"); 1 to 16 entries of
@@ -202,6 +204,7 @@ impl Default for GuiSettings {
             idle_before_secs: 120,
             cooldown_secs: 300,
             show_window: Vec::new(),
+            bench_stop_on_error: true,
         }
     }
 }
@@ -671,6 +674,37 @@ mod tests {
         assert_eq!(d.abort, AbortSettings::default());
         assert_eq!(d.abort.enabled_count(), 0);
         assert_eq!(d.track_reminder_days, 7.0);
+    }
+
+    #[test]
+    fn bench_stop_on_error_defaults_on_and_reads_false() {
+        assert!(GuiSettings::default().bench_stop_on_error);
+        let (dir, r) = load_text(r#"{"version":1,"duration_secs":60}"#);
+        let l = r.unwrap().unwrap();
+        assert!(l.settings.bench_stop_on_error && l.dropped.is_empty(), "{l:?}");
+        let _ = std::fs::remove_dir_all(&dir);
+        let (dir, r) = load_text(r#"{"bench_stop_on_error": false}"#);
+        let l = r.unwrap().unwrap();
+        assert!(!l.settings.bench_stop_on_error && l.dropped.is_empty(), "{l:?}");
+        let _ = std::fs::remove_dir_all(&dir);
+        let (dir, r) = load_text(r#"{"bench_stop_on_error": "no", "duration_secs": 70}"#);
+        let l = r.unwrap().unwrap();
+        assert!(l.settings.bench_stop_on_error);
+        assert_eq!(l.settings.duration_secs, 70);
+        assert_eq!(l.dropped, vec!["bench_stop_on_error".to_string()]);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn bench_stop_on_error_off_round_trips() {
+        let dir = temp_dir();
+        let path = dir.join("gui-settings.json");
+        let s = GuiSettings { bench_stop_on_error: false, ..GuiSettings::default() };
+        save(&path, &s).unwrap();
+        assert!(!loaded(&path).bench_stop_on_error);
+        assert_eq!(loaded(&path), s);
+        assert!(std::fs::read_to_string(&path).unwrap().contains("\"bench_stop_on_error\": false"));
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]

@@ -636,6 +636,7 @@ impl GuiApp {
                 f.value = FieldValue::Bool(true);
             }
         }
+        self.bench.stop_on_error = s.bench_stop_on_error;
         self.settings_path = Some(path);
         self.saved = Some(self.settings_snapshot());
         self
@@ -786,6 +787,7 @@ impl GuiApp {
             run_kind: self.run_kind,
             suite_name: self.suites.get(self.selected_suite).map(|l| l.def.name.clone()),
             show_window: self.show_window_ids(),
+            bench_stop_on_error: self.bench.stop_on_error,
         }
     }
 
@@ -3241,6 +3243,9 @@ mod tests {
             assert!(!has_line(&lines, t), "{t} in {lines:?}");
         }
         assert!(has_line(&lines, "Label") && has_line(&lines, "Save run to history"), "{lines:?}");
+        assert!(has_line(&lines, "Stop on error"), "{lines:?}");
+        let at = positions(&lines, &["Label", "Stop on error", "Save run to history"]);
+        assert!(at.windows(2).all(|w| w[0] < w[1]), "{lines:?}");
         assert!(!lines.iter().any(|l| l.contains("Alpha Card")), "{lines:?}");
         // The GPU benchmark with two GPUs asks which one.
         a.bench.selected = analysis::bench::BENCHMARKS.iter().position(|b| b.id == "bench.gpu").unwrap();
@@ -3251,6 +3256,91 @@ mod tests {
         a.gpu_names = vec!["Alpha Card".into()];
         let lines = page_text(1000.0, |ui| a.bench_view(ui));
         assert!(!lines.iter().any(|l| l.contains("Alpha Card")), "{lines:?}");
+        a.ctrl.shutdown();
+    }
+
+    #[test]
+    fn the_stop_on_error_checkbox_is_saved_restored_and_reaches_the_bench_spec() {
+        let mut d = app();
+        assert!(d.bench.stop_on_error);
+        assert!(d.settings_snapshot().bench_stop_on_error);
+        let spec = bench_spec_of(&d, "bench.cpu");
+        assert_eq!((spec.stop_on_error, spec.error_stop_fails), (true, true));
+        d.ctrl.shutdown();
+        let path = temp_settings_path();
+        let gs = GuiSettings { bench_stop_on_error: false, ..GuiSettings::default() };
+        let mut a = app().with_settings(gs, path.clone());
+        assert!(!a.bench.stop_on_error);
+        assert!(!path.exists());
+        assert_eq!(a.saved, Some(a.settings_snapshot()), "a restore does not mark the settings changed");
+        for def in analysis::bench::BENCHMARKS {
+            let spec = bench_spec_of(&a, def.id);
+            assert_eq!((spec.stop_on_error, spec.error_stop_fails), (false, false), "{}", def.id);
+        }
+        // The Stress page is not affected by the Bench page's checkbox.
+        assert!(a.build_spec().unwrap().stop_on_error);
+        assert!(!a.build_spec().unwrap().error_stop_fails);
+        // Ticking it is a settings change the same way as the other checkboxes (snapshot against the saved copy).
+        a.bench.stop_on_error = true;
+        assert!(a.settings_snapshot().bench_stop_on_error);
+        assert_ne!(Some(a.settings_snapshot()), a.saved);
+        assert!(bench_spec_of(&a, "bench.cpu").stop_on_error);
+        a.ctrl.shutdown();
+    }
+
+    #[test]
+    fn a_benchmark_stopped_on_error_shows_failed_and_names_the_error() {
+        use engine::{RunEvent, RunStatus};
+        use workload_api::{ErrorKind, Mode, WlError, WorkloadClass};
+        let def = analysis::bench::bench_def("bench.cpu").unwrap();
+        let mut spec = crate::bench_view::bench_spec(def, &crate::bench_view::BenchState::default(), 1, "");
+        spec.duration = std::time::Duration::from_secs(1);
+        assert_eq!((spec.mode, spec.stop_on_error, spec.error_stop_fails), (Mode::Bench, true, true));
+        let mut live = crate::live::LiveRun::new();
+        live.apply(&RunEvent::Started {
+            run_id: uuid::Uuid::nil(),
+            started_at: chrono::Utc::now(),
+            spec,
+            descriptor: workload_api::Descriptor {
+                id: def.id.into(),
+                version: "1".into(),
+                class: WorkloadClass::Cpu,
+                name: "CPU".into(),
+                description: String::new(),
+                stresses: Vec::new(),
+                params_schema: serde_json::json!({}),
+                default_params: serde_json::json!({}),
+                ops_unit: "op".into(),
+                requirements: Default::default(),
+                contract_version: workload_api::CONTRACT_VERSION,
+            },
+            resolved_params: serde_json::json!({}),
+            threads: 1,
+            channels: Vec::new(),
+            system: Default::default(),
+            affinity: Vec::new(),
+            cycle: Vec::new(),
+        });
+        let message = "Stopped on error: verify failed: [single cpu.clock] x";
+        live.apply(&RunEvent::Finished(engine::RunSummary {
+            status: RunStatus::Failed,
+            wall_ns: 1_000_000_000,
+            iterations: 3,
+            errors: 1,
+            repeats: Vec::new(),
+            failure: Some(WlError::new(ErrorKind::HardwareFault, message)),
+            hw_errors: 0,
+            hw_memory_errors: 0,
+            hw_sources: Vec::new(),
+            abort: None,
+            abandoned_workers: 0,
+        }));
+        let mut a = app();
+        let lines = page_text(1400.0, |ui| {
+            crate::monitor::ui(ui, &live, &mut a.monitor_page, &mut a.window, &mut a.scratch);
+        });
+        assert!(lines.iter().any(|l| l.contains("Stopped on error: verify failed:")), "{lines:?}");
+        assert!(lines.iter().any(|l| l.contains("Failed")), "{lines:?}");
         a.ctrl.shutdown();
     }
 

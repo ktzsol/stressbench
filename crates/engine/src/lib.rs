@@ -121,8 +121,13 @@ pub struct RunSpec {
     pub repeats: u32,
     /// Verify after every Nth iteration; 0 is invalid.
     pub verify_every: u32,
-    /// Cancel the run on first verify failure or workload error.
+    /// Cancel the run on first verify failure or workload error. With `error_stop_fails` the run ends Failed.
     pub stop_on_error: bool,
+    /// When `stop_on_error` stops the run, record the stopping error as the run's failure, so the run ends Failed
+    /// ("Stopped on error: ..."). Set by the GUI Bench page's "Stop on error" checkbox; the CLI and suites never set
+    /// it.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub error_stop_fails: bool,
     /// User configuration label.
     pub label: Option<String>,
     /// Run seed.
@@ -258,6 +263,7 @@ impl RunSpec {
             repeats: if mode == Mode::Bench { 3 } else { 1 },
             verify_every: 1,
             stop_on_error: mode == Mode::Stress,
+            error_stop_fails: false,
             label: None,
             seed: 0x5EED,
             telemetry_interval: Duration::from_millis(500),

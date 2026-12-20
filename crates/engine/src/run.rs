@@ -655,6 +655,10 @@ fn do_verify(
         Ok(VerifyOutcome::Fail { errors, mut detail }) => {
             detail.push_str(&idle_suffix(idle_ms));
             t.errors += errors;
+            let fail = a.spec.stop_on_error && a.spec.error_stop_fails;
+            let stopped = fail.then(|| {
+                WlError::new(ErrorKind::HardwareFault, format!("Stopped on error: verify failed: {detail}"))
+            });
             a.st.send(RunEvent::VerifyFailed {
                 repeat: a.repeat,
                 worker: a.worker,
@@ -665,6 +669,9 @@ fn do_verify(
                 lp,
             });
             if a.spec.stop_on_error {
+                if let Some(e) = &stopped {
+                    a.st.record_failure(e);
+                }
                 a.st.stop.cancel();
             }
             true
@@ -938,11 +945,25 @@ fn sampler_main(st: Arc<RunState>, tele: TeleSet, interval: Duration, stop: Arc<
 }
 
 /// Send one detection; a counted one marks the run, trips the count limit `hw_limit` and, under stop_on_error, stops
-/// it like VerifyFailed does.
-fn handle_hw_errors(st: &RunState, errors: Vec<telemetry::hwerr::HwError>, stop_on_error: bool, hw_limit: Option<u64>) {
+/// it like VerifyFailed does. With `fail_on_stop` (stop_on_error plus `RunSpec::error_stop_fails`) the stopping error
+/// is also recorded as the run's failure first, so the run ends Failed.
+fn handle_hw_errors(
+    st: &RunState,
+    errors: Vec<telemetry::hwerr::HwError>,
+    stop_on_error: bool,
+    fail_on_stop: bool,
+    hw_limit: Option<u64>,
+) {
     for error in errors {
         let counts = error.counts();
         let is_memory = error.component == telemetry::hwerr::HwComponent::Memory;
+        let stopped = (counts && stop_on_error && fail_on_stop).then(|| {
+            let msg = format!(
+                "Stopped on error: hardware error: {:?} {:?} {:?}: {}",
+                error.origin, error.severity, error.component, error.detail
+            );
+            WlError::new(ErrorKind::HardwareFault, msg)
+        });
         st.send(RunEvent::HardwareError { t_ns: st.now_ns(), error });
         if counts {
             let n = st.hw_errors.fetch_add(1, Ordering::Relaxed) + 1;
@@ -953,6 +974,9 @@ fn handle_hw_errors(st: &RunState, errors: Vec<telemetry::hwerr::HwError>, stop_
                 st.hw_memory_errors.fetch_add(1, Ordering::Relaxed);
             }
             if stop_on_error {
+                if let Some(e) = &stopped {
+                    st.record_failure(e);
+                }
                 st.stop.cancel();
             }
         }
@@ -965,6 +989,7 @@ fn hwerr_main(
     mut sources: Vec<Box<dyn HwErrorSource>>,
     stop: Arc<AtomicBool>,
     stop_on_error: bool,
+    fail_on_stop: bool,
     hw_limit: Option<u64>,
 ) {
     let mut alive = vec![true; sources.len()];
@@ -974,7 +999,7 @@ fn hwerr_main(
                 continue;
             }
             match catch_unwind(AssertUnwindSafe(|| s.poll())) {
-                Ok(errs) => handle_hw_errors(&st, errs, stop_on_error, hw_limit),
+                Ok(errs) => handle_hw_errors(&st, errs, stop_on_error, fail_on_stop, hw_limit),
                 Err(_) => *ok = false,
             }
         }
@@ -987,7 +1012,7 @@ fn hwerr_main(
             continue;
         }
         if let Ok(errs) = catch_unwind(AssertUnwindSafe(|| s.finish())) {
-            handle_hw_errors(&st, errs, stop_on_error, hw_limit);
+            handle_hw_errors(&st, errs, stop_on_error, fail_on_stop, hw_limit);
         }
     }
 }
@@ -1249,10 +1274,11 @@ fn coordinator(
     if !hw.is_empty() {
         // A hardware error count limit replaces "stop at the first hardware error".
         let stop_on_error = spec.stop_on_error && spec.abort.hw_errors.is_none();
+        let fail_on_stop = stop_on_error && spec.error_stop_fails;
         let (s2, stop2, hw_limit) = (st.clone(), hwerr_stop.clone(), spec.abort.hw_errors);
         match thread::Builder::new()
             .name("sb-hwerr".into())
-            .spawn(move || hwerr_main(s2, hw, stop2, stop_on_error, hw_limit))
+            .spawn(move || hwerr_main(s2, hw, stop2, stop_on_error, fail_on_stop, hw_limit))
         {
             Ok(h) => hwerr = Some(h),
             Err(e) => {

@@ -13,8 +13,9 @@ use store::score::{
 };
 use workload_api::Mode;
 
-/// What the Bench page holds between frames. Not persisted.
-#[derive(Debug, Clone, Default, PartialEq, Eq)]
+/// What the Bench page holds between frames. Only `stop_on_error` is persisted (gui-settings.json
+/// `bench_stop_on_error`).
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct BenchState {
     /// Index into `analysis::bench::BENCHMARKS`.
     pub selected: usize,
@@ -22,6 +23,14 @@ pub(crate) struct BenchState {
     pub gpu: usize,
     /// Storage test folder; "" = the default (temp) folder.
     pub dir: String,
+    /// The "Stop on error" checkbox: end the benchmark at the first error and save it as Failed. On by default.
+    pub stop_on_error: bool,
+}
+
+impl Default for BenchState {
+    fn default() -> Self {
+        Self { selected: 0, gpu: 0, dir: String::new(), stop_on_error: true }
+    }
 }
 
 impl BenchState {
@@ -39,12 +48,15 @@ impl BenchState {
 
 /// The run a click on Start begins for `def`: mode bench, `BENCH_REPEATS` repeats, duration `run_duration_secs(def)`,
 /// every other `RunSpec::new` default (automatic threads, no pinning, no abort limits, no load schedule, no soak, no
-/// ambient). `label` is the page's Label text: trimmed, None when blank (the same rule as the Stress page). Params:
-/// `{}`; `{"device": gpu}` when the benchmark forwards "device" and `gpu_count >= 2` (index clamped to the list, 0 when
-/// out of range); `{"dir": dir}` when it forwards "dir" and `dir` is not empty.
+/// ambient). `stop_on_error` (and `error_stop_fails` with it) comes from the page's Stop on error checkbox. `label` is
+/// the page's Label text: trimmed, None when blank (the same rule as the Stress page). Params: `{}`; `{"device": gpu}`
+/// when the benchmark forwards "device" and `gpu_count >= 2` (index clamped to the list, 0 when out of range);
+/// `{"dir": dir}` when it forwards "dir" and `dir` is not empty.
 pub(crate) fn bench_spec(def: &BenchDef, state: &BenchState, gpu_count: usize, label: &str) -> RunSpec {
     let mut spec = RunSpec::new(def.id, Mode::Bench);
     spec.repeats = BENCH_REPEATS;
+    spec.stop_on_error = state.stop_on_error;
+    spec.error_stop_fails = state.stop_on_error;
     spec.duration = Duration::from_secs(run_duration_secs(def));
     let label = label.trim();
     spec.label = (!label.is_empty()).then(|| label.to_string());
@@ -216,7 +228,7 @@ pub(crate) fn label_row(ui: &mut egui::Ui, label: &mut String) {
 }
 
 /// The setup form of the Bench page: the benchmark list, its description and length, the GPU or drive choice where the
-/// benchmark has one, the Label and "Save run to history". Nothing else.
+/// benchmark has one, the Label, "Stop on error" and "Save run to history". Nothing else.
 pub(crate) fn setup_form(
     ui: &mut egui::Ui,
     state: &mut BenchState,
@@ -254,6 +266,10 @@ pub(crate) fn setup_form(
     }
     ui.separator();
     label_row(ui, label);
+    ui.checkbox(&mut state.stop_on_error, "Stop on error").on_hover_text(
+        "End the benchmark at the first error: a failed result check, a workload error or a counted hardware error. A \
+         run stopped this way is saved as Failed. Off: the benchmark runs to the end and counts the errors.",
+    );
     ui.checkbox(store_enabled, "Save run to history");
 }
 
@@ -465,11 +481,28 @@ mod tests {
             assert_eq!(s.duration, Duration::from_secs(run_duration_secs(def)));
             assert_eq!(s.params, serde_json::json!({}));
             assert_eq!((s.threads, s.pinning, s.max_iterations), (d.threads, d.pinning, d.max_iterations));
-            assert_eq!((s.verify_every, s.stop_on_error, s.seed), (d.verify_every, d.stop_on_error, d.seed));
+            assert_eq!((s.verify_every, s.seed), (d.verify_every, d.seed));
+            // The page default is Stop on error on; a plain bench spec (CLI, suites) stops on nothing.
+            assert_eq!((s.stop_on_error, s.error_stop_fails), (true, true), "{}", def.id);
+            assert_eq!((d.stop_on_error, d.error_stop_fails), (false, false), "{}", def.id);
             let fixed = |s: &RunSpec| (s.abort.clone(), s.load_schedule.clone(), s.soak, s.ambient_c);
             assert_eq!(fixed(&s), fixed(&d));
             assert_eq!((s.cores, s.cycle_dwell, s.telemetry_interval), (d.cores, d.cycle_dwell, d.telemetry_interval));
             assert_eq!(s.label, None);
+        }
+    }
+
+    #[test]
+    fn spec_follows_the_stop_on_error_checkbox_for_every_benchmark() {
+        assert!(BenchState::default().stop_on_error);
+        for def in BENCHMARKS {
+            for on in [true, false] {
+                let state = BenchState { stop_on_error: on, ..BenchState::default() };
+                for gpus in [1, 2] {
+                    let s = bench_spec(def, &state, gpus, "");
+                    assert_eq!((s.stop_on_error, s.error_stop_fails), (on, on), "{} gpus {gpus}", def.id);
+                }
+            }
         }
     }
 
@@ -486,7 +519,7 @@ mod tests {
         let gpu = analysis::bench::bench_def("bench.gpu").unwrap();
         let storage = analysis::bench::bench_def("bench.storage").unwrap();
         let cpu = analysis::bench::bench_def("bench.cpu").unwrap();
-        let state = BenchState { selected: 2, gpu: 1, dir: "D:\\".to_string() };
+        let state = BenchState { selected: 2, gpu: 1, dir: "D:\\".to_string(), ..BenchState::default() };
         let params = |def: &BenchDef, s: &BenchState, gpus: usize| bench_spec(def, s, gpus, "").params;
         assert_eq!(params(gpu, &state, 1), serde_json::json!({}));
         assert_eq!(params(gpu, &state, 2), serde_json::json!({"device": 1}));
@@ -550,6 +583,7 @@ mod tests {
     fn the_pages_own_spec_is_a_run_under_reference_conditions() {
         for def in BENCHMARKS {
             let spec = bench_spec(def, &BenchState::default(), 1, "");
+            assert!(spec.stop_on_error, "{}: stop on error is the page default, not a custom setting", def.id);
             let heads = store::score::headlines(
                 def.id,
                 def.version,
@@ -574,7 +608,7 @@ mod tests {
     fn the_gpu_combo_and_the_spec_read_an_out_of_range_gpu_as_the_first() {
         let gpu = analysis::bench::bench_def("bench.gpu").unwrap();
         let names = vec!["GPU A".to_string(), "GPU B".to_string()];
-        let mut state = BenchState { selected: 2, gpu: 7, dir: String::new() };
+        let mut state = BenchState { selected: 2, gpu: 7, ..BenchState::default() };
         assert_eq!(state.gpu_index(2), 0);
         assert_eq!(BenchState { gpu: 1, ..state.clone() }.gpu_index(2), 1);
         assert_eq!(bench_spec(gpu, &state, 2, "").params, serde_json::json!({"device": 0}));
@@ -659,7 +693,7 @@ mod tests {
     fn a_device_or_dir_the_page_forwards_is_not_a_custom_setting() {
         let gpu = analysis::bench::bench_def("bench.gpu").unwrap();
         let storage = analysis::bench::bench_def("bench.storage").unwrap();
-        let state = BenchState { selected: 2, gpu: 1, dir: "D:\\".to_string() };
+        let state = BenchState { selected: 2, gpu: 1, dir: "D:\\".to_string(), ..BenchState::default() };
         for (def, gpus, resolved) in [
             (gpu, 2, serde_json::json!({"device": 1})),
             (storage, 1, serde_json::json!({"dir": "D:\\"})),

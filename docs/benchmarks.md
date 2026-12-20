@@ -60,6 +60,10 @@ the hardware needs:
 - **GPU**: which GPU to run on, offered only on a machine with more than one GPU (the GPU benchmark).
 - **Drive to test**: which drive the temporary test file goes to, offered only on a machine with more than one drive
   (the Storage benchmark). The page always shows the folder the file goes to.
+- **Stop on error**: on by default and remembered between launches. The benchmark ends at the first error (a failed
+  result check, a workload error or a counted hardware error) and is saved as Failed, with a failure that names the
+  error ("Stopped on error: ..."). Off, the benchmark runs to the end and counts the errors; the CLI `bench` command
+  always does that.
 - **Save run to history**: on by default, the same setting as on the Stress page.
 
 The optional **Label** names the hardware configuration so History (with its Compare page) can tell runs of the same
