@@ -161,7 +161,7 @@ mod tests {
         seen.sort_unstable();
         // Every workload once; the fixed benchmarks are not listed.
         let listed: Vec<usize> = (0..ds.len()).filter(|&i| !analysis::bench::is_benchmark(&ds[i].id)).collect();
-        assert_eq!(listed.len(), 17);
+        assert_eq!(listed.len(), 18);
         assert_eq!(seen, listed);
         let pos: Vec<usize> =
             groups.iter().map(|(c, _)| CATEGORIES.iter().position(|o| o == c).unwrap()).collect();

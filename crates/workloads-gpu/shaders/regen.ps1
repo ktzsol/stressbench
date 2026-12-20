@@ -31,7 +31,12 @@ $shaders = @(
        forbidden = @('OpCapability Int64', 'OpCapability Float64', 'OpCapability Float16', 'OpCapability Int16') },
     # gpu.ray visible-mode display kernel (shaded primary hit + one shadow ray into an RGBA8 pixel buffer).
     @{ name = 'rt_display'; extra = @(); dxil = $true; required = @('OpCapability RayQueryKHR', 'PushConstant')
-       forbidden = @('OpCapability Int64', 'OpCapability Float64', 'OpCapability Float16', 'OpCapability Int16') }
+       forbidden = @('OpCapability Int64', 'OpCapability Float64', 'OpCapability Float16', 'OpCapability Int16') },
+    # gpu.mixed (Direct3D 12 only): DXIL only, no SPIR-V variant. mixed_fill fills the texel buffer, mixed_vs / mixed_ps are
+    # the vertex-pulling and the raster + inline-ray-query pixel shader (uint4 output for the R8G8B8A8_UINT XOR target).
+    @{ name = 'mixed_fill'; extra = @(); dxil = $true; dxil_only = $true; required = @(); forbidden = @() },
+    @{ name = 'mixed_vs'; profile = 'vs_6_6'; extra = @(); dxil = $true; dxil_only = $true; required = @(); forbidden = @() },
+    @{ name = 'mixed_ps'; profile = 'ps_6_6'; extra = @(); dxil = $true; dxil_only = $true; required = @(); forbidden = @() }
 )
 foreach ($s in $shaders) {
     $name = $s.name
@@ -39,6 +44,18 @@ foreach ($s in $shaders) {
     $out = Join-Path $here "$name.spv"
     $dis = Join-Path $env:TEMP "$name.spvasm"
     $prof = if ($s.profile) { $s.profile } else { 'cs_6_6' }
+    if ($s.dxil_only) {
+        $dout = Join-Path $here "$name.dxil"
+        & $dxc -T $prof -E main -O3 @($s.extra) -Fo $dout $src
+        if ($LASTEXITCODE -ne 0) { Write-Error "dxc (DXIL) failed for $name ($LASTEXITCODE)"; exit 1 }
+        $b = [System.IO.File]::ReadAllBytes($dout)
+        $magic = [System.Text.Encoding]::ASCII.GetString($b, 0, 4)
+        $signed = $b.Length -ge 20 -and $magic -eq 'DXBC' -and (($b[4..19] | Where-Object { $_ -ne 0 }).Count -gt 0)
+        Write-Host "${name}: DXIL signed: $signed"
+        if (-not $signed) { Write-Error "$name.dxil is not a signed DXBC container"; exit 1 }
+        Write-Host "wrote $dout"
+        continue
+    }
     & $dxc -spirv -T $prof -E main "-fspv-target-env=vulkan1.2" -O3 @($s.extra) -Fo $out -Fc $dis $src
     if ($LASTEXITCODE -ne 0) { Write-Error "dxc failed for $name ($LASTEXITCODE)"; exit 1 }
     $text = Get-Content $dis -Raw

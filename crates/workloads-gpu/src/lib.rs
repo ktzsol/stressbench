@@ -1,5 +1,5 @@
-//! GPU workloads: compute, heat, raster, ray, VRAM, VRAM bandwidth and PCIe tests over Vulkan (ash) and, for raster
-//! and ray, Direct3D 12.
+//! GPU workloads: compute, heat, raster, ray, VRAM, VRAM bandwidth, mixed and PCIe tests over Vulkan (ash) and, for
+//! raster and ray, Direct3D 12 (the mixed raster plus ray-traced scene is Direct3D 12 only).
 #![deny(unsafe_code)]
 #![deny(unsafe_op_in_unsafe_fn)]
 #![warn(clippy::undocumented_unsafe_blocks)]
@@ -15,6 +15,7 @@ mod d3d12;
 mod fp16;
 mod fp32;
 mod int;
+mod mixed;
 mod pcie;
 mod power;
 #[cfg(all(test, windows))]
@@ -28,6 +29,7 @@ mod vram;
 
 use bandwidth::BandwidthFactory;
 use chain::ComputeFactory;
+use mixed::MixedFactory;
 use pcie::PcieFactory;
 use power::PowerFactory;
 use raster::RasterFactory;
@@ -50,6 +52,7 @@ pub fn factories() -> Vec<Arc<dyn WorkloadFactory>> {
         Arc::new(RtFactory),
         Arc::new(VramFactory),
         Arc::new(BandwidthFactory),
+        Arc::new(MixedFactory),
         Arc::new(PcieFactory),
     ]
 }

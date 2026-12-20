@@ -228,17 +228,18 @@ Throughput unit: `MiB`.
 
 ## GPU
 
-Seven GPU workloads cover the shader cores, heat and power, 3D rendering, ray tracing, VRAM stability, VRAM bandwidth
-and the PCIe link. All of them run one worker. The `device` parameter picks the GPU by its position in the Windows
-high-performance order (Direct3D's adapter order: the fastest GPU first, software adapters skipped), the same GPU in
-both graphics APIs. With the default of `-1` the workload uses the first GPU it can run on. GPU load is not a
-substitute for the vendor's own diagnostics.
+Eight GPU workloads cover the shader cores, heat and power, 3D rendering, ray tracing, a mixed raster and ray-traced
+scene, VRAM stability, VRAM bandwidth and the PCIe link. All of them run one worker. The `device` parameter picks the
+GPU by its position in the Windows high-performance order (Direct3D's adapter order: the fastest GPU first, software
+adapters skipped), the same GPU in both graphics APIs. With the default of `-1` the workload uses the first GPU it can
+run on. GPU load is not a substitute for the vendor's own diagnostics.
 
 `gpu.compute`, `gpu.heat`, `gpu.vram`, `gpu.bandwidth` and `gpu.pcie` use Vulkan compute only. `gpu.raster` and
 `gpu.ray` take an `api` parameter: `d3d12` (DirectX 12, the default) or `vulkan`. There is no fallback: if the API you
 chose cannot run on the machine, `prepare` fails with an Unsupported error that names the other API to try
 (`api=vulkan`). Vulkan 1.3 dynamic rendering is needed for `gpu.raster`, and the ray query extensions
-(`VK_KHR_ray_query`) or DXR 1.1 inline ray queries for `gpu.ray`.
+(`VK_KHR_ray_query`) or DXR 1.1 inline ray queries for `gpu.ray`. `gpu.mixed` runs on DirectX 12 only (DXR 1.1 and
+logic ops in the output merger) and has no `api` parameter; on a machine without that it is Unsupported.
 
 The default raster and ray scenes render at 1920x1080 and are sized for about 60 FPS on a budget GPU (RTX 4060
 class; estimated by scaling from the reference RTX 5080, where they run at about 215 FPS (raster) and about 320
@@ -469,6 +470,57 @@ Throughput unit: `MiB`.
 |---|---|---|---|---|
 | `size_mib` | integer | `0` | 0 to 2048 | Working set in MiB; 0 = automatic (up to 1024, at most half of the free VRAM) |
 | `device` | integer | `-1` | -1 to 15 | GPU to use, in Windows high-performance order (-1 = the first GPU this workload can use) |
+
+### `gpu.mixed` — GPU 3D Mixed
+
+Use it to load the GPU the way a modern ray-traced game does: rasterisation, ray tracing and memory reads at the same
+time, on data too large for the GPU caches, so the VRAM speed matters. Errors mean the core or memory overclock or
+undervolt fails under a combined load: back off. A low score points to throttling, the power limit, the VRAM clock or
+the driver. It renders one 3D scene off-screen, frame after frame, and checks the image on the GPU against a golden.
+It runs on DirectX 12 only (DXR 1.1 inline ray queries and logic ops in the output merger); there is no `api`
+parameter, and a machine without them is Unsupported. The score is a clean-room measurement of this workload and is not
+comparable with the score of any other benchmark.
+
+The scene is a room around the camera with `objects - 1` more finely tessellated, displaced spheres in it. Every
+triangle is rasterised and every pixel shader invocation also traces a chain of `rays` reflection rays and one shadow
+ray with `RayQuery` against the same geometry, so the rasteriser, the ray-tracing units and the memory system work
+together. The pixel shader reads its colours from a large texel buffer (the primary fetch and every ray hit sample it
+at scattered places) and runs `shade_iters` rounds of ALU work. Nothing in the scene is cacheable: at the default the
+BLAS (the ray-tracing structure) is about 280 MiB, the triangle buffers about 80 MiB and the texels 1 GiB, against a
+GPU cache of tens of MiB. On the reference RTX 5080 about 31 % of the frame time goes to reading the texels from VRAM
+instead of from the cache (the rate at 1 GiB of texels against the rate at 1 MiB), and the BLAS read by the ray
+traversal adds to that; the rest is raster, ray-box and ray-triangle work and shading. Its share is an estimate, not a
+split of the score.
+
+The colour logic op is XOR (on an R8G8B8A8_UINT render target), so the final image accumulates every fragment of every
+frame; it is compared with a golden held in GPU memory by a check pass after every iteration and only a small error
+report is read back. The golden comes from the first two complete runs in `prepare`, which must be bit-identical;
+otherwise `prepare` fails with a hardware-fault error ("GPU frame not deterministic"). The shading rounds and every
+ray feed the output, so the check covers all of them. Each iteration also records the GPU time of every frame as a
+frame-time histogram, like `gpu.raster`.
+
+The scene needs about 1.7 GiB of free VRAM at the default settings (the larger of the build peak and the steady state,
+plus a 256 MiB margin). A GPU that can never hold it (more than its dedicated VRAM or budget) is Unsupported, and a
+GPU that has too little VRAM free right now is a Resource error: close other programs or lower `texture_mib`, `detail`
+or `objects`. `prepare` takes about a second. The default scene is 1920x1080 and a frame takes about 6 ms on the
+reference RTX 5080 (about 3.5e8 pixels per second); a frame that would need more than 250 ms is Unsupported and the
+error says which knobs to lower.
+
+Stresses: GPU 3D pipeline · GPU ray-tracing units · VRAM speed · high GPU heat.
+
+Throughput unit: `pixel`.
+
+| Parameter | Type | Default | Allowed values | Description |
+|---|---|---|---|---|
+| `width` | integer | `1920` | 64 to 7680 | Render width in pixels |
+| `height` | integer | `1080` | 64 to 4320 | Render height in pixels |
+| `detail` | integer | `1536` | 16 to 4096 | Mesh detail (about 2 × detail² triangles per object) |
+| `objects` | integer | `2` | 1 to 64 | Objects in the scene (the first is the room around the camera) |
+| `texture_mib` | integer | `1024` | 1 to 1024 | Texture data in MiB |
+| `rays` | integer | `2` | 0 to 16 | Ray-traced reflections per pixel |
+| `shade_iters` | integer | `64` | 0 to 1024 | Shading work per pixel |
+| `device` | integer | `-1` | -1 to 15 | GPU to use, in Windows high-performance order (-1 = the first GPU this workload can use) |
+| `target_ms` | integer | `100` | 10 to 250 | Target GPU time per batch, in ms |
 
 ### `gpu.pcie` — GPU PCIe Link
 

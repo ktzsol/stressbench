@@ -579,6 +579,9 @@ impl Gpu {
         validate: bool,
         present: bool,
     ) -> Result<Gpu, WlError> {
+        if need == QueueNeed::Hybrid {
+            return Err(WlError::new(ErrorKind::Unsupported, "this workload needs Direct3D 12"));
+        }
         #[cfg(not(windows))]
         if present {
             return Err(WlError::new(ErrorKind::Unsupported, "visible mode needs Windows"));
@@ -717,7 +720,8 @@ impl Gpu {
             } else {
                 match need {
                     QueueNeed::Compute | QueueNeed::RayQuery => compute_family(&qprops),
-                    QueueNeed::Graphics => graphics_family(&qprops),
+                    // Hybrid never gets this far (refused at the top of `open_inner`).
+                    QueueNeed::Graphics | QueueNeed::Hybrid => graphics_family(&qprops),
                 }
             };
             // SAFETY: `pd` came from enumerate_physical_devices on this instance; an enumeration error is treated as
@@ -741,6 +745,7 @@ impl Gpu {
                 QueueNeed::Compute => c.2 != u32::MAX && c.1.api_version >= v12,
                 QueueNeed::Graphics => c.2 != u32::MAX && c.1.api_version >= v13 && inst_version >= v13,
                 QueueNeed::RayQuery => c.2 != u32::MAX && c.1.api_version >= v12 && c.3,
+                QueueNeed::Hybrid => false,
             }
         };
         // Why candidate `c` cannot run `need` (an explicitly chosen device that is unusable).
@@ -770,6 +775,7 @@ impl Gpu {
                     format!("device {i} has no compute queue or does not support Vulkan 1.2")
                 }
                 QueueNeed::Graphics => format!("device {i} has no graphics queue or does not support Vulkan 1.3"),
+                QueueNeed::Hybrid => "this workload needs Direct3D 12".to_string(),
             };
             WlError::new(ErrorKind::Unsupported, msg)
         };
@@ -786,6 +792,7 @@ impl Gpu {
                     QueueNeed::Compute => "no Vulkan 1.2 device with a compute queue found",
                     QueueNeed::Graphics => "no Vulkan 1.3 device with a graphics queue found",
                     QueueNeed::RayQuery => "no Vulkan 1.2 device with a compute queue and VK_KHR_ray_query found",
+                    QueueNeed::Hybrid => "this workload needs Direct3D 12",
                 },
             )
         };
@@ -3341,6 +3348,14 @@ mod tests {
     const A: [u8; 8] = [1, 0, 0, 0, 0, 0, 0, 0];
     const B: [u8; 8] = [2, 0, 0, 0, 0, 0, 0, 0];
     const C: [u8; 8] = [3, 0, 0, 0, 0, 0, 0, 0];
+
+    /// A hybrid (graphics plus rays) workload is Direct3D 12 only: Vulkan refuses it before it loads anything.
+    #[test]
+    fn hybrid_need_is_unsupported_without_touching_vulkan() {
+        let e = Gpu::open_inner(None, QueueNeed::Hybrid, false, false).err().expect("Hybrid must be refused");
+        assert_eq!(e.kind, ErrorKind::Unsupported);
+        assert_eq!(e.message, "this workload needs Direct3D 12");
+    }
 
     #[test]
     fn pick_follows_dxgi_order_not_vulkan_order() {

@@ -10,7 +10,10 @@ fn all_descriptors_are_valid() {
     let factories = workloads_gpu::factories();
     let order: Vec<String> = factories.iter().map(|f| f.descriptor().id).collect();
     // The same list on every platform: the D3D12 option of raster and ray is the `api` param, not a separate id.
-    assert_eq!(order, ["gpu.compute", "gpu.heat", "gpu.raster", "gpu.ray", "gpu.vram", "gpu.bandwidth", "gpu.pcie"]);
+    assert_eq!(
+        order,
+        ["gpu.compute", "gpu.heat", "gpu.raster", "gpu.ray", "gpu.vram", "gpu.bandwidth", "gpu.mixed", "gpu.pcie"]
+    );
     for f in factories {
         let d = f.descriptor();
         assert!(d.id.starts_with("gpu."), "{}", d.id);
@@ -51,6 +54,7 @@ fn names_versions_and_units() {
         ("gpu.ray", "GPU Ray", "0.2.0", "ray"),
         ("gpu.vram", "GPU VRAM Stability", "0.1.0", "MiB"),
         ("gpu.bandwidth", "GPU VRAM Bandwidth", "0.1.0", "MiB"),
+        ("gpu.mixed", "GPU 3D Mixed", "0.1.0", "pixel"),
         ("gpu.pcie", "GPU PCIe Link", "0.1.0", "MiB"),
     ];
     for (id, name, version, unit) in want {

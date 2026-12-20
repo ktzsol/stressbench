@@ -28,6 +28,45 @@ pub(crate) enum QueueNeed {
     Graphics,
     /// Like `Compute`, plus VK_KHR_acceleration_structure / ray_query / deferred_host_operations and their features.
     RayQuery,
+    /// Graphics plus RayQuery on one device (Direct3D 12 only: DXR tier 1.1 and output-merger logic ops). Vulkan: Unsupported.
+    #[cfg_attr(not(windows), allow(dead_code))] // built by the D3D12 workload gpu.mixed only
+    Hybrid,
+}
+
+impl QueueNeed {
+    /// The device must draw (graphics pipelines, color/depth images, the logic op).
+    #[cfg_attr(not(windows), allow(dead_code))] // read by d3d12 only
+    pub(crate) fn graphics(self) -> bool {
+        matches!(self, QueueNeed::Graphics | QueueNeed::Hybrid)
+    }
+
+    /// The device must build acceleration structures and run inline ray queries.
+    #[cfg_attr(not(windows), allow(dead_code))] // read by d3d12 only
+    pub(crate) fn rays(self) -> bool {
+        matches!(self, QueueNeed::RayQuery | QueueNeed::Hybrid)
+    }
+}
+
+/// Local-segment video memory of one adapter as this process sees it.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[cfg_attr(not(windows), allow(dead_code))] // built by d3d12 only
+pub(crate) struct VramInfo {
+    /// What this process may use right now (DXGI Budget): it shrinks when other programs use the GPU.
+    pub budget_bytes: u64,
+    /// What this process uses now (DXGI CurrentUsage).
+    pub usage_bytes: u64,
+    /// DedicatedVideoMemory of the adapter (0 or small on shared-memory adapters).
+    pub dedicated_bytes: u64,
+}
+
+/// Driver prebuild sizes for one BLAS + one TLAS (each rounded up the way `build_accel` allocates them).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[cfg_attr(not(windows), allow(dead_code))] // built by d3d12 only
+pub(crate) struct AccelSizes {
+    pub blas_bytes: u64,
+    pub tlas_bytes: u64,
+    /// The larger of the two build scratch sizes (`build_accel` allocates one scratch buffer for both builds).
+    pub scratch_bytes: u64,
 }
 
 /// Which memory a buffer lives in.

@@ -61,6 +61,8 @@ const ZERO_CHUNK: u64 = 4 << 20;
 const DROP_WAIT: Duration = Duration::from_secs(10);
 /// Mirrors vk::MAX_BINDINGS.
 const MAX_BINDINGS: usize = 4;
+/// Most buffers `gfx_kernel_bound` binds (root SRVs t0..t7; the TLAS comes after them).
+const MAX_GFX_BUFFERS: usize = 8;
 /// D3D12_CS_DISPATCH_MAX_THREAD_GROUPS_PER_DIMENSION.
 const MAX_GROUPS_X: u32 = 65_535;
 
@@ -110,6 +112,51 @@ const MAX_TLAS_INSTANCES: u64 = 1 << 24;
 const MAX_BLAS_PRIMITIVES: u64 = 1 << 29;
 /// D3D12_RAYTRACING_ACCELERATION_STRUCTURE_BYTE_ALIGNMENT.
 const AS_ALIGN: u64 = 256;
+
+/// The build flags of every BLAS and TLAS this layer builds or sizes.
+const AS_BUILD_FLAGS: D3D12_RAYTRACING_ACCELERATION_STRUCTURE_BUILD_FLAGS =
+    D3D12_RAYTRACING_ACCELERATION_STRUCTURE_BUILD_FLAG_PREFER_FAST_TRACE;
+
+/// The one opaque indexed-triangle geometry of the BLAS (R32_UINT indices, R32G32B32_FLOAT vertices, stride 12).
+fn blas_geometry(index_count: u32, vertex_count: u32, index_va: u64, vertex_va: u64) -> D3D12_RAYTRACING_GEOMETRY_DESC {
+    D3D12_RAYTRACING_GEOMETRY_DESC {
+        Type: D3D12_RAYTRACING_GEOMETRY_TYPE_TRIANGLES,
+        Flags: D3D12_RAYTRACING_GEOMETRY_FLAG_OPAQUE,
+        Anonymous: D3D12_RAYTRACING_GEOMETRY_DESC_0 {
+            Triangles: D3D12_RAYTRACING_GEOMETRY_TRIANGLES_DESC {
+                Transform3x4: 0,
+                IndexFormat: DXGI_FORMAT_R32_UINT,
+                VertexFormat: DXGI_FORMAT_R32G32B32_FLOAT,
+                IndexCount: index_count,
+                VertexCount: vertex_count,
+                IndexBuffer: index_va,
+                VertexBuffer: D3D12_GPU_VIRTUAL_ADDRESS_AND_STRIDE { StartAddress: vertex_va, StrideInBytes: 12 },
+            },
+        },
+    }
+}
+
+/// BLAS build inputs over `geom`; the result points at `geom`, which must outlive every use of it.
+fn blas_inputs(geom: &D3D12_RAYTRACING_GEOMETRY_DESC) -> D3D12_BUILD_RAYTRACING_ACCELERATION_STRUCTURE_INPUTS {
+    D3D12_BUILD_RAYTRACING_ACCELERATION_STRUCTURE_INPUTS {
+        Type: D3D12_RAYTRACING_ACCELERATION_STRUCTURE_TYPE_BOTTOM_LEVEL,
+        Flags: AS_BUILD_FLAGS,
+        NumDescs: 1,
+        DescsLayout: D3D12_ELEMENTS_LAYOUT_ARRAY,
+        Anonymous: D3D12_BUILD_RAYTRACING_ACCELERATION_STRUCTURE_INPUTS_0 { pGeometryDescs: geom },
+    }
+}
+
+/// TLAS build inputs over `inst_count` instance descs at `instance_va`.
+fn tlas_inputs(inst_count: u32, instance_va: u64) -> D3D12_BUILD_RAYTRACING_ACCELERATION_STRUCTURE_INPUTS {
+    D3D12_BUILD_RAYTRACING_ACCELERATION_STRUCTURE_INPUTS {
+        Type: D3D12_RAYTRACING_ACCELERATION_STRUCTURE_TYPE_TOP_LEVEL,
+        Flags: AS_BUILD_FLAGS,
+        NumDescs: inst_count,
+        DescsLayout: D3D12_ELEMENTS_LAYOUT_ARRAY,
+        Anonymous: D3D12_BUILD_RAYTRACING_ACCELERATION_STRUCTURE_INPUTS_0 { InstanceDescs: instance_va },
+    }
+}
 
 /// BLAS + TLAS, both committed DEFAULT-heap buffers created in and never leaving
 /// D3D12_RESOURCE_STATE_RAYTRACING_ACCELERATION_STRUCTURE (never tracked by Rec, never decays).
@@ -175,6 +222,12 @@ pub(crate) struct GfxKernel {
     push_bytes: u32,
     w: u32,
     h: u32,
+    /// Root SRVs after the constants (root parameter 1 + i = `srv_vas[i]`): the bound buffers in order, then the TLAS.
+    /// Empty for a kernel from `gfx_kernel`.
+    srv_vas: Vec<u64>,
+    /// Keep the bound buffers' resources and the accel alive as long as the kernel (`srv_vas` are their addresses).
+    _bound: Vec<ID3D12Resource>,
+    _accel: Option<Arc<Accel>>,
 }
 
 struct Ident {
@@ -457,7 +510,7 @@ fn create_checked(adapter: &IDXGIAdapter1, index: u32, need: QueueNeed) -> Resul
         Ok(()) if sm.HighestShaderModel.0 < D3D_SHADER_MODEL_6_6.0 => return Err(missing("shader model 6.6")),
         Ok(()) => {}
     }
-    if need == QueueNeed::RayQuery {
+    if need.rays() {
         let mut o5 = D3D12_FEATURE_DATA_D3D12_OPTIONS5::default();
         match check_feature(&device5, D3D12_FEATURE_D3D12_OPTIONS5, &mut o5) {
             Err(e) => return Err(lacks("DXR tier 1.1 (inline ray queries)", &e)),
@@ -467,7 +520,7 @@ fn create_checked(adapter: &IDXGIAdapter1, index: u32, need: QueueNeed) -> Resul
             Ok(()) => {}
         }
     }
-    if need == QueueNeed::Graphics {
+    if need.graphics() {
         let mut o = D3D12_FEATURE_DATA_D3D12_OPTIONS::default();
         match check_feature(&device5, D3D12_FEATURE_D3D12_OPTIONS, &mut o) {
             Err(e) => return Err(lacks("output-merger logic ops", &e)),
@@ -790,7 +843,9 @@ unsafe fn set_draw_state(l: &ID3D12GraphicsCommandList4, k: &GfxKernel, color: &
     let scissor = RECT { left: 0, top: 0, right: w as i32, bottom: h as i32 };
     // SAFETY: per the contract the list is recording and everything bound belongs to its device; the UINT RTV (cpu[1])
     // matches the pipeline's RTV format and the depth DSV its DSV format; the root layout is one root-constants
-    // parameter of push_bytes / 4 values.
+    // parameter of push_bytes / 4 values followed by `k.srv_vas.len()` root SRVs, whose addresses are of buffers and
+    // a TLAS that the kernel keeps alive and that are in COMMON (promoted to a read state by this use) at the start
+    // of the recording.
     unsafe {
         l.SetPipelineState(&k.pso);
         l.SetGraphicsRootSignature(&k.root);
@@ -799,6 +854,9 @@ unsafe fn set_draw_state(l: &ID3D12GraphicsCommandList4, k: &GfxKernel, color: &
         l.RSSetScissorRects(&[scissor]);
         l.OMSetRenderTargets(1, Some(&color.cpu[1] as *const _), false, Some(&depth.cpu[0] as *const _));
         l.SetGraphicsRoot32BitConstants(0, k.push_bytes / 4, words.as_ptr().cast::<c_void>(), 0);
+        for (i, va) in k.srv_vas.iter().enumerate() {
+            l.SetGraphicsRootShaderResourceView(1 + i as u32, *va);
+        }
     }
 }
 
@@ -897,7 +955,7 @@ impl Dx {
 
     /// Pass-level validation of a graphics job; never poisons.
     fn validate_gfx(&self, job: &GfxJob<'_, Dx>) -> Result<(), WlError> {
-        if self.need != QueueNeed::Graphics {
+        if !self.need.graphics() {
             return Err(internal("run_gfx requires a Dx opened with QueueNeed::Graphics"));
         }
         let p = &job.stress;
@@ -1158,6 +1216,238 @@ impl Dx {
     }
 }
 
+impl Dx {
+    /// The argument checks `gfx_kernel` and `gfx_kernel_bound` share.
+    fn check_gfx_args(&self, push_bytes: u32, w: u32, h: u32) -> Result<(), WlError> {
+        if push_bytes == 0 || !push_bytes.is_multiple_of(4) || push_bytes > 128 {
+            return Err(internal(format!("gfx_kernel: push_bytes {push_bytes} must be a multiple of 4 in 4..=128")));
+        }
+        if w == 0 || h == 0 {
+            return Err(internal("gfx_kernel: zero width or height"));
+        }
+        Ok(())
+    }
+
+    /// Like `GpuBackend::gfx_kernel`, plus root SRVs visible to every stage: `buffers[i]` -> SRV t<i> space0 (root
+    /// descriptor, untyped or structured buffer), then the TLAS of `accel` -> SRV t<buffers.len()>. Root parameter 0
+    /// stays the constants. The kernel keeps the buffer resources and the accel alive.
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn gfx_kernel_bound(
+        &self,
+        vs: &Shader,
+        ps: &Shader,
+        push_bytes: u32,
+        w: u32,
+        h: u32,
+        xor: bool,
+        buffers: &[&Buffer],
+        accel: Option<Arc<Accel>>,
+    ) -> Result<GfxKernel, WlError> {
+        self.check()?;
+        if !self.need.graphics() {
+            return Err(internal("gfx_kernel requires a Dx opened with QueueNeed::Graphics"));
+        }
+        self.check_gfx_args(push_bytes, w, h)?;
+        backend::check_dxil(vs.dxil)?;
+        backend::check_dxil(ps.dxil)?;
+        if buffers.len() > MAX_GFX_BUFFERS {
+            return Err(internal(format!("gfx_kernel_bound: {} buffers exceed the limit of {MAX_GFX_BUFFERS}", buffers.len())));
+        }
+        let want = vec![Bind::Read; buffers.len()];
+        if vs.bindings != want.as_slice() || ps.bindings != want.as_slice() {
+            return Err(internal("gfx_kernel_bound: both shaders must declare one Read binding per buffer"));
+        }
+        let max = u64::from(self.caps().max_storage_buffer_range);
+        for b in buffers {
+            if b.kind != BufKind::Device {
+                return Err(internal("gfx_kernel_bound: bound buffers must be Device buffers"));
+            }
+            if b.bytes > max {
+                return Err(internal(format!(
+                    "gfx_kernel_bound: bound buffer of {} bytes exceeds the storage buffer range ({max})",
+                    b.bytes
+                )));
+            }
+        }
+        if accel.is_some() && !self.need.rays() {
+            return Err(internal("gfx_kernel_bound: an acceleration structure requires a Dx opened with ray queries"));
+        }
+        self.build_gfx_kernel(vs, ps, push_bytes, w, h, xor, buffers, accel)
+    }
+
+    /// Builds the graphics pipeline: root parameter 0 = the push constants, then one root SRV per buffer and one for
+    /// the TLAS. The arguments are validated by the callers.
+    #[allow(clippy::too_many_arguments)]
+    fn build_gfx_kernel(
+        &self,
+        vs: &Shader,
+        ps: &Shader,
+        push_bytes: u32,
+        w: u32,
+        h: u32,
+        xor: bool,
+        buffers: &[&Buffer],
+        accel: Option<Arc<Accel>>,
+    ) -> Result<GfxKernel, WlError> {
+        let mut params = vec![D3D12_ROOT_PARAMETER {
+            ParameterType: D3D12_ROOT_PARAMETER_TYPE_32BIT_CONSTANTS,
+            Anonymous: D3D12_ROOT_PARAMETER_0 {
+                Constants: D3D12_ROOT_CONSTANTS { ShaderRegister: 0, RegisterSpace: 0, Num32BitValues: push_bytes / 4 },
+            },
+            ShaderVisibility: D3D12_SHADER_VISIBILITY_ALL,
+        }];
+        let mut srv_vas: Vec<u64> = buffers.iter().map(|b| b.va).collect();
+        if let Some(a) = &accel {
+            srv_vas.push(a.tlas_va);
+        }
+        for i in 0..srv_vas.len() {
+            params.push(D3D12_ROOT_PARAMETER {
+                ParameterType: D3D12_ROOT_PARAMETER_TYPE_SRV,
+                Anonymous: D3D12_ROOT_PARAMETER_0 {
+                    Descriptor: D3D12_ROOT_DESCRIPTOR { ShaderRegister: i as u32, RegisterSpace: 0 },
+                },
+                ShaderVisibility: D3D12_SHADER_VISIBILITY_ALL,
+            });
+        }
+        let root = self.root_signature(
+            &params,
+            D3D12_ROOT_SIGNATURE_FLAG_DENY_HULL_SHADER_ROOT_ACCESS
+                | D3D12_ROOT_SIGNATURE_FLAG_DENY_DOMAIN_SHADER_ROOT_ACCESS
+                | D3D12_ROOT_SIGNATURE_FLAG_DENY_GEOMETRY_SHADER_ROOT_ACCESS,
+        )?;
+        let keep = D3D12_DEPTH_STENCILOP_DESC {
+            StencilFailOp: D3D12_STENCIL_OP_KEEP,
+            StencilDepthFailOp: D3D12_STENCIL_OP_KEEP,
+            StencilPassOp: D3D12_STENCIL_OP_KEEP,
+            StencilFunc: D3D12_COMPARISON_FUNC_ALWAYS,
+        };
+        let mut desc = D3D12_GRAPHICS_PIPELINE_STATE_DESC {
+            pRootSignature: ManuallyDrop::new(Some(root.clone())),
+            VS: D3D12_SHADER_BYTECODE { pShaderBytecode: vs.dxil.as_ptr().cast::<c_void>(), BytecodeLength: vs.dxil.len() },
+            PS: D3D12_SHADER_BYTECODE { pShaderBytecode: ps.dxil.as_ptr().cast::<c_void>(), BytecodeLength: ps.dxil.len() },
+            SampleMask: u32::MAX,
+            RasterizerState: D3D12_RASTERIZER_DESC {
+                FillMode: D3D12_FILL_MODE_SOLID,
+                CullMode: D3D12_CULL_MODE_NONE,
+                FrontCounterClockwise: BOOL::from(true),
+                DepthBias: 0,
+                DepthBiasClamp: 0.0,
+                SlopeScaledDepthBias: 0.0,
+                DepthClipEnable: BOOL::from(true),
+                MultisampleEnable: BOOL::from(false),
+                AntialiasedLineEnable: BOOL::from(false),
+                ForcedSampleCount: 0,
+                ConservativeRaster: D3D12_CONSERVATIVE_RASTERIZATION_MODE_OFF,
+            },
+            DepthStencilState: D3D12_DEPTH_STENCIL_DESC {
+                DepthEnable: BOOL::from(true),
+                DepthWriteMask: D3D12_DEPTH_WRITE_MASK_ALL,
+                DepthFunc: D3D12_COMPARISON_FUNC_LESS,
+                StencilEnable: BOOL::from(false),
+                StencilReadMask: 0xFF,
+                StencilWriteMask: 0xFF,
+                FrontFace: keep,
+                BackFace: keep,
+            },
+            PrimitiveTopologyType: D3D12_PRIMITIVE_TOPOLOGY_TYPE_TRIANGLE,
+            NumRenderTargets: 1,
+            DSVFormat: DXGI_FORMAT_D32_FLOAT,
+            SampleDesc: DXGI_SAMPLE_DESC { Count: 1, Quality: 0 },
+            NodeMask: 0,
+            ..Default::default()
+        };
+        // The XOR logic op makes the final image the XOR accumulation of every fragment of every frame, so an error in
+        // any frame changes the verified image. It needs an integer render target (R8G8B8A8_UINT). Without `xor` (the
+        // visible-mode display frame) the logic op is off and the fragments are written as they are.
+        desc.BlendState.RenderTarget[0] = D3D12_RENDER_TARGET_BLEND_DESC {
+            BlendEnable: BOOL::from(false),
+            LogicOpEnable: BOOL::from(xor),
+            SrcBlend: D3D12_BLEND_ONE,
+            DestBlend: D3D12_BLEND_ZERO,
+            BlendOp: D3D12_BLEND_OP_ADD,
+            SrcBlendAlpha: D3D12_BLEND_ONE,
+            DestBlendAlpha: D3D12_BLEND_ZERO,
+            BlendOpAlpha: D3D12_BLEND_OP_ADD,
+            LogicOp: if xor { D3D12_LOGIC_OP_XOR } else { D3D12_LOGIC_OP_NOOP },
+            RenderTargetWriteMask: D3D12_COLOR_WRITE_ENABLE_ALL.0 as u8,
+        };
+        desc.RTVFormats[0] = DXGI_FORMAT_R8G8B8A8_UINT;
+        // SAFETY: valid device; `desc` and the DXIL bytes (static) live across the call; every enum field is set.
+        let pso = unsafe { self.device.CreateGraphicsPipelineState::<ID3D12PipelineState>(&desc) };
+        drop(ManuallyDrop::into_inner(std::mem::take(&mut desc.pRootSignature)));
+        let pso = pso.map_err(|e| self.with_debug(hr_err("CreateGraphicsPipelineState", &e)))?;
+        let bound = buffers.iter().map(|b| b.res.clone()).collect();
+        Ok(GfxKernel { root, pso, push_bytes, w, h, srv_vas, _bound: bound, _accel: accel })
+    }
+}
+
+impl Dx {
+    /// Budget and CurrentUsage of DXGI_MEMORY_SEGMENT_GROUP_LOCAL (node 0) plus DedicatedVideoMemory of this Dx's adapter
+    /// (found again through `hw_adapters()` by the LUID in `ident`). None on any failure.
+    pub(crate) fn vram_info(&self) -> Option<backend::VramInfo> {
+        use windows::Win32::Graphics::Dxgi::{DXGI_MEMORY_SEGMENT_GROUP_LOCAL, DXGI_QUERY_VIDEO_MEMORY_INFO, IDXGIAdapter3};
+        let adapters = hw_adapters().ok()?;
+        let (adapter, desc) = adapters.iter().find(|(_, d)| luid_bytes(d.AdapterLuid) == self.ident.luid)?;
+        let adapter3 = adapter.cast::<IDXGIAdapter3>().ok()?;
+        let mut info = DXGI_QUERY_VIDEO_MEMORY_INFO::default();
+        // SAFETY: valid adapter; `info` is a valid out struct that lives across the call.
+        unsafe { adapter3.QueryVideoMemoryInfo(0, DXGI_MEMORY_SEGMENT_GROUP_LOCAL, &mut info) }.ok()?;
+        Some(backend::VramInfo {
+            budget_bytes: info.Budget,
+            usage_bytes: info.CurrentUsage,
+            dedicated_bytes: desc.DedicatedVideoMemory as u64,
+        })
+    }
+
+    /// GetRaytracingAccelerationStructurePrebuildInfo for a BLAS of one indexed triangle geometry (R32_UINT indices,
+    /// R32G32B32_FLOAT vertices, stride 12, OPAQUE) and a TLAS of `instances`, with the same build flags and rounding as
+    /// `build_accel`. Allocates nothing on the GPU heap that outlives the call.
+    pub(crate) fn accel_sizes(
+        &self,
+        vertex_count: u32,
+        index_count: u32,
+        instances: u32,
+    ) -> Result<backend::AccelSizes, WlError> {
+        self.check()?;
+        if !self.need.rays() {
+            return Err(internal("accel_sizes requires a Dx opened with QueueNeed::RayQuery"));
+        }
+        let cfg = |m: String| WlError::new(ErrorKind::Config, m);
+        if vertex_count == 0 || index_count == 0 || !index_count.is_multiple_of(3) || instances == 0 {
+            return Err(internal("accel_sizes: empty mesh or no instances"));
+        }
+        if u64::from(index_count / 3) > MAX_BLAS_PRIMITIVES {
+            return Err(cfg(format!("{} triangles per object exceed the D3D12 limit ({MAX_BLAS_PRIMITIVES})", index_count / 3)));
+        }
+        if u64::from(instances) > MAX_TLAS_INSTANCES {
+            return Err(cfg(format!("{instances} instances exceed the D3D12 limit ({MAX_TLAS_INSTANCES})")));
+        }
+        // The prebuild call does not read the inputs but wants non-null addresses: one small upload buffer serves as
+        // index, vertex and instance "data" and is dropped before returning.
+        let dummy = create_buffer(&self.device, 4096, BufKind::Upload).map_err(|e| self.with_debug(e))?;
+        let geom = blas_geometry(index_count, vertex_count, dummy.va, dummy.va);
+        let blas_in = blas_inputs(&geom);
+        let tlas_in = tlas_inputs(instances, dummy.va);
+        let mut blas = D3D12_RAYTRACING_ACCELERATION_STRUCTURE_PREBUILD_INFO::default();
+        let mut tlas = D3D12_RAYTRACING_ACCELERATION_STRUCTURE_PREBUILD_INFO::default();
+        // SAFETY: valid device (DXR tier 1.1 checked at open); the inputs point at `geom` (alive) and at the address of
+        // `dummy` (alive); the call only reads sizes and counts; the out structs are valid.
+        unsafe {
+            self.device.GetRaytracingAccelerationStructurePrebuildInfo(&blas_in, &mut blas);
+            self.device.GetRaytracingAccelerationStructurePrebuildInfo(&tlas_in, &mut tlas);
+        }
+        drop(dummy);
+        if blas.ResultDataMaxSizeInBytes == 0 || tlas.ResultDataMaxSizeInBytes == 0 {
+            return Err(internal("acceleration-structure prebuild reported zero result size"));
+        }
+        Ok(backend::AccelSizes {
+            blas_bytes: blas.ResultDataMaxSizeInBytes.next_multiple_of(AS_ALIGN),
+            tlas_bytes: tlas.ResultDataMaxSizeInBytes.next_multiple_of(AS_ALIGN),
+            scratch_bytes: blas.ScratchDataSizeInBytes.max(tlas.ScratchDataSizeInBytes).max(1).next_multiple_of(AS_ALIGN),
+        })
+    }
+}
+
 impl GpuBackend for Dx {
     type Buffer = Buffer;
     type Kernel = Kernel;
@@ -1388,7 +1678,7 @@ impl GpuBackend for Dx {
 
     fn rt_kernel(&self, code: &Shader, push_bytes: u32, accel: Arc<Accel>) -> Result<Kernel, WlError> {
         self.check()?;
-        if self.need != QueueNeed::RayQuery {
+        if !self.need.rays() {
             return Err(internal("rt_kernel requires a Dx opened with QueueNeed::RayQuery"));
         }
         self.build_kernel(code, push_bytes, Some(accel))
@@ -1396,7 +1686,7 @@ impl GpuBackend for Dx {
 
     fn image(&self, w: u32, h: u32, kind: ImageKind) -> Result<Image, WlError> {
         self.check()?;
-        if self.need != QueueNeed::Graphics {
+        if !self.need.graphics() {
             return Err(internal("image requires a Dx opened with QueueNeed::Graphics"));
         }
         let max = self.caps().max_image_dimension_2d;
@@ -1521,95 +1811,16 @@ impl GpuBackend for Dx {
         xor: bool,
     ) -> Result<GfxKernel, WlError> {
         self.check()?;
-        if self.need != QueueNeed::Graphics {
+        if !self.need.graphics() {
             return Err(internal("gfx_kernel requires a Dx opened with QueueNeed::Graphics"));
         }
-        if push_bytes == 0 || !push_bytes.is_multiple_of(4) || push_bytes > 128 {
-            return Err(internal(format!("gfx_kernel: push_bytes {push_bytes} must be a multiple of 4 in 4..=128")));
-        }
-        if w == 0 || h == 0 {
-            return Err(internal("gfx_kernel: zero width or height"));
-        }
+        self.check_gfx_args(push_bytes, w, h)?;
         backend::check_dxil(vs.dxil)?;
         backend::check_dxil(ps.dxil)?;
         if !vs.bindings.is_empty() || !ps.bindings.is_empty() {
             return Err(internal("graphics kernels take root constants only"));
         }
-        let params = [D3D12_ROOT_PARAMETER {
-            ParameterType: D3D12_ROOT_PARAMETER_TYPE_32BIT_CONSTANTS,
-            Anonymous: D3D12_ROOT_PARAMETER_0 {
-                Constants: D3D12_ROOT_CONSTANTS { ShaderRegister: 0, RegisterSpace: 0, Num32BitValues: push_bytes / 4 },
-            },
-            ShaderVisibility: D3D12_SHADER_VISIBILITY_ALL,
-        }];
-        let root = self.root_signature(
-            &params,
-            D3D12_ROOT_SIGNATURE_FLAG_DENY_HULL_SHADER_ROOT_ACCESS
-                | D3D12_ROOT_SIGNATURE_FLAG_DENY_DOMAIN_SHADER_ROOT_ACCESS
-                | D3D12_ROOT_SIGNATURE_FLAG_DENY_GEOMETRY_SHADER_ROOT_ACCESS,
-        )?;
-        let keep = D3D12_DEPTH_STENCILOP_DESC {
-            StencilFailOp: D3D12_STENCIL_OP_KEEP,
-            StencilDepthFailOp: D3D12_STENCIL_OP_KEEP,
-            StencilPassOp: D3D12_STENCIL_OP_KEEP,
-            StencilFunc: D3D12_COMPARISON_FUNC_ALWAYS,
-        };
-        let mut desc = D3D12_GRAPHICS_PIPELINE_STATE_DESC {
-            pRootSignature: ManuallyDrop::new(Some(root.clone())),
-            VS: D3D12_SHADER_BYTECODE { pShaderBytecode: vs.dxil.as_ptr().cast::<c_void>(), BytecodeLength: vs.dxil.len() },
-            PS: D3D12_SHADER_BYTECODE { pShaderBytecode: ps.dxil.as_ptr().cast::<c_void>(), BytecodeLength: ps.dxil.len() },
-            SampleMask: u32::MAX,
-            RasterizerState: D3D12_RASTERIZER_DESC {
-                FillMode: D3D12_FILL_MODE_SOLID,
-                CullMode: D3D12_CULL_MODE_NONE,
-                FrontCounterClockwise: BOOL::from(true),
-                DepthBias: 0,
-                DepthBiasClamp: 0.0,
-                SlopeScaledDepthBias: 0.0,
-                DepthClipEnable: BOOL::from(true),
-                MultisampleEnable: BOOL::from(false),
-                AntialiasedLineEnable: BOOL::from(false),
-                ForcedSampleCount: 0,
-                ConservativeRaster: D3D12_CONSERVATIVE_RASTERIZATION_MODE_OFF,
-            },
-            DepthStencilState: D3D12_DEPTH_STENCIL_DESC {
-                DepthEnable: BOOL::from(true),
-                DepthWriteMask: D3D12_DEPTH_WRITE_MASK_ALL,
-                DepthFunc: D3D12_COMPARISON_FUNC_LESS,
-                StencilEnable: BOOL::from(false),
-                StencilReadMask: 0xFF,
-                StencilWriteMask: 0xFF,
-                FrontFace: keep,
-                BackFace: keep,
-            },
-            PrimitiveTopologyType: D3D12_PRIMITIVE_TOPOLOGY_TYPE_TRIANGLE,
-            NumRenderTargets: 1,
-            DSVFormat: DXGI_FORMAT_D32_FLOAT,
-            SampleDesc: DXGI_SAMPLE_DESC { Count: 1, Quality: 0 },
-            NodeMask: 0,
-            ..Default::default()
-        };
-        // The XOR logic op makes the final image the XOR accumulation of every fragment of every frame, so an error in
-        // any frame changes the verified image. It needs an integer render target (R8G8B8A8_UINT). Without `xor` (the
-        // visible-mode display frame) the logic op is off and the fragments are written as they are.
-        desc.BlendState.RenderTarget[0] = D3D12_RENDER_TARGET_BLEND_DESC {
-            BlendEnable: BOOL::from(false),
-            LogicOpEnable: BOOL::from(xor),
-            SrcBlend: D3D12_BLEND_ONE,
-            DestBlend: D3D12_BLEND_ZERO,
-            BlendOp: D3D12_BLEND_OP_ADD,
-            SrcBlendAlpha: D3D12_BLEND_ONE,
-            DestBlendAlpha: D3D12_BLEND_ZERO,
-            BlendOpAlpha: D3D12_BLEND_OP_ADD,
-            LogicOp: if xor { D3D12_LOGIC_OP_XOR } else { D3D12_LOGIC_OP_NOOP },
-            RenderTargetWriteMask: D3D12_COLOR_WRITE_ENABLE_ALL.0 as u8,
-        };
-        desc.RTVFormats[0] = DXGI_FORMAT_R8G8B8A8_UINT;
-        // SAFETY: valid device; `desc` and the DXIL bytes (static) live across the call; every enum field is set.
-        let pso = unsafe { self.device.CreateGraphicsPipelineState::<ID3D12PipelineState>(&desc) };
-        drop(ManuallyDrop::into_inner(std::mem::take(&mut desc.pRootSignature)));
-        let pso = pso.map_err(|e| self.with_debug(hr_err("CreateGraphicsPipelineState", &e)))?;
-        Ok(GfxKernel { root, pso, push_bytes, w, h })
+        self.build_gfx_kernel(vs, ps, push_bytes, w, h, xor, &[], None)
     }
 
     fn build_accel(
@@ -1619,7 +1830,7 @@ impl GpuBackend for Dx {
         timeout: Duration,
     ) -> Result<Arc<Accel>, WlError> {
         self.check()?;
-        if self.need != QueueNeed::RayQuery {
+        if !self.need.rays() {
             return Err(internal("build_accel requires a Dx opened with QueueNeed::RayQuery"));
         }
         let cfg = |m: String| WlError::new(ErrorKind::Config, m);
@@ -1651,7 +1862,6 @@ impl GpuBackend for Dx {
         let vcount_u32 = u32::try_from(vcount).map_err(|_| cfg("too many vertices".into()))?;
 
         let dev = self.device.clone();
-        let as_flags = D3D12_RAYTRACING_ACCELERATION_STRUCTURE_BUILD_FLAG_PREFER_FAST_TRACE;
         // Host-visible build inputs (dropped after a successful wait).
         let vwords: Vec<u32> = mesh.vertices.iter().map(|v| v.to_bits()).collect();
         let vbuf = create_buffer(&dev, vwords.len() as u64 * 4, BufKind::Upload).map_err(|e| self.with_debug(e))?;
@@ -1660,28 +1870,8 @@ impl GpuBackend for Dx {
         self.write(&ibuf, mesh.indices)?;
 
         // BLAS prebuild. The geometry desc and inputs stay on the stack across every call that reads them.
-        let geom = D3D12_RAYTRACING_GEOMETRY_DESC {
-            Type: D3D12_RAYTRACING_GEOMETRY_TYPE_TRIANGLES,
-            Flags: D3D12_RAYTRACING_GEOMETRY_FLAG_OPAQUE,
-            Anonymous: D3D12_RAYTRACING_GEOMETRY_DESC_0 {
-                Triangles: D3D12_RAYTRACING_GEOMETRY_TRIANGLES_DESC {
-                    Transform3x4: 0,
-                    IndexFormat: DXGI_FORMAT_R32_UINT,
-                    VertexFormat: DXGI_FORMAT_R32G32B32_FLOAT,
-                    IndexCount: index_count,
-                    VertexCount: vcount_u32,
-                    IndexBuffer: ibuf.va,
-                    VertexBuffer: D3D12_GPU_VIRTUAL_ADDRESS_AND_STRIDE { StartAddress: vbuf.va, StrideInBytes: 12 },
-                },
-            },
-        };
-        let blas_in = D3D12_BUILD_RAYTRACING_ACCELERATION_STRUCTURE_INPUTS {
-            Type: D3D12_RAYTRACING_ACCELERATION_STRUCTURE_TYPE_BOTTOM_LEVEL,
-            Flags: as_flags,
-            NumDescs: 1,
-            DescsLayout: D3D12_ELEMENTS_LAYOUT_ARRAY,
-            Anonymous: D3D12_BUILD_RAYTRACING_ACCELERATION_STRUCTURE_INPUTS_0 { pGeometryDescs: &geom },
-        };
+        let geom = blas_geometry(index_count, vcount_u32, ibuf.va, vbuf.va);
+        let blas_in = blas_inputs(&geom);
         let mut blas_info = D3D12_RAYTRACING_ACCELERATION_STRUCTURE_PREBUILD_INFO::default();
         // SAFETY: valid device (DXR tier 1.1 checked at open); `blas_in` points at `geom`, which is alive, and its
         // buffer addresses are of live upload buffers; the out struct is valid.
@@ -1711,13 +1901,7 @@ impl GpuBackend for Dx {
         }
         let instbuf = create_buffer(&dev, iwords.len() as u64 * 4, BufKind::Upload).map_err(|e| self.with_debug(e))?;
         self.write(&instbuf, &iwords)?;
-        let tlas_in = D3D12_BUILD_RAYTRACING_ACCELERATION_STRUCTURE_INPUTS {
-            Type: D3D12_RAYTRACING_ACCELERATION_STRUCTURE_TYPE_TOP_LEVEL,
-            Flags: as_flags,
-            NumDescs: inst_count,
-            DescsLayout: D3D12_ELEMENTS_LAYOUT_ARRAY,
-            Anonymous: D3D12_BUILD_RAYTRACING_ACCELERATION_STRUCTURE_INPUTS_0 { InstanceDescs: instbuf.va },
-        };
+        let tlas_in = tlas_inputs(inst_count, instbuf.va);
         let mut tlas_info = D3D12_RAYTRACING_ACCELERATION_STRUCTURE_PREBUILD_INFO::default();
         // SAFETY: valid device; `tlas_in` carries only NumDescs and the address of the live instance buffer.
         unsafe { dev.GetRaytracingAccelerationStructurePrebuildInfo(&tlas_in, &mut tlas_info) };
@@ -2011,7 +2195,7 @@ impl GpuBackend for Dx {
         let (dw, dh) = (display.w, display.h);
         match frame {
             DisplayFrame::Gfx { kernel, color, depth, push, vertex_count, instance_count } => {
-                if self.need != QueueNeed::Graphics {
+                if !self.need.graphics() {
                     return Err(internal("a Gfx display frame requires a Dx opened with QueueNeed::Graphics"));
                 }
                 if color.kind != ImageKind::Color || depth.kind != ImageKind::Depth {
