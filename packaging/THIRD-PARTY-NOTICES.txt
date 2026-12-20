@@ -5,6 +5,14 @@ Stressbench
   Licensed under the GNU General Public License, version 3 or later (see LICENSE.txt).
   Source code: https://github.com/ktzsol/stressbench
 
+Application icon
+  File: embedded in stressbench-gui.exe, stressbench.exe and the installer
+  Origin: eframe 0.37.0 default icon (data/icon.png), the egui logo (artwork by Studio Gruhl for Rerun),
+          unmodified (resized copies only)
+  Distributed in the eframe 0.37.0 crate, which is licensed MIT OR Apache-2.0
+  Source: https://github.com/emilk/egui
+  Stressbench is not affiliated with or endorsed by the egui project or Rerun.
+
 PawnIO modules (bundled, unmodified)
   Files: pawnio-modules\AMDFamily17.bin, pawnio-modules\IntelMSR.bin,
          pawnio-modules\SmbusPIIX4.bin, pawnio-modules\SmbusI801.bin, pawnio-modules\RyzenSMU.bin

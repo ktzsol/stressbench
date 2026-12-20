@@ -1087,6 +1087,7 @@ dependencies = [
  "embed-manifest",
  "embed-resource",
  "engine",
+ "image",
  "jsonschema",
  "platform",
  "plugin-host",
