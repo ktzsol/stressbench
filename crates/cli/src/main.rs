@@ -713,7 +713,7 @@ fn cmd_history(
     as_json: bool,
 ) -> Result<u8, String> {
     let store = open_store(db).map_err(|e| e.to_string())?;
-    let filter = store::RunFilter { label, workload_id: workload, mode: mode.map(|m| m.as_str().to_string()), finished_only: false, limit };
+    let filter = store::RunFilter { label, workload_id: workload, mode: mode.map(|m| m.as_str().to_string()), finished_only: false, limit, ..store::RunFilter::default() };
     let runs = store.list_runs_filtered(&filter).map_err(|e| e.to_string())?;
     if as_json {
         println!("{}", pretty(&report::history_json(&runs)));
