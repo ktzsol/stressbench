@@ -319,6 +319,37 @@ impl Store {
         if f.finished_only {
             sql.push_str(" AND status IS NOT NULL AND status <> 'interrupted'");
         }
+        let statuses: Vec<&String> = f.exclude_statuses.iter().flatten().collect();
+        let null_out = f.exclude_statuses.iter().any(Option::is_none);
+        let status_list = if statuses.is_empty() {
+            String::new()
+        } else {
+            let marks: Vec<String> = statuses
+                .iter()
+                .map(|s| {
+                    args.push((*s).clone().into());
+                    format!("?{}", args.len())
+                })
+                .collect();
+            format!("status NOT IN ({})", marks.join(", "))
+        };
+        match (statuses.is_empty(), null_out) {
+            (true, true) => sql.push_str(" AND status IS NOT NULL"),
+            (false, true) => sql.push_str(&format!(" AND status IS NOT NULL AND {status_list}")),
+            (false, false) => sql.push_str(&format!(" AND (status IS NULL OR {status_list})")),
+            (true, false) => {}
+        }
+        if !f.exclude_workloads.is_empty() {
+            let marks: Vec<String> = f
+                .exclude_workloads
+                .iter()
+                .map(|w| {
+                    args.push(w.clone().into());
+                    format!("?{}", args.len())
+                })
+                .collect();
+            sql.push_str(&format!(" AND workload_id NOT IN ({})", marks.join(", ")));
+        }
         sql.push_str(" ORDER BY id DESC");
         if f.limit > 0 {
             args.push(i64::from(f.limit).into());
@@ -326,6 +357,23 @@ impl Store {
         }
         let mut st = self.conn.prepare(&sql)?;
         let rows = st.query_map(rusqlite::params_from_iter(args), row_to_run)?;
+        let mut out = Vec::new();
+        for r in rows {
+            out.push(r?);
+        }
+        Ok(out)
+    }
+
+    /// Number of runs in the database.
+    pub fn count_runs(&self) -> Result<u64, StoreError> {
+        let n: i64 = self.conn.query_row("SELECT COUNT(*) FROM runs", [], |r| r.get(0))?;
+        Ok(u64::try_from(n).unwrap_or(0))
+    }
+
+    /// Distinct workload ids of all runs, sorted.
+    pub fn workload_ids(&self) -> Result<Vec<String>, StoreError> {
+        let mut st = self.conn.prepare("SELECT DISTINCT workload_id FROM runs ORDER BY 1")?;
+        let rows = st.query_map([], |r| r.get::<_, String>(0))?;
         let mut out = Vec::new();
         for r in rows {
             out.push(r?);
@@ -694,6 +742,11 @@ pub struct RunFilter {
     pub finished_only: bool,
     /// Maximum rows; 0 = no limit.
     pub limit: u32,
+    /// Statuses to leave out; `None` in the list leaves out unfinished runs (no status). A status not listed,
+    /// including one this build does not know, is kept.
+    pub exclude_statuses: Vec<Option<String>>,
+    /// Workload ids to leave out (exact match).
+    pub exclude_workloads: Vec<String>,
 }
 
 /// One stored iteration.

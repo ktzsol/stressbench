@@ -278,6 +278,7 @@ impl Store {
             mode: req.mode.clone(),
             finished_only: true,
             limit: 0,
+            ..RunFilter::default()
         };
         let (rows, notes) = drop_unusable(self.list_runs_filtered(&f)?, req.include_failed);
         let mut report = TrackReport { label: req.label.clone(), series: Vec::new(), notes, skipped: Vec::new() };

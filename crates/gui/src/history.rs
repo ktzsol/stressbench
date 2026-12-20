@@ -1,6 +1,7 @@
 //! History view: filtered run table with mean ±CI, multi-select for Compare, and a run detail panel.
 use crate::app::workload_name;
 use crate::compare_view::CompareView;
+use crate::picker::Category;
 use crate::{bundles, core_grid, export, theme};
 use analysis::fps::{derived_fps, with_fps};
 use analysis::units::{fmt_rate, fmt_score};
@@ -29,6 +30,88 @@ const OPEN_RUN_HOVER: &str = "Open run details";
 pub const EMPTY_DB_HINT: &str = "No runs yet.";
 /// Shown instead of the table when the filters match no run.
 pub const NO_MATCH_HINT: &str = "No matching runs.";
+/// Shown instead of the table when the list is empty and a status or part toggle is off.
+pub const TOGGLES_HIDE_ALL_HINT: &str = "No runs match. Some statuses or parts are switched off.";
+
+/// The status toggles in display order: stored value (None = unfinished). Words come from `status_text`.
+pub const STATUS_FILTERS: [Option<&str>; 7] = [
+    Some("completed"),
+    Some("completed_with_errors"),
+    Some("failed"),
+    Some("cancelled"),
+    Some("aborted"),
+    Some(store::INTERRUPTED),
+    None,
+];
+
+/// The hardware-part toggles in display order (labels from `Category::label`).
+pub(crate) const PART_FILTERS: [Category; 4] = [Category::Cpu, Category::Memory, Category::Gpu, Category::Storage];
+
+/// Hover/hint text of the part toggles.
+pub const PART_HINT: &str = "A run that loads several parts (such as System Power) shows while any of them is on.";
+
+/// Hardware parts a stored run's workload loads; None when they cannot be worked out (the run stays visible).
+/// System Power loads CPU, Memory and GPU, CPU Memory loads CPU and Memory; a benchmark counts as the part it
+/// measures; any other id counts by its first segment (so plugin ids `<class>.<vendor>.<name>` work too).
+pub(crate) fn run_parts(workload_id: &str) -> Option<&'static [Category]> {
+    const CPU: &[Category] = &[Category::Cpu];
+    const MEMORY: &[Category] = &[Category::Memory];
+    const GPU: &[Category] = &[Category::Gpu];
+    const STORAGE: &[Category] = &[Category::Storage];
+    match workload_id {
+        "sys.power" => return Some(&[Category::Cpu, Category::Memory, Category::Gpu]),
+        "cpu.memory" => return Some(&[Category::Cpu, Category::Memory]),
+        _ => {}
+    }
+    if analysis::bench::is_benchmark(workload_id) {
+        return match analysis::bench::family_prefix(workload_id) {
+            "cpu." => Some(CPU),
+            "mem." => Some(MEMORY),
+            "gpu." => Some(GPU),
+            "storage." => Some(STORAGE),
+            _ => None,
+        };
+    }
+    match workload_id.split('.').next().unwrap_or(workload_id) {
+        "cpu" => Some(CPU),
+        "mem" => Some(MEMORY),
+        "gpu" => Some(GPU),
+        "storage" => Some(STORAGE),
+        _ => None,
+    }
+}
+
+/// What the status and part toggles leave out of the list: the statuses to exclude (None = unfinished) and the
+/// workload ids (of `workload_ids`, the ids stored runs have) whose every known part is switched off. A run whose parts
+/// cannot be worked out is never excluded.
+fn exclusions(
+    status_on: &[bool; 7],
+    part_on: &[bool; 4],
+    workload_ids: &[String],
+) -> (Vec<Option<String>>, Vec<String>) {
+    let statuses = STATUS_FILTERS
+        .iter()
+        .zip(status_on)
+        .filter(|(_, on)| !**on)
+        .map(|(status, _)| status.map(str::to_string))
+        .collect();
+    let part_shown = |part: &Category| PART_FILTERS.iter().zip(part_on).any(|(f, on)| *on && f == part);
+    let workloads = workload_ids
+        .iter()
+        .filter(|id| run_parts(id).is_some_and(|parts| !parts.iter().any(part_shown)))
+        .cloned()
+        .collect();
+    (statuses, workloads)
+}
+
+/// The count line above the list: "5 runs" when all runs are listed, "2 of 5 runs" when filters or the Last limit
+/// leave some out.
+fn count_text(n: usize, total: u64) -> String {
+    if n as u64 == total {
+        return if n == 1 { "1 run".to_string() } else { format!("{n} runs") };
+    }
+    format!("{n} of {total} run{}", if total == 1 { "" } else { "s" })
+}
 
 /// How a status is coloured (same tones as the live monitor).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -751,14 +834,20 @@ pub struct HistoryView {
     workload: Option<String>,
     mode: Option<Mode>,
     limit: u32,
+    /// Which statuses are listed, parallel to `STATUS_FILTERS` (memory only).
+    status_on: [bool; 7],
+    /// Which hardware parts are listed, parallel to `PART_FILTERS` (memory only).
+    part_on: [bool; 4],
     rows: Vec<RunRow>,
     texts: Vec<RowText>,
     checked: BTreeSet<i64>,
     detail: Option<(i64, Detail)>,
     error: Option<String>,
     stale: bool,
-    /// Whether the last successful refresh used any filter.
+    /// Whether the last successful refresh used any filter (including a status or part toggle that is off).
     filtered: bool,
+    /// Number of runs in the database at the last successful refresh.
+    total: u64,
     /// The row limit the listed rows were loaded with.
     listed_limit: u32,
     /// Outcome of the last report export of the selected run.
@@ -821,6 +910,8 @@ impl HistoryView {
             workload: None,
             mode: None,
             limit: DEFAULT_LIMIT,
+            status_on: [true; 7],
+            part_on: [true; 4],
             rows: Vec::new(),
             texts: Vec::new(),
             checked: BTreeSet::new(),
@@ -828,6 +919,7 @@ impl HistoryView {
             error: None,
             stale: true,
             filtered: false,
+            total: 0,
             listed_limit: DEFAULT_LIMIT,
             export_result: None,
             bundles_dir: store::default_bundles_dir(),
@@ -884,19 +976,53 @@ impl HistoryView {
         self.label = label.to_string();
     }
 
+    /// Sets whether runs with status `STATUS_FILTERS[i]` are listed; the list refreshes on the next frame.
+    pub fn set_status_shown(&mut self, i: usize, on: bool) {
+        if let Some(slot) = self.status_on.get_mut(i) {
+            *slot = on;
+            self.stale = true;
+        }
+    }
+
+    /// Sets whether runs of hardware part `PART_FILTERS[i]` are listed; the list refreshes on the next frame.
+    pub fn set_part_shown(&mut self, i: usize, on: bool) {
+        if let Some(slot) = self.part_on.get_mut(i) {
+            *slot = on;
+            self.stale = true;
+        }
+    }
+
+    /// Switches every status and part toggle on; the list refreshes on the next frame.
+    pub fn show_all_statuses_and_parts(&mut self) {
+        self.status_on = [true; 7];
+        self.part_on = [true; 4];
+        self.stale = true;
+    }
+
+    /// Number of runs in the database at the last successful refresh.
+    pub fn total_runs(&self) -> u64 {
+        self.total
+    }
+
     /// Reloads the rows matching the filters; on failure keeps the old rows and records the error.
     pub fn refresh(&mut self, db: &Path) {
         self.stale = false;
         self.listed_limit = self.limit;
         let label = self.label.trim();
-        let filter = RunFilter {
+        let mut filter = RunFilter {
             label: (!label.is_empty()).then(|| label.to_string()),
             workload_id: self.workload.clone(),
             mode: self.mode.map(|m| if m == Mode::Bench { "bench" } else { "stress" }.to_string()),
-            finished_only: false,
             limit: self.limit,
+            ..RunFilter::default()
         };
+        let (status_on, part_on) = (self.status_on, self.part_on);
+        let toggled = status_on.contains(&false) || part_on.contains(&false);
         let listed = Store::open(db).and_then(|s| {
+            // The part toggles leave out the workload ids stored runs have that load none of the parts left on.
+            let ids = if part_on.contains(&false) { s.workload_ids()? } else { Vec::new() };
+            (filter.exclude_statuses, filter.exclude_workloads) = exclusions(&status_on, &part_on, &ids);
+            let total = s.count_runs()?;
             let rows = s.list_runs_filtered(&filter)?;
             // Only a completed zero-error run can pass; the summary of any other row is not read.
             let passed: Vec<bool> = rows
@@ -907,13 +1033,15 @@ impl HistoryView {
                         && row_passed(r, s.summary(r.id).ok().flatten().as_ref())
                 })
                 .collect();
-            Ok((rows, passed))
+            Ok((rows, passed, total))
         });
         match listed {
-            Ok((rows, passed)) => {
+            Ok((rows, passed, total)) => {
                 self.texts = rows.iter().zip(passed).map(|(r, p)| RowText::new(r, p)).collect();
                 self.rows = rows;
-                self.filtered = filter.label.is_some() || filter.workload_id.is_some() || filter.mode.is_some();
+                self.total = total;
+                self.filtered =
+                    filter.label.is_some() || filter.workload_id.is_some() || filter.mode.is_some() || toggled;
                 let visible: BTreeSet<i64> = self.rows.iter().map(|r| r.id).collect();
                 self.checked.retain(|id| visible.contains(id));
                 self.error = None;
@@ -1182,8 +1310,8 @@ impl HistoryView {
                     }
                 });
         });
-        // Mode and Last are rarely changed: they sit in a collapsible section whose title counts the active ones, so
-        // an active filter is never hidden without a cue.
+        // Mode, Last, the status toggles and the part toggles are rarely changed: they sit in a collapsible section
+        // whose title counts the active ones, so an active filter is never hidden without a cue.
         let on = self.active_filters();
         let title = if on == 0 { "Filter".to_string() } else { format!("Filter ({on} on)") };
         let mut editing = false;
@@ -1204,6 +1332,18 @@ impl HistoryView {
                 let r = ui.add(egui::DragValue::new(&mut self.limit).range(10..=5000).suffix(" runs"));
                 editing = r.has_focus() || r.dragged();
             });
+            ui.horizontal_wrapped(|ui| {
+                ui.label("Status");
+                for (i, status) in STATUS_FILTERS.iter().enumerate() {
+                    refresh |= ui.checkbox(&mut self.status_on[i], status_text(*status).0).changed();
+                }
+            });
+            ui.horizontal_wrapped(|ui| {
+                ui.label("Parts").on_hover_text(PART_HINT);
+                for (i, part) in PART_FILTERS.iter().enumerate() {
+                    refresh |= ui.checkbox(&mut self.part_on[i], part.label()).on_hover_text(PART_HINT).changed();
+                }
+            });
         });
         // Reload once the edit is over (also when the section is closed mid-edit) and the list is out of date.
         if !editing && self.limit != self.listed_limit {
@@ -1215,9 +1355,13 @@ impl HistoryView {
         refresh
     }
 
-    /// How many of the filters inside the Filter section (Mode, Last) are off their defaults.
+    /// How many of the filters inside the Filter section are off their defaults: Mode, Last, the status toggles (one
+    /// for all of them) and the part toggles (one for all of them).
     fn active_filters(&self) -> usize {
-        usize::from(self.mode.is_some()) + usize::from(self.limit != DEFAULT_LIMIT)
+        usize::from(self.mode.is_some())
+            + usize::from(self.limit != DEFAULT_LIMIT)
+            + usize::from(self.status_on.contains(&false))
+            + usize::from(self.part_on.contains(&false))
     }
 
     fn table(&mut self, ui: &mut egui::Ui, workloads: &[(String, String)]) -> Option<i64> {
@@ -1503,7 +1647,13 @@ impl HistoryView {
         if self.error.is_some() || !self.rows.is_empty() {
             return None;
         }
-        Some(if self.filtered { NO_MATCH_HINT } else { EMPTY_DB_HINT })
+        Some(if self.status_on.contains(&false) || self.part_on.contains(&false) {
+            TOGGLES_HIDE_ALL_HINT
+        } else if self.filtered {
+            NO_MATCH_HINT
+        } else {
+            EMPTY_DB_HINT
+        })
     }
 
     /// Draws the view; refreshes first if stale. Store reads happen only on refresh and on detail clicks.
@@ -1541,8 +1691,9 @@ impl HistoryView {
                 return;
             }
         }
-        // Nothing saved yet: filters, count and table would only be noise.
-        let empty_db = self.error.is_none() && self.rows.is_empty() && !self.filtered;
+        // Nothing saved yet: filters, count and table would only be noise. Runs hidden by filters or toggles are
+        // still runs: the controls stay.
+        let empty_db = self.error.is_none() && self.total == 0 && self.rows.is_empty();
         if empty_db {
             ui.weak(EMPTY_DB_HINT);
             self.import_section(ui, db);
@@ -1553,9 +1704,7 @@ impl HistoryView {
             self.refresh(db);
         }
         ui.horizontal_wrapped(|ui| {
-            let n = self.rows.len();
-            let count = if n == 1 { "1 run".to_string() } else { format!("{n} runs") };
-            ui.label(count);
+            ui.label(count_text(self.rows.len(), self.total));
             if let Some(e) = &self.error {
                 ui.colored_label(theme::error(ui), e);
             }
@@ -1567,6 +1716,10 @@ impl HistoryView {
         let mut outcome = None;
         if let Some(h) = self.empty_hint() {
             ui.weak(h);
+            if h == TOGGLES_HIDE_ALL_HINT && ui.button("Show all statuses and parts").clicked() {
+                self.show_all_statuses_and_parts();
+                self.refresh(db);
+            }
         } else {
             if let Some(id) = self.table(ui, workloads) {
                 self.open_detail(db, id);
@@ -3423,6 +3576,454 @@ mod tests {
         h.apply_label(&db, &[a, b], "same").unwrap();
         h.compare.recompute(&db);
         assert_eq!(names(&h), ["same"]);
+        let _ = std::fs::remove_file(&db);
+    }
+
+    // ---- status and part toggles ----
+
+    /// Records a run of `workload` that ended as `status`; `None` leaves it without a Finished event, which the store
+    /// closes as interrupted.
+    fn record_as(db: &Path, workload: &str, status: Option<engine::RunStatus>) -> i64 {
+        let ended = status.map(|status| Ended { status, errors: 0, failure: None });
+        record_mode(db, workload, Mode::Bench, engine::Pinning::None, ended, &[], Vec::new())
+    }
+
+    /// Records a run that was started and never closed (as after a hard kill): its status stays NULL.
+    fn record_unfinished(db: &Path, workload: &str) -> i64 {
+        use serde_json::json;
+        let mut store = Store::open(db).unwrap();
+        let mut rec = store.recorder();
+        let id = rec
+            .record(&engine::RunEvent::Started {
+                run_id: uuid::Uuid::new_v4(),
+                started_at: chrono::Utc::now(),
+                spec: engine::RunSpec::new(workload, Mode::Bench),
+                descriptor: workload_api::Descriptor {
+                    id: workload.into(),
+                    version: "1".into(),
+                    class: workload_api::WorkloadClass::Cpu,
+                    name: "mock".into(),
+                    description: "mock".into(),
+                    stresses: Vec::new(),
+                    params_schema: json!({"type": "object"}),
+                    default_params: json!({}),
+                    ops_unit: "ops".into(),
+                    requirements: workload_api::Requirements::default(),
+                    contract_version: workload_api::CONTRACT_VERSION,
+                },
+                resolved_params: json!({}),
+                threads: 1,
+                channels: Vec::new(),
+                system: engine::SystemInfo::default(),
+                affinity: Vec::new(),
+                cycle: Vec::new(),
+            })
+            .unwrap()
+            .unwrap();
+        std::mem::forget(rec);
+        id
+    }
+
+    /// One `cpu.mock` run per entry of `STATUS_FILTERS`, in that order: the ids.
+    fn status_db(db: &Path) -> [i64; 7] {
+        use engine::RunStatus as S;
+        let interrupted = record_as(db, "cpu.mock", None);
+        let ended = |s| record_as(db, "cpu.mock", Some(s));
+        let (completed, with_errors, failed) = (ended(S::Completed), ended(S::CompletedWithErrors), ended(S::Failed));
+        let (cancelled, aborted) = (ended(S::Cancelled), ended(S::Aborted));
+        let unfinished = record_unfinished(db, "cpu.mock");
+        [completed, with_errors, failed, cancelled, aborted, interrupted, unfinished]
+    }
+
+    /// The ids of the listed rows, ascending.
+    fn shown(h: &HistoryView) -> Vec<i64> {
+        let mut ids: Vec<i64> = h.rows().iter().map(|r| r.id).collect();
+        ids.sort_unstable();
+        ids
+    }
+
+    fn sorted(mut ids: Vec<i64>) -> Vec<i64> {
+        ids.sort_unstable();
+        ids
+    }
+
+    /// Part toggles with only the parts at `on` (indexes into `PART_FILTERS`) shown.
+    fn only_parts(h: &mut HistoryView, on: &[usize]) {
+        for i in 0..PART_FILTERS.len() {
+            h.set_part_shown(i, on.contains(&i));
+        }
+    }
+
+    #[test]
+    fn exclusions_follow_the_toggles() {
+        let ids = ["cpu.heat", "gpu.ray", "sys.power", "cpu.memory", "bench.gpu", "x.y"].map(String::from).to_vec();
+        assert_eq!(exclusions(&[true; 7], &[true; 4], &ids), (Vec::new(), Vec::new()));
+        for (i, status) in STATUS_FILTERS.iter().enumerate() {
+            let mut on = [true; 7];
+            on[i] = false;
+            let (statuses, workloads) = exclusions(&on, &[true; 4], &ids);
+            assert_eq!(statuses, vec![status.map(str::to_string)], "toggle {i}");
+            assert!(workloads.is_empty());
+        }
+        // A status this build does not know is not in STATUS_FILTERS, so it is never excluded.
+        let (statuses, _) = exclusions(&[false; 7], &[true; 4], &ids);
+        assert_eq!(statuses.len(), 7);
+        assert!(!statuses.contains(&Some("weird".to_string())));
+        // GPU only: what loads no GPU goes, what loads one of several parts stays, what is unknown stays.
+        let (statuses, workloads) = exclusions(&[true; 7], &[false, false, true, false], &ids);
+        assert!(statuses.is_empty());
+        assert_eq!(workloads, ["cpu.heat", "cpu.memory"]);
+        let (_, workloads) = exclusions(&[true; 7], &[false; 4], &ids);
+        assert_eq!(workloads, ["cpu.heat", "gpu.ray", "sys.power", "cpu.memory", "bench.gpu"]);
+    }
+
+    #[test]
+    fn every_run_status_has_a_toggle_with_its_word() {
+        use engine::RunStatus as S;
+        // No wildcard: a new status fails to compile here until it is listed.
+        fn stored(s: S) -> &'static str {
+            match s {
+                S::Completed => "completed",
+                S::CompletedWithErrors => "completed_with_errors",
+                S::Cancelled => "cancelled",
+                S::Failed => "failed",
+                S::Aborted => "aborted",
+            }
+        }
+        for s in [S::Completed, S::CompletedWithErrors, S::Cancelled, S::Failed, S::Aborted] {
+            assert!(STATUS_FILTERS.contains(&Some(stored(s))), "{s:?}");
+            assert_eq!(serde_json::to_value(s).unwrap(), serde_json::json!(stored(s)));
+        }
+        assert!(STATUS_FILTERS.contains(&Some(store::INTERRUPTED)) && STATUS_FILTERS.contains(&None));
+        for status in STATUS_FILTERS {
+            let word = status_text(status).0;
+            assert_ne!(Some(word.as_str()), status, "{status:?} has a word of its own");
+        }
+        let words: Vec<String> = STATUS_FILTERS.iter().map(|s| status_text(*s).0).collect();
+        assert_eq!(
+            words,
+            ["Completed", "Completed with errors", "Failed", "Cancelled", "Aborted", "Interrupted", "Unfinished"]
+        );
+    }
+
+    #[test]
+    fn run_parts_by_workload_id() {
+        use Category::{Cpu, Gpu, Memory, Storage};
+        let cases: [(&str, Option<&[Category]>); 15] = [
+            ("sys.power", Some(&[Cpu, Memory, Gpu])),
+            ("cpu.memory", Some(&[Cpu, Memory])),
+            ("bench.cpu", Some(&[Cpu])),
+            ("bench.memory", Some(&[Memory])),
+            ("bench.gpu", Some(&[Gpu])),
+            ("bench.storage", Some(&[Storage])),
+            ("cpu.heat", Some(&[Cpu])),
+            ("mem.latency", Some(&[Memory])),
+            ("gpu.ray", Some(&[Gpu])),
+            ("storage.throughput", Some(&[Storage])),
+            ("gpu.acme.x", Some(&[Gpu])),
+            ("sys.other", None),
+            ("test.mock", None),
+            ("x", None),
+            ("", None),
+        ];
+        for (id, parts) in cases {
+            assert_eq!(run_parts(id), parts, "{id}");
+        }
+        // Every workload the app registers is classified.
+        let reg = crate::controller::default_registry().unwrap();
+        let listed = reg.list();
+        assert!(listed.len() >= 20, "{} built-in workloads", listed.len());
+        for d in listed {
+            assert!(run_parts(&d.id).is_some(), "{} has no hardware part", d.id);
+        }
+    }
+
+    #[test]
+    fn count_text_cases() {
+        assert_eq!(count_text(0, 0), "0 runs");
+        assert_eq!(count_text(1, 1), "1 run");
+        assert_eq!(count_text(5, 5), "5 runs");
+        assert_eq!(count_text(2, 5), "2 of 5 runs");
+        assert_eq!(count_text(0, 5), "0 of 5 runs");
+        assert_eq!(count_text(0, 1), "0 of 1 run");
+    }
+
+    #[test]
+    fn active_filters_count_the_status_and_part_toggles() {
+        let mut h = HistoryView::new();
+        assert_eq!(h.active_filters(), 0);
+        h.set_status_shown(3, false);
+        h.set_status_shown(4, false);
+        assert_eq!(h.active_filters(), 1, "the status toggles count once");
+        h.set_part_shown(2, false);
+        assert_eq!(h.active_filters(), 2);
+        h.set_status_shown(3, true);
+        assert_eq!(h.active_filters(), 2, "one status is still off");
+        h.mode = Some(Mode::Bench);
+        assert_eq!(h.active_filters(), 3);
+        h.show_all_statuses_and_parts();
+        assert_eq!(h.active_filters(), 1);
+        assert!(h.is_stale());
+        // An index past the end changes nothing.
+        h.stale = false;
+        h.set_status_shown(7, false);
+        h.set_part_shown(4, false);
+        assert!(!h.is_stale() && h.active_filters() == 1);
+    }
+
+    #[test]
+    fn each_status_toggle_hides_exactly_its_runs() {
+        let db = temp_db();
+        let ids = status_db(&db);
+        for (i, hidden) in ids.iter().enumerate() {
+            let mut h = HistoryView::new();
+            h.refresh(&db);
+            assert_eq!(shown(&h), sorted(ids.to_vec()));
+            h.set_status_shown(i, false);
+            assert!(h.is_stale());
+            h.refresh(&db);
+            let expected: Vec<i64> = ids.iter().copied().filter(|id| id != hidden).collect();
+            assert_eq!(shown(&h), sorted(expected), "toggle {i}");
+            assert_eq!(h.total_runs(), 7);
+            assert_eq!(h.empty_hint(), None);
+        }
+        let _ = std::fs::remove_file(&db);
+    }
+
+    #[test]
+    fn several_status_toggles_hide_their_runs_together() {
+        let db = temp_db();
+        let ids = status_db(&db);
+        let mut h = HistoryView::new();
+        for i in [3, 4, 6] {
+            h.set_status_shown(i, false);
+        }
+        h.refresh(&db);
+        assert_eq!(shown(&h), sorted(vec![ids[0], ids[1], ids[2], ids[5]]));
+        for i in 0..STATUS_FILTERS.len() {
+            h.set_status_shown(i, false);
+        }
+        h.refresh(&db);
+        assert!(h.rows().is_empty());
+        assert_eq!(h.empty_hint(), Some(TOGGLES_HIDE_ALL_HINT));
+        let _ = std::fs::remove_file(&db);
+    }
+
+    /// One completed run per workload id (ids ascending with the order of `ids`).
+    fn parts_db(db: &Path, ids: &[&str]) -> Vec<i64> {
+        ids.iter().map(|wl| record_as(db, wl, Some(engine::RunStatus::Completed))).collect()
+    }
+
+    const PART_IDS: [&str; 8] =
+        ["cpu.heat", "mem.latency", "gpu.ray", "storage.throughput", "sys.power", "cpu.memory", "bench.gpu", "x.y"];
+
+    #[test]
+    fn the_part_toggles_keep_runs_that_load_any_part_left_on() {
+        let db = temp_db();
+        let r = parts_db(&db, &PART_IDS);
+        let id_of = |name: &&str| r[PART_IDS.iter().position(|p| p == name).unwrap()];
+        let by_name = |names: &[&str]| sorted(names.iter().map(id_of).collect());
+        let mut h = HistoryView::new();
+        h.refresh(&db);
+        assert_eq!(shown(&h), sorted(r.clone()));
+        // GPU only.
+        only_parts(&mut h, &[2]);
+        h.refresh(&db);
+        assert_eq!(shown(&h), by_name(&["gpu.ray", "sys.power", "bench.gpu", "x.y"]));
+        // CPU off only: System Power and CPU Memory load other parts too.
+        h.show_all_statuses_and_parts();
+        h.set_part_shown(0, false);
+        h.refresh(&db);
+        assert_eq!(shown(&h), sorted(r.iter().copied().filter(|id| *id != r[0]).collect()));
+        // Memory off only: CPU Memory still loads the CPU; only the memory workload goes.
+        h.show_all_statuses_and_parts();
+        h.set_part_shown(1, false);
+        h.refresh(&db);
+        assert_eq!(shown(&h), sorted(r.iter().copied().filter(|id| *id != r[1]).collect()));
+        // Storage only: the benchmark counts as the part it measures.
+        only_parts(&mut h, &[3]);
+        h.refresh(&db);
+        assert_eq!(shown(&h), by_name(&["storage.throughput", "x.y"]));
+        // All four off: only the run whose part is unknown stays.
+        only_parts(&mut h, &[]);
+        h.refresh(&db);
+        assert_eq!(shown(&h), by_name(&["x.y"]));
+        assert_eq!(h.total_runs(), 8);
+        assert!(h.empty_hint().is_none());
+        let _ = std::fs::remove_file(&db);
+    }
+
+    #[test]
+    fn status_and_part_toggles_combine_with_each_other_and_with_last() {
+        use engine::RunStatus as S;
+        let db = temp_db();
+        let cpu_done = record_as(&db, "cpu.heat", Some(S::Completed));
+        record_as(&db, "cpu.heat", Some(S::Cancelled));
+        let gpu_done = record_as(&db, "gpu.ray", Some(S::Completed));
+        let gpu_cancelled = record_as(&db, "gpu.ray", Some(S::Cancelled));
+        let mut h = HistoryView::new();
+        h.set_status_shown(3, false);
+        only_parts(&mut h, &[2]);
+        h.refresh(&db);
+        assert_eq!(shown(&h), [gpu_done]);
+        only_parts(&mut h, &[0, 1, 2, 3]);
+        h.refresh(&db);
+        assert_eq!(shown(&h), sorted(vec![cpu_done, gpu_done]));
+        h.show_all_statuses_and_parts();
+        h.set_part_shown(0, false);
+        h.refresh(&db);
+        assert_eq!(shown(&h), sorted(vec![gpu_done, gpu_cancelled]));
+        // "Last N runs" counts the runs shown: the newest GPU run is the cancelled one, and with Cancelled off the
+        // one run listed is the completed one (it is not "the newest run, then filtered").
+        h.show_all_statuses_and_parts();
+        only_parts(&mut h, &[2]);
+        h.limit = 1;
+        h.refresh(&db);
+        assert_eq!(shown(&h), [gpu_cancelled]);
+        h.set_status_shown(3, false);
+        h.refresh(&db);
+        assert_eq!(shown(&h), [gpu_done]);
+        assert_eq!(h.total_runs(), 4);
+        assert_eq!(count_text(h.rows().len(), h.total_runs()), "1 of 4 runs");
+        let _ = std::fs::remove_file(&db);
+    }
+
+    const SHOW_ALL: &str = "Show all statuses and parts";
+
+    /// The page lines once the opening or closing animation of the Filter section is over.
+    fn settled_lines(ctx: &egui::Context, h: &mut HistoryView, db: &Path) -> Vec<String> {
+        for _ in 0..20 {
+            page_frame(ctx, h, db, Vec::new());
+        }
+        lines_of(ctx, h, db)
+    }
+
+    #[test]
+    fn the_filter_section_lists_the_status_and_part_toggles() {
+        let db = temp_db();
+        record_as(&db, "cpu.mock", Some(engine::RunStatus::Completed));
+        let mut h = HistoryView::new();
+        let ctx = egui::Context::default();
+        page_frame(&ctx, &mut h, &db, Vec::new());
+        let closed = lines_of(&ctx, &mut h, &db);
+        assert!(has(&closed, "Filter") && !has(&closed, "Parts"), "{closed:?}");
+        click(&ctx, &mut h, &db, "Filter");
+        let lines = settled_lines(&ctx, &mut h, &db);
+        let words =
+            ["Completed", "Completed with errors", "Failed", "Cancelled", "Aborted", "Interrupted", "Unfinished"];
+        for text in ["Status", "Parts", "CPU", "Memory", "GPU", "Storage"].into_iter().chain(words) {
+            assert!(has(&lines, text), "{text} in {lines:?}");
+        }
+        assert!(!has(&lines, "System"), "no System toggle: {lines:?}");
+        let _ = std::fs::remove_file(&db);
+    }
+
+    #[test]
+    fn clicking_a_status_or_part_toggle_hides_runs_and_the_count_line_says_so() {
+        use engine::RunStatus as S;
+        let db = temp_db();
+        let done = record_as(&db, "cpu.mock", Some(S::Completed));
+        let cancelled = record_as(&db, "cpu.mock", Some(S::Cancelled));
+        let gpu = record_as(&db, "gpu.ray", Some(S::Completed));
+        let mut h = HistoryView::new();
+        let ctx = egui::Context::default();
+        page_frame(&ctx, &mut h, &db, Vec::new());
+        assert!(has(&lines_of(&ctx, &mut h, &db), "3 runs"));
+        click(&ctx, &mut h, &db, "Filter");
+        settled_lines(&ctx, &mut h, &db);
+        click(&ctx, &mut h, &db, "Cancelled");
+        let lines = lines_of(&ctx, &mut h, &db);
+        assert_eq!(shown(&h), sorted(vec![done, gpu]));
+        assert!(has(&lines, "2 of 3 runs") && !has(&lines, "3 runs"), "{lines:?}");
+        assert!(lines.iter().any(|l| l == "Filter (1 on)"), "{lines:?}");
+        click(&ctx, &mut h, &db, "GPU");
+        let lines = lines_of(&ctx, &mut h, &db);
+        assert_eq!(shown(&h), [done]);
+        assert!(has(&lines, "1 of 3 runs") && has(&lines, "Filter (2 on)"), "{lines:?}");
+        assert_ne!(cancelled, done);
+        let _ = std::fs::remove_file(&db);
+    }
+
+    #[test]
+    fn the_count_line_is_plain_only_when_every_run_is_listed() {
+        let db = temp_db();
+        for _ in 0..8 {
+            record_as(&db, "cpu.mock", Some(engine::RunStatus::Completed));
+        }
+        for _ in 0..4 {
+            record_as(&db, "cpu.mock", Some(engine::RunStatus::Failed));
+        }
+        let mut h = HistoryView::new();
+        assert!(has(&page_lines(&mut h, &db), "12 runs"));
+        h.set_status_shown(2, false);
+        let lines = page_lines(&mut h, &db);
+        assert!(has(&lines, "8 of 12 runs") && !has(&lines, "12 runs"), "{lines:?}");
+        h.set_status_shown(2, true);
+        h.set_status_shown(0, false);
+        assert!(has(&page_lines(&mut h, &db), "4 of 12 runs"));
+        h.show_all_statuses_and_parts();
+        assert!(has(&page_lines(&mut h, &db), "12 runs"));
+        // The Last limit alone also leaves runs out.
+        h.limit = 10;
+        h.refresh(&db);
+        assert!(has(&page_lines(&mut h, &db), "10 of 12 runs"));
+        let _ = std::fs::remove_file(&db);
+    }
+
+    #[test]
+    fn toggles_that_hide_every_run_keep_the_controls_and_offer_the_way_back() {
+        let db = temp_db();
+        let ids = parts_db(&db, &["cpu.heat", "gpu.ray", "storage.throughput"]);
+        let mut h = HistoryView::new();
+        h.refresh(&db);
+        only_parts(&mut h, &[]);
+        let ctx = egui::Context::default();
+        page_frame(&ctx, &mut h, &db, Vec::new());
+        let lines = lines_of(&ctx, &mut h, &db);
+        assert!(h.rows().is_empty());
+        assert!(has(&lines, TOGGLES_HIDE_ALL_HINT) && has(&lines, SHOW_ALL), "{lines:?}");
+        assert!(has(&lines, "Filter (1 on)") && has(&lines, "0 of 3 runs"), "the controls stay: {lines:?}");
+        assert!(!has(&lines, EMPTY_DB_HINT) && !has(&lines, NO_MATCH_HINT), "{lines:?}");
+        click(&ctx, &mut h, &db, SHOW_ALL);
+        let lines = lines_of(&ctx, &mut h, &db);
+        assert_eq!(shown(&h), sorted(ids));
+        assert!(has(&lines, "3 runs") && !has(&lines, TOGGLES_HIDE_ALL_HINT) && !has(&lines, SHOW_ALL), "{lines:?}");
+        assert_eq!(h.active_filters(), 0);
+        let _ = std::fs::remove_file(&db);
+    }
+
+    #[test]
+    fn a_tick_on_a_run_the_toggles_hide_is_dropped() {
+        let db = temp_db();
+        let ids = parts_db(&db, &["cpu.heat", "gpu.ray"]);
+        let mut h = HistoryView::new();
+        h.refresh(&db);
+        h.set_checked(ids[0], true);
+        h.set_checked(ids[1], true);
+        let lines = page_lines(&mut h, &db);
+        assert!(has(&lines, "Compare (2)") && has(&lines, "Label (2)"), "{lines:?}");
+        h.set_part_shown(2, false);
+        let lines = page_lines(&mut h, &db);
+        assert_eq!(h.checked().iter().copied().collect::<Vec<_>>(), [ids[0]]);
+        assert!(has(&lines, "Compare (1)") && has(&lines, "Save bundle (1)") && has(&lines, "Label (1)"), "{lines:?}");
+        let _ = std::fs::remove_file(&db);
+    }
+
+    #[test]
+    fn an_open_label_editor_never_labels_runs_the_toggles_hide() {
+        let db = temp_db();
+        let ids = parts_db(&db, &["cpu.heat", "gpu.ray"]);
+        let mut h = HistoryView::new();
+        h.refresh(&db);
+        h.set_checked(ids[1], true);
+        let ctx = egui::Context::default();
+        click(&ctx, &mut h, &db, "Label (1)");
+        assert_eq!(h.label_editor.as_ref().map(|e| e.ids.clone()), Some(vec![ids[1]]));
+        // Hiding the ticked run drops its tick; the editor follows the ticks, so it holds no ids and cannot apply.
+        h.set_part_shown(2, false);
+        lines_of(&ctx, &mut h, &db);
+        assert!(h.checked().is_empty());
+        assert_eq!(h.label_editor.as_ref().map(|e| e.ids.clone()), Some(Vec::new()));
         let _ = std::fs::remove_file(&db);
     }
 }
