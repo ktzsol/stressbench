@@ -301,6 +301,14 @@ struct Detail {
     results: Vec<store::RepeatResults>,
     /// "Failures by preceding idle" of a scheduled run; filled by `poll_results` together with `results`.
     idle_failures: Option<store::IdleFailures>,
+    /// Mean ops/s over the repeats (None without samples); the FPS figure follows it.
+    mean_ops: Option<f64>,
+    /// The mean rate with its interval as the Throughput figure prints it (None without samples).
+    throughput_text: Option<String>,
+    /// The run's resolved params (the FPS of a scene workload needs its frame size).
+    figure_params: Option<serde_json::Value>,
+    /// Sensor values of the headline figures; None until the worker has reported (`poll_results`).
+    figure_values: Option<Vec<(crate::figures::FigureKind, Option<f64>)>>,
     /// Run score (shown above the stats).
     score: store::score::RunScore,
     /// Headline scores and per-part results of a benchmark run (shown in place of the score line).
@@ -351,6 +359,34 @@ fn detail_header(ui: &mut egui::Ui, d: &Detail, workloads: &[(String, String)]) 
     ui.label(job);
 }
 
+/// The headline figures of a stored run as a row of tiles. Until the worker has reported the sensor values, every
+/// figure but throughput and FPS (which need no telemetry) shows "…".
+fn figure_row(ui: &mut egui::Ui, d: &Detail) {
+    use crate::figures::FigureKind;
+    let loading = d.figure_values.is_none();
+    let mut figures = crate::figures::stored_figures(
+        &d.workload_id,
+        d.figure_params.as_ref(),
+        d.mean_ops,
+        d.throughput_text.clone(),
+        d.figure_values.as_deref().unwrap_or_default(),
+    );
+    if loading {
+        for f in figures.iter_mut().filter(|f| !matches!(f.kind, FigureKind::Throughput | FigureKind::Fps)) {
+            f.value = Some("\u{2026}".to_string());
+        }
+    }
+    if figures.is_empty() {
+        return;
+    }
+    ui.horizontal_wrapped(|ui| {
+        ui.spacing_mut().item_spacing = egui::vec2(22.0, 6.0);
+        for f in &figures {
+            crate::monitor::figure_tile(ui, f, 20.0);
+        }
+    });
+}
+
 /// The label line of the run page ("Label:" and the label, or a weak "none", with "Edit label") and, while it is open,
 /// the editor of this run's label under it. Returns what the user did in the editor.
 fn label_line(ui: &mut egui::Ui, d: &Detail, editor: &mut Option<LabelEditor>) -> Option<EditorOutcome> {
@@ -397,6 +433,11 @@ fn load_detail(db: &Path, id: i64) -> Result<Detail, store::StoreError> {
         with_fps(fmt_rate(mean, r.unit()), derived_fps(&r.workload_id, resolved_params.as_ref(), mean))
     };
     let is_bench = analysis::bench::is_benchmark(&r.workload_id);
+    // The mean rate and its text (no FPS suffix: the FPS has its own figure) for the headline figures.
+    let (mean_ops, throughput_text) = match crate::figures::mean_rate(&r.repeat_ops_per_sec, r.unit()) {
+        Some((mean, text)) => (Some(mean), Some(text)),
+        None => (None, None),
+    };
     let stats = match sample_stats(&r.repeat_ops_per_sec) {
         // A benchmark's summed rate adds different units: only the number of repeats is stated.
         Some(st) if is_bench => format!("{} {}", st.n, if st.n == 1 { "repeat" } else { "repeats" }),
@@ -565,6 +606,10 @@ fn load_detail(db: &Path, id: i64) -> Result<Detail, store::StoreError> {
         repeats,
         results: Vec::new(),
         idle_failures: None,
+        mean_ops,
+        throughput_text,
+        figure_params: resolved_params,
+        figure_values: None,
         score: r.score.clone(),
         bench: store::score::part_scores_json(&r.workload_id, &r.workload_version, d.summary_json.as_deref())
             .map(|parts| (r.headlines.clone(), parts)),
@@ -895,9 +940,11 @@ pub struct HistoryView {
 struct DetailExtras {
     results: Vec<store::RepeatResults>,
     idle_failures: Option<store::IdleFailures>,
+    /// Sensor values of the headline figures (empty when they could not be read).
+    figure_values: Vec<(crate::figures::FigureKind, Option<f64>)>,
 }
 
-/// The worker that reads one run's `result.*` values and its "Failures by preceding idle".
+/// The worker that reads one run's `result.*` values, its "Failures by preceding idle" and its figure values.
 type ResultsHandle = std::thread::JoinHandle<Result<DetailExtras, String>>;
 
 const IMPORT_BLOCKED: &str = "Can't import during a run.";
@@ -1148,8 +1195,13 @@ impl HistoryView {
                 Ok(x) => {
                     d.results = x.results;
                     d.idle_failures = x.idle_failures;
+                    d.figure_values = Some(x.figure_values);
                 }
-                Err(e) => d.warnings.push(format!("Results unavailable: {e}")),
+                Err(e) => {
+                    // Nothing was read: the sensor figures read "not available" instead of loading for ever.
+                    d.figure_values = Some(Vec::new());
+                    d.warnings.push(format!("Results unavailable: {e}"));
+                }
             }
         }
         true
@@ -1220,6 +1272,7 @@ impl HistoryView {
         match load_detail(db, id) {
             Ok(d) => {
                 self.label_editor = None;
+                let workload_id = d.workload_id.clone();
                 self.detail = Some((id, d));
                 let db = db.to_path_buf();
                 self.results_job = Some((
@@ -1228,8 +1281,13 @@ impl HistoryView {
                         Store::open(&db)
                             .and_then(|s| {
                                 let results = s.run_results(id)?;
-                                // A failed idle read must not discard the results.
-                                Ok(DetailExtras { results, idle_failures: s.idle_failures(id).unwrap_or(None) })
+                                // A failed idle or sensor read must not discard the results.
+                                Ok(DetailExtras {
+                                    results,
+                                    idle_failures: s.idle_failures(id).unwrap_or(None),
+                                    figure_values: crate::figures::stored_values(&s, id, &workload_id)
+                                        .unwrap_or_default(),
+                                })
                             })
                             .map_err(|e| e.to_string())
                     }),
@@ -1496,7 +1554,10 @@ impl HistoryView {
                     ui.weak(store::score::CAVEAT_LEGEND);
                 }
             }
-            None => crate::monitor::score_line(ui, &d.score, 20.0),
+            None => {
+                crate::monitor::score_line(ui, &d.score, 20.0);
+                figure_row(ui, d);
+            }
         }
         let headline_scored = d.bench.as_ref().is_some_and(|(h, _)| h.iter().any(|x| x.score.value().is_some()));
         if matches!(d.score, store::score::RunScore::Scored { .. }) || headline_scored {
@@ -3355,6 +3416,217 @@ mod tests {
         let d = &h.detail.as_ref().expect("detail").1;
         assert!(d.warnings.iter().any(|w| w == "Results unavailable: boom"), "{:?}", d.warnings);
         assert_eq!(d.results, expected_b);
+        let _ = std::fs::remove_file(&db);
+    }
+
+    // ---- headline figures ----
+
+    /// Records a finished stress run of `workload` whose AMD and NVML sensors read constant values every 500 ms from
+    /// 0 to 8 s (CPU clock 4500 MHz, Tctl 70 C, package power 95 W, GPU power 300 W) around work from 1 s to 7 s, with
+    /// two repeats of 1.0 and 1.2 Gop/s.
+    fn record_figure_run(db: &Path, workload: &str) -> i64 {
+        use engine::{RunEvent, RunSpec};
+        use telemetry::{ChannelDesc, ChannelKind, Reading};
+        const MS: u64 = 1_000_000;
+        let ids = [
+            ("amd.core0_active_clock", 4500.0),
+            ("amd.core1_active_clock", 4500.0),
+            ("amd.tctl", 70.0),
+            ("amd.package_power", 95.0),
+            ("nvml.gpu0_power", 300.0),
+        ];
+        let mut store = Store::open(db).unwrap();
+        let descriptor = workload_api::Descriptor {
+            id: workload.into(),
+            version: "1".into(),
+            class: workload_api::WorkloadClass::Cpu,
+            name: "mock".into(),
+            description: "mock".into(),
+            stresses: Vec::new(),
+            params_schema: serde_json::json!({"type": "object"}),
+            default_params: serde_json::json!({}),
+            ops_unit: "ops".into(),
+            requirements: workload_api::Requirements::default(),
+            contract_version: workload_api::CONTRACT_VERSION,
+        };
+        let mut rec = store.recorder();
+        let id = rec
+            .record(&RunEvent::Started {
+                run_id: uuid::Uuid::new_v4(),
+                started_at: chrono::Utc::now(),
+                spec: RunSpec::new(workload, Mode::Stress),
+                descriptor,
+                resolved_params: serde_json::json!({}),
+                threads: 1,
+                channels: ids
+                    .iter()
+                    .map(|(id, _)| ChannelDesc {
+                        id: (*id).into(),
+                        name: (*id).into(),
+                        unit: "u".into(),
+                        kind: ChannelKind::Other,
+                    })
+                    .collect(),
+                system: Default::default(),
+                affinity: Vec::new(),
+                cycle: Vec::new(),
+            })
+            .unwrap()
+            .unwrap();
+        for i in 0..60u64 {
+            let it = engine::IterationRecord {
+                repeat: 0,
+                worker: 0,
+                index: i,
+                t_start_ns: (1_000 + i * 100) * MS,
+                duration_ns: 100 * MS,
+                ops: 1,
+                bytes: 0,
+                extra: Vec::new(),
+                lp: None,
+            };
+            rec.record(&RunEvent::Iteration(it)).unwrap();
+        }
+        for k in 0..=16u64 {
+            let readings = ids.iter().map(|(c, v)| Reading { channel: (*c).into(), value: *v }).collect();
+            rec.record(&RunEvent::Telemetry { t_ns: k * 500 * MS, readings }).unwrap();
+        }
+        let repeats = [1.0e9, 1.2e9]
+            .iter()
+            .enumerate()
+            .map(|(i, &ops_per_sec)| engine::RepeatSummary {
+                repeat: i as u32,
+                wall_ns: 3_000_000_000,
+                busy_ns: 3_000_000_000,
+                ops: 0,
+                bytes: 0,
+                ops_per_sec,
+                iterations: 30,
+                errors: 0,
+                parts: Vec::new(),
+                skipped_parts: Vec::new(),
+            })
+            .collect();
+        rec.record(&RunEvent::Finished(engine::RunSummary {
+            status: engine::RunStatus::Completed,
+            wall_ns: 8_000_000_000,
+            iterations: 60,
+            errors: 0,
+            repeats,
+            failure: None,
+            hw_errors: 0,
+            hw_memory_errors: 0,
+            hw_sources: Vec::new(),
+            abort: None,
+            abandoned_workers: 0,
+        }))
+        .unwrap();
+        rec.finish().unwrap();
+        id
+    }
+
+    /// The text of the tile with this caption (everything after its first line).
+    fn figure_tile_text<'a>(lines: &'a [String], caption: &str) -> Option<&'a str> {
+        lines.iter().find_map(|l| l.strip_prefix(&format!("{caption}\n")))
+    }
+
+    #[test]
+    fn a_stored_run_shows_its_figures_and_the_sensor_ones_load_after_the_throughput() {
+        use crate::figures::{FigureKind::*, format_value};
+        let db = temp_db();
+        let id = record_figure_run(&db, "cpu.memory");
+        let loaded = load_detail(&db, id).unwrap();
+        assert!(loaded.figure_values.is_none(), "the worker has not reported");
+        assert_eq!(loaded.mean_ops, Some(1.1e9));
+        let text = loaded.throughput_text.as_deref();
+        assert!(text.is_some_and(|t| t.contains('\u{b1}')), "{text:?}");
+        let mut h = HistoryView::new();
+        h.open_detail(&db, id);
+        // Before the worker reports: the throughput is there at once, the sensor figures read "...".
+        let lines = detail_lines(&h);
+        let mean = figure_tile_text(&lines, "Throughput (mean)").unwrap_or_else(|| panic!("{lines:?}"));
+        assert_eq!(mean, loaded.throughput_text.as_deref().unwrap(), "{lines:?}");
+        for c in ["CPU active clock (avg)", "CPU temperature (peak)", "CPU package power (avg)"] {
+            assert_eq!(figure_tile_text(&lines, c), Some("\u{2026}"), "{c}: {lines:?}");
+        }
+        assert!(!lines.iter().any(|l| l.contains("not available")), "{lines:?}");
+        // The "Mean" line stays as it is.
+        assert!(lines.iter().any(|l| l.starts_with("Mean ")), "{lines:?}");
+        assert!(h.wait_results(Duration::from_secs(10)));
+        assert!(h.detail.as_ref().expect("detail").1.figure_values.is_some());
+        let lines = detail_lines(&h);
+        assert_eq!(figure_tile_text(&lines, "Throughput (mean)"), Some(mean), "{lines:?}");
+        let want = [
+            ("CPU active clock (avg)", format_value(CpuClock, 4500.0, "")),
+            ("CPU temperature (peak)", format_value(CpuTemp, 70.0, "")),
+            ("CPU package power (avg)", format_value(CpuPower, 95.0, "")),
+        ];
+        for (caption, text) in &want {
+            assert_eq!(figure_tile_text(&lines, caption), Some(text.as_str()), "{caption}: {lines:?}");
+        }
+        assert!(!lines.iter().any(|l| l.contains('\u{2026}') && l.contains("(avg)")), "{lines:?}");
+        // A failed worker read leaves the sensor figures "not available" instead of loading for ever.
+        let (did, _) = h.detail.as_ref().expect("detail");
+        h.results_job = Some((*did, std::thread::spawn(|| Err("boom".to_string()))));
+        h.detail.as_mut().unwrap().1.figure_values = None;
+        assert!(h.wait_results(Duration::from_secs(10)));
+        let lines = detail_lines(&h);
+        assert_eq!(figure_tile_text(&lines, "CPU temperature (peak)"), Some("not available"), "{lines:?}");
+        assert_eq!(figure_tile_text(&lines, "Throughput (mean)"), Some(mean), "{lines:?}");
+        let _ = std::fs::remove_file(&db);
+    }
+
+    #[test]
+    fn a_stored_sys_power_run_shows_the_power_figures_and_keeps_the_mean_line() {
+        use crate::figures::{FigureKind::*, format_value};
+        let db = temp_db();
+        let id = record_figure_run(&db, "sys.power");
+        let mut h = HistoryView::new();
+        h.open_detail(&db, id);
+        assert!(h.wait_results(Duration::from_secs(10)));
+        let lines = detail_lines(&h);
+        let want = [
+            ("CPU + GPU power (avg)", format_value(CpuGpuPower, 395.0, "")),
+            ("CPU package power (avg)", format_value(CpuPower, 95.0, "")),
+            ("GPU power (avg)", format_value(GpuPower, 300.0, "")),
+        ];
+        for (caption, text) in &want {
+            assert_eq!(figure_tile_text(&lines, caption), Some(text.as_str()), "{caption}: {lines:?}");
+        }
+        // (The repeats grid's "Throughput" column header is not a figure tile.)
+        assert!(!lines.iter().any(|l| l.starts_with("Throughput (")), "{lines:?}");
+        assert!(lines.iter().any(|l| l.starts_with("Mean ")), "the throughput lives on this line: {lines:?}");
+        let _ = std::fs::remove_file(&db);
+    }
+
+    #[test]
+    fn a_stored_benchmark_page_has_no_figure_tile() {
+        let db = temp_db();
+        let repeats = vec![engine::RepeatSummary {
+            repeat: 0,
+            wall_ns: 1,
+            busy_ns: 1,
+            ops: 1,
+            bytes: 0,
+            ops_per_sec: 1.0e6,
+            iterations: 1,
+            errors: 0,
+            parts: Vec::new(),
+            skipped_parts: Vec::new(),
+        }];
+        let id = record_full(&db, "bench.cpu", engine::Pinning::None, true, &[], repeats);
+        let mut h = HistoryView::new();
+        h.open_detail(&db, id);
+        assert!(h.wait_results(Duration::from_secs(10)));
+        let lines = detail_lines(&h);
+        // Control: the page is drawn (its header names the run), and a stress run's page has figure tiles.
+        assert!(lines.iter().any(|l| l.starts_with("Run #")), "{lines:?}");
+        let tile = |l: &String| ["(mean)\n", "(now)\n", "(peak)\n", "(avg)\n"].iter().any(|q| l.contains(q));
+        assert!(!lines.iter().any(|l| tile(l)), "{lines:?}");
+        let other = record_figure_run(&db, "cpu.memory");
+        h.open_detail(&db, other);
+        assert!(h.wait_results(Duration::from_secs(10)));
+        assert!(detail_lines(&h).iter().any(|l| tile(l)));
         let _ = std::fs::remove_file(&db);
     }
 

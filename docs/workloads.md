@@ -576,7 +576,9 @@ Stresses: CPU cores · RAM · GPU · power supply (PSU) · maximum heat.
 
 Throughput unit: `mixed`.
 
-The run total adds up different units (shown as ops/s live and in History). Reports and the History run detail add a
+The run total adds up different units. The app's header shows the power figures (CPU + GPU power, CPU package power,
+GPU power) instead; the summed rate is on the Overview's throughput graph and the Table page, and in History's "Mean"
+line. Reports and the History run detail add a
 per-role throughput table (role, workload, unit, workers, mean, CV) computed from each role's workers (the `worker`
 column of the iteration records). The worker-to-role map, each role's unit, version and the resolved sub-parameters are
 stored in the run's workload info (`roles[]` under the `workload` key of the run's devices). With pinning, the GPU
@@ -594,7 +596,8 @@ Limitations:
 
 - The run total of a `sys.*` run has no reference clock: the clock MHz and ops-per-MHz columns are omitted, and a drop
   of the mixed total points to the per-role drift lines (History, the run report and the end of a stored CLI run, not
-  with `--no-store`; the live view shows the run total only). Per-role drift classifies a drop with the CPU role's
+  with `--no-store`; the live view shows the run total on the Overview's throughput graph and the Table page only).
+  Per-role drift classifies a drop with the CPU role's
   effective clock (pinned runs only: it is the active clock of the cores the CPU role's workers ran on) and the GPU
   role's NVML clock; the memory role has no reference clock. A pinned `sys.*` run with a CPU role gets a per-core
   quality map of the CPU role's workers; cores used only by the other roles show no iterations. When CPU-role workers

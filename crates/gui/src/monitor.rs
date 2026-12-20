@@ -681,6 +681,20 @@ fn throughput_card(ui: &mut egui::Ui, v: &View<'_>) {
                 });
             }
         });
+        // A workload whose throughput is not among its headline figures keeps the number here.
+        if !analysis::bench::is_benchmark(&live.workload_id) && !crate::figures::throughput_in_set(&live.workload_id) {
+            let dash = "\u{2014}".to_string();
+            let line = match &live.status {
+                LiveStatus::Running => format!(
+                    "Throughput (now): {}",
+                    live.current_ops_per_sec().map_or_else(|| dash.clone(), |r| live.rate_text(r))
+                ),
+                LiveStatus::Finished(s) => {
+                    format!("Throughput (mean): {}", mean_throughput_text(live, s).unwrap_or(dash))
+                }
+            };
+            ui.label(line);
+        }
         let y = y_bounds(None, "", live.throughput_stats.max().unwrap_or(0.0));
         let lines = [PlotLine {
             name: Cow::Borrowed("throughput"),
@@ -781,6 +795,23 @@ pub(crate) fn tile(
         job.append(&format!("  {n}"), 0.0, small);
     }
     ui.add(egui::Label::new(job).wrap_mode(egui::TextWrapMode::Extend))
+}
+
+/// Draws one figure as a tile; a missing value prints `figures::NOT_AVAILABLE` in the weak text colour (a throughput
+/// or FPS without a rate yet prints a dash: it is not a sensor).
+pub(crate) fn figure_tile(ui: &mut egui::Ui, f: &crate::figures::Figure, size: f32) -> egui::Response {
+    use crate::figures::{FigureKind, NOT_AVAILABLE};
+    match &f.value {
+        Some(v) => tile(ui, &f.caption, v, None, None, size),
+        None => {
+            let text = match f.kind {
+                FigureKind::Throughput | FigureKind::Fps => "\u{2014}",
+                _ => NOT_AVAILABLE,
+            };
+            let weak = ui.visuals().weak_text_color();
+            tile(ui, &f.caption, text, Some(weak), None, size)
+        }
+    }
 }
 
 /// A finished run with no errors whose hardware-error detection ran and found nothing (the pass colour). A benchmark
@@ -952,10 +983,16 @@ fn header(ui: &mut egui::Ui, live: &LiveRun, score: Option<&RunScore>) {
         }
         _ => None,
     };
-    // A finished run that is not scored leads with its mean throughput instead of the score (and then has no
-    // secondary Throughput tile).
-    let hero_mean = match (&live.status, score) {
-        (LiveStatus::Finished(s), Some(RunScore::NotScored(_))) if !bench => mean_throughput_text(live, s),
+    // The headline figures of a workload (none for a benchmark: its tiles are scores). A finished run that is not
+    // scored and has a rate has no Score tile (as before, when the mean throughput took its place); its explanation
+    // is the hover of the first figure. Without a usable rate the Score tile stays and carries the reason itself.
+    let figures = if bench || live.workload_id.is_empty() { Vec::new() } else { crate::figures::live_figures(live) };
+    let not_scored_hover = match (&live.status, score) {
+        (LiveStatus::Finished(s), Some(sc @ RunScore::NotScored(_)))
+            if !bench && mean_throughput_text(live, s).is_some() =>
+        {
+            Some(score_parts(sc).2)
+        }
         _ => None,
     };
     egui::Frame::group(ui.style()).show(ui, |ui| {
@@ -973,11 +1010,7 @@ fn header(ui: &mut egui::Ui, live: &LiveRun, score: Option<&RunScore>) {
                         crate::bench_view::result_tiles(ui, texts);
                     }
                 }
-                (LiveStatus::Finished(_), Some(sc @ RunScore::NotScored(_))) if hero_mean.is_some() => {
-                    let hover = score_parts(sc).2;
-                    tile(ui, "Throughput", hero_mean.as_deref().unwrap_or_default(), None, None, HERO_SIZE)
-                        .on_hover_text(hover);
-                }
+                (LiveStatus::Finished(_), Some(RunScore::NotScored(_))) if not_scored_hover.is_some() => {}
                 (LiveStatus::Finished(_), Some(sc)) => {
                     let (mut text, reason, hover) = score_parts(sc);
                     let caveat = matches!(sc, RunScore::Scored { .. }) && reason.is_some();
@@ -994,11 +1027,12 @@ fn header(ui: &mut egui::Ui, live: &LiveRun, score: Option<&RunScore>) {
                 (LiveStatus::Finished(_), None) => {
                     tile(ui, "Score", "\u{2014}", None, None, HERO_SIZE);
                 }
-                (LiveStatus::Running, _) => {
-                    let now = live
-                        .current_ops_per_sec()
-                        .map_or_else(|| "\u{2014}".to_string(), |r| live.rate_text(r));
-                    tile(ui, "Throughput", &now, None, None, HERO_SIZE);
+                (LiveStatus::Running, _) => {}
+            }
+            for (i, f) in figures.iter().enumerate() {
+                let resp = figure_tile(ui, f, HERO_SIZE);
+                if let (0, Some(h)) = (i, &not_scored_hover) {
+                    resp.on_hover_text(h.as_str());
                 }
             }
             let errors = errors_count(live);
@@ -1053,13 +1087,6 @@ fn header(ui: &mut egui::Ui, live: &LiveRun, score: Option<&RunScore>) {
                 LiveStatus::Finished(s) => {
                     tile(ui, "Duration", &fmt_clock(s.wall_ns as f64 / 1e9), None, None, TILE_SIZE);
                 }
-            }
-            if let LiveStatus::Finished(s) = &live.status
-                && hero_mean.is_none()
-                && !bench
-            {
-                let text = mean_throughput_text(live, s).unwrap_or_else(|| "\u{2014}".to_string());
-                tile(ui, "Throughput", &text, None, None, TILE_SIZE);
             }
             let (saved, failed) = saved_value(&live.store, !running);
             tile(ui, "Saved", &saved, failed.then_some(error), None, TILE_SIZE);
@@ -2701,6 +2728,11 @@ mod tests {
         lines.iter().any(|l| l.starts_with(&format!("{caption}\n")) && l.contains(value))
     }
 
+    /// A header tile with exactly this caption (whatever its value).
+    fn has_tile(lines: &[String], caption: &str) -> bool {
+        lines.iter().any(|l| l.starts_with(&format!("{caption}\n")))
+    }
+
     /// Words of the old layout that must not appear on any page.
     fn assert_old_words_gone(lines: &[String]) {
         for old in ["Key", "Value", "Wall time", "Sensors at a glance", "Window:"] {
@@ -2735,7 +2767,10 @@ mod tests {
         let lines = page_lines(&live, MonitorPage::Overview, 1200.0);
         assert!(tile_has(&lines, "Status", "Running"), "{lines:?}");
         assert!(tile_has(&lines, "Workload", "CPU Clock"), "{lines:?}");
-        assert!(tile_has(&lines, "Throughput", "\u{2014}"), "{lines:?}");
+        // CPU Clock's headline is its sensors; its throughput is a line of the throughput card (no bucket yet).
+        assert!(lines.iter().any(|l| l.starts_with("CPU temperature (now)\n")), "{lines:?}");
+        assert!(has(&lines, "Throughput (now): \u{2014}"), "{lines:?}");
+        assert!(!has_tile(&lines, "Throughput") && !has_tile(&lines, "Throughput (now)"), "{lines:?}");
         assert!(has(&lines, "Errors\n0"), "{lines:?}");
         assert!(has(&lines, "Saved\nno"), "{lines:?}");
         // The bar carries the elapsed time, so there is no Elapsed tile.
@@ -2771,11 +2806,13 @@ mod tests {
         let live = populated(true);
         let lines = page_lines(&live, MonitorPage::Overview, 1200.0);
         assert!(has(&lines, "Status\nCompleted"), "{lines:?}");
-        // The fixture's workload is not scored, so the mean throughput is the hero tile and the only Throughput tile.
+        // The fixture's workload is not scored, so there is no Score tile; CPU Clock keeps its throughput off the
+        // headline and shows the mean on the throughput card instead.
         assert!(matches!(live.score(), Some(RunScore::NotScored(_))), "{:?}", live.score());
         assert!(!lines.iter().any(|l| l.starts_with("Score\n")), "{lines:?}");
-        assert_eq!(lines.iter().filter(|l| l.starts_with("Throughput\n")).count(), 1, "{lines:?}");
-        assert!(lines.iter().any(|l| l.starts_with("Throughput\n") && l.contains('\u{b1}')), "{lines:?}");
+        assert!(lines.iter().any(|l| l.starts_with("CPU temperature (peak)\n")), "{lines:?}");
+        assert!(!has_tile(&lines, "Throughput") && !has_tile(&lines, "Throughput (mean)"), "{lines:?}");
+        assert!(lines.iter().any(|l| l.starts_with("Throughput (mean): ") && l.contains('\u{b1}')), "{lines:?}");
         assert!(tile_has(&lines, "Duration", "0:30"), "{lines:?}");
         assert!(!lines.iter().any(|l| l.starts_with("Iterations\n")), "{lines:?}");
         assert!(!lines.iter().any(|l| l.starts_with("Elapsed\n")), "{lines:?}");
@@ -2906,26 +2943,36 @@ mod tests {
         assert_eq!(mean_throughput_text(&live, s), None);
     }
 
+    /// A finished run of workload `id` (no telemetry channels) with a summary adjusted by `f`.
+    fn finished_as(id: &str, f: impl FnOnce(&mut engine::RunSummary)) -> LiveRun {
+        let mut live = run_as(id, workload_api::WorkloadClass::Cpu, Vec::new(), false);
+        let mut s = summary_of(RunStatus::Completed);
+        f(&mut s);
+        live.apply(&engine::RunEvent::Finished(s));
+        live
+    }
+
     #[test]
     fn scored_run_leads_with_the_score_and_keeps_a_separate_throughput_tile() {
-        let live = finished_run(RunStatus::Completed, |s| s.repeats = repeats_of(&[1.0e9, 1.2e9]));
+        let live = finished_as("cpu.memory", |s| s.repeats = repeats_of(&[1.0e9, 1.2e9]));
         let lines = header_lines(&live, &scored());
         let hero = lines.iter().find(|l| l.starts_with("Score\n")).unwrap_or_else(|| panic!("{lines:?}"));
         assert!(hero.contains(" \u{b1} ") && hero.contains(" *") && hero.contains("* errors"), "{hero:?}");
-        assert_eq!(lines.iter().filter(|l| l.starts_with("Throughput\n")).count(), 1, "{lines:?}");
-        assert!(lines.iter().any(|l| l.starts_with("Throughput\n") && l.contains('\u{b1}')), "{lines:?}");
+        assert_eq!(lines.iter().filter(|l| l.starts_with("Throughput (mean)\n")).count(), 1, "{lines:?}");
+        assert!(lines.iter().any(|l| l.starts_with("Throughput (mean)\n") && l.contains('\u{b1}')), "{lines:?}");
+        assert!(!has_tile(&lines, "Throughput"), "the old tile is gone: {lines:?}");
         assert!(!lines.iter().any(|l| l.starts_with("Iterations\n")), "{lines:?}");
     }
 
     #[test]
     fn not_scored_run_with_repeats_leads_with_the_mean_throughput() {
         use store::score::NotScored;
-        let live = finished_run(RunStatus::Completed, |s| s.repeats = repeats_of(&[1.0e9, 1.2e9]));
+        let live = finished_as("cpu.memory", |s| s.repeats = repeats_of(&[1.0e9, 1.2e9]));
         let LiveStatus::Finished(s) = &live.status else { unreachable!() };
         let mean = mean_throughput_text(&live, s).unwrap();
         let lines = header_lines(&live, &RunScore::NotScored(NotScored::NotABenchmark));
-        assert!(has(&lines, &format!("Throughput\n{mean}")), "{lines:?}");
-        assert_eq!(lines.iter().filter(|l| l.starts_with("Throughput\n")).count(), 1, "{lines:?}");
+        assert!(has(&lines, &format!("Throughput (mean)\n{mean}")), "{lines:?}");
+        assert_eq!(lines.iter().filter(|l| l.starts_with("Throughput (mean)\n")).count(), 1, "{lines:?}");
         assert!(!lines.iter().any(|l| l.starts_with("Score\n")), "{lines:?}");
     }
 
@@ -3220,7 +3267,10 @@ mod tests {
         let table = page_lines(&live, MonitorPage::Table, 1400.0);
         assert!(has(&table, "Throughput") && has(&table, "Workload"), "{table:?}");
         assert!(table.iter().any(|l| l == &rate), "{rate} in {table:?}");
-        assert!(header_lines(&live, &scored()).iter().any(|l| l.starts_with("Throughput\n")));
+        // A workload with a throughput figure shows it in the header (CPU Clock's is on the card, checked above).
+        live.workload_id = "cpu.memory".into();
+        let header = header_lines(&live, &scored());
+        assert!(header.iter().any(|l| l.starts_with("Throughput (mean)\n") && l.contains(&rate)), "{header:?}");
     }
 
     #[test]
@@ -3238,6 +3288,296 @@ mod tests {
         assert!(has(&lines, "Running") || lines.iter().any(|l| l.starts_with("Status\n")), "{lines:?}");
         assert!(!lines.iter().any(|l| l.starts_with("Throughput\n")), "{lines:?}");
         assert!(!lines.iter().any(|l| l.starts_with("Score\n") || l.starts_with("Overall\n")), "{lines:?}");
+    }
+
+    // ---- headline figures ----
+
+    /// Constant readings: the clocks, temperatures and powers every figure test expects.
+    fn steady(_: usize, c: &ChannelDesc, _: u64) -> Option<f64> {
+        Some(match c.id.as_str() {
+            id if id.ends_with("_active_clock") => 4500.0,
+            "amd.tctl" => 70.0,
+            "amd.package_power" => 95.0,
+            "nvml.gpu0_graphics_clock" => 2500.0,
+            "nvml.gpu0_mem_clock" => 10_000.0,
+            "nvml.gpu0_temp" => 65.0,
+            "nvml.gpu0_power" => 300.0,
+            _ => 1.0,
+        })
+    }
+
+    fn gpu_channels() -> Vec<ChannelDesc> {
+        use ChannelKind::*;
+        vec![
+            named("nvml.gpu0_graphics_clock", "GPU0 graphics clock", "MHz", ClockMhz),
+            named("nvml.gpu0_mem_clock", "GPU0 memory clock", "MHz", ClockMhz),
+            named("nvml.gpu0_temp", "GPU0 temperature", "C", TemperatureC),
+            named("nvml.gpu0_power", "GPU0 power", "W", PowerW),
+        ]
+    }
+
+    /// A stress run of `id` with the `steady` readings and the throughput `rate` of its latest bucket (None = no
+    /// bucket yet). `finish` ends it after work that covers every reading, with two repeats.
+    fn figure_run(id: &str, channels: Vec<ChannelDesc>, rate: Option<f64>, finish: bool) -> LiveRun {
+        let mut live = run_reading(id, workload_api::WorkloadClass::Cpu, channels, false, steady);
+        if let Some(r) = rate {
+            live.throughput.push(4.0, r);
+            live.throughput_stats.push(r);
+        }
+        if finish {
+            live.apply(&engine::RunEvent::Iteration(engine::IterationRecord {
+                repeat: 0,
+                worker: 0,
+                index: 0,
+                t_start_ns: 0,
+                duration_ns: 4_500_000_000,
+                ops: 1,
+                bytes: 0,
+                extra: Vec::new(),
+                lp: None,
+            }));
+            let mut s = summary_of(RunStatus::Completed);
+            s.repeats = repeats_of(&[1.0e9, 1.2e9]);
+            live.apply(&engine::RunEvent::Finished(s));
+        }
+        live
+    }
+
+    fn live_header(live: &LiveRun) -> Vec<String> {
+        test_text::rendered_lines(1400.0, |u| header(u, live, live.score().as_ref()))
+    }
+
+    /// The text of the tile with this caption (everything after its first line).
+    fn tile_text<'a>(lines: &'a [String], caption: &str) -> Option<&'a str> {
+        lines.iter().find_map(|l| l.strip_prefix(&format!("{caption}\n")))
+    }
+
+    /// The tile with this caption shows exactly `expected`.
+    fn tile_is(lines: &[String], caption: &str, expected: String) {
+        assert_eq!(tile_text(lines, caption), Some(expected.as_str()), "{caption}: {lines:?}");
+    }
+
+    fn fig_text(kind: crate::figures::FigureKind, v: f64) -> String {
+        crate::figures::format_value(kind, v, "op")
+    }
+
+    #[test]
+    fn heat_and_stability_workloads_keep_their_throughput_off_the_headline() {
+        let cpu = amd_channels();
+        for (id, channels, tiles) in [
+            ("cpu.heat", cpu.clone(), 3),
+            ("mem.stability", cpu, 2),
+            ("gpu.heat", gpu_channels(), 4),
+            ("gpu.vram", gpu_channels(), 4),
+        ] {
+            for finish in [false, true] {
+                let live = figure_run(id, channels.clone(), Some(2.0e9), finish);
+                let header = live_header(&live);
+                // Positive control: the sensor tiles of the same render are there.
+                let figure = |l: &&String| ["(now)\n", "(peak)\n", "(avg)\n"].iter().any(|q| l.contains(q));
+                let sensor_tiles = header.iter().filter(figure).count();
+                assert_eq!(sensor_tiles, tiles, "{id} finished={finish}: {header:?}");
+                assert!(!header.iter().any(|l| l.starts_with("Throughput")), "{id} finished={finish}: {header:?}");
+                let overview = page_lines(&live, MonitorPage::Overview, 1400.0);
+                let line = if finish { "Throughput (mean): " } else { "Throughput (now): " };
+                assert!(overview.iter().any(|l| l.starts_with(line)), "{id} finished={finish}: {overview:?}");
+            }
+        }
+        // Control: a workload with a throughput figure shows it in the header and not on the card.
+        let live = figure_run("cpu.memory", amd_channels(), Some(2.0e9), false);
+        assert!(has_tile(&live_header(&live), "Throughput (now)"));
+        let overview = page_lines(&live, MonitorPage::Overview, 1400.0);
+        assert!(has(&overview, "Throughput") && !overview.iter().any(|l| l.starts_with("Throughput (now): ")));
+    }
+
+    #[test]
+    fn a_cpu_memory_run_shows_throughput_clock_temperature_and_power() {
+        use crate::figures::FigureKind::*;
+        let live = figure_run("cpu.memory", amd_channels(), Some(2.0e9), false);
+        let header = live_header(&live);
+        tile_is(&header, "Throughput (now)", fig_text(Throughput, 2.0e9));
+        tile_is(&header, "CPU active clock (now)", fig_text(CpuClock, 4500.0));
+        tile_is(&header, "CPU temperature (now)", fig_text(CpuTemp, 70.0));
+        tile_is(&header, "CPU package power (now)", fig_text(CpuPower, 95.0));
+    }
+
+    #[test]
+    fn a_gpu_run_shows_six_tiles_with_fps_where_frames_are_rendered() {
+        use crate::figures::FigureKind::*;
+        let mut live = figure_run("gpu.mixed", gpu_channels(), Some(2_073_600.0 * 60.0), false);
+        live.resolved_params = serde_json::json!({"width": 1920, "height": 1080});
+        let header = live_header(&live);
+        let want = [
+            ("Throughput (now)", fig_text(Throughput, 2_073_600.0 * 60.0)),
+            ("FPS (now)", fig_text(Fps, 60.0)),
+            ("GPU clock (now)", fig_text(GpuClock, 2500.0)),
+            ("VRAM clock (now)", fig_text(VramClock, 10_000.0)),
+            ("GPU temperature (now)", fig_text(GpuTemp, 65.0)),
+            ("GPU power (now)", fig_text(GpuPower, 300.0)),
+        ];
+        for (caption, text) in &want {
+            assert_eq!(tile_text(&header, caption), Some(text.as_str()), "{caption}: {header:?}");
+        }
+        assert_eq!(header.iter().filter(|l| l.contains("(now)\n")).count(), 6, "{header:?}");
+        // gpu.raster has the same set; its FPS needs the scene size, so without it the tile reads a dash.
+        let live = figure_run("gpu.raster", gpu_channels(), Some(1.0e6), false);
+        let header = live_header(&live);
+        assert_eq!(tile_text(&header, "FPS (now)"), Some("\u{2014}"), "{header:?}");
+        assert_eq!(header.iter().filter(|l| l.contains("(now)\n")).count(), 6, "{header:?}");
+    }
+
+    #[test]
+    fn memory_bandwidth_and_storage_runs_show_their_sets() {
+        use crate::figures::FigureKind::*;
+        let live = figure_run("mem.bandwidth", amd_channels(), Some(2.0e9), false);
+        let header = live_header(&live);
+        for c in ["Throughput (now)", "CPU temperature (now)", "CPU package power (now)"] {
+            assert!(has_tile(&header, c), "{c}: {header:?}");
+        }
+        assert_eq!(header.iter().filter(|l| l.contains("(now)\n")).count(), 3, "{header:?}");
+        assert!(!has_tile(&header, "CPU active clock (now)"), "{header:?}");
+        // Storage: the throughput and the drive temperature the iterations report.
+        let mut live = figure_run("storage.throughput", Vec::new(), Some(2.0e9), false);
+        let iteration = |t: f64| {
+            engine::RunEvent::Iteration(engine::IterationRecord {
+                repeat: 0,
+                worker: 0,
+                index: 0,
+                t_start_ns: 0,
+                duration_ns: 1,
+                ops: 1,
+                bytes: 0,
+                extra: vec![workload_api::Metric { name: "result.nvme_temp_c".into(), unit: "C".into(), value: t }],
+                lp: None,
+            })
+        };
+        let header = live_header(&live);
+        assert_eq!(tile_text(&header, "Drive temperature (now)"), Some("not available"), "no reading yet: {header:?}");
+        live.apply(&iteration(41.0));
+        live.apply(&iteration(44.0));
+        let header = live_header(&live);
+        tile_is(&header, "Drive temperature (now)", fig_text(DriveTemp, 44.0));
+        assert!(has_tile(&header, "Throughput (now)"), "{header:?}");
+        assert_eq!(header.iter().filter(|l| l.contains("(now)\n")).count(), 2, "{header:?}");
+    }
+
+    #[test]
+    fn sys_power_shows_power_figures_and_keeps_the_rate_on_the_overview() {
+        use crate::figures::FigureKind::*;
+        let mut channels = amd_channels();
+        channels.extend(gpu_channels());
+        let live = figure_run("sys.power", channels.clone(), Some(2.0e9), false);
+        let header = live_header(&live);
+        tile_is(&header, "CPU + GPU power (now)", fig_text(CpuGpuPower, 395.0));
+        tile_is(&header, "CPU package power (now)", fig_text(CpuPower, 95.0));
+        tile_is(&header, "GPU power (now)", fig_text(GpuPower, 300.0));
+        assert!(!header.iter().any(|l| l.starts_with("Throughput")), "{header:?}");
+        let overview = page_lines(&live, MonitorPage::Overview, 1400.0);
+        assert!(has(&overview, &format!("Throughput (now): {}", live.rate_text(2.0e9))), "{overview:?}");
+        // Finished: averages over the work, and the mean on the Overview.
+        let live = figure_run("sys.power", channels, Some(2.0e9), true);
+        let header = live_header(&live);
+        for c in ["CPU + GPU power (avg)", "CPU package power (avg)", "GPU power (avg)"] {
+            assert!(has_tile(&header, c), "{c}: {header:?}");
+        }
+        tile_is(&header, "CPU + GPU power (avg)", fig_text(CpuGpuPower, 395.0));
+        assert!(!header.iter().any(|l| l.starts_with("Throughput")), "{header:?}");
+        let overview = page_lines(&live, MonitorPage::Overview, 1400.0);
+        assert!(overview.iter().any(|l| l.starts_with("Throughput (mean): ")), "{overview:?}");
+    }
+
+    #[test]
+    fn a_missing_sensor_reads_not_available_never_zero() {
+        use crate::figures::FigureKind::*;
+        for finish in [false, true] {
+            let live = figure_run("cpu.heat", Vec::new(), None, finish);
+            let header = live_header(&live);
+            let q = if finish { ["avg", "peak", "avg"] } else { ["now", "now", "now"] };
+            for (label, q) in ["CPU active clock", "CPU temperature", "CPU package power"].iter().zip(q) {
+                let caption = format!("{label} ({q})");
+                assert_eq!(tile_text(&header, &caption), Some("not available"), "{caption}: {header:?}");
+            }
+            let zeros = [
+                fig_text(CpuClock, 0.0),
+                fig_text(CpuTemp, 0.0),
+                fig_text(CpuPower, 0.0),
+                "0".to_string(),
+                "0 W".to_string(),
+                "0 MHz".to_string(),
+                "0 \u{b0}C".to_string(),
+            ];
+            let values: Vec<&str> = header.iter().filter_map(|l| l.split_once('\n')).map(|(_, v)| v).collect();
+            assert!(values.contains(&"not available"), "{header:?}");
+            for z in &zeros {
+                // Errors (and, finished, nothing else) legitimately read "0"; no figure tile may.
+                let figure_zero = header.iter().any(|l| {
+                    let caption = l.split('\n').next().unwrap_or_default();
+                    caption.starts_with("CPU ") && l.split_once('\n').is_some_and(|(_, v)| v == z)
+                });
+                assert!(!figure_zero, "{z}: {header:?}");
+            }
+        }
+    }
+
+    #[test]
+    fn a_throughput_without_a_bucket_reads_a_dash_but_a_missing_sensor_reads_not_available() {
+        let mut channels = amd_channels();
+        channels.retain(|c| c.id != "amd.tctl");
+        let live = figure_run("cpu.memory", channels, None, false);
+        let header = live_header(&live);
+        assert_eq!(tile_text(&header, "Throughput (now)"), Some("\u{2014}"), "{header:?}");
+        let throughput = header.iter().find(|l| l.starts_with("Throughput (now)\n")).unwrap();
+        assert!(!throughput.contains("not available"), "{throughput:?}");
+        // Positive control from the same render.
+        assert_eq!(tile_text(&header, "CPU temperature (now)"), Some("not available"), "{header:?}");
+    }
+
+    #[test]
+    fn a_plugin_workload_has_one_throughput_tile() {
+        let mut live = figure_run("cpu.acme.demo", amd_channels(), Some(2.0e9), false);
+        live.ops_unit = "words".into();
+        let header = live_header(&live);
+        assert_eq!(tile_text(&header, "Throughput (now)"), Some(fmt_rate(2.0e9, "words").as_str()), "{header:?}");
+        assert_eq!(header.iter().filter(|l| l.contains("(now)\n")).count(), 1, "{header:?}");
+        // Its throughput is in the set, so the card has no extra line.
+        let overview = page_lines(&live, MonitorPage::Overview, 1400.0);
+        assert!(has(&overview, "Throughput") && !overview.iter().any(|l| l.starts_with("Throughput (now): ")));
+    }
+
+    #[test]
+    fn a_finished_scored_run_shows_the_score_and_the_figures() {
+        use crate::figures::FigureKind::*;
+        let live = figure_run("cpu.memory", amd_channels(), Some(2.0e9), true);
+        let lines = header_lines(&live, &scored());
+        assert!(has_tile(&lines, "Score"), "{lines:?}");
+        let mean = tile_text(&lines, "Throughput (mean)").unwrap_or_else(|| panic!("{lines:?}"));
+        assert!(mean.contains('\u{b1}'), "{mean:?}");
+        tile_is(&lines, "CPU temperature (peak)", fig_text(CpuTemp, 70.0));
+        tile_is(&lines, "CPU package power (avg)", fig_text(CpuPower, 95.0));
+        tile_is(&lines, "CPU active clock (avg)", fig_text(CpuClock, 4500.0));
+    }
+
+    #[test]
+    fn a_finished_not_scored_run_has_no_score_tile_and_keeps_its_figures() {
+        use store::score::NotScored;
+        for id in ["gpu.heat", "mem.stability"] {
+            let channels = if id == "gpu.heat" { gpu_channels() } else { amd_channels() };
+            let live = figure_run(id, channels, Some(2.0e9), true);
+            let lines = header_lines(&live, &RunScore::NotScored(NotScored::NotABenchmark));
+            assert!(has_tile(&lines, "Status"), "{id}: {lines:?}");
+            assert!(!has_tile(&lines, "Score"), "{id}: {lines:?}");
+            let any = |q: &str| lines.iter().any(|l| l.contains(q));
+            assert!(any("(peak)\n") && any("(avg)\n"), "{id}: {lines:?}");
+        }
+    }
+
+    #[test]
+    fn a_benchmark_header_draws_no_figure_tile() {
+        let live = bench_live(&[], false);
+        let lines = live_header(&live);
+        assert!(has_tile(&lines, "Status"), "{lines:?}");
+        let figure = |l: &String| ["(now)\n", "(mean)\n", "(peak)\n"].iter().any(|q| l.contains(q));
+        assert!(!lines.iter().any(figure), "{lines:?}");
     }
 
     #[test]

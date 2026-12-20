@@ -1,7 +1,6 @@
 //! Headline figures of a run: the few values a workload is judged by (throughput, FPS, clocks, temperatures, powers),
 //! for a live run (now), a finished run (mean, peak, average) and a stored run. Data and logic only; the run view
 //! draws the tiles.
-#![allow(dead_code)] // used by the run view (headline-units A2)
 use crate::live::{LiveRun, LiveStatus};
 use analysis::units::{fmt_rate, fmt_value};
 use std::collections::{BTreeMap, HashMap};

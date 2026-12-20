@@ -69,9 +69,9 @@ a workload without a reference, such as a plugin. For a benchmark, see "How a be
 
 ### Derived FPS (GPU Raster and GPU Ray)
 
-`gpu.raster` and `gpu.ray` show a derived FPS next to their pixel/s or ray/s rate: in the GUI live view, the History
-table and run detail, the CLI run summary and `history` list, and in `report run` and suite reports. The History table
-and the `history` list use the short form `N FPS` (the Throughput header tooltip and a legend line below the list say
+`gpu.raster` and `gpu.ray` show a derived FPS next to their pixel/s or ray/s rate: in the GUI run view (its FPS
+figure, see "Headline figures in the app"), the History table and run detail, the CLI run summary and `history`
+list, and in `report run` and suite reports. The History table and the `history` list use the short form `N FPS` (the Throughput header tooltip and a legend line below the list say
 it is wall clock). One frame is one full render of the scene: FPS = pixel/s ÷ (width × height) for GPU Raster and
 ray/s ÷ (width × height × rays) for GPU Ray, using the parameters the run used (shown under Parameters).
 
@@ -81,6 +81,45 @@ stored, scored or compared. Pixel/s and ray/s remain the run's unit. It is not c
 different resolution or any other scene parameter (for example width, height, rays, objects or detail); the pixel/s
 or ray/s rate holds up better across them, so compare that instead (it is exactly comparable only between runs
 with the same parameters).
+
+### Headline figures in the app
+
+The GUI does not headline a stress run with one throughput number. The run view (while the run goes and after it) and
+a stored run's page in History show a set of figures that fits the part the workload stresses. A benchmark keeps its
+score tiles, and the CLI, History's list, Compare and Track are unchanged.
+
+| Workload | Figures |
+| --- | --- |
+| `cpu.clock`, `cpu.heat` | CPU active clock, CPU temperature, CPU package power |
+| `cpu.memory` | Throughput, CPU active clock, CPU temperature, CPU package power |
+| `mem.bandwidth`, `mem.latency` | Throughput, CPU temperature, CPU package power |
+| `mem.stability` | CPU temperature, CPU package power |
+| `gpu.compute` | Throughput, GPU clock, VRAM clock, GPU temperature, GPU power |
+| `gpu.heat` | GPU clock, VRAM clock, GPU temperature, GPU power |
+| `gpu.raster`, `gpu.ray`, `gpu.mixed` | Throughput, FPS, GPU clock, VRAM clock, GPU temperature, GPU power |
+| `gpu.bandwidth` | Throughput, VRAM clock, GPU clock, GPU temperature, GPU power |
+| `gpu.vram` | VRAM clock, GPU clock, GPU temperature, GPU power |
+| `gpu.pcie` | Throughput, GPU temperature, GPU power |
+| `storage.throughput`, `storage.responsiveness`, `storage.sustained` | Throughput, drive temperature |
+| `sys.power` | CPU + GPU power, CPU package power, GPU power |
+| plugin | Throughput |
+
+Each caption ends with a qualifier. While the run goes, every figure is "now", the current reading. After the run, and
+on a stored run's page, throughput and FPS are the "mean" over the repeats (throughput with its 95 % interval),
+temperatures are the "peak", the highest reading of the whole run, and every other figure is the "avg", the average
+over the time the workload was doing measured work (the same rule as the power lines of Compare).
+
+The sources: CPU active clock is the mean over the cores of the active clock; CPU temperature is Tctl on AMD and the
+package temperature on Intel; CPU package power is the package power sensor; the GPU figures are the graphics clock,
+memory clock, temperature and power of the GPU the run loaded. "CPU + GPU power" is the sum of the CPU package power
+and the GPU power, not wall power, and is shown only when both are measured. The drive temperature is the NVMe
+temperature the storage workloads read. A figure whose sensor is missing reads "not available", never 0. The FPS of
+`gpu.mixed` (its pixel/s over the pixels of one frame) is shown in these figures only.
+
+Six workloads leave their throughput off the figures because it means little on its own: `cpu.clock`, `cpu.heat`,
+`mem.stability`, `gpu.heat`, `gpu.vram` and `sys.power` (whose rate adds different units). Their throughput is on the
+throughput graph of the Overview page (a "Throughput (now)" or "Throughput (mean)" line above the graph), on the Table
+page and in History's "Mean" line.
 
 ## Looking at runs
 

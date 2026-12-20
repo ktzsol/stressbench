@@ -824,20 +824,17 @@ impl LiveRun {
 
     /// Channel prefix of the telemetry device the stressed GPU was matched to (e.g. "nvml.gpu0_"); `None` until the
     /// run reported its devices and its GPU, or when it has no match.
-    #[allow(dead_code)] // used by the run view (headline-units A2)
     pub(crate) fn stressed_gpu_prefix(&self) -> Option<&str> {
         self.telemetry_prefix.as_deref()
     }
 
     /// Statistics of the drive temperature the storage workloads report (the `result.nvme_temp_c` extra).
-    #[allow(dead_code)] // used by the run view (headline-units A2)
     pub(crate) fn drive_temp(&self) -> &LiveStats {
         &self.drive_temp
     }
 
     /// The final value of a sensor figure, set when the run finished; `None` before that, for a kind the workload's
     /// set does not hold and for a sensor that is missing.
-    #[allow(dead_code)] // used by the run view (headline-units A2)
     pub(crate) fn final_figure_value(&self, kind: FigureKind) -> Option<f64> {
         self.final_values.iter().find(|(k, _)| *k == kind).and_then(|(_, v)| *v)
     }

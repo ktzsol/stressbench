@@ -11,6 +11,16 @@ All notable changes to Stressbench are documented here. The format follows Keep 
   ids: GPU runs its core loads first, then VRAM Bandwidth and VRAM Stability together, then PCIe Link; Storage runs
   Responsiveness, Throughput, then Sustained. CPU and Memory keep their order. History's workload list shows each
   part's workloads in the same order.
+- Run view: the headline of a stress run is now a set of figures that fits the hardware under test instead of one
+  throughput number: CPU workloads show active clock, temperature and package power, with throughput where it is a
+  meaningful rate; GPU workloads show GPU clock, VRAM clock, temperature and power, with throughput where it is a
+  meaningful rate and FPS where frames are rendered (now also for 3D Mixed); Memory workloads show the CPU's temperature and power, with throughput
+  where it is a meaningful rate; Storage workloads show throughput and the drive temperature. While a run is going the
+  figures are current readings; after it, and on a stored run's page in History, they are the mean throughput, average
+  clock and power over the measured work, and peak temperature. A figure whose sensor is missing reads 'not available'.
+- System Power: the headline is power (CPU + GPU power, CPU package power, GPU power) instead of a summed rate. CPU
+  Clock, CPU Heat, Memory Stability, GPU Heat and GPU VRAM Stability leave their throughput off the headline as well.
+  All six keep the figure on the Overview's throughput graph, the Table page and History's 'Mean' line.
 
 ## [0.4.0] - 2026-12-20
 
