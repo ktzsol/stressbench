@@ -19,9 +19,33 @@ The default database is `%LOCALAPPDATA%\Stressbench\stressbench.db`. Use `--db <
 
 ### Labels
 
-`--label <text>` tags a run with a configuration name, for example `baseline` or `ram-6000`. A label is free text and
-is what `compare` and `regress` group by. Give every run of one configuration the same label. Runs without a label
-form one group shown as `(unlabelled)`.
+`--label <text>` tags a run with a configuration name, for example `baseline` or `ram-6000`. A label names a group: it
+is what `compare` and `regress` group by, so give every run of one configuration the same label.
+
+The label rule is the same when a run starts and when you change a label later: surrounding spaces are trimmed, a blank
+label means no label, a label has at most 64 characters, it contains no control characters (line breaks, tabs) and it
+is not `#` followed by digits (`#12`): labels can no longer have that shape, because `#12` on screen means run number 12.
+A label that breaks the rule is refused with a message, before the run starts.
+
+A run without a label is compared on its own: it is its own group, named by its run number (`#12`). So labelled and
+unlabelled runs can be compared together.
+
+**Changing a label later.** A label can be set, changed or cleared on any stored run. In the GUI, open the run in
+History and use "Edit label", or tick runs in the History list and use "Label (n)" to label them all at once. On the
+command line:
+
+```
+stressbench label 12 14 --set stock
+stressbench label 12 --clear
+```
+
+The runs are not touched otherwise; only the label (and the label recorded in the run's settings) changes. A run bundle
+(`.sbrun`) opens read-only, so import it into a database first.
+
+**Label or run number.** `--label`, `--baseline` and the GUI label field always mean a label. A run is named by its
+number only through the positional run numbers (`compare 12 14`, where `#12` is also accepted but must be quoted in a
+shell), `--baseline-run` and the ticks in the GUI. A label of the form `#<number>` from an older version is still
+shown as it is; relabel it to remove the clash with run numbers.
 
 ### Throughput numbers
 
@@ -83,13 +107,16 @@ stressbench compare --workload cpu.heat --label A --label B --baseline A
 stressbench compare 3 4 7 9
 ```
 
-`compare` groups the selected runs by label and prints one row per group: the number of runs, the number of
+`compare` groups the selected runs by label and prints one row per group (a run without a label is its own group,
+named `#<run number>`): the number of runs, the number of
 repeats `n`, verification errors, the `score`, the mean throughput, the 95% confidence interval as a percentage of the
 mean (`95% CI`), the coefficient of variation (`CV`), min, max, and the change against the baseline group.
 
-- With run ids, those runs are compared. Without them, `--workload`, `--label` and `--mode` select runs. Repeat
+- With run numbers, those runs are compared. Without them, `--workload`, `--label` and `--mode` select runs. Repeat
   `--label` to choose groups: the order of the flags is the order of the rows.
-- The baseline is the first group unless `--baseline <label>` names another one.
+- The baseline is the first group unless `--baseline <label>` names another one, or `--baseline-run <N>` picks the
+  group that holds run N (the way to choose an unlabelled run, for example `compare 3 4 7 --baseline-run 7`). The two
+  options exclude each other.
 - Samples are the per-repeat throughput values, pooled across all runs of a label. Repeats within one run are
   correlated, so the interval is optimistic when a label has several runs.
 - The change column shows the difference of the mean against the baseline in percent. A `*` marks a difference that is
@@ -135,13 +162,13 @@ GPU from an identified one, so comparing the two needs `--allow-mixed`.
 stressbench regress --workload cpu.heat --label 4000 --label 4200 --label 4400
 ```
 
-`regress` walks the labelled configurations in order and compares each with the best result so far (the running
-peak). Its table has one row per configuration: the label, `n` (repeats), the `score`, mean throughput with a 95%
-interval, the reference clock, throughput per MHz, the change in throughput and in clock against the peak, and a
-verdict.
+`regress` walks the configurations (runs sharing a label, or a single unlabelled run shown as `#<run number>`) in
+order and compares each with the best result so far (the running peak). Its table has one row per configuration: the
+label, `n` (repeats), the `score`, mean throughput with a 95% interval, the reference clock, throughput per MHz, the
+change in throughput and in clock against the peak, and a verdict.
 
 - **Order.** The order of the `--label` flags is the progression order. Without `--label`, groups are ordered by the
-  first run id of each label.
+  first run id of each label or unlabelled run.
 - **Regression.** A configuration regresses when its throughput is significantly lower than the running peak (Welch's
   t-test, 95%) by at least `--drop-pct` percent (default 2).
 - **Reference clock.** For CPU workloads it is the active clock of the cores the workload ran on
@@ -326,7 +353,8 @@ stressbench suite run thermal-soak --label paste-b
 stressbench compare --workload cpu.heat --label paste-a --label paste-b
 ```
 
-In the GUI set the suite Label on the Stress page, then compare those labels on the Compare page of the History tab.
+In the GUI set the suite Label on the Stress page, then compare those labels on the Compare page of the History tab. The
+Compare page shows an unlabelled run as `#<run number>`; its baseline box lists every group by name.
 
 ## Frame-time analysis
 

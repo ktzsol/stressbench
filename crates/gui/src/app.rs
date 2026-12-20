@@ -827,8 +827,17 @@ impl GuiApp {
         if self.history.is_importing() {
             return Some(IMPORTING.into());
         }
-        if self.suites.get(self.selected_suite).is_none() {
+        if let Some(reason) = self.label_blocker() {
+            return Some(reason);
+        }
+        let Some(def) = self.suites.get(self.selected_suite).map(|l| &l.def) else {
             return Some("No suite selected".into());
+        };
+        // A blank Label field leaves the suite's own label in force: it must pass the label rule too.
+        if self.label.trim().is_empty()
+            && let Some(why) = def.label.as_deref().and_then(bench_view::label_error)
+        {
+            return Some(format!("Invalid label in suite {}: {why}", def.title()));
         }
         let Some((_, checks)) = self.suite_checks.as_ref().filter(|(i, _)| *i == self.selected_suite) else {
             return Some("Checking the suite\u{2026}".into());
@@ -861,6 +870,20 @@ impl GuiApp {
         Ok(params)
     }
 
+    /// Why Start is disabled by the Label field: the one label rule refuses the text (None when it is allowed or
+    /// blank).
+    fn label_blocker(&self) -> Option<String> {
+        bench_view::label_error(&self.label).map(|e| format!("Invalid label: {e}"))
+    }
+
+    /// `start` with the Label field's error as its hover while that is why it is disabled.
+    fn start_hover(&self, start: egui::Response) -> egui::Response {
+        match bench_view::label_error(&self.label) {
+            Some(why) => start.on_disabled_hover_text(why),
+            None => start,
+        }
+    }
+
     /// Why the Stress page cannot start while the Bench page's run is active: a benchmark is running.
     fn benchmark_blocker(&self) -> Option<String> {
         (self.ctrl.is_running() && self.live_is_benchmark()).then(|| "A benchmark is running (Bench page)".to_string())
@@ -877,6 +900,9 @@ impl GuiApp {
         }
         if self.history.is_importing() {
             return Some(IMPORTING.to_string());
+        }
+        if let Some(reason) = self.label_blocker() {
+            return Some(reason);
         }
         let id = self.bench.def().id;
         if !self.descriptors.iter().any(|d| d.id == id) {
@@ -899,6 +925,9 @@ impl GuiApp {
         }
         if self.history.is_importing() {
             return Some(IMPORTING.into());
+        }
+        if let Some(reason) = self.label_blocker() {
+            return Some(reason);
         }
         let Some(d) = self.descriptors.get(self.selected) else {
             return Some("No workload selected".into());
@@ -1050,11 +1079,19 @@ impl GuiApp {
         }
     }
 
-    /// What a suite Start passes besides the suite: the label (trimmed, None when blank), the room temperature when
-    /// ticked and the extra abort limits (None when none is on).
+    /// The selected suite as a Start runs it: its own label under the one label rule (trimmed, None when blank), so
+    /// the label a run stores is never the raw text of the suite file. Only a valid label reaches here (`suite_blocker`
+    /// refuses the rest); a Label field override is passed separately (`suite_start_args`).
+    fn suite_for_start(&self) -> Option<suite::SuiteDef> {
+        let mut def = self.suites.get(self.selected_suite)?.def.clone();
+        def.label = def.label.as_deref().and_then(|l| store::normalize_label(l).ok().flatten());
+        Some(def)
+    }
+
+    /// What a suite Start passes besides the suite: the label (the one label rule: trimmed, None when blank), the
+    /// room temperature when ticked and the extra abort limits (None when none is on).
     fn suite_start_args(&self) -> (Option<String>, Option<f64>, Option<suite::AbortDef>) {
-        let label = self.label.trim();
-        let label = (!label.is_empty()).then(|| label.to_string());
+        let label = store::normalize_label(&self.label).ok().flatten();
         (label, self.ambient_on.then_some(self.ambient_c), self.suite_abort.to_overlay())
     }
 
@@ -1068,8 +1105,7 @@ impl GuiApp {
         let pinning = self.effective_pinning();
         spec.pinning = pinning;
         spec.abort = self.abort.to_limits();
-        let label = self.label.trim();
-        spec.label = (!label.is_empty()).then(|| label.to_string());
+        spec.label = store::normalize_label(&self.label).ok().flatten();
         spec.ambient_c = self.ambient_on.then_some(self.ambient_c);
         if matches!(pinning, Pinning::Cores | Pinning::CoreCycle) {
             spec.cores = selected_core_ids(&self.core_ids, &self.core_sel);
@@ -1451,9 +1487,10 @@ impl GuiApp {
         ui.add_space(4.0);
         ui.horizontal(|ui| {
             let start = theme::primary_button(ui, "Start");
-            if ui.add_enabled(blocker.is_none(), start).clicked() {
+            let start = self.start_hover(ui.add_enabled(blocker.is_none(), start));
+            if start.clicked() {
                 if self.run_kind == RunKind::Suite {
-                    if let Some(def) = self.suites.get(self.selected_suite).map(|l| l.def.clone()) {
+                    if let Some(def) = self.suite_for_start() {
                         let (label, ambient_c, overlay) = self.suite_start_args();
                         let opts = self.run_options();
                         self.suite_export_result = None;
@@ -1482,7 +1519,8 @@ impl GuiApp {
         ui.add_space(4.0);
         ui.horizontal(|ui| {
             let start = theme::primary_button(ui, "Start");
-            if ui.add_enabled(blocker.is_none(), start).clicked() {
+            let start = self.start_hover(ui.add_enabled(blocker.is_none(), start));
+            if start.clicked() {
                 let spec = bench_view::bench_spec(self.bench.def(), &self.bench, self.gpu_names.len(), &self.label);
                 let opts = self.run_options();
                 self.start_run(spec, opts);
@@ -1772,6 +1810,7 @@ impl GuiApp {
             ui.add(egui::TextEdit::singleline(&mut self.label))
                 .on_hover_text("Overrides the suite's labels");
         });
+        bench_view::label_error_line(ui, &self.label);
         let title = advanced_title(self.advanced_changed());
         egui::CollapsingHeader::new(title).id_salt("suite-advanced").default_open(false).show(ui, |ui| {
             self.common_advanced(ui);
@@ -2152,6 +2191,11 @@ impl eframe::App for GuiApp {
             ctx.request_repaint_after(Duration::from_millis(100));
         }
         if self.history.poll_import() {
+            self.refresh_reminder();
+        }
+        // A relabel changes what the Track page and the "baseline overdue" reminder (default label) find.
+        if self.history.take_labels_changed() {
+            self.track.mark_stale();
             self.refresh_reminder();
         }
         if self.history.is_importing() {
@@ -3270,6 +3314,50 @@ mod tests {
     }
 
     #[test]
+    fn an_invalid_label_blocks_every_start_and_is_explained_under_the_field() {
+        let mut a = app();
+        a.ensure_suite_checks();
+        for ok in ["", "   ", "rig-7", " 12 ", "#", "#a"] {
+            a.label = ok.into();
+            for kind in [RunKind::Workload, RunKind::Suite] {
+                a.run_kind = kind;
+                assert_eq!(a.start_blocker(), None, "{ok:?} {kind:?}");
+            }
+            assert_eq!(a.bench_blocker(), None, "{ok:?}");
+        }
+        for bad in ["#3", " #007 ", "a\tb", &"x".repeat(65)] {
+            a.label = bad.into();
+            for kind in [RunKind::Workload, RunKind::Suite] {
+                a.run_kind = kind;
+                let r = a.start_blocker().unwrap_or_else(|| panic!("{bad:?} {kind:?}"));
+                assert!(r.starts_with("Invalid label: "), "{r}");
+            }
+            assert!(a.suite_blocker().is_some_and(|r| r.starts_with("Invalid label: ")));
+            assert!(a.bench_blocker().is_some_and(|r| r.starts_with("Invalid label: ")));
+            // A spec is never built from it.
+            assert_eq!(a.build_spec().and_then(|s| s.label), None);
+            assert_eq!(bench_spec_of(&a, "bench.cpu").label, None);
+            assert_eq!(a.suite_start_args().0, None);
+        }
+        a.label = "#3".into();
+        a.run_kind = RunKind::Workload;
+        let error = store::normalize_label("#3").unwrap_err().to_string();
+        let stress = page_text(1000.0, |ui| a.setup_form(ui));
+        let bench = page_text(1000.0, |ui| a.bench_view(ui));
+        assert!(has_line(&stress, &error), "{stress:?}");
+        assert!(has_line(&bench, &error), "{bench:?}");
+        a.run_kind = RunKind::Suite;
+        let suite = page_text(1000.0, |ui| a.setup_form(ui));
+        assert!(has_line(&suite, &error), "{suite:?}");
+        // The valid label is passed on trimmed, and no error is drawn.
+        a.label = " rig-7 ".into();
+        assert_eq!(a.suite_start_args().0.as_deref(), Some("rig-7"));
+        let suite = page_text(1000.0, |ui| a.setup_form(ui));
+        assert!(!has_line(&suite, &error), "{suite:?}");
+        a.ctrl.shutdown();
+    }
+
+    #[test]
     fn history_filters_by_category_then_by_the_benchmarks() {
         let mut a = app();
         let groups = a.history_groups();
@@ -3716,6 +3804,57 @@ mod tests {
             .map(|m| format!(r#"{{ "workload": "cpu.heat", "mode": "{m}", "repeats": 3, "duration": "20s" }}"#))
             .collect();
         format!(r#"{{ "name": "{name}", "description": "t", "steps": [{}] }}"#, steps.join(", "))
+    }
+
+    /// A user suite with one valid step and the given own label.
+    fn labelled_suite(label: &str) -> suite::Loaded {
+        let text = serde_json::json!({
+            "name": "labelled", "description": "d", "label": label,
+            "steps": [{"workload": "cpu.heat", "mode": "stress", "repeats": 3, "duration": "20s"}]
+        })
+        .to_string();
+        suite::Loaded { def: suite::SuiteDef::from_json(&text, "test").unwrap(), source: suite::Source::Builtin }
+    }
+
+    #[test]
+    fn the_suites_own_label_must_pass_the_label_rule_and_is_started_normalized() {
+        let mut a = app();
+        a.run_kind = RunKind::Suite;
+        for bad in ["#5", &"x".repeat(70), "a\tb"] {
+            a.suites.push(labelled_suite(bad));
+            a.selected_suite = a.suites.len() - 1;
+            a.label = String::new();
+            let r = a.start_blocker().unwrap_or_else(|| panic!("{bad:?}"));
+            let why = store::normalize_label(bad).unwrap_err();
+            assert_eq!(r, format!("Invalid label in suite labelled: {why}"));
+            assert_eq!(a.suite_blocker().as_deref(), Some(r.as_str()));
+            // A blank-after-trim field is no override.
+            a.label = "   ".into();
+            assert_eq!(a.start_blocker().as_deref(), Some(r.as_str()));
+            // A non-blank field overrides the suite's label: only the field is checked.
+            a.label = "rig".into();
+            a.ensure_suite_checks();
+            assert_eq!(a.start_blocker(), None, "{bad:?}");
+            assert_eq!(a.suite_start_args().0.as_deref(), Some("rig"));
+            a.label = "#3".into();
+            assert!(a.start_blocker().is_some_and(|r| r.starts_with("Invalid label: ")));
+        }
+        // Padded or blank suite labels reach the run trimmed or absent.
+        a.suites.push(labelled_suite(" rig "));
+        a.selected_suite = a.suites.len() - 1;
+        a.label = String::new();
+        a.ensure_suite_checks();
+        assert_eq!(a.start_blocker(), None);
+        assert_eq!(a.suite_for_start().unwrap().label.as_deref(), Some("rig"));
+        let over = a.suite_start_args().0;
+        let spec = a.suite_for_start().unwrap().run_spec(0, over.as_deref());
+        assert_eq!(spec.label.as_deref(), Some("rig"));
+        a.suites.push(labelled_suite("   "));
+        a.selected_suite = a.suites.len() - 1;
+        a.ensure_suite_checks();
+        assert_eq!(a.start_blocker(), None);
+        assert_eq!(a.suite_for_start().unwrap().run_spec(0, None).label, None);
+        a.ctrl.shutdown();
     }
 
     #[test]

@@ -142,11 +142,13 @@ pub fn welch(a: &SampleStats, b: &SampleStats) -> Option<Welch> {
     Some(Welch { diff, diff_pct, t, df, significant_95: t.abs() > t_critical_95(df.max(1.0)) })
 }
 
-/// One labelled configuration: runs sharing a label (None = unlabelled).
+/// One configuration: runs sharing a label, or one unlabelled run on its own.
 #[derive(Debug, Clone, Serialize)]
 pub struct ConfigGroup {
-    /// Shared label.
+    /// Shared label (None = unlabelled; a legacy blank label is kept as stored).
     pub label: Option<String>,
+    /// Display name: the label, or `#<run id>` for an unlabelled run.
+    pub name: String,
     /// Runs in the group, in input order.
     pub run_ids: Vec<i64>,
     /// Per-repeat ops/s pooled across the runs, in run order.
@@ -155,14 +157,34 @@ pub struct ConfigGroup {
     pub stats: Option<SampleStats>,
 }
 
-/// Groups `(run_id, label, per-repeat samples)` by label, in order of first appearance of each label.
+/// True when a stored label does not name a group: absent, or blank after trimming (legacy `""`/`"  "`).
+pub fn is_unlabelled(label: Option<&str>) -> bool {
+    label.is_none_or(|l| l.trim().is_empty())
+}
+
+/// Display name of a compare group / regression series: the label, or `#<run id>` for an unlabelled run.
+pub fn group_name(label: Option<&str>, run_id: i64) -> String {
+    match label {
+        Some(l) if !is_unlabelled(Some(l)) => l.to_string(),
+        _ => format!("#{run_id}"),
+    }
+}
+
+/// Groups `(run_id, label, per-repeat samples)` by label, in order of first appearance of each label. An unlabelled
+/// run (see [`is_unlabelled`]) never merges with another: it is always its own group named `#<run id>`.
 pub fn group_by_label(runs: &[(i64, Option<String>, Vec<f64>)]) -> Vec<ConfigGroup> {
     let mut out: Vec<ConfigGroup> = Vec::new();
     for (id, label, samples) in runs {
-        let i = match out.iter().position(|g| g.label == *label) {
+        let i = match (!is_unlabelled(label.as_deref())).then(|| out.iter().position(|g| g.label == *label)).flatten() {
             Some(i) => i,
             None => {
-                out.push(ConfigGroup { label: label.clone(), run_ids: Vec::new(), samples: Vec::new(), stats: None });
+                out.push(ConfigGroup {
+                    label: label.clone(),
+                    name: group_name(label.as_deref(), *id),
+                    run_ids: Vec::new(),
+                    samples: Vec::new(),
+                    stats: None,
+                });
                 out.len() - 1
             }
         };
@@ -263,13 +285,43 @@ mod tests {
             (5, Some("c".to_string()), vec![]),
         ];
         let g = group_by_label(&runs);
-        assert_eq!(g.len(), 3);
+        assert_eq!(g.len(), 4);
         assert_eq!(g[0].label.as_deref(), Some("b"));
+        assert_eq!(g[0].name, "b");
         assert_eq!(g[0].run_ids, vec![1, 3]);
         assert_eq!(g[0].samples, vec![1.0, 2.0, 4.0]);
-        assert_eq!(g[1].label, None);
-        assert_eq!(g[1].run_ids, vec![2, 4]);
-        assert!(g[2].stats.is_none());
+        // Unlabelled runs are never pooled: each is its own group named by its run number.
+        assert_eq!((g[1].label.clone(), g[1].name.as_str(), g[1].run_ids.clone()), (None, "#2", vec![2]));
+        assert_eq!((g[2].label.clone(), g[2].name.as_str(), g[2].run_ids.clone()), (None, "#4", vec![4]));
+        assert_eq!(g[3].name, "c");
+        assert!(g[3].stats.is_none());
         assert!(g[0].stats.is_some());
+    }
+
+    #[test]
+    fn unlabelled_and_blank_never_merge() {
+        let runs = vec![
+            (7, None, vec![1.0]),
+            (8, Some(String::new()), vec![2.0]),
+            (9, Some("  ".to_string()), vec![3.0]),
+            (10, None, vec![4.0]),
+            (11, Some("#5".to_string()), vec![5.0]),
+            (12, Some("#5".to_string()), vec![6.0]),
+        ];
+        let g = group_by_label(&runs);
+        let names: Vec<&str> = g.iter().map(|g| g.name.as_str()).collect();
+        assert_eq!(names, ["#7", "#8", "#9", "#10", "#5"]);
+        // The raw stored label is kept; a legacy blank is not turned into None.
+        assert_eq!(g[1].label.as_deref(), Some(""));
+        assert_eq!(g[2].label.as_deref(), Some("  "));
+        assert_eq!(g[4].run_ids, vec![11, 12]);
+    }
+
+    #[test]
+    fn names() {
+        assert_eq!(group_name(Some("stock"), 3), "stock");
+        assert_eq!(group_name(None, 12), "#12");
+        assert_eq!(group_name(Some(" "), 12), "#12");
+        assert_eq!(group_name(Some("#5"), 12), "#5");
     }
 }

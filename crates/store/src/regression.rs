@@ -129,15 +129,22 @@ pub struct RegressionReport {
 }
 
 impl RegressionInput {
-    /// Pure: groups by label, builds the config series and runs the progression analysis. No I/O.
+    /// Pure: groups by label (an unlabelled run is its own config, named `#<run id>`), builds the config series and
+    /// runs the progression analysis. No I/O.
     pub fn report(&self, params: &RegressionParams) -> RegressionReport {
         let mut series: Vec<ConfigSeries> = Vec::new();
         for r in &self.runs {
-            let i = match series.iter().position(|s| s.label == r.label) {
+            let shared = if analysis::is_unlabelled(r.label.as_deref()) {
+                None
+            } else {
+                series.iter().position(|s| s.label == r.label)
+            };
+            let i = match shared {
                 Some(i) => i,
                 None => {
                     series.push(ConfigSeries {
                         label: r.label.clone(),
+                        name: analysis::group_name(r.label.as_deref(), r.run_id),
                         run_ids: Vec::new(),
                         ops_per_sec: Vec::new(),
                         clock_mhz: Vec::new(),
@@ -302,11 +309,17 @@ fn bench_run_score<'a>(r: &'a BenchRun, key: &str, none: &'a RunScore) -> &'a Ru
 }
 
 impl BenchRegressionInput {
-    /// Pure: groups by label, builds one config series per headline and runs the progression analysis on each. No I/O.
+    /// Pure: groups by label (an unlabelled run is its own config, named `#<run id>`), builds one config series per
+    /// headline and runs the progression analysis on each. No I/O.
     pub fn report(&self, params: &RegressionParams) -> BenchRegressionReport {
         let mut configs: Vec<(Option<String>, Vec<&BenchRun>)> = Vec::new();
         for r in &self.runs {
-            match configs.iter_mut().find(|(l, _)| *l == r.label) {
+            let shared = if analysis::is_unlabelled(r.label.as_deref()) {
+                None
+            } else {
+                configs.iter_mut().find(|(l, _)| *l == r.label)
+            };
+            match shared {
                 Some((_, members)) => members.push(r),
                 None => configs.push((r.label.clone(), vec![r])),
             }
@@ -356,6 +369,7 @@ impl BenchRegressionInput {
                     let score = pooled;
                     series.push(ConfigSeries {
                         label: label.clone(),
+                        name: analysis::group_name(label.as_deref(), members[0].run_id),
                         run_ids: members.iter().map(|r| r.run_id).collect(),
                         ops_per_sec: samples,
                         clock_mhz: Vec::new(),
@@ -869,13 +883,13 @@ pub fn summary_line(r: &RegressionReport) -> String {
             let mhz = opt_fmt(peak.clock.map(|c| c.mean), |v| format!("{v:.0}"));
             format!(
                 "Peak before regression: {} ({ops} @ {mhz} MHz); first regression: {} — {}",
-                label_text(&peak.label),
-                label_text(&first.label),
+                peak.name,
+                first.name,
                 verdict_text(first)
             )
         }
         _ => match p.overall_peak {
-            Some(i) => format!("No regression detected; peak: {}", label_text(&p.configs[i].label)),
+            Some(i) => format!("No regression detected; peak: {}", p.configs[i].name),
             None => "No regression detected; no config has >= 2 repeats".into(),
         },
     }
@@ -950,13 +964,13 @@ pub fn headline_summary_line(h: &HeadlineRegression) -> String {
     let mut line = match (p.first_regression, p.peak_before_regression) {
         (Some(f), Some(pk)) => format!(
             "Peak before regression: {} ({}); first regression: {} — {}",
-            label_text(&p.configs[pk].label),
+            p.configs[pk].name,
             headline_score_cell(h, pk),
-            label_text(&p.configs[f].label),
+            p.configs[f].name,
             headline_verdict_text(h, f)
         ),
         _ => match p.overall_peak {
-            Some(i) => format!("No regression detected; peak: {}", label_text(&p.configs[i].label)),
+            Some(i) => format!("No regression detected; peak: {}", p.configs[i].name),
             None => "No regression detected; no config has >= 2 repeats".into(),
         },
     };
@@ -964,7 +978,7 @@ pub fn headline_summary_line(h: &HeadlineRegression) -> String {
         .configs
         .iter()
         .zip(&h.configs)
-        .filter_map(|(c, hc)| hc.no_score.as_ref().map(|r| format!("{} ({r})", label_text(&c.label))))
+        .filter_map(|(c, hc)| hc.no_score.as_ref().map(|r| format!("{} ({r})", c.name)))
         .collect();
     if !unscored.is_empty() {
         line.push_str(&format!("; no score: {}", unscored.join(", ")));

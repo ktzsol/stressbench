@@ -12,6 +12,8 @@ use serde_json::{Value, json};
 pub const MULTIPLE_WORKLOADS: &str = "runs span multiple workloads";
 /// Start of the `StoreError::Compare` text raised when the requested baseline label is not among the groups.
 pub const BASELINE_NOT_FOUND: &str = "baseline label '";
+/// Start of the `StoreError::Compare` text raised when the requested baseline run is not among the compared runs.
+pub const BASELINE_RUN_NOT_FOUND: &str = "baseline run ";
 
 /// Unit text of a group or report whose runs disagree about their throughput unit.
 pub const MIXED_UNITS: &str = "mixed units";
@@ -55,7 +57,7 @@ pub fn group_cells(r: &CompareReport, i: usize) -> Vec<String> {
         }
     };
     vec![
-        g.group.label.as_deref().unwrap_or("(unlabelled)").to_string(),
+        g.group.name.clone(),
         g.group.run_ids.len().to_string(),
         n.to_string(),
         g.errors.to_string(),
@@ -75,7 +77,7 @@ pub fn group_cells(r: &CompareReport, i: usize) -> Vec<String> {
 /// when a side has no score). None for a workload that is not a benchmark.
 pub fn headline_table(r: &CompareReport) -> Option<(Vec<String>, Vec<Vec<String>>)> {
     let first = r.groups.first().filter(|g| !g.headlines.is_empty())?;
-    let label = |i: usize| r.groups[i].group.label.as_deref().unwrap_or("(unlabelled)").to_string();
+    let label = |i: usize| r.groups[i].group.name.clone();
     let others: Vec<usize> = (0..r.groups.len()).filter(|&i| i != r.baseline).collect();
     let mut header = vec!["headline".to_string()];
     header.extend((0..r.groups.len()).map(label));
@@ -164,7 +166,7 @@ pub fn thermal_cells(r: &CompareReport, i: usize) -> Vec<String> {
         steady.push_str(" (not steady)");
     }
     vec![
-        r.groups[row.group].group.label.as_deref().unwrap_or("(unlabelled)").to_string(),
+        r.groups[row.group].group.name.clone(),
         row.run_id.to_string(),
         row.subject.label.clone(),
         baseline,
@@ -189,8 +191,11 @@ pub struct CompareRequest {
     pub labels: Vec<String>,
     /// "stress" or "bench".
     pub mode: Option<String>,
-    /// Label of the baseline group; `None` = the first group.
+    /// Label of the baseline group (exact match); `None` = the first group. Excludes `baseline_run`.
     pub baseline: Option<String>,
+    /// Baseline group = the group that contains this run, labelled or not; `None` = the first group. Excludes
+    /// `baseline`.
+    pub baseline_run: Option<RunId>,
     /// Keep failed and cancelled runs.
     pub include_failed: bool,
     /// Compare runs even if their configurations differ.
@@ -628,8 +633,17 @@ fn single_workload(rows: &[RunRow]) -> Result<(), StoreError> {
 
 type Built = (String, usize, Vec<GroupReport>, Vec<CompareNote>);
 
-/// Groups `rows` (non-empty, one workload) by label, orders groups by `labels`, picks the baseline and tests the rest.
-fn build_report(rows: &[RunRow], labels: &[String], baseline: Option<&str>) -> Result<Built, StoreError> {
+/// Groups `rows` (non-empty, one workload) by label (an unlabelled run is its own group), orders groups by `labels`,
+/// picks the baseline (by label, or the group holding `baseline_run`) and tests the rest.
+fn build_report(
+    rows: &[RunRow],
+    labels: &[String],
+    baseline: Option<&str>,
+    baseline_run: Option<RunId>,
+) -> Result<Built, StoreError> {
+    if baseline.is_some() && baseline_run.is_some() {
+        return cmp_err("pass either a baseline label or a baseline run");
+    }
     let input: Vec<(RunId, Option<String>, Vec<f64>)> =
         rows.iter().map(|r| (r.id, r.label.clone(), r.repeat_ops_per_sec.clone())).collect();
     let mut groups = group_by_label(&input);
@@ -642,12 +656,16 @@ fn build_report(rows: &[RunRow], labels: &[String], baseline: Option<&str>) -> R
         }
         groups.sort_by_key(|g| g.label.as_ref().and_then(|l| labels.iter().position(|x| x == l)).unwrap_or(usize::MAX));
     }
-    let base = match baseline {
-        Some(b) => match groups.iter().position(|g| g.label.as_deref() == Some(b)) {
+    let base = match (baseline, baseline_run) {
+        (Some(b), _) => match groups.iter().position(|g| g.label.as_deref() == Some(b)) {
             Some(i) => i,
             None => return cmp_err(format!("{BASELINE_NOT_FOUND}{b}' not found among the compared runs")),
         },
-        None => 0,
+        (None, Some(r)) => match groups.iter().position(|g| g.run_ids.contains(&r)) {
+            Some(i) => i,
+            None => return cmp_err(format!("{BASELINE_RUN_NOT_FOUND}{r} not found among the compared runs")),
+        },
+        (None, None) => 0,
     };
     let base_stats = groups[base].stats;
     let report_unit = common_ops_unit(rows);
@@ -861,8 +879,9 @@ impl Store {
     /// Selects, validates, groups and tests runs as described by `req`.
     pub fn compare(&self, req: &CompareRequest) -> Result<CompareReport, CompareError> {
         let Loaded { rows, mut notes, mixed, .. } = self.load_rows(req)?;
-        let (workload_id, baseline, groups, label_notes) = build_report(&rows, &req.labels, req.baseline.as_deref())
-            .map_err(|e| CompareError { error: e, notes: notes.clone() })?;
+        let (workload_id, baseline, groups, label_notes) =
+            build_report(&rows, &req.labels, req.baseline.as_deref(), req.baseline_run)
+                .map_err(|e| CompareError { error: e, notes: notes.clone() })?;
         notes.extend(label_notes);
         let mut ids: Vec<RunId> = groups.iter().flat_map(|g| g.group.run_ids.iter().copied()).collect();
         ids.sort_unstable();
@@ -954,7 +973,7 @@ mod tests {
 
     #[test]
     fn group_caveats_prefer_the_overall_score_and_dedupe_the_headline_ones() {
-        let (_, _, mut groups, _) = build_report(&[row(1, Some("x"), &[1.0, 2.0])], &[], None).unwrap();
+        let (_, _, mut groups, _) = build_report(&[row(1, Some("x"), &[1.0, 2.0])], &[], None, None).unwrap();
         let g = &mut groups[0];
         assert!(group_caveats(g).is_empty());
         let headline = |caveats: &[&str]| HeadlineReport {
@@ -978,7 +997,7 @@ mod tests {
             row(2, Some("y"), &[110.0, 111.0, 109.0]),
             row(3, Some("x"), &[100.5, 99.5]),
         ];
-        let (wl, base, groups, notes) = build_report(&rows, &[], None).unwrap();
+        let (wl, base, groups, notes) = build_report(&rows, &[], None, None).unwrap();
         assert_eq!(wl, "w");
         assert_eq!(base, 0);
         assert!(notes.is_empty());
@@ -991,25 +1010,25 @@ mod tests {
         assert!(w.significant_95 && w.diff_pct > 9.0);
 
         let labels = vec!["y".to_string(), "x".to_string(), "z".to_string()];
-        let (_, base, groups, notes) = build_report(&rows, &labels, Some("x")).unwrap();
+        let (_, base, groups, notes) = build_report(&rows, &labels, Some("x"), None).unwrap();
         assert_eq!(groups[0].group.label.as_deref(), Some("y"));
         assert_eq!(base, 1);
         assert_eq!(notes, vec![CompareNote::NoRunsForLabel("z".into())]);
         assert!(groups[0].vs_baseline.is_some());
-        assert!(matches!(build_report(&rows, &[], Some("nope")), Err(StoreError::Compare(m)) if m.starts_with(BASELINE_NOT_FOUND)));
+        assert!(matches!(build_report(&rows, &[], Some("nope"), None), Err(StoreError::Compare(m)) if m.starts_with(BASELINE_NOT_FOUND)));
     }
 
     #[test]
     fn single_sample_groups_have_no_test() {
         let rows = vec![row(1, Some("x"), &[100.0]), row(2, Some("y"), &[200.0])];
-        let (_, _, groups, _) = build_report(&rows, &[], None).unwrap();
+        let (_, _, groups, _) = build_report(&rows, &[], None, None).unwrap();
         assert!(groups[1].vs_baseline.is_none());
     }
 
     #[test]
     fn group_cells_format() {
         let rows = vec![row(1, Some("x"), &[100.0, 101.0, 99.0]), row(2, Some("y"), &[110.0, 111.0, 109.0]), row(3, None, &[5.0])];
-        let (workload_id, baseline, groups, notes) = build_report(&rows, &[], None).unwrap();
+        let (workload_id, baseline, groups, notes) = build_report(&rows, &[], None, None).unwrap();
         let r = CompareReport {
             workload_id,
             baseline,
@@ -1031,7 +1050,44 @@ mod tests {
         let c1 = group_cells(&r, 1);
         assert!(c1[10].starts_with('+') && c1[10].ends_with(" *"), "{c1:?}");
         let c2 = group_cells(&r, 2);
-        assert_eq!((c2[0].as_str(), c2[6].as_str(), c2[7].as_str(), c2[10].as_str()), ("(unlabelled)", "-", "-", "n<2"));
+        assert_eq!((c2[0].as_str(), c2[6].as_str(), c2[7].as_str(), c2[10].as_str()), ("#3", "-", "-", "n<2"));
+    }
+
+    #[test]
+    fn unlabelled_runs_are_their_own_groups() {
+        let rows = vec![row(4, None, &[1.0, 2.0]), row(9, None, &[3.0, 4.0])];
+        let (_, base, groups, _) = build_report(&rows, &[], None, None).unwrap();
+        let names: Vec<&str> = groups.iter().map(|g| g.group.name.as_str()).collect();
+        assert_eq!((names, base), (vec!["#4", "#9"], 0));
+        assert_eq!(groups[1].group.run_ids, vec![9]);
+        assert!(groups[1].vs_baseline.is_some());
+
+        let rows = vec![row(1, Some("x"), &[1.0, 2.0]), row(2, Some("x"), &[2.0, 3.0]), row(7, None, &[3.0, 4.0])];
+        let (_, _, groups, _) = build_report(&rows, &[], None, None).unwrap();
+        let names: Vec<&str> = groups.iter().map(|g| g.group.name.as_str()).collect();
+        assert_eq!(names, ["x", "#7"]);
+        assert_eq!(groups[0].group.run_ids, vec![1, 2]);
+    }
+
+    #[test]
+    fn baseline_run_picks_the_group_holding_it() {
+        let rows = vec![row(1, Some("x"), &[1.0, 2.0]), row(2, Some("x"), &[2.0, 3.0]), row(7, None, &[3.0, 4.0])];
+        let (_, base, groups, _) = build_report(&rows, &[], None, Some(7)).unwrap();
+        assert_eq!((base, groups[base].group.name.as_str()), (1, "#7"));
+        assert!(groups[0].vs_baseline.is_some() && groups[1].vs_baseline.is_none());
+        let (_, base, _, _) = build_report(&rows, &[], None, Some(2)).unwrap();
+        assert_eq!(base, 0);
+        let msg = |r: Result<Built, StoreError>| match r {
+            Err(StoreError::Compare(m)) => m,
+            other => panic!("expected a compare error, got {:?}", other.map(|b| b.1)),
+        };
+        let missing = msg(build_report(&rows, &[], None, Some(999)));
+        assert_eq!(missing, "baseline run 999 not found among the compared runs");
+        assert!(missing.starts_with(BASELINE_RUN_NOT_FOUND));
+        assert_eq!(
+            msg(build_report(&rows, &[], Some("x"), Some(7))),
+            "pass either a baseline label or a baseline run"
+        );
     }
 
     #[test]
@@ -1041,10 +1097,10 @@ mod tests {
             caveats.push(crate::score::Caveat::Errors);
         }
         let rows = vec![scored_row(1, Some("x"), &[1.0e9, 1.0e9], Some("FLOP")), caveated];
-        let (workload_id, baseline, groups, notes) = build_report(&rows, &[], None).unwrap();
+        let (workload_id, baseline, groups, notes) = build_report(&rows, &[], None, None).unwrap();
         assert_eq!(groups[0].score, Some(10_000.0));
         assert_eq!(groups[0].score_caveats, vec!["errors".to_string()]);
-        let clean = build_report(&rows[..1], &[], None).unwrap().2;
+        let clean = build_report(&rows[..1], &[], None, None).unwrap().2;
         assert!(clean[0].score_caveats.is_empty());
         let r = CompareReport {
             workload_id,
@@ -1066,7 +1122,7 @@ mod tests {
             scored_row(3, Some("y"), &[1.0e9, 1.0e9], Some("FLOP")),
             row(4, Some("y"), &[1.0e9]),
         ];
-        let (workload_id, baseline, groups, notes) = build_report(&rows, &[], None).unwrap();
+        let (workload_id, baseline, groups, notes) = build_report(&rows, &[], None, None).unwrap();
         assert_eq!(groups[0].score, Some(10_000.0));
         assert_eq!(groups[1].score, None);
         let r = CompareReport {
@@ -1086,7 +1142,7 @@ mod tests {
     }
 
     fn report_of(rows: &[RunRow]) -> CompareReport {
-        let (workload_id, baseline, groups, notes) = build_report(rows, &[], None).unwrap();
+        let (workload_id, baseline, groups, notes) = build_report(rows, &[], None, None).unwrap();
         CompareReport {
             workload_id,
             baseline,
@@ -1234,7 +1290,7 @@ mod tests {
     fn thermal_cells_format() {
         use analysis::thermal::{BaselineKind, CooldownFit, ThermalFit};
         let rows = vec![row(1, Some("x"), &[100.0]), row(2, Some("y"), &[110.0])];
-        let (workload_id, baseline, groups, notes) = build_report(&rows, &[], None).unwrap();
+        let (workload_id, baseline, groups, notes) = build_report(&rows, &[], None, None).unwrap();
         let fit = ThermalFit {
             baseline_kind: BaselineKind::Idle,
             baseline_temp_c: 40.0,

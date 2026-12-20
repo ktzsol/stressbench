@@ -39,15 +39,15 @@ impl BenchState {
 
 /// The run a click on Start begins for `def`: mode bench, `BENCH_REPEATS` repeats, duration `run_duration_secs(def)`,
 /// every other `RunSpec::new` default (automatic threads, no pinning, no abort limits, no load schedule, no soak, no
-/// ambient). `label` is the page's Label text: trimmed, None when blank (the same rule as the Stress page). Params:
+/// ambient). `label` is the page's Label text under the one label rule (`store::normalize_label`: trimmed, None when
+/// blank or invalid; Start is disabled while it is invalid, so a spec is never built from an invalid label). Params:
 /// `{}`; `{"device": gpu}` when the benchmark forwards "device" and `gpu_count >= 2` (index clamped to the list, 0 when
 /// out of range); `{"dir": dir}` when it forwards "dir" and `dir` is not empty.
 pub(crate) fn bench_spec(def: &BenchDef, state: &BenchState, gpu_count: usize, label: &str) -> RunSpec {
     let mut spec = RunSpec::new(def.id, Mode::Bench);
     spec.repeats = BENCH_REPEATS;
     spec.duration = Duration::from_secs(run_duration_secs(def));
-    let label = label.trim();
-    spec.label = (!label.is_empty()).then(|| label.to_string());
+    spec.label = store::normalize_label(label).ok().flatten();
     let mut params = serde_json::Map::new();
     match def.forward_param {
         Some("device") if gpu_count >= 2 => {
@@ -207,12 +207,29 @@ pub(crate) fn result_ui(ui: &mut egui::Ui, headlines: &[Headline], overall: &Run
     parts_grid(ui, &texts);
 }
 
-/// The Label row both pages share: one label for the hardware configuration, never persisted.
+/// Hover of the Label field of the Stress and Bench pages.
+const LABEL_HOVER: &str = "Compare groups runs by label. Up to 64 characters; '#' followed by digits is not allowed.";
+
+/// The Label row both pages share: one label for the hardware configuration, never persisted. A label the one label
+/// rule refuses is explained under the field (and blocks Start).
 pub(crate) fn label_row(ui: &mut egui::Ui, label: &mut String) {
     ui.horizontal(|ui| {
         ui.label("Label");
-        ui.add(egui::TextEdit::singleline(label)).on_hover_text("Compare and Track group runs by label");
+        ui.add(egui::TextEdit::singleline(label)).on_hover_text(LABEL_HOVER);
     });
+    label_error_line(ui, label);
+}
+
+/// The reason `label` is not allowed as a run label (None when it is allowed or blank).
+pub(crate) fn label_error(label: &str) -> Option<String> {
+    store::normalize_label(label).err().map(|e| e.to_string())
+}
+
+/// Draws the reason `label` is refused, if it is, in the error colour.
+pub(crate) fn label_error_line(ui: &mut egui::Ui, label: &str) {
+    if let Some(e) = label_error(label) {
+        ui.colored_label(theme::error(ui), e);
+    }
 }
 
 /// The setup form of the Bench page: the benchmark list, its description and length, the GPU or drive choice where the
@@ -479,6 +496,19 @@ mod tests {
         let label = |t: &str| bench_spec(def, &BenchState::default(), 1, t).label;
         assert_eq!((label(""), label("  ")), (None, None));
         assert_eq!(label(" cl30 "), Some("cl30".to_string()));
+    }
+
+    #[test]
+    fn a_label_the_rule_refuses_gives_no_label_and_an_error_text() {
+        let def = &BENCHMARKS[0];
+        for bad in ["#12", " #7 ", "a\nb", &"x".repeat(65)] {
+            assert_eq!(bench_spec(def, &BenchState::default(), 1, bad).label, None, "{bad:?}");
+            assert!(label_error(bad).is_some(), "{bad:?}");
+        }
+        assert!(label_error("#12").unwrap().contains("not allowed"));
+        for ok in ["", "  ", "cl30", "#", "12", "#12a"] {
+            assert_eq!(label_error(ok), None, "{ok:?}");
+        }
     }
 
     #[test]

@@ -63,7 +63,7 @@ pub struct SuiteRunArgs {
     /// Load a plugin DLL (absolute path; repeatable).
     #[arg(long = "plugin", value_name = "PATH")]
     plugins: Vec<PathBuf>,
-    /// Label for every run (overrides the suite's).
+    /// Label for every run (overrides the suite's; up to 64 characters; not '#' followed by digits).
     #[arg(long)]
     label: Option<String>,
     /// Room temperature in °C, to show temperature over ambient.
@@ -340,9 +340,27 @@ pub(crate) fn render_summary(
 
 type Sources = (Vec<Box<dyn telemetry::TelemetryProvider>>, Vec<Box<dyn telemetry::hwerr::HwErrorSource>>);
 
+/// The label of every run of a suite under the shared label rule: the `--label` override when given (checked as `run`
+/// does), else the suite file's own label; blank = no label.
+pub(crate) fn effective_label(
+    over: Option<&str>,
+    suite_label: Option<&str>,
+    suite: &str,
+) -> Result<Option<String>, String> {
+    match over {
+        Some(_) => crate::checked_label(over),
+        None => suite_label
+            .map(store::normalize_label)
+            .transpose()
+            .map(Option::flatten)
+            .map_err(|e| format!("invalid label in suite {suite}: {e}")),
+    }
+}
+
 /// `suite run`; `slot` is the Ctrl+C state (tests pass a fresh one and never install the handler).
 pub(crate) fn run_suite(a: SuiteRunArgs, db: &Path, slot: &CancelSlot) -> Result<u8, String> {
     let def = resolve(a.name.clone(), a.file.clone())?;
+    let label = effective_label(a.label.as_deref(), def.label.as_deref(), &def.title())?;
     let engine = Engine::new(crate::registry(&a.plugins)?.0);
     let overlay = a.abort.overlay()?;
     let n = def.steps.len();
@@ -401,13 +419,12 @@ pub(crate) fn run_suite(a: SuiteRunArgs, db: &Path, slot: &CancelSlot) -> Result
             }
         }
     };
-    let label = a.label.clone().or_else(|| def.label.clone());
     let suite_id = match store.as_mut() {
         Some(s) => {
             let new = NewSuite {
                 uuid: uuid::Uuid::new_v4().to_string(),
                 name: def.name.clone(),
-                label,
+                label: label.clone(),
                 definition_json: def.to_json(),
                 planned_steps: u32::try_from(n).unwrap_or(u32::MAX),
             };
@@ -433,7 +450,8 @@ pub(crate) fn run_suite(a: SuiteRunArgs, db: &Path, slot: &CancelSlot) -> Result
         drive_steps(&def, &checks, &|| slot.pressed(), &mut steps, |i| {
             let step = &def.steps[i];
             let k = u32::try_from(i + 1).unwrap_or(u32::MAX);
-            let mut spec = def.run_spec(i, a.label.as_deref());
+            let mut spec = def.run_spec(i, None);
+            spec.label = label.clone();
             spec.ambient_c = a.ambient;
             spec.abort = limits[i].clone().expect("checked Ok");
             eprintln!(

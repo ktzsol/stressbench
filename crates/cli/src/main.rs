@@ -75,10 +75,12 @@ enum Cmd {
         #[arg(long)]
         json: bool,
     },
-    /// Compare labelled runs against a baseline.
+    /// Compare runs, grouped by label, against a baseline.
     Compare(report::CompareArgs),
-    /// Find where throughput started dropping across labelled runs.
+    /// Find where throughput started dropping across runs, grouped by label.
     Regress(report::RegressArgs),
+    /// Set or clear the label of stored runs.
+    Label(LabelArgs),
     /// Show how baseline runs drift over days.
     Track(report::TrackArgs),
     /// Export stored runs as JSON or CSV.
@@ -236,7 +238,7 @@ struct RunArgs {
     /// JSON file of parameters.
     #[arg(long)]
     params_file: Option<PathBuf>,
-    /// Label for this run, used by compare and track.
+    /// Label for this run (up to 64 characters; not '#' followed by digits). compare and regress group runs by label.
     #[arg(long)]
     label: Option<String>,
     /// Random seed.
@@ -524,6 +526,7 @@ fn bundle_db_refusal(cmd: &Cmd, db: &Path) -> Option<String> {
             "bench"
         }
         Cmd::Suite(suite_cmd::SuiteCmd::Run(_)) => "suite run",
+        Cmd::Label(_) => "label",
         Cmd::Bundle(bundle_cmd::BundleCmd::Import { .. }) => "bundle import",
         _ => return None,
     };
@@ -552,6 +555,7 @@ fn main() -> ExitCode {
         Cmd::History { limit, label, workload, mode, json } => cmd_history(&db, limit, label, workload, mode, json),
         Cmd::Compare(a) => cmd_compare(&db, &a),
         Cmd::Regress(a) => cmd_regress(&db, &a),
+        Cmd::Label(a) => cmd_label(&db, &a),
         Cmd::Track(a) => cmd_track(&db, &a),
         Cmd::Export(a) => cmd_export(&db, &a),
         Cmd::Report(c) => cmd_report(&db, &c),
@@ -790,6 +794,43 @@ fn cmd_compare(db: &std::path::Path, a: &report::CompareArgs) -> Result<u8, Stri
 fn cmd_regress(db: &std::path::Path, a: &report::RegressArgs) -> Result<u8, String> {
     let store = open_store(db).map_err(|e| e.to_string())?;
     report::run_regress(&store, a).map_err(|e| e.to_string())?;
+    Ok(0)
+}
+
+/// Arguments of `label`: which runs, and the new label or `--clear`.
+#[derive(Args)]
+#[command(group(clap::ArgGroup::new("action").required(true).args(["set", "clear"])))]
+struct LabelArgs {
+    /// Run numbers to label (several allowed).
+    #[arg(required = true, value_name = "RUNS", value_parser = store::parse_run_ref)]
+    runs: Vec<i64>,
+    /// The new label (up to 64 characters; not '#' followed by digits; blank clears it).
+    #[arg(long, value_name = "LABEL")]
+    set: Option<String>,
+    /// Remove the label.
+    #[arg(long)]
+    clear: bool,
+}
+
+/// `stressbench label`: one `Store::set_labels` call for all runs; one line per distinct run.
+fn cmd_label(db: &std::path::Path, a: &LabelArgs) -> Result<u8, String> {
+    let store = open_store(db).map_err(|e| e.to_string())?;
+    let mut ids: Vec<i64> = Vec::new();
+    for &id in &a.runs {
+        if !ids.contains(&id) {
+            ids.push(id);
+        }
+    }
+    let written = store.set_labels(&ids, a.set.as_deref()).map_err(|e| match e {
+        store::StoreError::InvalidLabel(l) => format!("invalid label: {l}"),
+        other => other.to_string(),
+    })?;
+    for id in ids {
+        match &written {
+            Some(l) => println!("run {id}: label set to '{l}'"),
+            None => println!("run {id}: label cleared"),
+        }
+    }
     Ok(0)
 }
 
@@ -1572,7 +1613,17 @@ fn run_refusal(id: &str) -> Option<String> {
     Some(format!("{id} is a benchmark with fixed settings: use `stressbench bench {short}`"))
 }
 
+/// The `--label` of `run`, `bench` and `suite run` under the shared label rule (`store::normalize_label`): trimmed,
+/// blank = no label. Checked before any hardware work or store write.
+pub(crate) fn checked_label(raw: Option<&str>) -> Result<Option<String>, String> {
+    match raw {
+        None => Ok(None),
+        Some(r) => store::normalize_label(r).map_err(|e| format!("invalid --label: {e}")),
+    }
+}
+
 fn cmd_run(a: RunArgs, db: &std::path::Path) -> Result<u8, String> {
+    let label = checked_label(a.label.as_deref())?;
     let engine = Engine::new(registry(&a.plugins)?.0);
     let mode = match a.mode {
         ModeArg::Stress => Mode::Stress,
@@ -1590,7 +1641,7 @@ fn cmd_run(a: RunArgs, db: &std::path::Path) -> Result<u8, String> {
     if let Some(s) = a.stop_on_error {
         spec.stop_on_error = s;
     }
-    spec.label = a.label.clone();
+    spec.label = label;
     spec.seed = a.seed;
     spec.telemetry_interval = a.telemetry_interval;
     spec.pinning = pinning_of(a.pin);
@@ -1641,7 +1692,7 @@ struct BenchCommon {
     /// Do not store the run.
     #[arg(long)]
     no_store: bool,
-    /// Label for this run, used by compare and track.
+    /// Label for this run (up to 64 characters; not '#' followed by digits). compare and regress group runs by label.
     #[arg(long)]
     label: Option<String>,
     #[command(flatten)]
@@ -4191,6 +4242,69 @@ mod tests {
         Cli::try_parse_from(v).unwrap_or_else(|e| panic!("{args:?}: {e}")).cmd
     }
 
+    fn cli_err(args: &[&str]) -> bool {
+        let mut v = vec!["stressbench"];
+        v.extend_from_slice(args);
+        Cli::try_parse_from(v).is_err()
+    }
+
+    #[test]
+    fn compare_takes_run_numbers_and_a_baseline_run() {
+        let Cmd::Compare(a) = cli_cmd(&["compare", "3", "4", "--baseline-run", "4"]) else { panic!("not compare") };
+        assert_eq!((a.run_ids, a.baseline_run, a.baseline), (vec![3, 4], Some(4), None));
+        let Cmd::Compare(a) = cli_cmd(&["compare", "#3", "4"]) else { panic!("not compare") };
+        assert_eq!(a.run_ids, vec![3, 4]);
+        let Cmd::Compare(a) = cli_cmd(&["compare", "--baseline-run", "#7", "--label", "x"]) else {
+            panic!("not compare")
+        };
+        assert_eq!((a.run_ids.is_empty(), a.baseline_run), (true, Some(7)));
+        let Cmd::Compare(a) = cli_cmd(&["compare", "--baseline", "x"]) else { panic!("not compare") };
+        assert_eq!((a.baseline.as_deref(), a.baseline_run), (Some("x"), None));
+        assert!(cli_err(&["compare", "--baseline", "x", "--baseline-run", "3"]));
+        assert!(cli_err(&["compare", "x"]));
+        assert!(cli_err(&["compare", "0"]));
+        assert!(cli_err(&["compare", "3", "--baseline-run", "zero"]));
+        let Cmd::Regress(a) = cli_cmd(&["regress", "#1", "2"]) else { panic!("not regress") };
+        assert_eq!(a.run_ids, vec![1, 2]);
+        assert!(cli_err(&["regress", "abc"]));
+        assert!(cli_err(&["report", "compare", "abc"]));
+        assert!(cli_err(&["report", "compare", "--baseline", "x", "--baseline-run", "3"]));
+    }
+
+    #[test]
+    fn label_command_takes_runs_and_exactly_one_action() {
+        let Cmd::Label(a) = cli_cmd(&["label", "3", "4", "--set", "x"]) else { panic!("not label") };
+        assert_eq!((a.runs, a.set.as_deref(), a.clear), (vec![3, 4], Some("x"), false));
+        let Cmd::Label(a) = cli_cmd(&["label", "3", "--clear"]) else { panic!("not label") };
+        assert_eq!((a.runs, a.set, a.clear), (vec![3], None, true));
+        let Cmd::Label(a) = cli_cmd(&["label", "#3", "--set", "  "]) else { panic!("not label") };
+        assert_eq!((a.runs, a.set.as_deref()), (vec![3], Some("  ")));
+        assert!(cli_err(&["label", "3"]));
+        assert!(cli_err(&["label", "3", "--set", "a", "--clear"]));
+        assert!(cli_err(&["label", "--set", "a"]));
+        assert!(cli_err(&["label", "x", "--clear"]));
+    }
+
+    #[test]
+    fn run_label_is_checked_by_the_shared_rule() {
+        assert_eq!(super::checked_label(None), Ok(None));
+        assert_eq!(super::checked_label(Some("  stock ")), Ok(Some("stock".to_string())));
+        assert_eq!(super::checked_label(Some("   ")), Ok(None));
+        let e = super::checked_label(Some("#7")).unwrap_err();
+        assert!(e.starts_with("invalid --label: ") && e.contains("'#7'"), "{e}");
+        assert!(super::checked_label(Some(&"x".repeat(65))).unwrap_err().contains("too long"));
+        assert!(super::checked_label(Some("a\tb")).unwrap_err().contains("control characters"));
+        // suite run: the override is checked like `run`, the suite file's own label by name.
+        use super::suite_cmd::effective_label;
+        assert_eq!(effective_label(Some(" a "), Some("#9"), "s"), Ok(Some("a".to_string())));
+        assert_eq!(effective_label(None, Some("b"), "s"), Ok(Some("b".to_string())));
+        assert_eq!(effective_label(Some(""), Some("b"), "s"), Ok(None));
+        assert_eq!(effective_label(None, None, "s"), Ok(None));
+        assert!(effective_label(Some("#7"), None, "s").unwrap_err().starts_with("invalid --label: "));
+        let e = effective_label(None, Some("#9"), "Quick").unwrap_err();
+        assert!(e.starts_with("invalid label in suite Quick: "), "{e}");
+    }
+
     #[test]
     fn a_bundle_db_refuses_commands_that_would_record_into_it() {
         for db in ["x.sbrun", "X.SBRUN", "dir/run.SbRun"] {
@@ -4213,6 +4327,8 @@ mod tests {
             refuse("suite run", &["suite", "run", "quick"]);
             refuse("suite run", &["suite", "run", "quick", "--no-store"]);
             refuse("bundle import", &["bundle", "import", "other.sbrun"]);
+            refuse("label", &["label", "1", "--set", "x"]);
+            refuse("label", &["label", "1", "--clear"]);
             let free = |args: &[&str]| {
                 let mut v = vec!["--db", db];
                 v.extend_from_slice(args);

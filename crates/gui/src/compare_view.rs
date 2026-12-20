@@ -7,12 +7,12 @@ use eframe::egui;
 use egui_plot::{GridMark, HLine, Line, Plot, PlotPoints, Points};
 use std::path::{Path, PathBuf};
 use store::compare::{
-    BASELINE_NOT_FOUND, CompareNote, CompareReport, CompareRequest, GROUP_COLUMNS, MULTIPLE_WORKLOADS,
-    group_cells, thermal_cells,
+    BASELINE_NOT_FOUND, BASELINE_RUN_NOT_FOUND, CompareNote, CompareReport, CompareRequest, GROUP_COLUMNS,
+    MULTIPLE_WORKLOADS, group_cells, thermal_cells,
 };
 use store::{
     AnyRegressionInput, BenchRegressionInput, BenchRegressionReport, RegressionInput, RegressionReport, Store,
-    StoreError,
+    StoreError, group_name,
 };
 
 const CHART_HEIGHT: f32 = 260.0;
@@ -50,10 +50,6 @@ pub const THERMAL_SHOWN: [usize; 7] = [0, 1, 2, 4, 5, 8, 9];
 const THERMAL_STEADY: usize = 4;
 
 const CI_HOVER: &str = "95% CI of the mean; optimistic when a label has several runs";
-
-fn label_str(l: &Option<String>) -> &str {
-    l.as_deref().unwrap_or("(unlabelled)")
-}
 
 /// Short list of what differs, from a `StoreError::MixedConfigs` description.
 pub fn mixed_fields(desc: &str) -> String {
@@ -126,7 +122,9 @@ type RegKey = (Vec<i64>, bool, bool);
 /// The Compare view state.
 pub struct CompareView {
     run_ids: Vec<i64>,
-    baseline: Option<String>,
+    /// The baseline the user picked: a run of the baseline group (None = the first group). A run, not a label, because
+    /// an unlabelled group has no label to name it by.
+    baseline_run: Option<i64>,
     include_failed: bool,
     allow_mixed: bool,
     result: Option<Result<CompareReport, String>>,
@@ -162,7 +160,7 @@ impl CompareView {
     pub fn new() -> Self {
         Self {
             run_ids: Vec::new(),
-            baseline: None,
+            baseline_run: None,
             include_failed: false,
             allow_mixed: false,
             result: None,
@@ -183,12 +181,20 @@ impl CompareView {
     /// Selects the runs to compare; resets the baseline and recomputes on the next `ui` call.
     pub fn set_runs(&mut self, ids: Vec<i64>) {
         self.run_ids = ids;
-        self.baseline = None;
+        self.baseline_run = None;
         self.export_result = None;
         self.reg_input = None;
         self.bench_reg_input = None;
         self.frame_cache.clear();
         self.frame_rows.clear();
+        self.stale = true;
+    }
+
+    /// The stored labels of the compared runs changed: the next `ui` call recomputes, and the cached regression input
+    /// (it holds each run's label) is read again.
+    pub fn mark_stale(&mut self) {
+        self.reg_input = None;
+        self.bench_reg_input = None;
         self.stale = true;
     }
 
@@ -208,7 +214,8 @@ impl CompareView {
     fn run_once(&self, store: &Store) -> (Result<CompareReport, String>, Vec<CompareNote>, bool, Option<String>) {
         let req = CompareRequest {
             run_ids: self.run_ids.clone(),
-            baseline: self.baseline.clone(),
+            baseline: None,
+            baseline_run: self.baseline_run,
             include_failed: self.include_failed,
             allow_mixed: self.allow_mixed,
             ..CompareRequest::default()
@@ -219,7 +226,8 @@ impl CompareView {
                 (Ok(r), notes, false, None)
             }
             Err(e) => {
-                let baseline_missing = matches!(&e.error, StoreError::Compare(m) if m.starts_with(BASELINE_NOT_FOUND));
+                let baseline_missing = matches!(&e.error, StoreError::Compare(m)
+                    if m.starts_with(BASELINE_NOT_FOUND) || m.starts_with(BASELINE_RUN_NOT_FOUND));
                 let mixed = if let StoreError::MixedConfigs(d) = &e.error { Some(d.clone()) } else { None };
                 (Err(user_error(&e.error)), e.notes, baseline_missing, mixed)
             }
@@ -247,8 +255,8 @@ impl CompareView {
             }
         };
         let (mut res, mut notes, missing, mut mixed) = self.run_once(&store);
-        if missing && self.baseline.is_some() {
-            self.baseline = None;
+        if missing && self.baseline_run.is_some() {
+            self.baseline_run = None;
             (res, notes, _, mixed) = self.run_once(&store);
         }
         let compared = res.is_ok();
@@ -358,26 +366,39 @@ impl CompareView {
         let ids = self.run_ids.iter().map(|i| format!("#{i}")).collect::<Vec<_>>().join(", ");
         let n = self.run_ids.len();
         ui.label(if n == 1 { "1 run".to_string() } else { format!("{n} runs") }).on_hover_text(ids);
-        // The store resolves "no baseline" to the first group, so that entry is shown under the first group's label.
-        let (first, others): (String, Vec<String>) = match &self.result {
+        // The store resolves "no baseline" to the first group, so that entry is shown under the first group's name. The
+        // other entries are the other groups, each picked by its first run.
+        let (first, others): (String, Vec<(String, i64)>) = match &self.result {
             Some(Ok(r)) => (
-                r.groups.first().map_or("First", |g| label_str(&g.group.label)).to_string(),
-                r.groups.iter().skip(1).filter_map(|g| g.group.label.clone()).collect(),
+                r.groups.first().map_or("First", |g| g.group.name.as_str()).to_string(),
+                r.groups
+                    .iter()
+                    .skip(1)
+                    .filter_map(|g| g.group.run_ids.first().map(|&id| (g.group.name.clone(), id)))
+                    .collect(),
             ),
             _ => ("First".to_string(), Vec::new()),
         };
+        let chosen = self.baseline_run.map(|id| match &self.result {
+            Some(Ok(r)) => r
+                .groups
+                .iter()
+                .find(|g| g.group.run_ids.contains(&id))
+                .map_or_else(|| group_name(None, id), |g| g.group.name.clone()),
+            _ => group_name(None, id),
+        });
         ui.horizontal_wrapped(|ui| {
             ui.label("Baseline");
-            let before = self.baseline.clone();
+            let before = self.baseline_run;
             egui::ComboBox::from_id_salt("compare-baseline")
-                .selected_text(self.baseline.as_deref().unwrap_or(first.as_str()))
+                .selected_text(chosen.as_deref().unwrap_or(first.as_str()))
                 .show_ui(ui, |ui| {
-                    ui.selectable_value(&mut self.baseline, None, &first);
-                    for l in &others {
-                        ui.selectable_value(&mut self.baseline, Some(l.clone()), l);
+                    ui.selectable_value(&mut self.baseline_run, None, &first);
+                    for (name, id) in &others {
+                        ui.selectable_value(&mut self.baseline_run, Some(*id), name);
                     }
                 });
-            if self.baseline != before {
+            if self.baseline_run != before {
                 self.stale = true;
             }
             if ui.checkbox(&mut self.include_failed, "Include failed").changed() {
@@ -544,7 +565,12 @@ impl CompareView {
 /// Draws the comparison.
 fn report_ui(ui: &mut egui::Ui, r: &CompareReport, workloads: &[(String, String)]) {
     if r.groups.len() == 1 {
-        ui.weak("All runs share one label.");
+        // An unlabelled run is a group of its own, so a lone group of one is a single run.
+        if r.groups[0].group.label.as_deref().is_none_or(|l| l.trim().is_empty()) {
+            ui.weak("Tick at least two runs to compare.");
+        } else {
+            ui.weak("All runs share one label.");
+        }
     }
     if let Some(d) = &r.mixed {
         ui.colored_label(theme::warn(ui), format!("Mixed configurations: {}", mixed_fields(d))).on_hover_text(d);
@@ -555,7 +581,7 @@ fn report_ui(ui: &mut egui::Ui, r: &CompareReport, workloads: &[(String, String)
     {
         egui::Grid::new("compare-headlines").striped(true).show(ui, |ui| {
             for (j, h) in header.iter().enumerate() {
-                // The first column is the headline name; the others carry the group labels as written.
+                // The first column is the headline name; the others carry the group names (a label, or #<run number>).
                 ui.strong(if j == 0 { "Headline" } else { h.as_str() });
             }
             ui.end_row();
@@ -675,7 +701,7 @@ fn frame_times_ui(ui: &mut egui::Ui, r: &CompareReport, rows: &[(usize, i64, sto
         ui.end_row();
         for (gi, id, ft) in rows {
             let Some(g) = r.groups.get(*gi) else { continue };
-            ui.label(label_str(&g.group.label));
+            ui.label(&g.group.name);
             ui.label(format!("#{id}"));
             for (j, cell) in frame_cells(ft).into_iter().enumerate() {
                 let resp = ui.label(cell);
@@ -706,7 +732,7 @@ fn thermal_shown(cells: &[String]) -> (Vec<String>, String) {
 }
 
 fn chart(ui: &mut egui::Ui, r: &CompareReport) {
-    let names: Vec<String> = r.groups.iter().map(|g| label_str(&g.group.label).to_string()).collect();
+    let names: Vec<String> = r.groups.iter().map(|g| g.group.name.clone()).collect();
     let n = names.len();
     let muted = theme::muted(ui);
     Plot::new("compare-chart")
@@ -733,7 +759,7 @@ fn chart(ui: &mut egui::Ui, r: &CompareReport) {
             }
             for (i, g) in r.groups.iter().enumerate() {
                 let color = theme::series(i);
-                let name = label_str(&g.group.label).to_string();
+                let name = g.group.name.clone();
                 let x = i as f64;
                 let pts: Vec<[f64; 2]> = g.group.samples.iter().enumerate().map(|(k, y)| [x + jitter(k), *y]).collect();
                 plot_ui.points(Points::new(format!("{name}: samples"), PlotPoints::new(pts)).color(color).radius(2.5));
@@ -846,7 +872,13 @@ mod tests {
             workload_id: "w".into(),
             baseline: 0,
             groups: vec![GroupReport {
-                group: analysis::ConfigGroup { label: Some("a".into()), run_ids: vec![7], samples: vec![1.0], stats: None },
+                group: analysis::ConfigGroup {
+                    label: Some("a".into()),
+                    name: "a".into(),
+                    run_ids: vec![7],
+                    samples: vec![1.0],
+                    stats: None,
+                },
                 run_means: Vec::new(),
                 errors: 0,
                 vs_baseline: None,
@@ -933,6 +965,7 @@ mod tests {
         r.groups[0].headlines =
             vec![head("Compute", Some(1000.0), &[], false), head("Raster", Some(2000.0), &["errors"], false)];
         b.group.label = Some("b".into());
+        b.group.name = "b".into();
         b.group.run_ids = vec![8];
         b.headlines = vec![head("Compute", Some(1100.0), &[], false), head("Raster", None, &[], true)];
         r.groups.push(b);
@@ -980,6 +1013,7 @@ mod tests {
         s.groups[0].group.stats = analysis::sample_stats(&[123_456_789.0, 123_456_789.0 * 1.01]);
         s.groups.push(s.groups[0].clone());
         s.groups[1].group.label = Some("b".into());
+        s.groups[1].group.name = "b".into();
         s.groups[1].vs_baseline = Some(w);
         let lines = crate::monitor::test_text::rendered_lines(1400.0, |ui| report_ui(ui, &s, &[]));
         assert!(lines.iter().any(|l| l.contains(&rate(123_456_789.0 * 1.005))), "{lines:?}");
@@ -1466,7 +1500,7 @@ mod tests {
         assert_ne!(medians[0], medians[1]);
         // A baseline change recomputes without re-reading: same cache, same rows.
         let before: Vec<_> = v.frame_rows.iter().map(|(g, id, f)| (*g, *id, f.key_values())).collect();
-        v.baseline = Some("slow".into());
+        v.baseline_run = Some(b);
         v.recompute(&db);
         assert_eq!(v.frame_cache.len(), 2);
         let after: Vec<_> = v.frame_rows.iter().map(|(g, id, f)| (*g, *id, f.key_values())).collect();
@@ -1481,6 +1515,91 @@ mod tests {
         let lines = crate::monitor::test_text::rendered_lines(1400.0, |ui| frame_times_ui(ui, r, &v.frame_rows));
         remove_db(&db);
         assert!(!lines.iter().any(|l| l == "Frame times"), "{lines:?}");
+    }
+
+    /// Records a finished stress run without a label.
+    fn record_unlabelled(db: &Path, ops: f64) -> i64 {
+        let id = record_stress(db, "tmp", ops);
+        Store::open(db).unwrap().set_labels(&[id], None).unwrap();
+        id
+    }
+
+    fn group_names(v: &CompareView) -> Vec<String> {
+        match v.result() {
+            Some(Ok(r)) => r.groups.iter().map(|g| g.group.name.clone()).collect(),
+            other => panic!("{other:?}"),
+        }
+    }
+
+    #[test]
+    fn unlabelled_runs_are_groups_named_by_run_number_and_any_group_can_be_the_baseline() {
+        let db = std::env::temp_dir().join(format!("sb-gui-compare-{}.db", uuid::Uuid::new_v4()));
+        let (a, b) = (record_unlabelled(&db, 100.0), record_unlabelled(&db, 80.0));
+        let mut v = CompareView::new();
+        v.set_runs(vec![a, b]);
+        v.recompute(&db);
+        assert_eq!(group_names(&v), [format!("#{a}"), format!("#{b}")]);
+        let Some(Ok(r)) = v.result() else { panic!() };
+        assert_eq!(r.baseline, 0);
+        let lines = crate::monitor::test_text::rendered_lines(1400.0, |ui| v.ui(ui, &db, &[]));
+        for name in [format!("#{a}"), format!("#{b}")] {
+            assert!(lines.contains(&name), "{name} in {lines:?}");
+        }
+        assert!(!lines.iter().any(|l| l.contains("(unlabelled)")), "{lines:?}");
+        // The default entry is shown under the first group's name; picking the second group makes it the baseline.
+        let head = crate::monitor::test_text::rendered_lines(1400.0, |ui| v.header(ui));
+        assert!(head.contains(&format!("#{a}")) && !head.contains(&format!("#{b}")), "{head:?}");
+        v.baseline_run = Some(b);
+        v.stale = true;
+        v.recompute(&db);
+        let Some(Ok(r)) = v.result() else { panic!("{:?}", v.result()) };
+        assert_eq!(r.baseline, 1);
+        assert!(r.groups[1].vs_baseline.is_none() && r.groups[0].vs_baseline.is_some());
+        let head = crate::monitor::test_text::rendered_lines(1400.0, |ui| v.header(ui));
+        assert!(head.contains(&format!("#{b}")) && !head.contains(&format!("#{a}")), "{head:?}");
+        // A baseline run that is not compared falls back to the first group.
+        v.baseline_run = Some(9999);
+        v.recompute(&db);
+        assert_eq!(v.baseline_run, None);
+        assert!(matches!(v.result(), Some(Ok(r)) if r.baseline == 0), "{:?}", v.result());
+        // A lone unlabelled run asks for a second one; a lone labelled group keeps the old note.
+        v.set_runs(vec![a]);
+        let lines = crate::monitor::test_text::rendered_lines(1400.0, |ui| v.ui(ui, &db, &[]));
+        assert!(lines.iter().any(|l| l == "Tick at least two runs to compare."), "{lines:?}");
+        assert!(!lines.iter().any(|l| l == "All runs share one label."), "{lines:?}");
+        Store::open(&db).unwrap().set_labels(&[a], Some("x")).unwrap();
+        v.mark_stale();
+        let lines = crate::monitor::test_text::rendered_lines(1400.0, |ui| v.ui(ui, &db, &[]));
+        assert!(lines.iter().any(|l| l == "All runs share one label."), "{lines:?}");
+        assert!(!lines.iter().any(|l| l == "Tick at least two runs to compare."), "{lines:?}");
+        remove_db(&db);
+    }
+
+    #[test]
+    fn a_relabel_is_seen_by_the_comparison_and_the_cached_regression_input() {
+        let db = std::env::temp_dir().join(format!("sb-gui-compare-{}.db", uuid::Uuid::new_v4()));
+        let (a, b) = (record_stress(&db, "a", 100.0), record_stress(&db, "b", 80.0));
+        let mut v = CompareView::new();
+        v.set_runs(vec![a, b]);
+        v.recompute(&db);
+        let configs = |v: &CompareView| match v.regression() {
+            Some(Ok(r)) => r.progression.configs.iter().map(|c| c.name.clone()).collect::<Vec<_>>(),
+            other => panic!("{other:?}"),
+        };
+        let ab = || vec!["a".to_string(), "b".to_string()];
+        assert_eq!((group_names(&v), configs(&v)), (ab(), ab()));
+        Store::open(&db).unwrap().set_labels(&[a], Some("c")).unwrap();
+        v.mark_stale();
+        v.recompute(&db);
+        let cb = || vec!["c".to_string(), "b".to_string()];
+        assert_eq!((group_names(&v), configs(&v)), (cb(), cb()));
+        // Both runs under one label are one group and one config.
+        Store::open(&db).unwrap().set_labels(&[a, b], Some("same")).unwrap();
+        v.mark_stale();
+        v.recompute(&db);
+        assert_eq!(group_names(&v), ["same"]);
+        assert_eq!(configs(&v), ["same"]);
+        remove_db(&db);
     }
 
     #[test]

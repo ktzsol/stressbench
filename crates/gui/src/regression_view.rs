@@ -52,7 +52,7 @@ pub fn bench_ui(ui: &mut egui::Ui, r: &store::BenchRegressionReport) {
             ui.end_row();
             for (i, c) in p.configs.iter().enumerate() {
                 let mark = if p.peak_before_regression == Some(i) { "★ " } else { "" };
-                ui.label(format!("{mark}{}", store::label_text(&c.label)));
+                ui.label(format!("{mark}{}", c.name));
                 let cells = store::headline_row_cells(h, i);
                 let last = cells.len() - 1;
                 for (j, cell) in cells.into_iter().enumerate() {
@@ -107,7 +107,7 @@ pub fn ui(ui: &mut egui::Ui, r: &RegressionReport) {
         ui.end_row();
         for (i, c) in p.configs.iter().enumerate() {
             let mark = if p.peak_before_regression == Some(i) { "★ " } else { "" };
-            ui.label(format!("{mark}{}", store::label_text(&c.label)));
+            ui.label(format!("{mark}{}", c.name));
             let cells = store::row_cells(r, i);
             let last = cells.len() - 1;
             for (j, cell) in cells.into_iter().enumerate() {
