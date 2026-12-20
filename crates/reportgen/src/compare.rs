@@ -111,11 +111,20 @@ pub(crate) fn compare_blocks(c: &CompareReport, reg: Option<RegSection>, meta: &
         rows: (0..c.groups.len()).map(|i| group_cells(c, i)).collect(),
         numeric_from: 1,
     });
+    // Average power of the loaded part; a benchmark's power rows are in its headline table below.
+    if let Some((head, rows)) = store::compare::power_table(c) {
+        b.push(Block::Heading("Power".into()));
+        b.push(Block::Table { head, rows, numeric_from: 1 });
+        b.push(Block::Para(store::compare::POWER_NOTE.to_string()));
+    }
     // A benchmark is compared by its headline scores (its summed throughput is masked).
     let headlines = store::compare::headline_table(c);
     if let Some((head, rows)) = headlines.clone() {
         b.push(Block::Heading("Headline scores".into()));
         b.push(Block::Table { head, rows, numeric_from: 1 });
+        if c.groups.iter().any(|g| !g.power.is_empty()) {
+            b.push(Block::Para(store::compare::POWER_NOTE.to_string()));
+        }
     }
     // A stress section is dropped for a benchmark comparison, a benchmark one is kept only for it. The benchmark one
     // feeds neither the scale note nor the caveat lines: the headline table above already does.

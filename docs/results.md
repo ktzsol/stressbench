@@ -130,6 +130,9 @@ mean (`95% CI`), the coefficient of variation (`CV`), min, max, and the change a
 - For a benchmark (`bench.*`) the summed throughput is masked ("mixed units") and a second table lists the headline
   scores: one row per headline, one column per group, and the change of each headline against the baseline. A headline
   with a part the hardware cannot run reads "not supported". `--json` adds `headlines` to each group.
+- A power table (a `Power (...)` row for a benchmark) shows each group's average CPU package or GPU power while the
+  workload ran (a sensor reading, not wall power; computed from the stored telemetry, so older runs have it) and its
+  change against the baseline; a negative change uses less power, and "—" means the run has no reading.
 
 ### What counts as the same configuration
 

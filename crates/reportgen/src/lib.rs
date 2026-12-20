@@ -373,6 +373,7 @@ mod tests {
                 score_caveats: Vec::new(),
                 ops_unit: "FLOP".into(),
                 headlines: Vec::new(),
+                power: Vec::new(),
             })
             .collect();
         CompareReport {
@@ -749,6 +750,32 @@ mod tests {
             let out = render_compare(&c, None, fmt, &meta());
             assert!(out.contains("Thermal") && out.contains("°C/W") && out.contains("CPU package"), "{out}");
         }
+    }
+
+    #[test]
+    fn compare_power_section_only_with_power_lines() {
+        use store::{PowerSubject, RunPower};
+        let mut c = compare_report(None);
+        for fmt in [Format::Markdown, Format::Html] {
+            let out = render_compare(&c, None, fmt, &meta());
+            assert!(!out.contains("Power") && !out.contains("CPU package"), "{out}");
+        }
+        let reading = |w: f64| {
+            vec![RunPower { subject: PowerSubject::CpuPackage, channel: Some("amd.package_power".into()), watts: Ok(w) }]
+        };
+        store::compare::attach_power(&mut c, &[(1, reading(100.0)), (2, reading(90.0))].into());
+        for fmt in [Format::Markdown, Format::Html] {
+            let out = render_compare(&c, None, fmt, &meta());
+            assert!(out.contains("Power") && out.contains("CPU package") && out.contains("90.0 W"), "{out}");
+            assert!(out.contains("-10.00%"), "{out}");
+            assert_eq!(out.matches(store::compare::POWER_NOTE).count(), 1, "{out}");
+        }
+        // A benchmark without a headline table has no table that carries its power: no orphan note either.
+        c.workload_id = "bench.cpu".into();
+        store::compare::attach_power(&mut c, &[(1, reading(100.0)), (2, reading(90.0))].into());
+        assert!(c.groups[0].power.len() == 1 && store::compare::headline_table(&c).is_none());
+        let out = render_compare(&c, None, Format::Markdown, &meta());
+        assert!(!out.contains(store::compare::POWER_NOTE), "{out}");
     }
 
     #[test]
