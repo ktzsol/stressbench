@@ -136,6 +136,13 @@ the command line are unaffected, and the Table's "Workload" section stays. It is
 `hidden_sensors` in `gui-settings.json` and applies to the next run too, for the sensor types that run has. If every
 type is hidden, the pages say so and point to "Show all".
 
+The run view uses the window width. The Table page shows its sections in as many columns as the width fits (the widest
+section sets the column width: one column in a narrow window, two at the default size, more on a wide or full-screen
+window), the Overview's sensor summary puts the CPU and GPU blocks next to each other when both fit, and the Graphs
+page shows up to six columns of 460 pixels or more. All of it follows the window as it is resized, and nothing scrolls
+sideways. A long sensor name on the Table page wraps onto a second line when its section would otherwise be too wide for
+two columns at the default window size.
+
 ## Looking at runs
 
 ```

@@ -32,6 +32,11 @@ All notable changes to Stressbench are documented here. The format follows Keep 
   and the Table page show the sensors in one block per part, the CPU first and then the GPU, each block ordered by
   sensor type as before. Until now clocks, temperatures and powers of CPU and GPU alternated. A run that loads one part
   looks as before.
+- Run view: the pages use the window width. The Table page shows its sections in as many columns as fit (one in a
+  narrow window, two at the default size, more on a wide or full-screen window), the Overview's sensor summary puts the
+  CPU and GPU blocks side by side when both fit, and the Graphs page shows up to six columns instead of three. The
+  layout follows the window as it is resized; nothing scrolls sideways. A long sensor name on the Table page wraps onto
+  a second line when its section would otherwise be too wide for two columns at the default window size.
 
 ## [0.4.0] - 2026-12-20
 

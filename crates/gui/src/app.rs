@@ -3030,6 +3030,42 @@ mod tests {
         }
     }
 
+    /// The Stress page's setup panel keeps its 320 px default width with its real content, so the monitor's scroll
+    /// area gets the screen width less 320 and the 8 px margin on each side of the central panel: 1064 px in the
+    /// default window (1400 x 900), 624 px in the smallest (960 x 600). `monitor::tests` lays the Table out at these
+    /// widths with a stand-in for the panel content.
+    #[test]
+    fn the_setup_panel_leaves_the_monitor_the_screen_less_336_px() {
+        for size in [egui::vec2(1400.0, 900.0), egui::vec2(960.0, 600.0)] {
+            let mut a = app();
+            let ctx = egui::Context::default();
+            let _ = crate::fonts::install(&ctx);
+            let input = egui::RawInput {
+                screen_rect: Some(egui::Rect::from_min_size(egui::Pos2::ZERO, size)),
+                ..Default::default()
+            };
+            let (mut panel_width, mut scroll_width) = (0.0, 0.0);
+            for _ in 0..4 {
+                ctx.run_ui(input.clone(), |ui| {
+                    let panel = egui::Panel::left("setup").resizable(true).default_size(320.0).show(ui, |ui| {
+                        a.setup_panel(ui);
+                    });
+                    panel_width = panel.response.rect.width();
+                    egui::CentralPanel::default().show(ui, |ui| {
+                        egui::ScrollArea::vertical().id_salt("monitor-table").auto_shrink([false, false]).show(
+                            ui,
+                            |ui| scroll_width = ui.available_width(),
+                        );
+                    });
+                })
+                .drop_without_applying_deltas();
+            }
+            assert_eq!(panel_width, 320.0, "{size:?}");
+            assert_eq!(scroll_width, size.x - 336.0, "{size:?}");
+            a.ctrl.shutdown();
+        }
+    }
+
     #[test]
     fn start_blocker_default_is_none() {
         let mut a = app();

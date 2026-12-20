@@ -17,7 +17,8 @@ pub(crate) const AGG_THRESHOLD: usize = 6;
 const PLOT_HEIGHT: f32 = 160.0;
 /// Minimum width of one graph card; the Graphs page shows as many columns as fit.
 const CARD_WIDTH: f32 = 460.0;
-const MAX_COLUMNS: usize = 3;
+/// Most columns the Graphs page uses, however wide the window is.
+const MAX_COLUMNS: usize = 6;
 const KIND_ORDER: [ChannelKind; 8] = [
     ChannelKind::ClockMhz,
     ChannelKind::EffectiveClockMhz,
@@ -395,9 +396,12 @@ impl HiddenSensors {
     }
 }
 
+/// A part and the index range of its block in a list sorted by part.
+type PartRun = (Part, std::ops::Range<usize>);
+
 /// The runs of consecutive equal parts of a list already sorted by part, as index ranges in order.
-fn part_runs(parts: impl Iterator<Item = Part>) -> Vec<(Part, std::ops::Range<usize>)> {
-    let mut runs: Vec<(Part, std::ops::Range<usize>)> = Vec::new();
+fn part_runs(parts: impl Iterator<Item = Part>) -> Vec<PartRun> {
+    let mut runs: Vec<PartRun> = Vec::new();
     for (i, p) in parts.enumerate() {
         match runs.last_mut() {
             Some((last, range)) if *last == p => range.end = i + 1,
@@ -405,6 +409,40 @@ fn part_runs(parts: impl Iterator<Item = Part>) -> Vec<(Part, std::ops::Range<us
         }
     }
     runs
+}
+
+/// Columns that fit: floor((avail + gap) / (widest + gap)), at least 1, at most `items`. `widest == None` (nothing
+/// measured yet) gives 1.
+pub(crate) fn fit_columns(avail: f32, widest: Option<f32>, gap: f32, items: usize) -> usize {
+    let Some(widest) = widest else { return 1 };
+    // The small term keeps an exact fit from being lost to float rounding.
+    let fit = ((avail + gap) / (widest + gap) + 1e-4).floor();
+    // A cast saturates: NaN and negatives give 0, infinity usize::MAX.
+    (fit as usize).clamp(1, items.max(1))
+}
+
+/// Column of each item, in order: every item goes to the column whose items so far are the shortest in total
+/// (ties: the leftmost). `n >= 1`. Result has `heights.len()` entries, each `< n`.
+pub(crate) fn assign_columns(heights: &[f32], n: usize) -> Vec<usize> {
+    let mut totals = vec![0.0_f32; n.max(1)];
+    heights
+        .iter()
+        .map(|&h| {
+            let mut col = 0;
+            for (c, &t) in totals.iter().enumerate() {
+                if t < totals[col] {
+                    col = c;
+                }
+            }
+            totals[col] += h.max(0.0);
+            col
+        })
+        .collect()
+}
+
+/// Columns of the Graphs page for a ui `avail` wide: as many `CARD_WIDTH` cards as fit, 1 to `MAX_COLUMNS`.
+pub(crate) fn graph_column_count(avail: f32) -> usize {
+    ((avail / CARD_WIDTH) as usize).clamp(1, MAX_COLUMNS)
 }
 
 /// The heading of a part block on the Graphs and Table pages: one strong label with the part's label.
@@ -1289,6 +1327,88 @@ fn glance_group(g: &ChartGroup) -> bool {
             || (g.kind == ChannelKind::VoltageV && GLANCE_VOLTAGE_PROVIDERS.contains(&g.provider.as_str())))
 }
 
+/// Gap between the blocks of the Overview sensor summary when they sit side by side.
+const GLANCE_GAP: f32 = 32.0;
+
+/// What the Overview sensor summary keeps between frames (egui temporary memory).
+#[derive(Clone, Copy, Default)]
+struct GlanceMemory {
+    /// Width of the one grid, or of the widest block when the blocks were side by side, measured after the grid had
+    /// been drawn once.
+    width: Option<f32>,
+    /// The one grid has been drawn before.
+    stacked_seen: bool,
+    /// The grids of the side-by-side blocks have been drawn before.
+    side_seen: bool,
+}
+
+/// One Overview row: the sensor's title, its current value and its peak.
+fn glance_row(ui: &mut egui::Ui, live: &LiveRun, g: &ChartGroup) {
+    let lasts = group_lasts(live, g);
+    let measured = &g.measured;
+    let now = match (measured.len(), mean(&lasts)) {
+        (_, None) => "\u{2014}".to_string(),
+        (1, Some(m)) => fmt_value(m, &g.unit),
+        (_, Some(m)) => format!("avg {}", fmt_value(m, &g.unit)),
+    };
+    let peak = measured.iter().filter_map(|&i| live.series[i].stats.max()).reduce(f64::max);
+    ui.label(g.title.as_str());
+    ui.label(now);
+    ui.label(peak.map_or_else(|| "\u{2014}".to_string(), |p| fmt_value(p, &g.unit)));
+    ui.end_row();
+}
+
+fn glance_header(ui: &mut egui::Ui) {
+    ui.strong("Sensor");
+    ui.strong("Now");
+    ui.strong("Peak");
+    ui.end_row();
+}
+
+/// The Overview rows in one grid. More than one part: one heading row before the first row of each block, in the same
+/// grid so the Now and Peak columns stay aligned across blocks. Returns the width of the grid.
+fn glance_stacked(ui: &mut egui::Ui, live: &LiveRun, graphs: &[&ChartGroup], runs: &[PartRun]) -> f32 {
+    let grid = egui::Grid::new("glance-grid").striped(true).num_columns(3).show(ui, |ui| {
+        glance_header(ui);
+        for (k, g) in graphs.iter().enumerate() {
+            if runs.len() > 1
+                && let Some((part, _)) = runs.iter().find(|(_, r)| r.start == k)
+            {
+                ui.strong(part_label(*part));
+                ui.end_row();
+            }
+            glance_row(ui, live, g);
+        }
+    });
+    grid.response.rect.width()
+}
+
+/// The Overview rows as one block per part next to each other, each with its own header row. Returns the width of the
+/// widest block.
+fn glance_side_by_side(ui: &mut egui::Ui, live: &LiveRun, graphs: &[&ChartGroup], runs: &[PartRun]) -> f32 {
+    // The gap between the blocks is wider than the spacing inside a block.
+    let spacing = ui.spacing().item_spacing;
+    ui.horizontal_top(|ui| {
+        ui.spacing_mut().item_spacing.x = GLANCE_GAP;
+        let mut widest = 0.0_f32;
+        for (part, range) in runs {
+            let block = ui.vertical(|ui| {
+                ui.spacing_mut().item_spacing = spacing;
+                ui.strong(part_label(*part));
+                egui::Grid::new(("glance-grid", part_label(*part))).striped(true).num_columns(3).show(ui, |ui| {
+                    glance_header(ui);
+                    for g in &graphs[range.clone()] {
+                        glance_row(ui, live, g);
+                    }
+                });
+            });
+            widest = widest.max(block.response.rect.width());
+        }
+        widest
+    })
+    .inner
+}
+
 fn glance_section(ui: &mut egui::Ui, live: &LiveRun, groups: &[ChartGroup], notes: [Option<&Notice>; 2]) {
     let graphs: Vec<&ChartGroup> = groups.iter().filter(|g| glance_group(g)).collect();
     if graphs.is_empty() && notes.iter().all(Option::is_none) {
@@ -1301,35 +1421,33 @@ fn glance_section(ui: &mut egui::Ui, live: &LiveRun, groups: &[ChartGroup], note
         if graphs.is_empty() {
             return;
         }
-        egui::Grid::new("glance-grid").striped(true).num_columns(3).show(ui, |ui| {
-            ui.strong("Sensor");
-            ui.strong("Now");
-            ui.strong("Peak");
-            ui.end_row();
-            // More than one part: one heading row before the first row of each block, in the same grid so the Now and
-            // Peak columns stay aligned across blocks.
-            let runs = part_runs(graphs.iter().map(|g| part_of(&g.provider)));
-            for (k, g) in graphs.into_iter().enumerate() {
-                if runs.len() > 1
-                    && let Some((part, _)) = runs.iter().find(|(_, r)| r.start == k)
-                {
-                    ui.strong(part_label(*part));
-                    ui.end_row();
-                }
-                let lasts = group_lasts(live, g);
-                let measured = &g.measured;
-                let now = match (measured.len(), mean(&lasts)) {
-                    (_, None) => "\u{2014}".to_string(),
-                    (1, Some(m)) => fmt_value(m, &g.unit),
-                    (_, Some(m)) => format!("avg {}", fmt_value(m, &g.unit)),
-                };
-                let peak = measured.iter().filter_map(|&i| live.series[i].stats.max()).reduce(f64::max);
-                ui.label(g.title.as_str());
-                ui.label(now);
-                ui.label(peak.map_or_else(|| "\u{2014}".to_string(), |p| fmt_value(p, &g.unit)));
-                ui.end_row();
+        let runs = part_runs(graphs.iter().map(|g| part_of(&g.provider)));
+        let k = runs.len();
+        // The blocks sit side by side when `k` of the width measured last frame fit (the aligned grid is at least as
+        // wide as any block, so the choice does not flip back and forth); until something is measured, and for one
+        // part, the one grid.
+        let id = egui::Id::unique("glance-memory");
+        let avail = ui.available_width();
+        let mut mem: GlanceMemory = ui.ctx().data(|d| d.get_temp(id)).unwrap_or_default();
+        let side = k > 1 && fit_columns(avail, mem.width, GLANCE_GAP, k) == k;
+        let width = if side {
+            glance_side_by_side(ui, live, &graphs, &runs)
+        } else {
+            glance_stacked(ui, live, &graphs, &runs)
+        };
+        if k > 1 {
+            // The first frame of a grid is a hidden sizing pass: what it measures is not kept.
+            let seen = if side { &mut mem.side_seen } else { &mut mem.stacked_seen };
+            let trusted = std::mem::replace(seen, true);
+            if trusted {
+                mem.width = Some(width);
             }
-        });
+            ui.ctx().data_mut(|d| d.insert_temp(id, mem));
+            // One more frame while something new was measured that may change the layout.
+            if !trusted || (fit_columns(avail, mem.width, GLANCE_GAP, k) == k) != side {
+                ui.ctx().request_repaint();
+            }
+        }
     });
 }
 
@@ -1408,14 +1526,63 @@ fn sensor_count(groups: &[&ChartGroup]) -> usize {
     groups.iter().map(|g| g.series.len()).sum()
 }
 
-/// One table row.
-fn stat_row(ui: &mut egui::Ui, name: &str, st: &LiveStats, f: impl Fn(f64) -> String) {
+/// Width a Table section may have, in px, where it can: two columns at the default window (the Table area is 1064 px
+/// wide, so 528 px per section) less 16 px of margin. A section wider than this narrows its name column.
+const TABLE_SECTION_TARGET: f32 = 512.0;
+
+/// Narrowest the name column of a Table section gets by that, in px. A section whose values are so wide that it is
+/// still wider than `TABLE_SECTION_TARGET` keeps this and the column rule gives it fewer columns.
+const TABLE_NAME_FLOOR: f32 = 120.0;
+
+/// One Table row as drawn: the name and the Now, Min, Avg and Max cells. Formatted once per frame, for measuring and
+/// for drawing.
+struct TableRow {
+    name: String,
+    cells: [String; 4],
+}
+
+fn table_row(name: &str, st: &LiveStats, f: impl Fn(f64) -> String) -> TableRow {
     let cell = |v: Option<f64>| v.map_or_else(|| "\u{2014}".to_string(), &f);
-    ui.label(name);
-    ui.label(cell(st.last()));
-    ui.label(cell(st.min()));
-    ui.label(cell(st.avg()));
-    ui.label(cell(st.max()));
+    TableRow { name: name.to_string(), cells: [cell(st.last()), cell(st.min()), cell(st.avg()), cell(st.max())] }
+}
+
+/// Width of `text` as a label lays it out on one line.
+fn text_width(ui: &egui::Ui, text: &str) -> f32 {
+    let font = egui::TextStyle::Body.resolve(ui.style());
+    ui.painter().layout_no_wrap(text.to_string(), font, egui::Color32::PLACEHOLDER).size().x
+}
+
+/// What a section's grid takes besides its name column: the indent of the body, the four value columns (each as wide
+/// as its header, its widest value or the least width of a column) and the four gaps between the columns.
+fn section_rest(ui: &egui::Ui, rows: &[TableRow]) -> f32 {
+    let spacing = ui.spacing();
+    let mut rest = spacing.indent + 4.0 * spacing.item_spacing.x;
+    for (c, head) in ["Now", "Min", "Avg", "Max"].into_iter().enumerate() {
+        let widest = rows.iter().map(|r| text_width(ui, &r.cells[c])).fold(text_width(ui, head), f32::max);
+        rest += widest.max(spacing.interact_size.x);
+    }
+    rest
+}
+
+/// Widest a name gets in a section: what keeps the section within `TABLE_SECTION_TARGET`, at least
+/// `TABLE_NAME_FLOOR`. Computed from the strings of this frame.
+fn name_cap(ui: &egui::Ui, rows: &[TableRow]) -> f32 {
+    (TABLE_SECTION_TARGET - section_rest(ui, rows)).max(TABLE_NAME_FLOOR)
+}
+
+/// One table row. A name wider than `name_cap` wraps at word boundaries; the values never wrap.
+fn stat_row(ui: &mut egui::Ui, row: &TableRow, name_cap: f32) {
+    if text_width(ui, &row.name) > name_cap {
+        ui.scope(|ui| {
+            ui.set_max_width(name_cap);
+            ui.add(egui::Label::new(row.name.as_str()).wrap());
+        });
+    } else {
+        ui.label(row.name.as_str());
+    }
+    for cell in &row.cells {
+        ui.add(egui::Label::new(cell.as_str()).extend());
+    }
     ui.end_row();
 }
 
@@ -1426,6 +1593,204 @@ fn stat_header(ui: &mut egui::Ui) {
     ui.end_row();
 }
 
+/// One collapsible section of the Table page: the Workload section or a (kind, provider, unit) bucket.
+struct TableSection<'a> {
+    /// Id salt of the header: "table-workload" or the bucket id.
+    salt: &'a str,
+    title: &'a str,
+    /// The bucket's series, sorted; `None` for the Workload section.
+    rows: Option<Vec<usize>>,
+}
+
+/// Sections laid out together in columns, under the heading of a part when the page has one block per part.
+struct TableFlow<'a> {
+    heading: Option<Part>,
+    sections: Vec<TableSection<'a>>,
+}
+
+/// What the latest frames measured of a section, kept in egui's temporary memory (never in the settings).
+#[derive(Clone, Copy, Debug, PartialEq)]
+struct SectionSize {
+    /// Natural width: the right edge of the widest content (header text or grid, body indent included) minus the left
+    /// edge of the section. That of the header alone until the section was seen fully open, then the width measured
+    /// while it was fully open, so a collapsed section does not shrink the column rule.
+    width: f32,
+    /// Height of the section as drawn (the header only while collapsed).
+    height: f32,
+    /// `width` was measured fully open.
+    open: bool,
+    /// `width` can be trusted: the first frame of a grid is a hidden sizing pass that lays it out as narrow as
+    /// possible, so what that frame measures is not.
+    known: bool,
+    /// The grid of the section has been drawn before (and so has a state in egui).
+    grid_seen: bool,
+}
+
+/// The size to remember after a frame that drew a section `width` x `height` (`width` of the header alone unless the
+/// grid was drawn fully open); `body`: the grid was drawn, `open`: the section is fully open.
+fn next_section_size(prev: Option<SectionSize>, width: f32, height: f32, body: bool, open: bool) -> SectionSize {
+    let grid_seen = body || prev.is_some_and(|p| p.grid_seen);
+    let first_grid_frame = body && !prev.is_some_and(|p| p.grid_seen);
+    if open && first_grid_frame {
+        // The first frame of the grid: nothing to trust yet, the width of the earlier frames stays.
+        SectionSize { width: prev.map_or(width, |p| p.width), height, open: false, known: false, grid_seen }
+    } else if open {
+        SectionSize { width, height, open: true, known: true, grid_seen }
+    } else if let Some(p) = prev.filter(|p| p.open) {
+        // Not fully open now: the width measured while open stays, the height follows.
+        SectionSize { height, grid_seen, ..p }
+    } else {
+        SectionSize { width, height, open: false, known: true, grid_seen }
+    }
+}
+
+/// Id of the `Ui` scope of a section: built from its salt alone, so the header and the grid keep their state (open or
+/// collapsed, column widths) whichever column or flow draws the section.
+fn section_scope_id(salt: &str) -> egui::Id {
+    egui::Id::unique(("table-section", salt))
+}
+
+fn section_size(ctx: &egui::Context, salt: &str) -> Option<SectionSize> {
+    ctx.data(|d| d.get_temp(egui::Id::unique(("table-section-size", salt))))
+}
+
+/// Keeps what a section measured in this frame. A frame that stores a first or an untrusted measurement asks for one
+/// more frame (and the one after an untrusted measurement too) so the layout that follows from it is drawn at once;
+/// frames with nothing new never do.
+fn remember_section(ctx: &egui::Context, salt: &str, width: f32, height: f32, body: bool, open: bool) {
+    let id = egui::Id::unique(("table-section-size", salt));
+    let prev: Option<SectionSize> = ctx.data(|d| d.get_temp(id));
+    let next = next_section_size(prev, width, height, body, open);
+    if prev != Some(next) {
+        ctx.data_mut(|d| d.insert_temp(id, next));
+    }
+    if !next.known || prev.is_none_or(|p| !p.known) {
+        ctx.request_repaint();
+    }
+}
+
+fn workload_rows(live: &LiveRun) -> Vec<TableRow> {
+    let mut rows = vec![table_row("Throughput", &live.throughput_stats, |v| fmt_rate(v, &live.ops_unit))];
+    if live.fps(1.0).is_some() {
+        rows.push(table_row("FPS (wall clock)", &live.throughput_stats, |v| {
+            live.fps(v).map_or_else(|| "\u{2014}".to_string(), analysis::fps::fmt_fps_number)
+        }));
+    }
+    rows
+}
+
+fn bucket_rows(live: &LiveRun, series: &[usize]) -> Vec<TableRow> {
+    series
+        .iter()
+        .map(|&i| {
+            let s = &live.series[i];
+            table_row(&plain_name(&s.desc.name), &s.stats, |v| fmt_value(v, &s.desc.unit))
+        })
+        .collect()
+}
+
+/// The grid of a section, `id` its salt; the rows are formatted and measured in this frame.
+fn section_grid(ui: &mut egui::Ui, id: impl std::hash::Hash + std::fmt::Debug, rows: &[TableRow]) -> egui::Response {
+    let cap = name_cap(ui, rows);
+    egui::Grid::new(id)
+        .striped(true)
+        .num_columns(5)
+        .show(ui, |ui| {
+            stat_header(ui);
+            for row in rows {
+                stat_row(ui, row, cap);
+            }
+        })
+        .response
+}
+
+/// Draws one section and remembers its size for the column rule of the next frame.
+fn table_section(ui: &mut egui::Ui, live: &LiveRun, s: &TableSection<'_>) {
+    let scope = egui::UiBuilder::new().scope_id(section_scope_id(s.salt));
+    let out = ui.scope_builder(scope, |ui| {
+        egui::CollapsingHeader::new(s.title).id_salt(s.salt).default_open(true).show(ui, |ui| match &s.rows {
+            None => section_grid(ui, "table-workload-grid", &workload_rows(live)),
+            Some(rows) => section_grid(ui, ("table-grid", s.salt), &bucket_rows(live, rows)),
+        })
+    });
+    let shown = out.inner;
+    let left = shown.header_response.rect.left();
+    let header_width = shown.header_response.rect.right() - left;
+    let open = shown.fully_open();
+    let width = match &shown.body_returned {
+        Some(grid) if open => header_width.max(grid.rect.right() - left),
+        _ => header_width,
+    };
+    let body = shown.body_returned.is_some();
+    remember_section(ui.ctx(), s.salt, width, out.response.rect.height(), body, open);
+}
+
+/// Number of columns for the sections of `flows` drawn in `ui` now: as many as the widest remembered section fits; 1
+/// while a section has not been measured yet.
+fn table_column_count(ui: &egui::Ui, flows: &[TableFlow<'_>]) -> usize {
+    let mut widest = Some(0.0_f32);
+    for s in flows.iter().flat_map(|f| &f.sections) {
+        widest = match (widest, section_size(ui.ctx(), s.salt)) {
+            (Some(w), Some(size)) if size.known => Some(w.max(size.width)),
+            _ => None,
+        };
+    }
+    fit_columns(ui.available_width(), widest, ui.spacing().item_spacing.x, usize::MAX)
+}
+
+/// The sections of one flow in `n` columns (fewer when the flow has fewer sections): each goes to the column with the
+/// least height so far, and every column lists its sections top to bottom in their order. One column draws them
+/// as plain consecutive sections.
+fn table_flow(ui: &mut egui::Ui, live: &LiveRun, sections: &[TableSection<'_>], n: usize) {
+    let cols = n.min(sections.len());
+    if cols <= 1 {
+        for s in sections {
+            table_section(ui, live, s);
+        }
+        return;
+    }
+    let heights: Vec<f32> = sections.iter().map(|s| section_size(ui.ctx(), s.salt).map_or(0.0, |z| z.height)).collect();
+    let at = assign_columns(&heights, cols);
+    ui.columns(cols, |columns| {
+        for (s, &col) in sections.iter().zip(&at) {
+            table_section(&mut columns[col], live, s);
+        }
+    });
+}
+
+/// `table_flow` for every flow, a part heading before the flows that have one.
+fn table_blocks(ui: &mut egui::Ui, live: &LiveRun, flows: &[TableFlow<'_>], n: usize) {
+    for flow in flows {
+        if let Some(part) = flow.heading {
+            part_heading(ui, part);
+        }
+        table_flow(ui, live, &flow.sections, n);
+    }
+}
+
+/// The flows of a part-sorted list: with more than one part, the Workload section alone and then one headed flow per
+/// part; with one part (or none) a single flow, the Workload section first. A bucket has one provider, so it never
+/// spans two parts.
+fn table_flows<'a>(workload: Option<TableSection<'a>>, groups: &'a [ChartGroup]) -> Vec<TableFlow<'a>> {
+    let runs = part_runs(groups.iter().map(|g| part_of(&g.provider)));
+    let mut flows = Vec::new();
+    if runs.len() > 1 {
+        if let Some(w) = workload {
+            flows.push(TableFlow { heading: None, sections: vec![w] });
+        }
+        for (part, range) in runs {
+            flows.push(TableFlow { heading: Some(part), sections: table_buckets(&groups[range]) });
+        }
+    } else {
+        let mut sections: Vec<TableSection<'a>> = workload.into_iter().collect();
+        sections.extend(table_buckets(groups));
+        if !sections.is_empty() {
+            flows.push(TableFlow { heading: None, sections });
+        }
+    }
+    flows
+}
+
 fn table(
     ui: &mut egui::Ui,
     live: &LiveRun,
@@ -1434,62 +1799,45 @@ fn table(
     had: Had,
     notes: [Option<&Notice>; 2],
 ) {
-    // `groups` and `other` hold the visible groups; "nothing relevant" is decided on what the run had.
-    // A benchmark's summed rate adds different units: its only workload row would be that rate, so there is no section.
-    if !analysis::bench::is_benchmark(&live.workload_id) {
-        egui::CollapsingHeader::new("Workload").id_salt("table-workload").default_open(true).show(ui, |ui| {
-            egui::Grid::new("table-workload-grid").striped(true).num_columns(5).show(ui, |ui| {
-                stat_header(ui);
-                stat_row(ui, "Throughput", &live.throughput_stats, |v| fmt_rate(v, &live.ops_unit));
-                if live.fps(1.0).is_some() {
-                    stat_row(ui, "FPS (wall clock)", &live.throughput_stats, |v| {
-                        live.fps(v).map_or_else(|| "\u{2014}".to_string(), analysis::fps::fmt_fps_number)
-                    });
-                }
-            });
-        });
-    }
     for n in notes.into_iter().flatten() {
         notice(ui, n);
     }
-    if !had.relevant {
-        if other.is_empty() && had.other {
-            ui.weak(ALL_HIDDEN);
-        } else {
-            table_blocks(ui, live, other);
-        }
-        return;
-    }
-    if groups.is_empty() {
-        ui.weak(ALL_HIDDEN);
+    // A benchmark's summed rate adds different units: its only workload row would be that rate, so there is no section.
+    let workload = (!analysis::bench::is_benchmark(&live.workload_id)).then_some(TableSection {
+        salt: "table-workload",
+        title: "Workload",
+        rows: None,
+    });
+    // `groups` and `other` hold the visible groups; "nothing relevant" is decided on what the run had. Without
+    // anything relevant the other sensors take the place of the relevant ones, drawn here and not under a header.
+    let (shown, all_hidden) = if had.relevant {
+        (groups, groups.is_empty())
     } else {
-        table_blocks(ui, live, groups);
+        (other, other.is_empty() && had.other)
+    };
+    let flows = table_flows(workload, shown);
+    let n = table_column_count(ui, &flows);
+    table_blocks(ui, live, &flows, n);
+    if all_hidden {
+        ui.weak(ALL_HIDDEN);
     }
-    if !other.is_empty() {
+    if had.relevant && !other.is_empty() {
         let refs: Vec<&ChartGroup> = other.iter().collect();
         egui::CollapsingHeader::new(format!("Other sensors ({})", sensor_count(&refs)))
             .id_salt("monitor-other-table")
             .default_open(false)
-            .show(ui, |ui| table_blocks(ui, live, other));
+            .show(ui, |ui| {
+                // Its own columns: its sections and its own width.
+                let flows = table_flows(None, other);
+                let n = table_column_count(ui, &flows);
+                table_blocks(ui, live, &flows, n);
+            });
     }
 }
 
-/// `table_buckets` for a list sorted by part: one headed block per part when the list holds more than one part, else
-/// the plain sections. A bucket has one provider, so it never spans two blocks.
-fn table_blocks(ui: &mut egui::Ui, live: &LiveRun, groups: &[ChartGroup]) {
-    let runs = part_runs(groups.iter().map(|g| part_of(&g.provider)));
-    if runs.len() > 1 {
-        for (part, range) in runs {
-            part_heading(ui, part);
-            table_buckets(ui, live, &groups[range]);
-        }
-    } else {
-        table_buckets(ui, live, groups);
-    }
-}
-
-/// One collapsible section per (kind, provider, unit) bucket of `groups`.
-fn table_buckets(ui: &mut egui::Ui, live: &LiveRun, groups: &[ChartGroup]) {
+/// One section per (kind, provider, unit) bucket of `groups`, in the order the buckets first appear.
+fn table_buckets(groups: &[ChartGroup]) -> Vec<TableSection<'_>> {
+    let mut sections = Vec::new();
     for (n, g) in groups.iter().enumerate() {
         if groups[..n].iter().any(|o| o.bucket == g.bucket) {
             continue;
@@ -1497,18 +1845,9 @@ fn table_buckets(ui: &mut egui::Ui, live: &LiveRun, groups: &[ChartGroup]) {
         let mut rows: Vec<usize> =
             groups[n..].iter().filter(|o| o.bucket == g.bucket).flat_map(|o| o.series.iter().copied()).collect();
         rows.sort_unstable();
-        let header = egui::CollapsingHeader::new(g.bucket_title.as_str()).id_salt(g.bucket.as_str());
-        header.default_open(true).show(ui, |ui| {
-            egui::Grid::new(("table-grid", g.bucket.as_str())).striped(true).num_columns(5).show(ui, |ui| {
-                stat_header(ui);
-                for &i in &rows {
-                    let s = &live.series[i];
-                    let plain = plain_name(&s.desc.name);
-                    stat_row(ui, &plain, &s.stats, |v| fmt_value(v, &s.desc.unit));
-                }
-            });
-        });
+        sections.push(TableSection { salt: g.bucket.as_str(), title: g.bucket_title.as_str(), rows: Some(rows) });
     }
+    sections
 }
 
 fn log(ui: &mut egui::Ui, live: &LiveRun) {
@@ -1696,7 +2035,7 @@ pub(crate) fn ui(
                 };
                 let x = if x1 > x0 { (x0, x1) } else { (0.0, 1.0) };
                 let n = if page == MonitorPage::Graphs {
-                    ((ui.available_width() / CARD_WIDTH) as usize).clamp(1, MAX_COLUMNS)
+                    graph_column_count(ui.available_width())
                 } else {
                     1
                 };
@@ -1791,6 +2130,15 @@ pub(crate) mod test_text {
                 collect_painted(&clipped.shape, &mut painted);
             }
             out.drop_without_applying_deltas();
+        }
+        painted
+    }
+
+    /// The galleys and filled rectangles of a frame's output.
+    pub(crate) fn painted_of(out: &egui::FullOutput) -> Painted {
+        let mut painted = Painted { texts: Vec::new(), fills: Vec::new() };
+        for clipped in &out.shapes {
+            collect_painted(&clipped.shape, &mut painted);
         }
         painted
     }
@@ -2635,9 +2983,14 @@ mod tests {
     }
 
     fn amd_channels() -> Vec<ChannelDesc> {
+        amd_core_channels(4)
+    }
+
+    /// The AMD provider's channels (names and units as `amd_zen` builds them) for `cores` cores and two CCDs.
+    fn amd_core_channels(cores: usize) -> Vec<ChannelDesc> {
         use ChannelKind::*;
         let mut v = Vec::new();
-        for n in 0..4 {
+        for n in 0..cores {
             let c = |id: &str, name: &str, unit: &str, kind| {
                 named(&format!("amd.core{n}_{id}"), &format!("Core {n} {name}"), unit, kind)
             };
@@ -4038,9 +4391,10 @@ mod tests {
         }
     }
 
-    /// Graphs lines come column by column; one column keeps the group order.
+    /// Graphs lines come column by column; one column keeps the group order. The Overview is narrow too: its blocks
+    /// stack in one aligned grid (they sit side by side in a wide window).
     fn part_page(live: &LiveRun, page: MonitorPage) -> Vec<String> {
-        page_lines(live, page, if page == MonitorPage::Graphs { 600.0 } else { 1400.0 })
+        page_lines(live, page, if page == MonitorPage::Table { 1400.0 } else { 600.0 })
     }
 
     #[test]
@@ -4364,6 +4718,942 @@ mod tests {
         let bare = run_as("cpu.heat", workload_api::WorkloadClass::Cpu, Vec::new(), false);
         let lines = page_with(&bare, MonitorPage::Graphs, &HiddenSensors::default());
         assert!(has(&lines, "Graphs") && !lines.iter().any(|l| l.starts_with("Sensors")), "{lines:?}");
+    }
+
+    // ---- the layout follows the window width ----
+
+    /// One frame of a page on a persistent context: what it painted and whether it asked for another frame.
+    struct Shot {
+        painted: test_text::Painted,
+        repaint: bool,
+    }
+
+    /// A context with the fonts of the app (the widths the column rule sees depend on them); `passes` is how many
+    /// passes `run_ui` may take for a frame (a new grid asks for a second one).
+    fn ctx_with_passes(passes: usize) -> egui::Context {
+        let ctx = egui::Context::default();
+        let _ = crate::fonts::install(&ctx);
+        ctx.options_mut(|o| o.max_passes = passes.try_into().unwrap());
+        ctx
+    }
+
+    /// One pass per frame, so a frame is a frame.
+    fn one_pass_ctx() -> egui::Context {
+        ctx_with_passes(1)
+    }
+
+    fn shot_with(
+        ctx: &egui::Context,
+        live: &LiveRun,
+        page: MonitorPage,
+        hidden: &HiddenSensors,
+        width: f32,
+        events: Vec<egui::Event>,
+    ) -> Shot {
+        let input = egui::RawInput {
+            screen_rect: Some(egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(width, 4000.0))),
+            events,
+            ..Default::default()
+        };
+        let (mut scratch, mut window, mut page, mut hidden) =
+            (Vec::new(), WindowChoice::All, page, hidden.clone());
+        let out = ctx.run_ui(input, |u| ui(u, live, &mut page, &mut window, &mut hidden, &mut scratch));
+        let repaint = out.viewport_output.values().any(|v| v.repaint_delay.is_zero());
+        let painted = test_text::painted_of(&out);
+        out.drop_without_applying_deltas();
+        Shot { painted, repaint }
+    }
+
+    fn shot(ctx: &egui::Context, live: &LiveRun, page: MonitorPage, hidden: &HiddenSensors, width: f32) -> Shot {
+        shot_with(ctx, live, page, hidden, width, Vec::new())
+    }
+
+    /// `frames` frames at `width` (a collapse animation takes several); the last one.
+    fn run_frames(
+        ctx: &egui::Context,
+        live: &LiveRun,
+        page: MonitorPage,
+        hidden: &HiddenSensors,
+        width: f32,
+        frames: usize,
+    ) -> Shot {
+        let mut last = shot(ctx, live, page, hidden, width);
+        for _ in 1..frames {
+            last = shot(ctx, live, page, hidden, width);
+        }
+        last
+    }
+
+    /// Frames enough for the layout to settle and for an open or close animation to end.
+    fn settle(ctx: &egui::Context, live: &LiveRun, page: MonitorPage, hidden: &HiddenSensors, width: f32) -> Shot {
+        run_frames(ctx, live, page, hidden, width, 14)
+    }
+
+    fn table_at(ctx: &egui::Context, live: &LiveRun, width: f32) -> Shot {
+        settle(ctx, live, MonitorPage::Table, &HiddenSensors::default(), width)
+    }
+
+    /// Left edge and top of the first galley with exactly this text.
+    fn text_at(shot: &Shot, text: &str) -> Option<(f32, f32)> {
+        shot.painted.texts.iter().find(|(t, _)| t == text).map(|(_, r)| (r.min.x, r.min.y))
+    }
+
+    /// Number of distinct left edges of the first galleys of `titles` that are painted.
+    fn column_count(shot: &Shot, titles: &[String]) -> usize {
+        let mut xs: Vec<i32> = titles.iter().filter_map(|t| text_at(shot, t)).map(|(x, _)| x.round() as i32).collect();
+        xs.sort_unstable();
+        xs.dedup();
+        xs.len()
+    }
+
+    /// (bucket, title) of every table section of a part-sorted run, in order.
+    fn section_list(channels: &[ChannelDesc]) -> Vec<(String, String)> {
+        let mut all = groups(channels);
+        sort_by_part(&mut all);
+        let mut out: Vec<(String, String)> = Vec::new();
+        for g in all {
+            if !out.iter().any(|(b, _)| *b == g.bucket) {
+                out.push((g.bucket, g.bucket_title));
+            }
+        }
+        out
+    }
+
+    /// "Workload" and the title of every section.
+    fn section_titles(channels: &[ChannelDesc]) -> Vec<String> {
+        let mut t: Vec<String> = section_list(channels).into_iter().map(|s| s.1).collect();
+        t.insert(0, "Workload".to_string());
+        t
+    }
+
+    /// The text of the first row of a section (painted only while the section is open).
+    fn first_row(channels: &[ChannelDesc], bucket: &str) -> String {
+        let g = groups(channels).into_iter().find(|g| g.bucket == bucket).unwrap();
+        plain_name(&channels[g.series[0]].name)
+    }
+
+    fn amd16_channels() -> Vec<ChannelDesc> {
+        amd_core_channels(16)
+    }
+
+    fn table_run(channels: Vec<ChannelDesc>) -> LiveRun {
+        run_as("cpu.heat", workload_api::WorkloadClass::Cpu, channels, false)
+    }
+
+    /// The spacing the column rule uses: (gap between columns, indent of a section body).
+    fn spacing_of(ctx: &egui::Context) -> (f32, f32) {
+        let style = ctx.global_style();
+        (style.spacing.item_spacing.x, style.spacing.indent)
+    }
+
+    /// Checks that no section is placed in a column narrower than its natural width (the pitch of the columns, less
+    /// the gap, holds it; the last column ends inside the screen) and no text leaves the screen. Returns the number
+    /// of columns.
+    fn assert_no_clipping(ctx: &egui::Context, shot: &Shot, channels: &[ChannelDesc], width: f32) -> usize {
+        let (gap, indent) = spacing_of(ctx);
+        let mut all = vec![("table-workload".to_string(), "Workload".to_string())];
+        all.extend(section_list(channels));
+        let mut xs: Vec<i32> =
+            all.iter().filter_map(|(_, t)| text_at(shot, t)).map(|(x, _)| x.round() as i32).collect();
+        xs.sort_unstable();
+        xs.dedup();
+        for (bucket, title) in &all {
+            let (x, _) = text_at(shot, title).unwrap_or_else(|| panic!("{title} not painted at {width}"));
+            let natural = section_size(ctx, bucket).unwrap_or_else(|| panic!("{bucket} not measured")).width;
+            let at = xs.iter().position(|&c| c == x.round() as i32).unwrap();
+            let room = match xs.get(at + 1) {
+                Some(&next) => next as f32 - x - gap,
+                None => width - (x - indent),
+            };
+            assert!(natural <= room + 0.5, "{title} at {width}: natural {natural} > column {room} (x {x}, {xs:?})");
+        }
+        let right = shot.painted.texts.iter().map(|(_, r)| r.max.x).fold(0.0_f32, f32::max);
+        assert!(right <= width + 0.5, "text reaches {right} > {width}");
+        xs.len()
+    }
+
+    /// Clicks the header of the section titled `title` on the Table page (a click takes three frames).
+    fn click_title(ctx: &egui::Context, live: &LiveRun, width: f32, title: &str) {
+        let hidden = HiddenSensors::default();
+        let at = shot(ctx, live, MonitorPage::Table, &hidden, width)
+            .painted
+            .texts
+            .iter()
+            .find(|(t, _)| t == title)
+            .unwrap_or_else(|| panic!("{title} not painted"))
+            .1
+            .center();
+        let button = |pressed| egui::Event::PointerButton {
+            pos: at,
+            button: egui::PointerButton::Primary,
+            pressed,
+            modifiers: egui::Modifiers::NONE,
+        };
+        shot_with(ctx, live, MonitorPage::Table, &hidden, width, vec![egui::Event::PointerMoved(at)]);
+        shot_with(ctx, live, MonitorPage::Table, &hidden, width, vec![button(true)]);
+        shot_with(ctx, live, MonitorPage::Table, &hidden, width, vec![button(false)]);
+    }
+
+    /// Forgets what the Table sections measured, as in a window that has not drawn them yet.
+    fn forget_sizes(ctx: &egui::Context, channels: &[ChannelDesc]) {
+        let buckets = section_list(channels).into_iter().map(|s| s.0);
+        for salt in std::iter::once("table-workload".to_string()).chain(buckets) {
+            ctx.data_mut(|d| d.remove::<SectionSize>(egui::Id::unique(("table-section-size", salt.as_str()))));
+        }
+    }
+
+    /// A window width at which three columns fit a table whose widest section is `narrow` wide but not one with a
+    /// section `wide` wide.
+    fn three_but_not_for(ctx: &egui::Context, wide: f32, narrow: f32) -> f32 {
+        let gap = spacing_of(ctx).0;
+        assert!(wide > narrow + 20.0, "{wide} {narrow}");
+        let three = |w: f32| 3.0 * w + 2.0 * gap;
+        (three(wide) + three(narrow)) / 2.0
+    }
+
+    /// The widest natural width among the sections of `list` other than `skip`, and the Workload section.
+    fn widest_except(ctx: &egui::Context, list: &[(String, String)], skip: &str) -> f32 {
+        let w = |b: &str| section_size(ctx, b).unwrap().width;
+        list.iter().filter(|s| s.0 != skip).map(|s| w(&s.0)).fold(w("table-workload"), f32::max)
+    }
+
+    #[test]
+    fn fit_columns_counts_the_columns_that_fit() {
+        // Nothing measured yet: one column.
+        assert_eq!(fit_columns(1000.0, None, 8.0, 10), 1);
+        // Narrower than one item: still one.
+        assert_eq!(fit_columns(100.0, Some(300.0), 8.0, 10), 1);
+        assert_eq!(fit_columns(0.0, Some(300.0), 8.0, 10), 1);
+        assert_eq!(fit_columns(-5.0, Some(300.0), 8.0, 10), 1);
+        // n items of 300 with gaps of 10 take 300 n + 10 (n - 1): an exact fit gives n, a pixel less gives n - 1.
+        for n in 1..=6_usize {
+            let need = 300.0 * n as f32 + 10.0 * (n - 1) as f32;
+            assert_eq!(fit_columns(need, Some(300.0), 10.0, 99), n, "{n}");
+            if n > 1 {
+                assert_eq!(fit_columns(need - 1.0, Some(300.0), 10.0, 99), n - 1, "{n}");
+            }
+        }
+        // Capped by the number of items (and at least one).
+        assert_eq!(fit_columns(10_000.0, Some(300.0), 10.0, 3), 3);
+        assert_eq!(fit_columns(10_000.0, Some(300.0), 10.0, 0), 1);
+        assert_eq!(fit_columns(10_000.0, Some(300.0), 10.0, usize::MAX), 32);
+    }
+
+    #[test]
+    fn assign_columns_gives_each_item_to_the_shortest_column() {
+        // Equal heights fill left to right.
+        assert_eq!(assign_columns(&[10.0; 5], 2), [0, 1, 0, 1, 0]);
+        assert_eq!(assign_columns(&[10.0; 4], 3), [0, 1, 2, 0]);
+        // A tall first item sends the next ones to the other column until that one is as tall.
+        assert_eq!(assign_columns(&[100.0, 10.0, 10.0, 10.0], 2), [0, 1, 1, 1]);
+        assert_eq!(assign_columns(&[30.0, 10.0, 10.0, 10.0, 10.0], 2), [0, 1, 1, 1, 0]);
+        // Ties go to the leftmost column.
+        assert_eq!(assign_columns(&[10.0, 10.0], 3), [0, 1]);
+        assert_eq!(assign_columns(&[10.0, 20.0, 10.0], 2), [0, 1, 0]);
+        // One column takes everything; nothing gives nothing.
+        assert_eq!(assign_columns(&[5.0, 50.0, 1.0], 1), [0, 0, 0]);
+        assert_eq!(assign_columns(&[], 4), Vec::<usize>::new());
+        // Every index is below n; the result is by item, so the items of a column keep their order.
+        let heights = [7.0, 3.0, 9.0, 1.0, 4.0, 4.0, 8.0, 2.0];
+        for n in 1..=5 {
+            let at = assign_columns(&heights, n);
+            assert_eq!(at.len(), heights.len());
+            assert!(at.iter().all(|&c| c < n), "{n}: {at:?}");
+        }
+    }
+
+    #[test]
+    fn a_section_size_is_trusted_after_its_grid_has_been_drawn_once() {
+        let first = next_section_size(None, 100.0, 50.0, true, true);
+        assert!(!first.known && !first.open && first.grid_seen, "{first:?}");
+        let second = next_section_size(Some(first), 300.0, 80.0, true, true);
+        assert_eq!(second, SectionSize { width: 300.0, height: 80.0, open: true, known: true, grid_seen: true });
+        // Collapsed: the open width stays and the height follows; so it does while the section is closing.
+        let collapsed = next_section_size(Some(second), 120.0, 20.0, false, false);
+        assert_eq!(collapsed, SectionSize { width: 300.0, height: 20.0, ..second });
+        let closing = next_section_size(Some(second), 310.0, 40.0, true, false);
+        assert_eq!((closing.width, closing.height, closing.open), (300.0, 40.0, true));
+        // Never seen open: the width of the header, which is trusted at once.
+        let header = next_section_size(None, 120.0, 20.0, false, false);
+        assert_eq!(header, SectionSize { width: 120.0, height: 20.0, open: false, known: true, grid_seen: false });
+        let again = next_section_size(Some(header), 125.0, 20.0, false, false);
+        assert_eq!(again.width, 125.0);
+        // Opened for the first time: the grid is new, so the width is not trusted until the next frame.
+        let opening = next_section_size(Some(again), 400.0, 90.0, true, true);
+        assert!(!opening.known && !opening.open && opening.width == 125.0, "{opening:?}");
+        let opened = next_section_size(Some(opening), 410.0, 90.0, true, true);
+        assert!(opened.known && opened.open && opened.width == 410.0, "{opened:?}");
+    }
+
+    #[test]
+    fn the_graphs_page_uses_up_to_six_columns_of_460_or_more() {
+        for (width, want) in
+            [(300.0, 1), (620.0, 1), (919.0, 1), (920.0, 2), (1060.0, 2), (1580.0, 3), (2220.0, 4), (2760.0, 6)]
+        {
+            assert_eq!(graph_column_count(width), want, "{width}");
+        }
+        assert_eq!(graph_column_count(100_000.0), MAX_COLUMNS);
+        assert_eq!(MAX_COLUMNS, 6);
+        let channels = amd16_channels();
+        let live = table_run(channels.clone());
+        let titles: Vec<String> = groups(&channels).into_iter().filter(|g| g.graph).map(|g| g.title).collect();
+        assert!(titles.len() >= 8, "{titles:?}");
+        for (width, want) in [(620.0, 1), (1060.0, 2), (1580.0, 3), (2220.0, 4), (3000.0, 6), (3600.0, 6)] {
+            let s = settle(&one_pass_ctx(), &live, MonitorPage::Graphs, &HiddenSensors::default(), width);
+            assert_eq!(column_count(&s, &titles), want, "{width}");
+        }
+    }
+
+    #[test]
+    fn the_table_shows_as_many_columns_as_the_width_fits_with_the_amd_16_core_sensors() {
+        let channels = amd16_channels();
+        let live = table_run(channels.clone());
+        let titles = section_titles(&channels);
+        assert!(titles.len() >= 9, "{titles:?}");
+        // The rule stated on the measured numbers: two columns fit the widest section at 1060, three do not.
+        let ctx = one_pass_ctx();
+        let s = table_at(&ctx, &live, 1060.0);
+        let widest = section_list(&channels)
+            .iter()
+            .map(|(b, _)| section_size(&ctx, b).unwrap().width)
+            .fold(section_size(&ctx, "table-workload").unwrap().width, f32::max);
+        let gap = spacing_of(&ctx).0;
+        assert!(2.0 * widest + gap <= 1060.0 && 3.0 * widest + 2.0 * gap > 1060.0, "widest {widest}");
+        assert_eq!(column_count(&s, &titles), 2);
+        for (width, want) in [(620.0, 1), (1060.0, 2), (1580.0, 3)] {
+            let ctx = one_pass_ctx();
+            let s = table_at(&ctx, &live, width);
+            let n = column_count(&s, &titles);
+            assert!(if width > 1500.0 { n >= want } else { n == want }, "{width}: {n} columns");
+            assert_eq!(assert_no_clipping(&ctx, &s, &channels, width), n, "{width}");
+        }
+        // One window resized: the same sections follow the width, nothing is left over from the other layout.
+        let ctx = one_pass_ctx();
+        for (width, want) in [(1060.0, 2), (620.0, 1), (1580.0, 3), (1060.0, 2), (620.0, 1)] {
+            let s = table_at(&ctx, &live, width);
+            let n = column_count(&s, &titles);
+            assert!(if width > 1500.0 { n >= want } else { n == want }, "{width}: {n} columns");
+            assert_eq!(assert_no_clipping(&ctx, &s, &channels, width), n, "{width}");
+        }
+    }
+
+    #[test]
+    fn the_table_of_a_gpu_run_follows_the_width_too() {
+        let channels = nvml_channels();
+        let live = run_as("gpu.heat", workload_api::WorkloadClass::Gpu, channels.clone(), false);
+        let titles = section_titles(&channels);
+        assert!(titles.len() >= 9, "{titles:?}");
+        // The "time ... (cumulative)" section has the longest names: three columns do not fit 1580 px.
+        for (width, want) in [(620.0, 1), (1060.0, 2), (1580.0, 2)] {
+            let ctx = one_pass_ctx();
+            let s = table_at(&ctx, &live, width);
+            let n = column_count(&s, &titles);
+            assert!(n >= want && (width > 1000.0 || n == 1), "{width}: {n} columns");
+            assert_eq!(assert_no_clipping(&ctx, &s, &channels, width), n, "{width}");
+        }
+    }
+
+    #[test]
+    fn the_table_starts_with_one_column_and_has_the_measured_count_a_frame_later() {
+        let channels = amd16_channels();
+        let live = table_run(channels.clone());
+        let titles = section_titles(&channels);
+        // Two passes a frame, as in the app: the new grids are laid out twice in the first frame.
+        let ctx = ctx_with_passes(2);
+        let hidden = HiddenSensors::default();
+        let first = shot(&ctx, &live, MonitorPage::Table, &hidden, 1060.0);
+        assert!(titles.iter().all(|t| text_at(&first, t).is_some()), "not all sections painted");
+        assert_eq!(column_count(&first, &titles), 1);
+        assert!(first.repaint, "the first frame asks for the next one");
+        let second = shot(&ctx, &live, MonitorPage::Table, &hidden, 1060.0);
+        assert_eq!(column_count(&second, &titles), 2);
+        // Nothing is left to measure after that.
+        let later = run_frames(&ctx, &live, MonitorPage::Table, &hidden, 1060.0, 4);
+        assert_eq!(column_count(&later, &titles), 2);
+        assert!(!later.repaint);
+    }
+
+    #[test]
+    fn a_settled_table_asks_for_no_more_frames_and_keeps_its_layout() {
+        let channels = amd16_channels();
+        let live = table_run(channels.clone());
+        let titles = section_titles(&channels);
+        for passes in [1, 2] {
+            let ctx = ctx_with_passes(passes);
+            let hidden = HiddenSensors::default();
+            let before = run_frames(&ctx, &live, MonitorPage::Table, &hidden, 1060.0, 3);
+            let n = column_count(&before, &titles);
+            assert_eq!(n, 2);
+            for _ in 0..3 {
+                let next = shot(&ctx, &live, MonitorPage::Table, &hidden, 1060.0);
+                assert!(!next.repaint, "{passes} passes: a settled frame asked for another");
+                assert_eq!(column_count(&next, &titles), n);
+                assert_eq!(next.painted.texts, before.painted.texts, "{passes} passes: the layout moved");
+            }
+        }
+    }
+
+    #[test]
+    fn a_mixed_run_has_the_workload_alone_then_one_block_per_part_each_in_columns() {
+        let live = run_as("sys.power", workload_api::WorkloadClass::Cpu, mixed_channels(), false);
+        let list = section_list(&mixed_channels());
+        let cpu: Vec<String> = list.iter().filter(|s| s.1.starts_with("CPU")).map(|s| s.1.clone()).collect();
+        let gpu: Vec<String> = list.iter().filter(|s| s.1.starts_with("GPU")).map(|s| s.1.clone()).collect();
+        assert!(cpu.len() >= 4 && gpu.len() >= 3, "{list:?}");
+        let ctx = one_pass_ctx();
+        let s = table_at(&ctx, &live, 1060.0);
+        let y = |t: &str| text_at(&s, t).unwrap_or_else(|| panic!("{t}")).1;
+        let (workload, cpu_head, gpu_head) = (y("Workload"), y("CPU"), y("GPU"));
+        // The Workload section comes first, alone: every other section is below the CPU heading.
+        assert!(workload < cpu_head && cpu_head < gpu_head, "{workload} {cpu_head} {gpu_head}");
+        assert!(cpu.iter().chain(&gpu).all(|t| y(t) > cpu_head), "a section above the CPU heading");
+        // The CPU sections in two columns, all above the GPU heading, which is below every text of the CPU block.
+        assert_eq!(column_count(&s, &cpu), 2, "{:?}", s.painted.texts);
+        assert!(cpu.iter().all(|t| y(t) < gpu_head));
+        let at = |t: &str| s.painted.texts.iter().position(|(x, _)| x == t).unwrap();
+        let lowest_cpu = s.painted.texts[at("CPU")..at("GPU")].iter().map(|(_, r)| r.max.y).fold(0.0, f32::max);
+        assert!(lowest_cpu <= gpu_head, "the GPU heading is inside the CPU block: {lowest_cpu} > {gpu_head}");
+        // No GPU section above its heading, and the GPU sections in columns.
+        assert!(gpu.iter().all(|t| y(t) > gpu_head), "a GPU section above the GPU heading");
+        assert!(column_count(&s, &gpu) >= 2);
+        // Where one column is all there is room for, the blocks are plain stacks.
+        let narrow = table_at(&one_pass_ctx(), &live, 620.0);
+        assert_eq!(column_count(&narrow, &cpu), 1);
+        assert_eq!(column_count(&narrow, &gpu), 1);
+    }
+
+    #[test]
+    fn collapsing_a_section_does_not_change_the_column_count() {
+        let channels = amd16_channels();
+        let live = table_run(channels.clone());
+        let titles = section_titles(&channels);
+        let list = section_list(&channels);
+        let (bucket, _) = list.iter().find(|s| s.1 == "CPU \u{b7} Voltage").cloned().unwrap();
+        let probe = one_pass_ctx();
+        table_at(&probe, &live, 1060.0);
+        let wide = section_size(&probe, &bucket).unwrap().width;
+        let narrow = widest_except(&probe, &list, &bucket);
+        // Three columns fit every section but the voltage one: the count is 2 only while it counts as wide.
+        let width = three_but_not_for(&probe, wide, narrow);
+        let ctx = one_pass_ctx();
+        let open = table_at(&ctx, &live, width);
+        assert_eq!(column_count(&open, &titles), 2);
+        let row = first_row(&channels, &bucket);
+        assert!(text_at(&open, &row).is_some());
+        click_title(&ctx, &live, width, "CPU \u{b7} Voltage");
+        let closed = table_at(&ctx, &live, width);
+        assert!(text_at(&closed, &row).is_none(), "the section is still open");
+        assert_eq!(column_count(&closed, &titles), 2, "the column count follows the collapsed width");
+        let size = section_size(&ctx, &bucket).unwrap();
+        assert!(size.open && (size.width - wide).abs() < 0.5, "{size:?} {wide}");
+        assert!(size.height < 40.0, "the height is the header's: {size:?}");
+        // Opened again: nothing changes.
+        click_title(&ctx, &live, width, "CPU \u{b7} Voltage");
+        let opened = table_at(&ctx, &live, width);
+        assert!(text_at(&opened, &row).is_some());
+        assert_eq!(column_count(&opened, &titles), 2);
+    }
+
+    #[test]
+    fn a_section_collapsed_from_the_start_counts_with_its_header_until_it_is_opened() {
+        let channels = amd16_channels();
+        let live = table_run(channels.clone());
+        let titles = section_titles(&channels);
+        let list = section_list(&channels);
+        let (bucket, _) = list.iter().find(|s| s.1 == "CPU \u{b7} Voltage").cloned().unwrap();
+        let probe = one_pass_ctx();
+        table_at(&probe, &live, 1060.0);
+        let wide = section_size(&probe, &bucket).unwrap().width;
+        let narrow = widest_except(&probe, &list, &bucket);
+        let width = three_but_not_for(&probe, wide, narrow);
+        // Collapsed, and never measured open (the sizes are forgotten): the others decide.
+        let ctx = one_pass_ctx();
+        table_at(&ctx, &live, width);
+        click_title(&ctx, &live, width, "CPU \u{b7} Voltage");
+        table_at(&ctx, &live, width);
+        forget_sizes(&ctx, &channels);
+        assert!(section_size(&ctx, &bucket).is_none());
+        let closed = table_at(&ctx, &live, width);
+        assert_eq!(column_count(&closed, &titles), 3);
+        let size = section_size(&ctx, &bucket).unwrap();
+        assert!(!size.open && size.known && size.width < narrow, "{size:?}");
+        click_title(&ctx, &live, width, "CPU \u{b7} Voltage");
+        let opened = table_at(&ctx, &live, width);
+        assert_eq!(column_count(&opened, &titles), 2, "opened, the section counts with its full width");
+        assert!(section_size(&ctx, &bucket).unwrap().open);
+    }
+
+    #[test]
+    fn a_section_keeps_its_state_when_the_layout_changes() {
+        let channels = amd16_channels();
+        let live = table_run(channels.clone());
+        let list = section_list(&channels);
+        let ctx = one_pass_ctx();
+        let wide = table_at(&ctx, &live, 1060.0);
+        // A section in the right-hand column: it changes column when the window narrows.
+        let (bucket, title) =
+            list.iter().find(|(_, t)| text_at(&wide, t).is_some_and(|(x, _)| x > 100.0)).cloned().unwrap();
+        let x_right = text_at(&wide, &title).unwrap().0.round() as i32;
+        click_title(&ctx, &live, 1060.0, &title);
+        let mut xs = Vec::new();
+        for width in [1060.0, 620.0, 1580.0, 1060.0, 620.0, 1580.0] {
+            let s = table_at(&ctx, &live, width);
+            xs.push(text_at(&s, &title).unwrap().0.round() as i32);
+            assert!(text_at(&s, &first_row(&channels, &bucket)).is_none(), "{width}: its rows are drawn");
+            // Every other section is still open.
+            for (other, t) in list.iter().filter(|(b, _)| *b != bucket) {
+                assert!(text_at(&s, &first_row(&channels, other)).is_some(), "{width}: {t} is collapsed");
+            }
+            assert!(text_at(&s, "Throughput").is_some(), "{width}: the Workload section is collapsed");
+        }
+        // It did move: it was in the right-hand column at 1060 and is in the only one at 620.
+        assert_eq!(xs[1], 18, "{xs:?}");
+        assert!(xs[0] > 100 && xs[0] == x_right, "{xs:?}");
+        assert!(xs.iter().collect::<std::collections::BTreeSet<_>>().len() >= 2, "{xs:?}");
+    }
+
+    #[test]
+    fn hidden_sensor_types_leave_the_column_count() {
+        let channels = amd16_channels();
+        let live = table_run(channels.clone());
+        let list = section_list(&channels);
+        let (bucket, voltage) = list.iter().find(|s| s.1 == "CPU \u{b7} Voltage").cloned().unwrap();
+        let probe = one_pass_ctx();
+        table_at(&probe, &live, 1060.0);
+        let wide = section_size(&probe, &bucket).unwrap().width;
+        let width = three_but_not_for(&probe, wide, widest_except(&probe, &list, &bucket));
+        let titles = section_titles(&channels);
+        let all = HiddenSensors::default();
+        let s = settle(&one_pass_ctx(), &live, MonitorPage::Table, &all, width);
+        assert_eq!(column_count(&s, &titles), 2);
+        assert!(text_at(&s, &voltage).is_some());
+        let hidden = hidden_of(&["cpu/VoltageV/V/vid"]);
+        let s = settle(&one_pass_ctx(), &live, MonitorPage::Table, &hidden, width);
+        assert!(text_at(&s, &voltage).is_none(), "the hidden section is drawn");
+        assert_eq!(column_count(&s, &titles), 3, "the columns follow the visible sections");
+        // Hiding and showing it on a running page changes the count the same way.
+        let ctx = one_pass_ctx();
+        let s = settle(&ctx, &live, MonitorPage::Table, &all, width);
+        assert_eq!(column_count(&s, &titles), 2);
+        let s = settle(&ctx, &live, MonitorPage::Table, &hidden, width);
+        assert_eq!(column_count(&s, &titles), 3);
+        let s = settle(&ctx, &live, MonitorPage::Table, &all, width);
+        assert_eq!(column_count(&s, &titles), 2);
+    }
+
+    #[test]
+    fn without_relevant_sensors_the_other_ones_take_the_columns_of_the_page() {
+        // A CPU workload with GPU sensors only: the GPU sections are drawn at page level, under no header.
+        let live = run_as("cpu.heat", workload_api::WorkloadClass::Cpu, nvml_channels(), false);
+        let titles = section_titles(&nvml_channels());
+        let ctx = one_pass_ctx();
+        let s = table_at(&ctx, &live, 1060.0);
+        assert!(text_at(&s, "GPU \u{b7} Clock").is_some());
+        assert!(!s.painted.texts.iter().any(|(t, _)| t.starts_with("Other sensors")));
+        assert_eq!(column_count(&s, &titles), 2);
+        assert_eq!(column_count(&table_at(&one_pass_ctx(), &live, 620.0), &titles), 1);
+    }
+
+    #[test]
+    fn the_other_sensors_have_columns_of_their_own() {
+        let live = run_as("cpu.heat", workload_api::WorkloadClass::Cpu, mixed_channels(), false);
+        let gpu: Vec<String> =
+            section_list(&mixed_channels()).into_iter().map(|s| s.1).filter(|t| t.starts_with("GPU")).collect();
+        let ctx = one_pass_ctx();
+        let hidden = HiddenSensors::default();
+        let closed = table_at(&ctx, &live, 1060.0);
+        let header = closed.painted.texts.iter().find(|(t, _)| t.starts_with("Other sensors (")).expect("header");
+        assert!(gpu.iter().all(|t| text_at(&closed, t).is_none()));
+        // Click the header open.
+        let at = header.1.center();
+        let button = |pressed| egui::Event::PointerButton {
+            pos: at,
+            button: egui::PointerButton::Primary,
+            pressed,
+            modifiers: egui::Modifiers::NONE,
+        };
+        shot_with(&ctx, &live, MonitorPage::Table, &hidden, 1060.0, vec![egui::Event::PointerMoved(at)]);
+        shot_with(&ctx, &live, MonitorPage::Table, &hidden, 1060.0, vec![button(true)]);
+        shot_with(&ctx, &live, MonitorPage::Table, &hidden, 1060.0, vec![button(false)]);
+        let opened = table_at(&ctx, &live, 1060.0);
+        assert!(gpu.iter().all(|t| text_at(&opened, t).is_some()), "{:?}", opened.painted.texts);
+        assert_eq!(column_count(&opened, &gpu), 2);
+        let right = opened.painted.texts.iter().map(|(_, r)| r.max.x).fold(0.0_f32, f32::max);
+        assert!(right <= 1060.5, "{right}");
+        // The sections above are not affected by it.
+        let cpu: Vec<String> =
+            section_titles(&mixed_channels()).into_iter().filter(|t| !t.starts_with("GPU")).collect();
+        assert_eq!(column_count(&opened, &cpu), column_count(&closed, &cpu));
+        // And the body follows its own width.
+        let narrow = table_at(&ctx, &live, 620.0);
+        assert_eq!(column_count(&narrow, &gpu), 1);
+    }
+
+    /// The Overview of `live` at `width` after a few frames on `ctx`.
+    fn overview_at(ctx: &egui::Context, live: &LiveRun, width: f32) -> Shot {
+        run_frames(ctx, live, MonitorPage::Overview, &HiddenSensors::default(), width, 8)
+    }
+
+    #[test]
+    fn the_overview_puts_the_cpu_and_gpu_blocks_side_by_side_when_they_fit() {
+        let live = run_as("sys.power", workload_api::WorkloadClass::Cpu, mixed_channels(), false);
+        let count = |s: &Shot, t: &str| s.painted.texts.iter().filter(|(x, _)| x == t).count();
+        let ctx = one_pass_ctx();
+        for width in [1060.0, 620.0, 1580.0, 620.0, 1060.0] {
+            let s = overview_at(&ctx, &live, width);
+            let (cpu, gpu) = (text_at(&s, "CPU").unwrap(), text_at(&s, "GPU").unwrap());
+            if width > 1000.0 {
+                // Side by side: the GPU heading is to the right of the CPU one, at the same height, and each block
+                // has its own header row.
+                assert!(gpu.0 > cpu.0 + 100.0 && (gpu.1 - cpu.1).abs() < 0.5, "{width}: {cpu:?} {gpu:?}");
+                assert_eq!(count(&s, "Sensor"), 2, "{width}");
+                assert_eq!(count(&s, "Now"), 2);
+                assert_eq!(count(&s, "Peak"), 2);
+            } else {
+                // Stacked: one aligned grid, the GPU heading below the rows of the CPU block.
+                let last_cpu = text_at(&s, "CPU \u{b7} Package power").unwrap();
+                assert!(gpu.1 > last_cpu.1 && (gpu.0 - cpu.0).abs() < 0.5, "{width}: {cpu:?} {gpu:?} {last_cpu:?}");
+                assert_eq!(count(&s, "Sensor"), 1, "{width}");
+            }
+            // Nothing leaves the window, and the rows are there either way.
+            let right = s.painted.texts.iter().map(|(_, r)| r.max.x).fold(0.0_f32, f32::max);
+            assert!(right <= width, "{width}: text reaches {right}");
+            for t in ["CPU \u{b7} Core active clock", "GPU \u{b7} Power"] {
+                assert!(text_at(&s, t).is_some(), "{width}: {t}");
+            }
+        }
+    }
+
+    #[test]
+    fn the_overview_of_one_part_is_the_one_grid_at_every_width() {
+        let live = table_run(amd_channels());
+        let ctx = one_pass_ctx();
+        let mut x_values = Vec::new();
+        for width in [620.0, 1060.0, 1580.0, 620.0] {
+            let s = overview_at(&ctx, &live, width);
+            let count = |t: &str| s.painted.texts.iter().filter(|(x, _)| x == t).count();
+            assert_eq!((count("Sensor"), count("Now"), count("Peak")), (1, 1, 1), "{width}");
+            assert!(text_at(&s, "CPU").is_none() && text_at(&s, "GPU").is_none(), "{width}");
+            x_values.push(text_at(&s, "Sensor").unwrap().0);
+        }
+        assert!(x_values.windows(2).all(|w| (w[0] - w[1]).abs() < 0.5), "{x_values:?}");
+    }
+
+    // ---- the Table at the width the app really gives the monitor ----
+
+    /// Readings of a real machine: clocks ~5500 MHz on a CPU and ~2500 on a GPU, voltage 1.35 V, 95 / 80 degrees,
+    /// 230 W package and 450 W GPU power, 99 % usage; the cumulative throttle-time counters (ms) read `counter_ms`.
+    fn realistic_reading(counter_ms: f64) -> impl Fn(usize, &ChannelDesc, u64) -> Option<f64> {
+        move |_, c, _| {
+            let gpu = c.id.starts_with("nvml");
+            Some(match (c.kind, c.unit.as_str()) {
+                (ChannelKind::Counter, "ms") => counter_ms,
+                (ChannelKind::Counter, _) => 0.0,
+                (ChannelKind::ClockMhz | ChannelKind::EffectiveClockMhz, _) => {
+                    if gpu {
+                        2500.0
+                    } else {
+                        5500.0
+                    }
+                }
+                (ChannelKind::PowerW, _) | (ChannelKind::Other, "W") => match (gpu, c.id.contains("core")) {
+                    (true, _) => 450.0,
+                    (false, true) => 15.0,
+                    (false, false) => 230.0,
+                },
+                (ChannelKind::VoltageV, _) => 1.35,
+                (ChannelKind::TemperatureC, _) => {
+                    if gpu {
+                        80.0
+                    } else {
+                        95.0
+                    }
+                }
+                (ChannelKind::Percent, _) => 99.0,
+                (ChannelKind::Other, "A") => 100.0,
+                (ChannelKind::Other, "ms") => 1.0,
+                _ => 0.0,
+            })
+        }
+    }
+
+    fn realistic_run(id: &str, class: workload_api::WorkloadClass, channels: Vec<ChannelDesc>, ms: f64) -> LiveRun {
+        run_reading(id, class, channels, false, realistic_reading(ms))
+    }
+
+    /// One frame of the Stress page: the setup panel on the left (320 px by default, here with a stand-in for its
+    /// content, which is narrower: `app::tests` pins the real one at 320) and the monitor in the central panel, as
+    /// `GuiApp::stress_view` nests them. Returns the width of the central panel's ui, which is what the monitor's
+    /// scroll area gets.
+    fn stress_shot(ctx: &egui::Context, live: &LiveRun, page: MonitorPage, size: egui::Vec2) -> (Shot, f32) {
+        let input = egui::RawInput {
+            screen_rect: Some(egui::Rect::from_min_size(egui::Pos2::ZERO, size)),
+            ..Default::default()
+        };
+        let (mut scratch, mut window, mut page, mut hidden) =
+            (Vec::new(), WindowChoice::All, page, HiddenSensors::default());
+        let central = std::cell::Cell::new(0.0);
+        let out = ctx.run_ui(input, |root| {
+            egui::Panel::left("setup").resizable(true).default_size(320.0).show(root, |panel| {
+                // The real content takes the width of the panel (it is 320 px wide in the app).
+                panel.allocate_space(egui::vec2(panel.available_width(), 1.0));
+                panel.label("Setup");
+            });
+            egui::CentralPanel::default().show(root, |cui| {
+                central.set(cui.available_width());
+                ui(cui, live, &mut page, &mut window, &mut hidden, &mut scratch);
+            });
+        });
+        let repaint = out.viewport_output.values().any(|v| v.repaint_delay.is_zero());
+        let painted = test_text::painted_of(&out);
+        out.drop_without_applying_deltas();
+        (Shot { painted, repaint }, central.get())
+    }
+
+    /// The Stress page's Table after the layout has settled, on a screen of `size`.
+    fn stress_table(ctx: &egui::Context, live: &LiveRun, size: egui::Vec2) -> (Shot, f32) {
+        let mut last = stress_shot(ctx, live, MonitorPage::Table, size);
+        for _ in 1..14 {
+            last = stress_shot(ctx, live, MonitorPage::Table, size);
+        }
+        last
+    }
+
+    #[test]
+    fn the_stress_page_gives_the_monitor_1064_px_at_the_default_window_and_624_at_the_smallest() {
+        // The window opens 1400 x 900 (smallest 960 x 600); the setup panel takes 320 px and the central panel 8 px of
+        // margin on each side. The monitor's scroll area gets what is left.
+        let live = table_run(amd16_channels());
+        for (size, want) in [(egui::vec2(1400.0, 900.0), 1064.0), (egui::vec2(960.0, 600.0), 624.0)] {
+            let (_, central) = stress_table(&ctx_with_passes(1), &live, size);
+            assert_eq!(central, want, "{size:?}");
+        }
+    }
+
+    /// The Table of `live` as the Stress page lays it out in the default window (1400 px wide) and in the smallest
+    /// (960 px): the column count of the sections `titles` at each, and the width the monitor got.
+    fn default_window_columns(live: &LiveRun, titles: &[String]) -> (usize, usize) {
+        let counts = [1400.0, 960.0].map(|w| {
+            let (s, central) = stress_table(&ctx_with_passes(1), live, egui::vec2(w, 4000.0));
+            assert_eq!(central, w - 336.0);
+            column_count(&s, titles)
+        });
+        (counts[0], counts[1])
+    }
+
+    #[test]
+    fn the_table_has_two_columns_at_the_default_window_for_the_amd_16_core_sensors() {
+        // Widest section 394 px (CPU Clock) with a CPU at 5500 MHz, 1.35 V and 95 degrees: two columns need 796 px.
+        let channels = amd16_channels();
+        let live = realistic_run("cpu.heat", workload_api::WorkloadClass::Cpu, channels.clone(), 0.0);
+        assert_eq!(default_window_columns(&live, &section_titles(&channels)), (2, 1));
+    }
+
+    #[test]
+    fn the_table_has_two_columns_at_the_default_window_for_the_nvml_sensors_with_counters_at_zero() {
+        // Widest section 488 px (GPU Throttle time, counters at 0 ms): two columns need 985 px of the 1064.
+        let channels = nvml_channels();
+        let live = realistic_run("gpu.heat", workload_api::WorkloadClass::Gpu, channels.clone(), 0.0);
+        assert_eq!(default_window_columns(&live, &section_titles(&channels)), (2, 1));
+    }
+
+    /// The Throttle time section of the NVML run: its bucket and its series (indexes into the channels).
+    fn throttle_section(channels: &[ChannelDesc]) -> (String, Vec<usize>) {
+        let (bucket, _) = section_list(channels).into_iter().find(|(_, t)| t == "GPU \u{b7} Throttle time").unwrap();
+        let series = groups(channels).into_iter().find(|g| g.bucket == bucket).unwrap().series;
+        (bucket, series)
+    }
+
+    /// The NVML Table with the throttle counters at `counter_ms`, settled in the default window (1400 px).
+    fn nvml_default_window(counter_ms: f64) -> (egui::Context, Shot, Vec<ChannelDesc>) {
+        let channels = nvml_channels();
+        let live = realistic_run("gpu.heat", workload_api::WorkloadClass::Gpu, channels.clone(), counter_ms);
+        let ctx = ctx_with_passes(1);
+        let (s, central) = stress_table(&ctx, &live, egui::vec2(1400.0, 4000.0));
+        assert_eq!(central, 1064.0);
+        (ctx, s, channels)
+    }
+
+    /// Height of a one-line row: what "Throughput" is painted with.
+    fn one_line(shot: &Shot) -> f32 {
+        shot.painted.texts.iter().find(|t| t.0 == "Throughput").unwrap().1.height()
+    }
+
+    /// The names (of `series`) that are painted on more than one line, with the rect of their galley.
+    fn wrapped_names(shot: &Shot, channels: &[ChannelDesc], series: &[usize]) -> Vec<(String, egui::Rect)> {
+        let one = one_line(shot);
+        series
+            .iter()
+            .map(|&i| plain_name(&channels[i].name))
+            .filter_map(|n| {
+                let (_, r) = shot.painted.texts.iter().find(|t| t.0 == n).unwrap_or_else(|| panic!("{n} not painted"));
+                (r.height() > one * 1.4).then(|| (n, *r))
+            })
+            .collect()
+    }
+
+    fn every_series(channels: &[ChannelDesc]) -> Vec<usize> {
+        (0..channels.len()).collect()
+    }
+
+    #[test]
+    fn the_nvml_table_has_two_columns_at_the_default_window_whatever_the_throttle_counters_read() {
+        // 0 ms: Throttle time is 488.3 px and no name wraps. From 123456 ms on it would be 577.5 px or more, so its
+        // names wrap on a second line and it is 506.8 px (123456) and 510.9 px (999999999 ms), within 512.
+        for (counter, width, wraps) in [(0.0, 488.3, false), (123_456.0, 506.8, true), (999_999_999.0, 510.9, true)] {
+            let (ctx, s, channels) = nvml_default_window(counter);
+            let (bucket, series) = throttle_section(&channels);
+            assert_eq!(column_count(&s, &section_titles(&channels)), 2, "counters {counter}");
+            let size = section_size(&ctx, &bucket).unwrap();
+            assert!(size.known && size.open);
+            assert!((size.width - width).abs() < 0.2, "counters {counter}: Throttle time is {} px", size.width);
+            assert!(size.width <= TABLE_SECTION_TARGET, "counters {counter}: {} px", size.width);
+            let wrapped = wrapped_names(&s, &channels, &series);
+            assert_eq!(!wrapped.is_empty(), wraps, "counters {counter}: {wrapped:?}");
+            if wraps {
+                // The long "time (cumulative)" names, all painted in full on two lines (the galley holds all words).
+                assert!(wrapped.iter().all(|(n, r)| n.ends_with("(cumulative)") && r.height() < one_line(&s) * 3.5));
+                assert_eq!(wrapped.len(), 16, "{wrapped:?}");
+            }
+            // Every other section stays as it was, and no name outside the Throttle section wraps.
+            let others: Vec<usize> = every_series(&channels).into_iter().filter(|i| !series.contains(i)).collect();
+            assert!(wrapped_names(&s, &channels, &others).is_empty(), "counters {counter}");
+        }
+    }
+
+    #[test]
+    fn a_nine_digit_counter_is_painted_on_one_line() {
+        let (_, s, _) = nvml_default_window(999_999_999.0);
+        let one = one_line(&s);
+        let cells: Vec<_> = s.painted.texts.iter().filter(|t| t.0.contains("999999999")).collect();
+        assert!(cells.len() >= 32, "{} cells", cells.len());
+        assert!(cells.iter().all(|(_, r)| r.height() <= one * 1.1));
+    }
+
+    #[test]
+    fn the_cap_leaves_the_amd_and_mixed_tables_as_they_were() {
+        // Nothing wraps; the widest sections are as without a cap (394.2 and 387.2 px).
+        let amd = amd16_channels();
+        let live = realistic_run("cpu.heat", workload_api::WorkloadClass::Cpu, amd.clone(), 0.0);
+        let ctx = ctx_with_passes(1);
+        let (s, _) = stress_table(&ctx, &live, egui::vec2(1400.0, 4000.0));
+        assert!(wrapped_names(&s, &amd, &every_series(&amd)).is_empty());
+        assert_eq!(column_count(&s, &section_titles(&amd)), 2);
+        let widest = |ctx: &egui::Context, list: &[(String, String)]| {
+            list.iter().map(|(b, _)| section_size(ctx, b).unwrap().width).fold(0.0_f32, f32::max)
+        };
+        assert!((widest(&ctx, &section_list(&amd)) - 394.2).abs() < 0.2);
+        let mixed = mixed_channels();
+        let live = realistic_run("sys.power", workload_api::WorkloadClass::Cpu, mixed.clone(), 0.0);
+        let ctx = ctx_with_passes(1);
+        let (s, _) = stress_table(&ctx, &live, egui::vec2(1400.0, 4000.0));
+        assert!(wrapped_names(&s, &mixed, &every_series(&mixed)).is_empty());
+        assert!((widest(&ctx, &section_list(&mixed)) - 387.2).abs() < 0.2);
+    }
+
+    /// `section_rest` and the name column as drawn add up to the width the section was drawn with.
+    #[test]
+    fn the_rest_of_a_section_plus_its_name_column_is_the_width_it_is_drawn_with() {
+        let nvml = (nvml_channels(), workload_api::WorkloadClass::Gpu, "gpu.heat", 0.0);
+        let capped = (nvml_channels(), workload_api::WorkloadClass::Gpu, "gpu.heat", 999_999_999.0);
+        let floor = (nvml_channels(), workload_api::WorkloadClass::Gpu, "gpu.heat", 999_999_999_999.0);
+        let amd = (amd16_channels(), workload_api::WorkloadClass::Cpu, "cpu.heat", 0.0);
+        for (channels, class, id, counter) in [nvml, capped, floor, amd] {
+            let live = realistic_run(id, class, channels.clone(), counter);
+            let ctx = ctx_with_passes(1);
+            let (s, _) = stress_table(&ctx, &live, egui::vec2(1400.0, 4000.0));
+            for (bucket, title) in section_list(&channels) {
+                let series: Vec<usize> =
+                    groups(&channels).into_iter().filter(|g| g.bucket == bucket).flat_map(|g| g.series).collect();
+                let rows = bucket_rows(&live, &series);
+                let mut rest = 0.0;
+                let _ = ctx.run_ui(egui::RawInput::default(), |ui| rest = section_rest(ui, &rows));
+                // The name column: the widest galley of a name or the header (all of this section's rows are painted).
+                let name = series
+                    .iter()
+                    .map(|&i| plain_name(&channels[i].name))
+                    .map(|n| s.painted.texts.iter().find(|t| t.0 == n).unwrap().1.width())
+                    .fold(0.0_f32, f32::max);
+                let width = section_size(&ctx, &bucket).unwrap().width;
+                assert!((rest + name - width).abs() < 1.0, "{title}: rest {rest} + name {name} != {width}");
+            }
+        }
+    }
+
+    #[test]
+    fn a_settled_nvml_table_with_capped_names_asks_for_no_more_frames() {
+        let channels = nvml_channels();
+        let live = realistic_run("gpu.heat", workload_api::WorkloadClass::Gpu, channels, 999_999_999.0);
+        let ctx = ctx_with_passes(1);
+        let size = egui::vec2(1400.0, 4000.0);
+        let first = stress_table(&ctx, &live, size).0;
+        for _ in 0..3 {
+            let next = stress_shot(&ctx, &live, MonitorPage::Table, size).0;
+            assert!(!next.repaint);
+            assert_eq!(next.painted.texts, first.painted.texts);
+        }
+    }
+
+    /// Twelve-digit counters: the Throttle time section stays wider than 512 px even with the names at the 120 px
+    /// floor, nothing is clipped, and the page follows the column rule (one column in the default window).
+    #[test]
+    fn counters_too_wide_for_the_target_keep_the_names_at_the_floor_and_the_rule_gives_fewer_columns() {
+        let (ctx, s, channels) = nvml_default_window(999_999_999_999.0);
+        let (bucket, series) = throttle_section(&channels);
+        let width = section_size(&ctx, &bucket).unwrap().width;
+        assert!(width > TABLE_SECTION_TARGET, "{width}");
+        let name_widths: Vec<f32> = series
+            .iter()
+            .map(|&i| s.painted.texts.iter().find(|t| t.0 == plain_name(&channels[i].name)).unwrap().1.width())
+            .collect();
+        assert!(name_widths.iter().all(|w| *w <= TABLE_NAME_FLOOR + 0.5), "{name_widths:?}");
+        assert!(!wrapped_names(&s, &channels, &series).is_empty());
+        let list = section_list(&channels);
+        let widest = list
+            .iter()
+            .map(|(b, _)| section_size(&ctx, b).unwrap().width)
+            .fold(section_size(&ctx, "table-workload").unwrap().width, f32::max);
+        assert_eq!(widest, width);
+        let want = fit_columns(1064.0, Some(widest), spacing_of(&ctx).0, usize::MAX);
+        assert_eq!(want, 1);
+        assert_eq!(column_count(&s, &section_titles(&channels)), want);
+        // Nothing is clipped at 1064 px without the setup panel, and two columns follow where they fit.
+        let live = realistic_run("gpu.heat", workload_api::WorkloadClass::Gpu, channels.clone(), 999_999_999_999.0);
+        let ctx = ctx_with_passes(1);
+        let shot = table_at(&ctx, &live, 1064.0);
+        assert_eq!(assert_no_clipping(&ctx, &shot, &channels, 1064.0), 1);
+        let ctx = ctx_with_passes(1);
+        let shot = table_at(&ctx, &live, 1580.0);
+        assert_eq!(assert_no_clipping(&ctx, &shot, &channels, 1580.0), 2);
+    }
+
+    #[test]
+    fn the_nvml_table_drops_to_one_column_at_the_default_window_from_ten_digit_counters() {
+        let ones = |digits: u32| 10.0_f64.powi(digits as i32) - 1.0;
+        for (digits, want) in [(6, 2), (9, 2), (10, 1), (11, 1), (12, 1)] {
+            let (_, s, channels) = nvml_default_window(ones(digits));
+            assert_eq!(column_count(&s, &section_titles(&channels)), want, "{digits} digits");
+        }
+    }
+
+    #[test]
+    fn the_mixed_run_has_two_columns_in_each_block_at_the_default_window() {
+        let channels = mixed_channels();
+        let live = realistic_run("sys.power", workload_api::WorkloadClass::Cpu, channels.clone(), 0.0);
+        let list = section_list(&channels);
+        let block = |part: &str| -> Vec<String> {
+            list.iter().filter(|s| s.1.starts_with(part)).map(|s| s.1.clone()).collect()
+        };
+        let (cpu, gpu) = (block("CPU"), block("GPU"));
+        for (width, want) in [(1400.0, 2), (960.0, 1)] {
+            let (s, central) = stress_table(&ctx_with_passes(1), &live, egui::vec2(width, 4000.0));
+            assert_eq!(central, width - 336.0);
+            assert_eq!((column_count(&s, &cpu), column_count(&s, &gpu)), (want, want), "{width}");
+            // The GPU heading is below the whole CPU block.
+            let y = |t: &str| text_at(&s, t).unwrap().1;
+            assert!(y("Workload") < y("CPU") && cpu.iter().all(|t| y(t) < y("GPU")));
+            assert!(gpu.iter().all(|t| y(t) > y("GPU")));
+        }
     }
 
     /// Clicking the Sensors button opens the menu, ticking a box hides that type and keeps the menu open, and a click
