@@ -304,6 +304,55 @@ fn provider_label(p: &str) -> String {
     }
 }
 
+/// Hardware part a sensor provider belongs to. The variant order is the display order of the blocks.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub(crate) enum Part {
+    Cpu,
+    Gpu,
+    Other,
+}
+
+/// "amd" | "intel" | "synthetic" -> Cpu; "nvml" -> Gpu; anything else -> Other.
+pub(crate) fn part_of(provider: &str) -> Part {
+    match provider {
+        "amd" | "intel" | "synthetic" => Part::Cpu,
+        "nvml" => Part::Gpu,
+        _ => Part::Other,
+    }
+}
+
+/// "CPU", "GPU", "Other hardware".
+pub(crate) fn part_label(p: Part) -> &'static str {
+    match p {
+        Part::Cpu => "CPU",
+        Part::Gpu => "GPU",
+        Part::Other => "Other hardware",
+    }
+}
+
+/// Stable sort by `part_of(&g.provider)`: the order inside a part stays as `chart_groups` gave it.
+pub(crate) fn sort_by_part(groups: &mut [ChartGroup]) {
+    groups.sort_by_key(|g| part_of(&g.provider));
+}
+
+/// The runs of consecutive equal parts of a list already sorted by part, as index ranges in order.
+fn part_runs(parts: impl Iterator<Item = Part>) -> Vec<(Part, std::ops::Range<usize>)> {
+    let mut runs: Vec<(Part, std::ops::Range<usize>)> = Vec::new();
+    for (i, p) in parts.enumerate() {
+        match runs.last_mut() {
+            Some((last, range)) if *last == p => range.end = i + 1,
+            _ => runs.push((p, i..i + 1)),
+        }
+    }
+    runs
+}
+
+/// The heading of a part block on the Graphs and Table pages: one strong label with the part's label.
+fn part_heading(ui: &mut egui::Ui, p: Part) {
+    ui.add_space(4.0);
+    ui.label(RichText::new(part_label(p)).strong().size(16.0));
+}
+
 /// `sensor` without a leading "{provider} " (the title already starts with the provider), first letter capitalised.
 fn strip_provider(sensor: &str, provider: &str) -> String {
     let Some(rest) = sensor.strip_prefix(provider).and_then(|r| r.strip_prefix(' ')).filter(|r| !r.is_empty()) else {
@@ -1178,7 +1227,16 @@ fn glance_section(ui: &mut egui::Ui, live: &LiveRun, groups: &[ChartGroup], note
             ui.strong("Now");
             ui.strong("Peak");
             ui.end_row();
-            for g in graphs {
+            // More than one part: one heading row before the first row of each block, in the same grid so the Now and
+            // Peak columns stay aligned across blocks.
+            let runs = part_runs(graphs.iter().map(|g| part_of(&g.provider)));
+            for (k, g) in graphs.into_iter().enumerate() {
+                if runs.len() > 1
+                    && let Some((part, _)) = runs.iter().find(|(_, r)| r.start == k)
+                {
+                    ui.strong(part_label(*part));
+                    ui.end_row();
+                }
                 let lasts = group_lasts(live, g);
                 let measured = &g.measured;
                 let now = match (measured.len(), mean(&lasts)) {
@@ -1217,6 +1275,20 @@ fn graph_columns(ui: &mut egui::Ui, v: &View<'_>, n: usize, graphs: &[&ChartGrou
     });
 }
 
+/// `graph_columns` for a list sorted by part: one headed block per part when the list holds more than one part, else
+/// the plain columns.
+fn graph_blocks(ui: &mut egui::Ui, v: &View<'_>, n: usize, list: &[&ChartGroup]) {
+    let runs = part_runs(list.iter().map(|g| part_of(&g.provider)));
+    if runs.len() > 1 {
+        for (part, range) in runs {
+            part_heading(ui, part);
+            graph_columns(ui, v, n, &list[range]);
+        }
+    } else {
+        graph_columns(ui, v, n, list);
+    }
+}
+
 fn graphs(ui: &mut egui::Ui, v: &View<'_>, n: usize) {
     if v.live.series.is_empty() {
         if let Some(n) = v.no_sensors {
@@ -1234,20 +1306,20 @@ fn graphs(ui: &mut egui::Ui, v: &View<'_>, n: usize) {
         if other.is_empty() {
             ui.weak("Nothing to graph");
         } else {
-            graph_columns(ui, v, n, &other);
+            graph_blocks(ui, v, n, &other);
         }
         return;
     }
     if graphs.is_empty() {
         ui.weak("Nothing to graph");
     } else {
-        graph_columns(ui, v, n, &graphs);
+        graph_blocks(ui, v, n, &graphs);
     }
     if !other.is_empty() {
         egui::CollapsingHeader::new(format!("Other sensors ({})", sensor_count(&other)))
             .id_salt("monitor-other-graphs")
             .default_open(false)
-            .show(ui, |ui| graph_columns(ui, v, n, &other));
+            .show(ui, |ui| graph_blocks(ui, v, n, &other));
     }
 }
 
@@ -1299,16 +1371,30 @@ fn table(
         notice(ui, n);
     }
     if groups.is_empty() {
-        table_buckets(ui, live, other);
+        table_blocks(ui, live, other);
         return;
     }
-    table_buckets(ui, live, groups);
+    table_blocks(ui, live, groups);
     if !other.is_empty() {
         let refs: Vec<&ChartGroup> = other.iter().collect();
         egui::CollapsingHeader::new(format!("Other sensors ({})", sensor_count(&refs)))
             .id_salt("monitor-other-table")
             .default_open(false)
-            .show(ui, |ui| table_buckets(ui, live, other));
+            .show(ui, |ui| table_blocks(ui, live, other));
+    }
+}
+
+/// `table_buckets` for a list sorted by part: one headed block per part when the list holds more than one part, else
+/// the plain sections. A bucket has one provider, so it never spans two blocks.
+fn table_blocks(ui: &mut egui::Ui, live: &LiveRun, groups: &[ChartGroup]) {
+    let runs = part_runs(groups.iter().map(|g| part_of(&g.provider)));
+    if runs.len() > 1 {
+        for (part, range) in runs {
+            part_heading(ui, part);
+            table_buckets(ui, live, &groups[range]);
+        }
+    } else {
+        table_buckets(ui, live, groups);
     }
 }
 
@@ -1422,7 +1508,10 @@ pub(crate) fn ui(
     let descs: Vec<&ChannelDesc> = live.series.iter().map(|s| &s.desc).collect();
     let relevant = relevant_providers(live.workload_class, &live.workload_id);
     // Aggregates are looked up by group id, so splitting the groups leaves them untouched.
-    let (groups, other) = split_relevant(chart_groups(&descs), &descs, relevant);
+    let (mut groups, mut other) = split_relevant(chart_groups(&descs), &descs, relevant);
+    // One block per hardware part (CPU, then GPU) on every sensor view; one part keeps today's order (stable sort).
+    sort_by_part(&mut groups);
+    sort_by_part(&mut other);
     let missing = missing_notice(relevant, !groups.is_empty(), !descs.is_empty(), &live.notes);
     let no_sensors = no_sensors_notice(live.spec.is_some(), !descs.is_empty(), relevant, &live.notes);
     let salt = match *page {
@@ -3686,5 +3775,186 @@ mod tests {
         assert!(has(&lines, "Not enough memory: needs 8.0 GiB, limit 6.0 GiB"), "{lines:?}");
         let stale = |l: &String| l.contains("Failure:") || l.contains("Resource:") || l.contains("75%");
         assert!(!lines.iter().any(stale), "{lines:?}");
+    }
+
+    // ---- one block per hardware part ----
+
+    fn mixed_channels() -> Vec<ChannelDesc> {
+        let mut channels = amd_channels();
+        for (k, g) in gpu_channels().into_iter().enumerate() {
+            channels.insert(2 + 3 * k, g);
+        }
+        channels
+    }
+
+    #[test]
+    fn part_of_maps_providers_to_parts() {
+        for p in ["amd", "intel", "synthetic"] {
+            assert_eq!(part_of(p), Part::Cpu, "{p}");
+        }
+        assert_eq!(part_of("nvml"), Part::Gpu);
+        assert_eq!(part_of("plugin"), Part::Other);
+        assert_eq!(part_of(""), Part::Other);
+        let labels = [Part::Cpu, Part::Gpu, Part::Other].map(part_label);
+        assert_eq!(labels, ["CPU", "GPU", "Other hardware"]);
+        assert!(Part::Cpu < Part::Gpu && Part::Gpu < Part::Other);
+    }
+
+    #[test]
+    fn sort_by_part_is_stable_and_puts_the_cpu_first() {
+        let channels = mixed_channels();
+        let all = groups(&channels);
+        // Control: chart_groups itself interleaves the two parts (clocks of both, then temperatures of both, ...).
+        let first_gpu = all.iter().position(|g| part_of(&g.provider) == Part::Gpu).unwrap();
+        assert!(all[first_gpu..].iter().any(|g| part_of(&g.provider) == Part::Cpu), "not interleaved");
+        let mut sorted = groups(&channels);
+        sort_by_part(&mut sorted);
+        let last_cpu = sorted.iter().rposition(|g| part_of(&g.provider) == Part::Cpu).unwrap();
+        let first_gpu = sorted.iter().position(|g| part_of(&g.provider) == Part::Gpu).unwrap();
+        assert!(last_cpu < first_gpu, "CPU groups do not all come first");
+        assert_eq!(all.len(), sorted.len());
+        for part in [Part::Cpu, Part::Gpu] {
+            let ids = |l: &[ChartGroup]| -> Vec<String> {
+                l.iter().filter(|g| part_of(&g.provider) == part).map(|g| g.id.clone()).collect()
+            };
+            assert!(!ids(&all).is_empty(), "{part:?}");
+            assert_eq!(ids(&all), ids(&sorted), "{part:?}");
+        }
+    }
+
+    #[test]
+    fn part_runs_are_the_consecutive_parts() {
+        use Part::*;
+        let runs = |p: &[Part]| part_runs(p.iter().copied());
+        assert_eq!(runs(&[]), vec![]);
+        assert_eq!(runs(&[Cpu, Cpu, Cpu]), vec![(Cpu, 0..3)]);
+        assert_eq!(runs(&[Cpu, Cpu, Gpu]), vec![(Cpu, 0..2), (Gpu, 2..3)]);
+        assert_eq!(runs(&[Cpu, Gpu, Gpu, Other]), vec![(Cpu, 0..1), (Gpu, 1..3), (Other, 3..4)]);
+        assert_eq!(runs(&[Other]), vec![(Other, 0..1)]);
+    }
+
+    /// The part headings and the sensor titles ("CPU \u{b7} ..." / "GPU \u{b7} ...") of a page, in paint order.
+    fn part_lines(lines: &[String]) -> Vec<String> {
+        let sensor = |l: &str| l.starts_with("CPU \u{b7} ") || l.starts_with("GPU \u{b7} ");
+        lines.iter().filter(|l| *l == "CPU" || *l == "GPU" || sensor(l)).cloned().collect()
+    }
+
+    /// Checks a page of a mixed run: the heading "CPU", then only CPU titles, then the heading "GPU", then only GPU
+    /// titles; each heading once, and both parts have at least two titles (positive control).
+    fn assert_two_blocks(lines: &[String]) -> (Vec<String>, Vec<String>) {
+        let all = part_lines(lines);
+        assert_eq!(all.iter().filter(|l| *l == "CPU").count(), 1, "{all:?}");
+        assert_eq!(all.iter().filter(|l| *l == "GPU").count(), 1, "{all:?}");
+        assert_eq!(all[0], "CPU", "{all:?}");
+        let gpu = all.iter().position(|l| l == "GPU").unwrap();
+        let (cpu_titles, gpu_titles) = (all[1..gpu].to_vec(), all[gpu + 1..].to_vec());
+        assert!(cpu_titles.len() >= 2 && gpu_titles.len() >= 2, "{all:?}");
+        assert!(cpu_titles.iter().all(|t| t.starts_with("CPU \u{b7} ")), "{all:?}");
+        assert!(gpu_titles.iter().all(|t| t.starts_with("GPU \u{b7} ")), "{all:?}");
+        (cpu_titles, gpu_titles)
+    }
+
+    /// The titles a one-part page shows, in the order of the sensors' groups.
+    fn expected_titles(page: MonitorPage, channels: &[ChannelDesc]) -> Vec<String> {
+        let all = groups(channels);
+        match page {
+            MonitorPage::Overview => all.into_iter().filter(glance_group).map(|g| g.title).collect(),
+            MonitorPage::Graphs => all.into_iter().filter(|g| g.graph).map(|g| g.title).collect(),
+            _ => {
+                let mut seen: Vec<String> = Vec::new();
+                for g in all {
+                    if !seen.contains(&g.bucket) {
+                        seen.push(g.bucket);
+                    }
+                }
+                let all = groups(channels);
+                seen.iter().map(|b| all.iter().find(|g| &g.bucket == b).unwrap().bucket_title.clone()).collect()
+            }
+        }
+    }
+
+    /// Graphs lines come column by column; one column keeps the group order.
+    fn part_page(live: &LiveRun, page: MonitorPage) -> Vec<String> {
+        page_lines(live, page, if page == MonitorPage::Graphs { 600.0 } else { 1400.0 })
+    }
+
+    #[test]
+    fn a_run_with_cpu_and_gpu_sensors_shows_one_block_per_part_on_every_page() {
+        let live = run_as("sys.power", workload_api::WorkloadClass::Cpu, mixed_channels(), false);
+        let want = |page: MonitorPage, part: Part| -> Vec<String> {
+            let mut g = groups(&mixed_channels());
+            sort_by_part(&mut g);
+            g.retain(|g| part_of(&g.provider) == part);
+            match page {
+                MonitorPage::Overview => g.into_iter().filter(glance_group).map(|g| g.title).collect(),
+                MonitorPage::Graphs => g.into_iter().filter(|g| g.graph).map(|g| g.title).collect(),
+                _ => {
+                    let (mut seen, mut titles) = (Vec::new(), Vec::new());
+                    for g in g {
+                        if !seen.contains(&g.bucket) {
+                            seen.push(g.bucket);
+                            titles.push(g.bucket_title);
+                        }
+                    }
+                    titles
+                }
+            }
+        };
+        for page in [MonitorPage::Overview, MonitorPage::Graphs, MonitorPage::Table] {
+            let lines = part_page(&live, page);
+            let (cpu, gpu) = assert_two_blocks(&lines);
+            // Inside a block the order is the one chart_groups gave.
+            assert_eq!(cpu, want(page, Part::Cpu), "{page:?}");
+            assert_eq!(gpu, want(page, Part::Gpu), "{page:?}");
+            if page == MonitorPage::Overview {
+                // The column header appears once, above both blocks.
+                for h in ["Sensor", "Now", "Peak"] {
+                    assert_eq!(lines.iter().filter(|l| *l == h).count(), 1, "{h}: {lines:?}");
+                }
+                let at = |t: &str| lines.iter().position(|l| l == t).unwrap();
+                assert!(at("Sensor") < at("CPU"), "{lines:?}");
+            }
+            if page == MonitorPage::Table {
+                let at = |t: &str| lines.iter().position(|l| l == t).unwrap();
+                assert!(at("Workload") < at("CPU"), "{lines:?}");
+            }
+        }
+    }
+
+    #[test]
+    fn a_run_with_one_part_shows_no_part_heading_and_today_s_order() {
+        for (id, class, channels) in [
+            ("cpu.heat", workload_api::WorkloadClass::Cpu, amd_channels()),
+            ("gpu.heat", workload_api::WorkloadClass::Gpu, gpu_channels()),
+            ("sys.power", workload_api::WorkloadClass::Cpu, amd_channels()),
+            ("sys.power", workload_api::WorkloadClass::Gpu, gpu_channels()),
+        ] {
+            let live = run_as(id, class, channels.clone(), false);
+            for page in [MonitorPage::Overview, MonitorPage::Graphs, MonitorPage::Table] {
+                let lines = part_page(&live, page);
+                let shown = part_lines(&lines);
+                let want = expected_titles(page, &channels);
+                // Positive control: the titles of the same render are there, so a heading would have been seen.
+                assert!(want.len() >= 2, "{id} {page:?}");
+                assert_eq!(shown, want, "{id} {page:?}: {lines:?}");
+                assert!(!has(&lines, "CPU") && !has(&lines, "GPU"), "{id} {page:?}: {lines:?}");
+                if page == MonitorPage::Table {
+                    assert!(has(&lines, "Workload"), "{id}: {lines:?}");
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn an_unknown_provider_is_a_block_of_its_own_after_the_gpu() {
+        let mut g = groups(&[
+            ch("plugin.x_clock", "MHz", ChannelKind::ClockMhz),
+            ch("nvml.gpu0_temp", "C", ChannelKind::TemperatureC),
+            ch("amd.tctl", "C", ChannelKind::TemperatureC),
+        ]);
+        sort_by_part(&mut g);
+        let parts: Vec<Part> = g.iter().map(|g| part_of(&g.provider)).collect();
+        let runs = part_runs(parts.into_iter());
+        assert_eq!(runs.iter().map(|r| r.0).collect::<Vec<_>>(), [Part::Cpu, Part::Gpu, Part::Other]);
     }
 }

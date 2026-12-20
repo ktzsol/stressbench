@@ -21,6 +21,10 @@ All notable changes to Stressbench are documented here. The format follows Keep 
 - System Power: the headline is power (CPU + GPU power, CPU package power, GPU power) instead of a summed rate. CPU
   Clock, CPU Heat, Memory Stability, GPU Heat and GPU VRAM Stability leave their throughput off the headline as well.
   All six keep the figure on the Overview's throughput graph, the Table page and History's 'Mean' line.
+- Run view: when a run loads more than one hardware part (System Power), the Overview's sensor summary, the Graphs page
+  and the Table page show the sensors in one block per part, the CPU first and then the GPU, each block ordered by
+  sensor type as before. Until now clocks, temperatures and powers of CPU and GPU alternated. A run that loads one part
+  looks as before.
 
 ## [0.4.0] - 2026-12-20
 

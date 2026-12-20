@@ -121,6 +121,10 @@ Six workloads leave their throughput off the figures because it means little on 
 throughput graph of the Overview page (a "Throughput (now)" or "Throughput (mean)" line above the graph), on the Table
 page and in History's "Mean" line.
 
+When a run loads more than one hardware part (`sys.power`), the Overview's sensor summary, the Graphs page and the Table
+page show the sensors in one block per part, the CPU first and then the GPU, each block ordered by sensor type as
+before. A run that loads one part looks as before.
+
 ## Looking at runs
 
 ```
