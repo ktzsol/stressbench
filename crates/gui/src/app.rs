@@ -157,7 +157,7 @@ fn advanced_title(n: usize) -> String {
 /// Top-level view selected in the navigation bar.
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum View {
-    /// The 16 workloads and the suites.
+    /// The 17 workloads and the suites.
     Stress,
     /// The four fixed benchmarks.
     Bench,
@@ -2793,7 +2793,7 @@ mod tests {
             a.gpu_names = gpus.clone();
             let (benches, workloads): (Vec<_>, Vec<_>) =
                 a.descriptors.iter().partition(|d| analysis::bench::is_benchmark(&d.id));
-            assert_eq!(workloads.len(), 16);
+            assert_eq!(workloads.len(), 17);
             assert_eq!(benches.len(), if cfg!(windows) { 4 } else { 3 });
             for d in &a.descriptors {
                 let form = &a.forms[&d.id];
@@ -3135,7 +3135,7 @@ mod tests {
     }
 
     #[test]
-    fn the_stress_page_has_no_mode_or_repeats_and_lists_the_16_workloads_only() {
+    fn the_stress_page_has_no_mode_or_repeats_and_lists_the_17_workloads_only() {
         let mut a = app();
         let lines = page_text(1000.0, |ui| a.setup_form(ui));
         for t in ["Mode", "Bench", "Per repeat", "Repeats"] {
@@ -3144,7 +3144,7 @@ mod tests {
         let listed: Vec<usize> =
             picker::group_workloads(&a.descriptors, &a.plugin_labels).into_iter().flat_map(|(_, v)| v).collect();
         let ids: Vec<&str> = listed.iter().map(|&i| a.descriptors[i].id.as_str()).collect();
-        assert_eq!(ids.len(), 16, "{ids:?}");
+        assert_eq!(ids.len(), 17, "{ids:?}");
         assert!(ids.iter().all(|id| !id.starts_with("bench.")), "{ids:?}");
         assert_eq!(a.descriptors.len() - ids.len(), analysis::bench::BENCHMARKS.len());
         let default_repeats = engine::RunSpec::new("x", workload_api::Mode::Stress).repeats;

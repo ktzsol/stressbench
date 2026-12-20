@@ -10,7 +10,7 @@ fn all_descriptors_are_valid() {
     let factories = workloads_gpu::factories();
     let order: Vec<String> = factories.iter().map(|f| f.descriptor().id).collect();
     // The same list on every platform: the D3D12 option of raster and ray is the `api` param, not a separate id.
-    assert_eq!(order, ["gpu.compute", "gpu.heat", "gpu.raster", "gpu.ray", "gpu.vram", "gpu.pcie"]);
+    assert_eq!(order, ["gpu.compute", "gpu.heat", "gpu.raster", "gpu.ray", "gpu.vram", "gpu.bandwidth", "gpu.pcie"]);
     for f in factories {
         let d = f.descriptor();
         assert!(d.id.starts_with("gpu."), "{}", d.id);
@@ -50,6 +50,7 @@ fn names_versions_and_units() {
         ("gpu.raster", "GPU Raster", "0.2.0", "pixel"),
         ("gpu.ray", "GPU Ray", "0.2.0", "ray"),
         ("gpu.vram", "GPU VRAM Stability", "0.1.0", "MiB"),
+        ("gpu.bandwidth", "GPU VRAM Bandwidth", "0.1.0", "MiB"),
         ("gpu.pcie", "GPU PCIe Link", "0.1.0", "MiB"),
     ];
     for (id, name, version, unit) in want {
@@ -61,7 +62,7 @@ fn names_versions_and_units() {
 #[test]
 fn embedded_spirv_looks_valid() {
     let all = workloads_gpu::all_spirv();
-    assert_eq!(all.len(), 10);
+    assert_eq!(all.len(), 12);
     for (name, spv) in all {
         assert_eq!(spv.len() % 4, 0, "{name}");
         assert_eq!(u32::from_le_bytes([spv[0], spv[1], spv[2], spv[3]]), 0x0723_0203, "{name}");

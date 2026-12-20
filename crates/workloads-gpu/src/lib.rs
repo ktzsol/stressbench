@@ -1,10 +1,12 @@
-//! GPU workloads: compute, heat, raster, ray, VRAM and PCIe tests over Vulkan (ash) and, for raster and ray, Direct3D 12.
+//! GPU workloads: compute, heat, raster, ray, VRAM, VRAM bandwidth and PCIe tests over Vulkan (ash) and, for raster
+//! and ray, Direct3D 12.
 #![deny(unsafe_code)]
 #![deny(unsafe_op_in_unsafe_fn)]
 #![warn(clippy::undocumented_unsafe_blocks)]
 
 mod api;
 mod backend;
+mod bandwidth;
 mod chain;
 mod check;
 #[cfg(windows)]
@@ -24,6 +26,7 @@ mod visible;
 mod vk;
 mod vram;
 
+use bandwidth::BandwidthFactory;
 use chain::ComputeFactory;
 use pcie::PcieFactory;
 use power::PowerFactory;
@@ -46,6 +49,7 @@ pub fn factories() -> Vec<Arc<dyn WorkloadFactory>> {
         Arc::new(RasterFactory),
         Arc::new(RtFactory),
         Arc::new(VramFactory),
+        Arc::new(BandwidthFactory),
         Arc::new(PcieFactory),
     ]
 }
@@ -98,6 +102,8 @@ pub fn all_spirv() -> Vec<(&'static str, &'static [u8])> {
         ("power_mix", power::SPIRV),
         ("fill_hash", power::FILL_SPIRV),
         ("vram_pattern", vram::SPIRV),
+        ("bandwidth_stream", bandwidth::STREAM_SPIRV),
+        ("bandwidth_check", bandwidth::CHECK_SPIRV),
         ("raster_vs", raster::VS_SPIRV),
         ("raster_ps", raster::PS_SPIRV),
         ("rt_trace", rt::SPIRV),

@@ -74,6 +74,7 @@ static GPU_FRAME: [Shown; 3] = [
 ];
 static GPU_VRAM: [Shown; 2] =
     [shown_entry("device", "GPU", Widget::Gpu), shown_entry("vram_pct", "VRAM to test", Widget::Number(" %"))];
+static GPU_BANDWIDTH: [Shown; 1] = [shown_entry("device", "GPU", Widget::Gpu)];
 static GPU_PCIE: [Shown; 1] = [shown_entry("device", "GPU", Widget::Gpu)];
 
 /// The approved options of a built-in workload, in display order; None = not curated (plugins): show every field as
@@ -94,6 +95,7 @@ pub(crate) fn shown(workload_id: &str) -> Option<&'static [Shown]> {
         "gpu.heat" => &GPU_HEAT,
         "gpu.raster" | "gpu.ray" => &GPU_FRAME,
         "gpu.vram" => &GPU_VRAM,
+        "gpu.bandwidth" => &GPU_BANDWIDTH,
         "gpu.pcie" => &GPU_PCIE,
         // A fixed benchmark has no options on the Stress page.
         id if analysis::bench::is_benchmark(id) => &[],
@@ -111,7 +113,7 @@ mod tests {
     fn every_builtin_workload_is_curated_and_matches_its_schema() {
         let all = RunController::new(default_registry().unwrap()).descriptors();
         let (benches, descriptors): (Vec<_>, Vec<_>) = all.into_iter().partition(|d| analysis::bench::is_benchmark(&d.id));
-        assert_eq!(descriptors.len(), 16, "built-in workload count changed: curate the new one");
+        assert_eq!(descriptors.len(), 17, "built-in workload count changed: curate the new one");
         assert_eq!(benches.len(), if cfg!(windows) { 4 } else { 3 }, "fixed benchmark count changed");
         for d in &descriptors {
             let list = shown(&d.id).unwrap_or_else(|| panic!("{} is not curated", d.id));

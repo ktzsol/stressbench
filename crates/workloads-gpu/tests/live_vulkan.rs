@@ -339,3 +339,128 @@ fn heat_sweep() {
     );
     sweep_point("fp32 baseline", "gpu.compute", &serde_json::json!({ "math": "fp32" }), 8.0);
 }
+
+#[test]
+#[ignore = "needs a Vulkan GPU"]
+fn bandwidth_runs_and_verifies() {
+    assert!(run_five_with("gpu.bandwidth", &serde_json::json!({ "size_mib": 256 })) > 0);
+}
+
+/// What one timed loop of `measure` saw: sums over its iterations.
+struct Measured {
+    ops: u128,
+    bytes: u128,
+    /// Sum of the wall time of every `run_iteration` call, in seconds (what the engine divides by).
+    wall: f64,
+    /// Sum of the `gpu_ms` extras in seconds; None when an iteration had no timestamps.
+    gpu: Option<f64>,
+    /// The `passes` extra of the last iteration (0 when the workload has none).
+    passes: f64,
+    /// The `set_mib` extra (0 when the workload has none).
+    set_mib: f64,
+    /// Bytes moved by the timed stress pass alone (`bytes` less the untimed check read), for the GPU-time rate.
+    gpu_bytes: f64,
+}
+
+impl Measured {
+    fn ops_per_s(&self) -> f64 {
+        self.ops as f64 / self.wall
+    }
+
+    fn gib_per_s_wall(&self) -> f64 {
+        self.bytes as f64 / self.wall / (1u64 << 30) as f64
+    }
+
+    fn gib_per_s_gpu(&self) -> Option<f64> {
+        self.gpu.map(|g| self.gpu_bytes / g / (1u64 << 30) as f64)
+    }
+}
+
+/// Prepares `id` with `overrides` over its defaults, runs iterations for about `secs` seconds (prepare excluded),
+/// checks that verify passes and tears down. Err = the prepare error (the point is skipped).
+fn measure(id: &str, overrides: &serde_json::Value, secs: f64) -> Result<Measured, workload_api::WlError> {
+    let f = workloads_gpu::factories().into_iter().find(|f| f.descriptor().id == id).expect(id);
+    let mut params = f.descriptor().default_params;
+    for (k, v) in overrides.as_object().expect("object") {
+        params[k] = v.clone();
+    }
+    let mut w = f.create();
+    let c = ctx();
+    w.prepare(&c, &params)?;
+    let mut m = Measured { ops: 0, bytes: 0, wall: 0.0, gpu: Some(0.0), passes: 0.0, set_mib: 0.0, gpu_bytes: 0.0 };
+    let t0 = Instant::now();
+    while t0.elapsed().as_secs_f64() < secs {
+        let t = Instant::now();
+        let r = w.run_iteration(&c).expect("iteration");
+        m.wall += t.elapsed().as_secs_f64();
+        m.ops += u128::from(r.ops);
+        m.bytes += u128::from(r.bytes);
+        let metric = |n: &str| r.extra.iter().find(|x| x.name == n).map(|x| x.value);
+        m.gpu = m.gpu.zip(metric("gpu_ms")).map(|(a, b)| a + b / 1e3);
+        m.passes = metric("passes").unwrap_or(0.0);
+        m.set_mib = metric("set_mib").unwrap_or(0.0);
+        // gpu.bandwidth: 2 * passes of the set in the timed pass, plus one check read; others time all of their bytes.
+        let share = if m.passes > 0.0 { 2.0 * m.passes / (2.0 * m.passes + 1.0) } else { 1.0 };
+        m.gpu_bytes += r.bytes as f64 * share;
+    }
+    assert_eq!(w.verify(&c, VerifyLevel::Full), VerifyOutcome::Pass, "{id} {overrides}");
+    w.teardown();
+    Ok(m)
+}
+
+/// Informational: how the rate of gpu.bandwidth depends on the working set (against gpu.compute for scale).
+#[test]
+#[ignore = "needs a Vulkan GPU"]
+fn bandwidth_measure_sweep() {
+    println!("device: {}", workloads_gpu::spike_device_info().expect("device info"));
+    println!("{:>9} {:>7} {:>12} {:>12}   (GiB/s gpu counts the timed stream passes only)", "size_mib", "passes", "GiB/s wall", "GiB/s gpu");
+    for size in [1u64, 4, 16, 64, 256, 1024] {
+        match measure("gpu.bandwidth", &serde_json::json!({ "size_mib": size }), 2.0) {
+            Ok(m) => println!(
+                "{size:>9} {:>7} {:>12.1} {:>12}",
+                m.passes,
+                m.gib_per_s_wall(),
+                m.gib_per_s_gpu().map_or("-".to_string(), |g| format!("{g:.1}"))
+            ),
+            Err(e) => println!("{size:>9}: skipped: {e}"),
+        }
+    }
+    let d = workloads_gpu::factories().into_iter().find(|f| f.descriptor().id == "gpu.compute").expect("compute");
+    let max = d.descriptor().params_schema["properties"]["elements"]["maximum"].as_u64().unwrap_or(0);
+    let mut cases = vec![("gpu.compute defaults".to_string(), serde_json::json!({}))];
+    if max >= 67_108_864 {
+        cases.push(("gpu.compute elements 67108864 (256 MiB)".to_string(), serde_json::json!({ "elements": 67_108_864u64 })));
+    } else {
+        println!("gpu.compute elements 67108864 (256 MiB): skipped: the parameter allows at most {max}");
+    }
+    for (label, o) in cases {
+        match measure("gpu.compute", &o, 2.0) {
+            Ok(m) => println!("{label}: {:.4e} ops/s by wall clock", m.ops_per_s()),
+            Err(e) => println!("{label}: skipped: {e}"),
+        }
+    }
+}
+
+/// The reference measurement: three repeats of 20 s, each a fresh prepare; MiB/s = sum(ops) / sum(wall seconds), the
+/// engine's formula for a benchmark part.
+#[test]
+#[ignore = "needs a Vulkan GPU"]
+fn bandwidth_measure_repeats() {
+    println!("device: {}", workloads_gpu::spike_device_info().expect("device info"));
+    let mut rates = Vec::new();
+    for i in 0..3 {
+        let m = measure("gpu.bandwidth", &serde_json::json!({}), 20.0).expect("measure");
+        let rate = m.ops_per_s();
+        println!(
+            "repeat {i}: {rate:.1} MiB/s (set {} MiB, passes {}, {:.1} GiB/s wall)",
+            m.set_mib,
+            m.passes,
+            m.gib_per_s_wall()
+        );
+        rates.push(rate);
+    }
+    let mean = rates.iter().sum::<f64>() / rates.len() as f64;
+    let (min, max) = rates.iter().fold((f64::MAX, f64::MIN), |(lo, hi), &r| (lo.min(r), hi.max(r)));
+    println!("values {rates:?} MiB/s");
+    println!("mean {mean:.1} MiB/s, spread {:.2} %", (max - min) / mean * 100.0);
+}

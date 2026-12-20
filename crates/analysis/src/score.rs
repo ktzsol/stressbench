@@ -56,6 +56,11 @@ const CLOCK_IGNORE_CHASE: &[&str] = &["hash_buffer_kib", "hash_rounds", "mix_ste
 /// cpu.memory row: measured 2026-12-10 on the reference system as the user runs it (same tune as above), 32 threads;
 /// values as measured.
 ///
+/// gpu.bandwidth row: measured 2026-12-19 on the reference system as the user runs it (same GPU tune as above) with
+/// the live test `bandwidth_measure_repeats` (release build, no validation): 3 repeats x 20 s of the default params
+/// (automatic working set, 1024 MiB here), MiB/s = sum(ops) / sum(iteration wall seconds), the engine's formula; the
+/// repeats were 9.395e5, 9.423e5 and 9.395e5 (mean 9.404e5, spread 0.30 %). Value as measured.
+///
 /// bench.* rows (the parts no workload row covers): measured 2026-12-11 on the reference system as the user runs it
 /// (same tune as above), as the 3-repeat mean of one `stressbench bench` run each; values as measured. bench.cpu
 /// `single` is the cpu.clock cycle workload on one worker; bench.storage `seq_write` and `rand_write` are the
@@ -220,6 +225,14 @@ pub static REFERENCES: &[Reference] = &[
         variant: "vulkan",
         ops_per_sec: 1.628e10,
         params_json: r#"{"api":"vulkan","detail":64,"device":-1,"height":1080,"objects":4096,"rays":15,"target_ms":100,"visible":false,"width":1920}"#,
+        ignore_params: GPU_IGNORE,
+    },
+    Reference {
+        workload_id: "gpu.bandwidth",
+        version: "0.1.0",
+        variant: "",
+        ops_per_sec: 9.404e5,
+        params_json: r#"{"device":-1,"size_mib":0}"#,
         ignore_params: GPU_IGNORE,
     },
     Reference {

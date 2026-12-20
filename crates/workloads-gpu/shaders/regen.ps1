@@ -17,6 +17,11 @@ $shaders = @(
     @{ name = 'fill_hash'; extra = @(); required = @(); forbidden = @('OpCapability Int64', 'OpCapability Float64') },
     @{ name = 'vram_pattern'; extra = @(); required = @('OpAtomicIAdd')
        forbidden = @('OpCapability Int64', 'OpCapability Float64', 'OpCapability Float16', 'OpCapability Int16') },
+    # gpu.bandwidth: the in-place stream kernel and its fill/check kernel.
+    @{ name = 'bandwidth_stream'; extra = @(); required = @()
+       forbidden = @('OpCapability Int64', 'OpCapability Float64', 'OpCapability Float16', 'OpCapability Int16') },
+    @{ name = 'bandwidth_check'; extra = @(); required = @('OpAtomicIAdd', 'PushConstant')
+       forbidden = @('OpCapability Int64', 'OpCapability Float64', 'OpCapability Float16', 'OpCapability Int16') },
     @{ name = 'raster_vs'; profile = 'vs_6_6'; extra = @(); dxil = $true; required = @('PushConstant')
        forbidden = @('OpCapability Int64', 'OpCapability Float64', 'OpCapability Float16', 'OpCapability Int16') },
     # raster_ps.dxil is the UINT-render-target variant (uint4 output, -D RASTER_UINT_RT); raster_ps.spv is the UNORM one.

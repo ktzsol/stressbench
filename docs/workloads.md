@@ -228,13 +228,13 @@ Throughput unit: `MiB`.
 
 ## GPU
 
-Six GPU workloads cover the shader cores, heat and power, 3D rendering, ray tracing, VRAM and the PCIe link. All of
-them run one worker. The `device` parameter picks the GPU by its position in the Windows high-performance order
+Seven GPU workloads cover the shader cores, heat and power, 3D rendering, ray tracing, VRAM stability, VRAM bandwidth
+and the PCIe link. All of them run one worker. The `device` parameter picks the GPU by its position in the Windows high-performance order
 (Direct3D's adapter order: the fastest GPU first, software adapters skipped), the same GPU in both graphics APIs. With
 the default of `-1` the workload uses the first GPU it can run on. GPU load is not a substitute for the vendor's own
 diagnostics.
 
-`gpu.compute`, `gpu.heat`, `gpu.vram` and `gpu.pcie` use Vulkan compute only. `gpu.raster` and `gpu.ray` take an
+`gpu.compute`, `gpu.heat`, `gpu.vram`, `gpu.bandwidth` and `gpu.pcie` use Vulkan compute only. `gpu.raster` and `gpu.ray` take an
 `api` parameter: `d3d12` (DirectX 12, the default) or `vulkan`. There is no fallback: if the API you chose cannot run
 on the machine, `prepare` fails with an Unsupported error that names the other API to try (`api=vulkan`). Vulkan 1.3
 dynamic rendering is needed for `gpu.raster`, and the ray query extensions (`VK_KHR_ray_query`) or DXR 1.1 inline ray
@@ -444,6 +444,31 @@ Throughput unit: `MiB`.
 - `walking`: One set bit that moves each round. Finds faulty data lines; 32 rounds for all.
 - `random`: Fresh random data each round. Best for rare overclock or undervolt errors.
 - `address`: Each word holds its own index. Finds data landing in the wrong place.
+
+### `gpu.bandwidth` — GPU VRAM Bandwidth
+
+Use it to measure how fast the GPU moves data through its VRAM, and to compare a memory overclock or a card against the
+reference. A low rate next to the reference or your history: check the memory clock, power limit and other programs
+using the GPU. Errors mean the VRAM or its clock is unstable; `gpu.vram` remains the stability test. It streams a large
+block of VRAM in place (read and write, MiB/s) and verifies every pass.
+
+The working set is sized automatically (up to 1 GiB, at most half of the free VRAM, so the desktop keeps its memory);
+256 MiB is still several times the largest GPU cache. Without `VK_EXT_memory_budget` it uses 256 MiB. Each iteration is
+one submission: many passes that read and write every word of the set once, then one check pass that reads it again.
+Every word has a value computed from its index and the number of passes done, so no copy of the data is kept. The
+check counts every wrong word exactly on the GPU, reports the offset in the working set (not a physical address),
+expected/got and the flipped bits, and rewrites a wrong word so it is counted once. The throughput counts the bytes
+read and written by the passes plus the check read. Only errors that escape the memory's own ECC/EDC and retry are
+visible. A GPU that never has 512 MiB of VRAM is Unsupported; too little free VRAM right now is a Resource error.
+
+Stresses: VRAM bandwidth · GPU memory controller.
+
+Throughput unit: `MiB`.
+
+| Parameter | Type | Default | Allowed values | Description |
+|---|---|---|---|---|
+| `size_mib` | integer | `0` | 0 to 2048 | Working set in MiB; 0 = automatic (up to 1024, at most half of the free VRAM) |
+| `device` | integer | `-1` | -1 to 15 | GPU to use, in Windows high-performance order (-1 = the first GPU this workload can use) |
 
 ### `gpu.pcie` — GPU PCIe Link
 

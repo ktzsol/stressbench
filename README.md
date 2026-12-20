@@ -60,7 +60,7 @@ is why the example uses `--mode bench` (three repeats by default; `--repeats` al
 
 ## Workloads
 
-The 16 built-in workloads are listed below. Details, parameters and defaults are in [docs/workloads.md](docs/workloads.md).
+The 17 built-in workloads are listed below. Details, parameters and defaults are in [docs/workloads.md](docs/workloads.md).
 
 | Class | Workload | What it is for |
 |---|---|---|
@@ -75,6 +75,7 @@ The 16 built-in workloads are listed below. Details, parameters and defaults are
 | GPU | `gpu.raster` | Game-like 3D rendering to maximize rasterization throughput. |
 | GPU | `gpu.ray` | Ray-traced rendering to maximize load on the ray-tracing units. |
 | GPU | `gpu.vram` | Pattern writes and checks to expose VRAM bit errors. |
+| GPU | `gpu.bandwidth` | Streams a large block of VRAM in place to measure memory bandwidth. |
 | GPU | `gpu.pcie` | Host-to-GPU and GPU-to-host copies to maximize PCIe transfer rate. |
 | Storage | `storage.responsiveness` | Small random reads and writes to maximize drive IOPS. |
 | Storage | `storage.sustained` | Long sequential writes to exhaust the drive's fast write cache. |

@@ -2888,6 +2888,7 @@ mod tests {
         ("gpu.raster", "Game-like 3D rendering to maximize rasterization throughput."),
         ("gpu.ray", "Ray-traced rendering to maximize load on the ray-tracing units."),
         ("gpu.vram", "Pattern writes and checks to expose VRAM bit errors."),
+        ("gpu.bandwidth", "Streams a large block of VRAM in place to measure memory bandwidth."),
         ("gpu.pcie", "Host-to-GPU and GPU-to-host copies to maximize PCIe transfer rate."),
     ];
 
@@ -2947,7 +2948,7 @@ mod tests {
         }
     }
 
-    /// The tooltip of every fixed benchmark; the 16 workloads' are in `TOOLTIPS`.
+    /// The tooltip of every fixed benchmark; the 17 workloads' are in `TOOLTIPS`.
     const BENCH_TOOLTIPS: &[(&str, &str)] = &[
         ("bench.cpu", "Single-thread, integer, vector and memory loads in turn to rate the whole CPU."),
         ("bench.memory", "Read, write, copy and random-access loads in turn to rate memory speed."),
@@ -3064,7 +3065,7 @@ mod tests {
         }
     }
 
-    /// The benchmark table and the workloads it names agree: ids, versions, params, units; the registry has the 16
+    /// The benchmark table and the workloads it names agree: ids, versions, params, units; the registry has the 17
     /// workloads and the four benchmarks, and a benchmark never contains `sys.power`.
     #[test]
     fn benchmark_definitions_match_the_registry() {
@@ -3075,7 +3076,7 @@ mod tests {
         let workloads: Vec<&workload_api::Descriptor> = all.iter().filter(|d| !analysis::bench::is_benchmark(&d.id)).collect();
         let benches: Vec<&workload_api::Descriptor> = all.iter().filter(|d| analysis::bench::is_benchmark(&d.id)).collect();
         if cfg!(windows) {
-            assert_eq!(workloads.len(), 16, "{:?}", workloads.iter().map(|d| &d.id).collect::<Vec<_>>());
+            assert_eq!(workloads.len(), 17, "{:?}", workloads.iter().map(|d| &d.id).collect::<Vec<_>>());
             assert_eq!(benches.len(), 4);
         }
         assert!(workloads.iter().any(|d| d.id == "sys.power"));
@@ -3198,7 +3199,7 @@ mod tests {
         assert!(after.iter().all(|l| l.starts_with("bench.")), "{after:?}");
         assert_eq!(after.len(), if cfg!(windows) { 4 } else { 3 });
         if cfg!(windows) {
-            assert_eq!(before.len(), 16);
+            assert_eq!(before.len(), 17);
         }
         assert!(after[0].starts_with("bench.cpu  1.0.0  cpu  CPU"), "{}", after[0]);
         assert_eq!(super::list_lines(&[], |_| None), Vec::<String>::new());
