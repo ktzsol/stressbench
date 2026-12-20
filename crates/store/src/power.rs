@@ -5,7 +5,7 @@
 //! soak idle and cooldown and long load-schedule idles are left out.
 use crate::{RunId, Store, StoreError, is_gpu_workload, stressed_gpu_json};
 use rusqlite::params;
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 
 /// The part a power line measures.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, serde::Serialize)]
@@ -117,6 +117,53 @@ pub(crate) fn average_over(samples: &[(i64, f64)], work: &[(i64, i64)]) -> Resul
     Ok(sum / span)
 }
 
+/// Streaming form of the work-interval rule Compare's power lines use: feed it the iterations of a run (a live run's
+/// events or a stored run's rows) and read the merged work intervals at any time.
+#[derive(Debug, Default, Clone)]
+pub struct WorkTracker {
+    /// The open (start, end) of each (repeat, worker) stream.
+    open: HashMap<(u32, u32), (i64, i64)>,
+    /// Intervals of streams that moved on.
+    closed: Vec<(i64, i64)>,
+}
+
+impl WorkTracker {
+    /// An empty tracker.
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    /// Adds one iteration. Rows of one (repeat, worker) stream must arrive in index order; streams may interleave.
+    /// An iteration without work (`ops <= 0`) is ignored; a gap of at most 250 ms to the stream's open interval
+    /// extends it, a longer one starts a new interval.
+    pub fn push(&mut self, repeat: u32, worker: u32, t_start_ns: i64, duration_ns: i64, ops: i64) {
+        if ops <= 0 {
+            return;
+        }
+        let (s, e) = (t_start_ns, t_start_ns.saturating_add(duration_ns.max(0)));
+        match self.open.get_mut(&(repeat, worker)) {
+            Some((start, end)) if s >= *start && s <= end.saturating_add(WORK_GAP_NS) => *end = (*end).max(e),
+            Some(cur) => self.closed.push(std::mem::replace(cur, (s, e))),
+            None => {
+                self.open.insert((repeat, worker), (s, e));
+            }
+        }
+    }
+
+    /// All intervals, merged across streams. Does not consume: callable any time.
+    pub fn work(&self) -> Vec<(i64, i64)> {
+        merge_work(self.closed.iter().copied().chain(self.open.values().copied()).collect())
+    }
+}
+
+/// `Err(POWER_NO_WORK)` when `work` is empty, else [`average_over`] of `samples` over it.
+pub fn work_average(samples: &[(i64, f64)], work: &[(i64, i64)]) -> Result<f64, String> {
+    if work.is_empty() {
+        return Err(POWER_NO_WORK.to_string());
+    }
+    average_over(samples, work)
+}
+
 impl Store {
     /// The run's power lines, in [`power_subjects`] order; for `sys.*` the GPU entry is left out when the run has no
     /// GPU role. Scans the run's iterations: call once per run, off hot UI paths where possible (the GUI caches it).
@@ -161,25 +208,12 @@ impl Store {
         if lines.iter().any(|(_, c, r)| c.is_some() && r.is_none()) {
             work = Some(self.work_intervals(id)?);
         }
-        let mut st = self
-            .conn
-            .prepare("SELECT t_ns, value FROM telemetry WHERE run_id = ?1 AND channel = ?2 ORDER BY t_ns")?;
         let mut out = Vec::with_capacity(lines.len());
         for (subject, channel, reason) in lines {
             let watts = match (&channel, reason, &work) {
                 (_, Some(r), _) => Err(r.to_string()),
                 (_, None, Some(w)) if w.is_empty() => Err(POWER_NO_WORK.to_string()),
-                (Some(c), None, Some(w)) => {
-                    let rows =
-                        st.query_map(params![id, c], |r| Ok((r.get::<_, i64>(0)?, r.get::<_, Option<f64>>(1)?)))?;
-                    let mut samples = Vec::new();
-                    for r in rows {
-                        if let (t, Some(v)) = r? {
-                            samples.push((t, v));
-                        }
-                    }
-                    average_over(&samples, w)
-                }
+                (Some(c), None, Some(w)) => average_over(&self.channel_samples(id, c)?, w),
                 _ => Err(POWER_NO_SENSOR.to_string()),
             };
             out.push(RunPower { subject, channel, watts });
@@ -189,36 +223,31 @@ impl Store {
 
     /// Merged intervals of the iterations with work (ops > 0) of a run. Each (repeat, worker) stream is merged while
     /// it is read (its rows come in order), so a long run keeps one interval per real gap instead of one per row.
-    fn work_intervals(&self, id: RunId) -> Result<Vec<(i64, i64)>, StoreError> {
-        let mut done: Vec<(i64, i64)> = Vec::new();
-        let mut cur: Option<(i64, i64, i64, i64)> = None; // (repeat, worker, start, end)
+    /// Scans the run's iteration rows: call off the UI thread.
+    pub fn work_intervals(&self, id: RunId) -> Result<Vec<(i64, i64)>, StoreError> {
+        let mut tracker = WorkTracker::new();
         self.for_each_iteration_scan::<StoreError>(id, |it| {
-            if it.ops <= 0 {
-                return Ok(());
-            }
-            let (s, e) = (it.t_start_ns, it.t_start_ns.saturating_add(it.duration_ns.max(0)));
-            match &mut cur {
-                Some((rep, wk, start, end))
-                    if *rep == it.repeat
-                        && *wk == it.worker
-                        && s >= *start
-                        && s <= end.saturating_add(WORK_GAP_NS) =>
-                {
-                    *end = (*end).max(e);
-                }
-                _ => {
-                    if let Some((_, _, cs, ce)) = cur.take() {
-                        done.push((cs, ce));
-                    }
-                    cur = Some((it.repeat, it.worker, s, e));
-                }
-            }
+            // The columns hold u32 values (see the insert); the saturation only guards a hand-edited database.
+            let id32 = |v: i64| u32::try_from(v).unwrap_or(u32::MAX);
+            tracker.push(id32(it.repeat), id32(it.worker), it.t_start_ns, it.duration_ns, it.ops);
             Ok(())
         })?;
-        if let Some((_, _, cs, ce)) = cur {
-            done.push((cs, ce));
+        Ok(tracker.work())
+    }
+
+    /// One channel's samples in time order: (t_ns, value), rows with a NULL value left out.
+    pub fn channel_samples(&self, id: RunId, channel: &str) -> Result<Vec<(i64, f64)>, StoreError> {
+        let mut st = self
+            .conn
+            .prepare_cached("SELECT t_ns, value FROM telemetry WHERE run_id = ?1 AND channel = ?2 ORDER BY t_ns")?;
+        let rows = st.query_map(params![id, channel], |r| Ok((r.get::<_, i64>(0)?, r.get::<_, Option<f64>>(1)?)))?;
+        let mut samples = Vec::new();
+        for r in rows {
+            if let (t, Some(v)) = r? {
+                samples.push((t, v));
+            }
         }
-        Ok(merge_work(done))
+        Ok(samples)
     }
 }
 

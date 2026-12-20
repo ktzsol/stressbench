@@ -26,7 +26,7 @@ pub use max_temp::MaxTemp;
 mod power;
 pub use power::{
     POWER_GPU_NOT_MATCHED, POWER_NO_GPU, POWER_NO_SENSOR, POWER_NO_WORK, POWER_READ_FAILED, POWER_TOO_FEW, PowerSubject,
-    RunPower, power_subjects,
+    RunPower, WorkTracker, power_subjects, work_average,
 };
 mod regression;
 mod results;

@@ -12,6 +12,7 @@ pub mod core_grid;
 pub mod cycle;
 pub(crate) mod drives;
 pub mod export;
+pub(crate) mod figures;
 pub mod fonts;
 pub mod form;
 pub mod history;

@@ -1,4 +1,5 @@
 //! Live-run model: folds the engine's event stream into bounded series, counters and a log.
+use crate::figures::{self, FigureKind};
 use crate::ring::RingSeries;
 use analysis::units::fmt_rate;
 use engine::{RunEvent, RunSummary};
@@ -202,6 +203,27 @@ pub struct LiveRun {
     late_dropped: u64,
     /// Recent workload-error lines, to fold the same message from other workers into one line.
     error_lines: Vec<ErrorLine>,
+    /// The latest `TelemetryDevices` list as the store keeps it (`devices_json` "telemetry").
+    telemetry_devices: Option<serde_json::Value>,
+    /// The first `WorkloadInfo` of the run: the only one the store keeps.
+    workload_info: Option<serde_json::Value>,
+    /// Channel prefix of the telemetry device the stressed GPU was matched to (e.g. "nvml.gpu0_").
+    telemetry_prefix: Option<String>,
+    /// The merged intervals of the iterations with work, the window the average figures cover.
+    work: store::WorkTracker,
+    /// Samples (t_ns, value) the average figures need: raw per channel id, the CPU clock tick-combined under
+    /// `figures::CPU_CLOCK_KEY`.
+    fig_samples: HashMap<String, Vec<(i64, f64)>>,
+    /// Per series: its position among the CPU clock source channels.
+    fig_clock_pos: Vec<Option<usize>>,
+    /// Per series: its raw samples go to `fig_samples`.
+    fig_raw: Vec<bool>,
+    /// Number of CPU clock source channels (0 = the workload's set has no CPU clock or the run has none).
+    fig_clock_n: usize,
+    /// The drive temperature the storage workloads report as the `result.nvme_temp_c` extra.
+    drive_temp: LiveStats,
+    /// The sensor figures' final values, set by `Finished` (empty before).
+    final_values: Vec<(FigureKind, Option<f64>)>,
 }
 
 /// A workload failure as one short plain sentence, without the error kind ("Resource: ") a `WlError` prints. The
@@ -266,6 +288,11 @@ fn ms(v: u64) -> String {
     }
 }
 
+/// A nanosecond count or op count as the store holds it: saturating at `i64::MAX`.
+fn clamp_ns(v: u64) -> i64 {
+    i64::try_from(v).unwrap_or(i64::MAX)
+}
+
 impl Default for LiveRun {
     fn default() -> Self {
         Self::new()
@@ -310,6 +337,16 @@ impl LiveRun {
             last_flushed: None,
             late_dropped: 0,
             error_lines: Vec::new(),
+            telemetry_devices: None,
+            workload_info: None,
+            telemetry_prefix: None,
+            work: store::WorkTracker::new(),
+            fig_samples: HashMap::new(),
+            fig_clock_pos: Vec::new(),
+            fig_raw: Vec::new(),
+            fig_clock_n: 0,
+            drive_temp: LiveStats::default(),
+            final_values: Vec::new(),
         }
     }
 
@@ -439,6 +476,7 @@ impl LiveRun {
                 self.agg_of.clear();
                 self.throughput_stats = LiveStats::default();
                 self.agg_of = vec![None; channels.len()];
+                self.tap_figure_channels(&spec.workload_id);
                 let descs: Vec<&ChannelDesc> = channels.iter().collect();
                 for g in crate::monitor::chart_groups(&descs).into_iter().filter(|g| g.graph) {
                     let measured = &g.measured;
@@ -519,15 +557,33 @@ impl LiveRun {
                 };
                 self.push_log(line);
             }
-            RunEvent::TelemetryDevices { .. } | RunEvent::WorkloadInfo { .. } => {}
+            RunEvent::TelemetryDevices { devices, .. } => {
+                self.telemetry_devices = Some(serde_json::to_value(devices).unwrap_or(serde_json::Value::Null));
+                self.resolve_stressed_gpu();
+            }
+            RunEvent::WorkloadInfo { info, .. } => {
+                // Only the first worker's description counts, as in the store.
+                if self.workload_info.is_none() {
+                    self.workload_info = Some(info.clone());
+                    self.resolve_stressed_gpu();
+                }
+            }
             RunEvent::Telemetry { t_ns, readings } => {
                 let t = *t_ns as f64 / 1e9;
                 // Per-agg (min, max, sum, count) over this event's finite readings.
                 let mut acc = vec![(f64::INFINITY, f64::NEG_INFINITY, 0.0, 0u32); self.aggs.len()];
+                let t_ns_i64 = clamp_ns(*t_ns);
+                let mut clock_tick: Vec<Option<f64>> = vec![None; self.fig_clock_n];
                 for r in readings {
                     if let Some(&i) = self.index.get(&r.channel) {
                         self.series[i].ring.push(t, r.value);
                         self.series[i].stats.push(r.value);
+                        if let Some(pos) = self.fig_clock_pos[i] {
+                            clock_tick[pos] = Some(r.value);
+                        }
+                        if self.fig_raw[i] && r.value.is_finite() {
+                            self.fig_samples.entry(r.channel.clone()).or_default().push((t_ns_i64, r.value));
+                        }
                         if let (Some(a), true) = (self.agg_of[i], r.value.is_finite()) {
                             let e = &mut acc[a];
                             e.0 = e.0.min(r.value);
@@ -544,6 +600,9 @@ impl LiveRun {
                         agg.max.push(t, hi);
                     }
                 }
+                if let Some(v) = figures::combine_tick(&clock_tick, figures::Combine::Mean) {
+                    self.fig_samples.entry(figures::CPU_CLOCK_KEY.to_string()).or_default().push((t_ns_i64, v));
+                }
             }
             RunEvent::Iteration(rec) => {
                 if self.mem_auto_pages
@@ -554,6 +613,16 @@ impl LiveRun {
                     self.lp_noted = true;
                 }
                 self.iterations += 1;
+                self.work.push(
+                    rec.repeat,
+                    rec.worker,
+                    clamp_ns(rec.t_start_ns),
+                    clamp_ns(rec.duration_ns),
+                    clamp_ns(rec.ops),
+                );
+                for m in rec.extra.iter().filter(|m| m.name == figures::DRIVE_TEMP_METRIC) {
+                    self.drive_temp.push(m.value);
+                }
                 const NS: u64 = 1_000_000_000;
                 let start = rec.t_start_ns;
                 let end = start.saturating_add(rec.duration_ns);
@@ -662,6 +731,7 @@ impl LiveRun {
                 if let Some(&top) = self.pending.keys().next_back() {
                     self.flush_below(top + 1);
                 }
+                self.final_values = self.compute_final_values();
                 let mut line = format!("finished: {}", status_word(summary.status).to_lowercase());
                 if let Some(f) = &summary.failure {
                     line.push_str(&format!(" ({})", failure_label(f)));
@@ -673,6 +743,103 @@ impl LiveRun {
                 self.push_log(line);
             }
         }
+    }
+
+    /// Decides which series feed the average figures of the workload (`Started`): the CPU clock source channels
+    /// (kept tick-combined) and the raw channels `figures::sample_channels` names.
+    fn tap_figure_channels(&mut self, workload_id: &str) {
+        self.fig_clock_pos = vec![None; self.series.len()];
+        self.fig_raw = vec![false; self.series.len()];
+        let ids: Vec<&str> = self.series.iter().map(|s| s.desc.id.as_str()).collect();
+        let set = figures::figure_set(workload_id);
+        if set.contains(&FigureKind::CpuClock) {
+            if let Some(src) = figures::source(FigureKind::CpuClock, &ids, None) {
+                self.fig_clock_n = src.channels.len();
+                for (pos, c) in src.channels.iter().enumerate() {
+                    if let Some(&i) = self.index.get(c) {
+                        self.fig_clock_pos[i] = Some(pos);
+                    }
+                }
+            }
+        }
+        for c in figures::sample_channels(set, &ids) {
+            if let Some(&i) = self.index.get(&c) {
+                self.fig_raw[i] = true;
+            }
+        }
+    }
+
+    /// Matches the stressed GPU to its telemetry device the way the store does when it reads `devices_json`.
+    fn resolve_stressed_gpu(&mut self) {
+        let Some(info) = &self.workload_info else { return };
+        let devices = self.telemetry_devices.clone().unwrap_or_else(|| serde_json::json!([]));
+        let value = serde_json::json!({"telemetry": devices, "workload": info});
+        self.telemetry_prefix = store::stressed_gpu(&value).and_then(|g| g.telemetry_prefix);
+    }
+
+    /// The sensor figures at the end of the run: peaks for the temperatures, the average over the measured work for
+    /// the rest (the same rule, samples and window as `figures::stored_values` of the stored run).
+    fn compute_final_values(&self) -> Vec<(FigureKind, Option<f64>)> {
+        let ids = self.channel_ids();
+        let prefix = figures::gpu_prefix(self.telemetry_prefix.as_deref(), &ids);
+        let work = self.work.work();
+        let average = |series: Vec<Vec<(i64, f64)>>, c: figures::Combine| {
+            store::work_average(&figures::combine_series(&series, c), &work).ok()
+        };
+        figures::figure_set(&self.workload_id)
+            .iter()
+            .copied()
+            .filter(|k| !matches!(k, FigureKind::Throughput | FigureKind::Fps))
+            .map(|kind| {
+                let src = figures::source(kind, &ids, prefix.as_deref());
+                let value = match (kind, src) {
+                    (FigureKind::DriveTemp, _) => self.drive_temp.max(),
+                    (_, None) => None,
+                    (FigureKind::CpuTemp | FigureKind::GpuTemp, Some(s)) => {
+                        self.series_by_id(&s.channels[0]).and_then(|x| x.stats.max())
+                    }
+                    (FigureKind::CpuClock, Some(s)) => {
+                        let ticks = self.fig_samples.get(figures::CPU_CLOCK_KEY).cloned().unwrap_or_default();
+                        average(vec![ticks], s.combine)
+                    }
+                    (_, Some(s)) => {
+                        let series = s.channels.iter().map(|c| self.fig_samples.get(c).cloned().unwrap_or_default());
+                        average(series.collect(), s.combine)
+                    }
+                };
+                (kind, value.filter(|v| v.is_finite()))
+            })
+            .collect()
+    }
+
+    /// Ids of the telemetry channels, in `Started.channels` order.
+    pub(crate) fn channel_ids(&self) -> Vec<&str> {
+        self.series.iter().map(|s| s.desc.id.as_str()).collect()
+    }
+
+    /// The series of a telemetry channel id.
+    pub(crate) fn series_by_id(&self, id: &str) -> Option<&Series> {
+        self.index.get(id).and_then(|&i| self.series.get(i))
+    }
+
+    /// Channel prefix of the telemetry device the stressed GPU was matched to (e.g. "nvml.gpu0_"); `None` until the
+    /// run reported its devices and its GPU, or when it has no match.
+    #[allow(dead_code)] // used by the run view (headline-units A2)
+    pub(crate) fn stressed_gpu_prefix(&self) -> Option<&str> {
+        self.telemetry_prefix.as_deref()
+    }
+
+    /// Statistics of the drive temperature the storage workloads report (the `result.nvme_temp_c` extra).
+    #[allow(dead_code)] // used by the run view (headline-units A2)
+    pub(crate) fn drive_temp(&self) -> &LiveStats {
+        &self.drive_temp
+    }
+
+    /// The final value of a sensor figure, set when the run finished; `None` before that, for a kind the workload's
+    /// set does not hold and for a sensor that is missing.
+    #[allow(dead_code)] // used by the run view (headline-units A2)
+    pub(crate) fn final_figure_value(&self, kind: FigureKind) -> Option<f64> {
+        self.final_values.iter().find(|(k, _)| *k == kind).and_then(|(_, v)| *v)
     }
 
     /// Latest timestamp over all series and throughput.
@@ -1569,5 +1736,314 @@ mod tests {
         l.apply(&RunEvent::Finished(summary()));
         assert!(matches!(l.score(), Some(store::score::RunScore::NotScored(_))));
         assert_eq!(l.workload_version, "1");
+    }
+    // ---- headline figures ----
+
+    /// `started` for the workload `id`.
+    fn started_as(id: &str, channels: &[&str]) -> RunEvent {
+        let mut ev = started(channels);
+        if let RunEvent::Started { spec, descriptor, .. } = &mut ev {
+            spec.workload_id = id.into();
+            descriptor.id = id.into();
+        }
+        ev
+    }
+
+    fn tele_vals(t_ns: u64, values: &[(&str, f64)]) -> RunEvent {
+        RunEvent::Telemetry {
+            t_ns,
+            readings: values.iter().map(|(c, v)| Reading { channel: (*c).into(), value: *v }).collect(),
+        }
+    }
+
+    /// `n` iterations of 100 ms back to back from `from_ms` (worker 0, one op each).
+    fn work_rows(l: &mut LiveRun, from_ms: u64, n: u64) {
+        for i in 0..n {
+            l.apply(&iter_at(0, (from_ms + i * 100) * 1_000_000, 100_000_000, 1));
+        }
+    }
+
+    fn figure_values(l: &LiveRun) -> Vec<(FigureKind, Option<String>)> {
+        figures::live_figures(l).into_iter().map(|f| (f.kind, f.value)).collect()
+    }
+
+    fn captions(l: &LiveRun) -> Vec<String> {
+        figures::live_figures(l).into_iter().map(|f| f.caption).collect()
+    }
+
+    fn w(v: f64) -> Option<String> {
+        Some(analysis::units::fmt_value(v, "W"))
+    }
+
+    /// A `sys.power` run: work from 1 s to 3 s, readings every 500 ms to 4 s, CPU and GPU power high only while the
+    /// work runs (the 1.0 s reading still belongs to the interval before the work).
+    fn sys_power_run(channels: &[&str], with_gpu: bool) -> LiveRun {
+        let mut l = LiveRun::new();
+        l.apply(&started_as("sys.power", channels));
+        work_rows(&mut l, 1_000, 20);
+        let cpu = [10.0, 10.0, 10.0, 100.0, 100.0, 120.0, 120.0, 10.0, 10.0];
+        let gpu = [20.0, 20.0, 20.0, 200.0, 200.0, 220.0, 220.0, 20.0, 20.0];
+        for k in 0..9usize {
+            let mut v = vec![("synthetic.package_power", cpu[k])];
+            if with_gpu {
+                v.push(("nvml.gpu0_power", gpu[k]));
+            }
+            l.apply(&tele_vals(k as u64 * 500_000_000, &v));
+        }
+        l
+    }
+
+    #[test]
+    fn sys_power_figures_now_and_averaged_over_the_work() {
+        let mut l = sys_power_run(&["synthetic.package_power", "nvml.gpu0_power"], true);
+        // Running: the latest readings, CPU + GPU is their sum.
+        assert_eq!(
+            figure_values(&l),
+            [(FigureKind::CpuGpuPower, w(30.0)), (FigureKind::CpuPower, w(10.0)), (FigureKind::GpuPower, w(20.0))]
+        );
+        assert_eq!(captions(&l), ["CPU + GPU power (now)", "CPU package power (now)", "GPU power (now)"]);
+        assert_eq!(l.final_figure_value(FigureKind::CpuPower), None);
+        l.apply(&RunEvent::Finished(summary()));
+        // Finished: the averages over the work only (readings 1.5 to 3.0 s), the readings outside it do not count.
+        assert_eq!(captions(&l), ["CPU + GPU power (avg)", "CPU package power (avg)", "GPU power (avg)"]);
+        assert_eq!(
+            figure_values(&l),
+            [(FigureKind::CpuGpuPower, w(320.0)), (FigureKind::CpuPower, w(110.0)), (FigureKind::GpuPower, w(210.0))]
+        );
+        assert_eq!(l.final_figure_value(FigureKind::GpuPower), Some(210.0));
+        assert_eq!(l.final_figure_value(FigureKind::Throughput), None);
+        // Another run resets everything.
+        l.apply(&started_as("sys.power", &["synthetic.package_power"]));
+        assert_eq!(l.final_figure_value(FigureKind::CpuPower), None);
+        assert!(matches!(l.status, LiveStatus::Running));
+    }
+
+    #[test]
+    fn a_run_without_nvml_channels_has_no_gpu_figures_never_zero() {
+        let mut l = sys_power_run(&["synthetic.package_power"], false);
+        let none = |l: &LiveRun| {
+            let f = figure_values(l);
+            assert_eq!(f[0], (FigureKind::CpuGpuPower, None), "{f:?}");
+            assert_eq!(f[2], (FigureKind::GpuPower, None), "{f:?}");
+            assert!(f[1].1.is_some(), "{f:?}");
+        };
+        none(&l);
+        l.apply(&RunEvent::Finished(summary()));
+        none(&l);
+        assert_eq!(figure_values(&l)[1], (FigureKind::CpuPower, w(110.0)));
+        assert_eq!(l.final_figure_value(FigureKind::GpuPower), None);
+    }
+
+    fn two_gpu_events() -> [RunEvent; 2] {
+        let device = |i: u32, pci: &str| telemetry::TelemetryDevice {
+            provider: "nvml".into(),
+            channel_prefix: format!("nvml.gpu{i}_"),
+            name: "RTX".into(),
+            pci_bus_id: Some(pci.into()),
+            ..Default::default()
+        };
+        [
+            RunEvent::TelemetryDevices {
+                t_ns: 0,
+                devices: vec![device(0, "00000000:01:00.0"), device(1, "00000000:0A:00.0")],
+            },
+            RunEvent::WorkloadInfo {
+                repeat: 0,
+                worker: 0,
+                t_ns: 1,
+                info: serde_json::json!({
+                    "kind": "gpu", "name": "RTX", "vulkan_index": 1, "pci_bus_id": "00000000:0A:00.0", "luid": null
+                }),
+            },
+        ]
+    }
+
+    const TWO_GPUS: [&str; 6] = [
+        "nvml.gpu0_power",
+        "nvml.gpu1_power",
+        "nvml.gpu0_temp",
+        "nvml.gpu1_temp",
+        "nvml.gpu0_graphics_clock",
+        "nvml.gpu1_graphics_clock",
+    ];
+
+    fn two_gpu_run(events: &[RunEvent]) -> LiveRun {
+        let mut l = LiveRun::new();
+        l.apply(&started_as("gpu.compute", &TWO_GPUS));
+        for e in events {
+            l.apply(e);
+        }
+        work_rows(&mut l, 1_000, 20);
+        for k in 0..9u64 {
+            l.apply(&tele_vals(
+                k * 500_000_000,
+                &[
+                    ("nvml.gpu0_power", 50.0),
+                    ("nvml.gpu1_power", 200.0),
+                    ("nvml.gpu0_temp", 40.0),
+                    ("nvml.gpu1_temp", 60.0 + k as f64),
+                    ("nvml.gpu0_graphics_clock", 1000.0),
+                    ("nvml.gpu1_graphics_clock", 2000.0),
+                ],
+            ));
+        }
+        l
+    }
+
+    fn gpu_figures(l: &LiveRun) -> Vec<Option<String>> {
+        figure_values(l).into_iter().filter(|(k, _)| *k != FigureKind::Throughput).map(|(_, v)| v).collect()
+    }
+
+    #[test]
+    fn the_stressed_gpu_decides_which_nvml_channels_the_figures_read() {
+        let [devices, info] = two_gpu_events();
+        let mut l = two_gpu_run(&[devices.clone(), info.clone()]);
+        assert_eq!(l.stressed_gpu_prefix(), Some("nvml.gpu1_"));
+        let fmt = |v: f64, u: &str| Some(analysis::units::fmt_value(v, u));
+        // gpu.compute: GpuClock, VramClock (no channel), GpuTemp, GpuPower.
+        assert_eq!(gpu_figures(&l), [fmt(2000.0, "MHz"), None, fmt(68.0, "C"), fmt(200.0, "W")]);
+        l.apply(&RunEvent::Finished(summary()));
+        assert_eq!(gpu_figures(&l), [fmt(2000.0, "MHz"), None, fmt(68.0, "C"), fmt(200.0, "W")]);
+        // The same sequence the other way round, and a second WorkloadInfo that does not count.
+        let other = RunEvent::WorkloadInfo {
+            repeat: 0,
+            worker: 1,
+            t_ns: 2,
+            info: serde_json::json!({"kind": "gpu", "name": "RTX", "pci_bus_id": "00000000:01:00.0"}),
+        };
+        let l = two_gpu_run(&[info.clone(), devices.clone(), other]);
+        assert_eq!(l.stressed_gpu_prefix(), Some("nvml.gpu1_"));
+        // Without the events two GPUs cannot be told apart: nothing is guessed.
+        let mut l = two_gpu_run(&[]);
+        assert_eq!(l.stressed_gpu_prefix(), None);
+        assert_eq!(gpu_figures(&l), [None, None, None, None]);
+        l.apply(&RunEvent::Finished(summary()));
+        assert_eq!(gpu_figures(&l), [None, None, None, None]);
+        // A single GPU needs no events.
+        let mut one = LiveRun::new();
+        one.apply(&started_as("gpu.compute", &["nvml.gpu0_power", "nvml.gpu0_temp"]));
+        one.apply(&tele_vals(0, &[("nvml.gpu0_power", 77.0), ("nvml.gpu0_temp", 55.0)]));
+        assert_eq!(gpu_figures(&one), [None, None, Some(analysis::units::fmt_value(55.0, "C")), w(77.0)]);
+    }
+
+    fn storage_iter(sec: u64, temp: Option<f64>) -> RunEvent {
+        RunEvent::Iteration(IterationRecord {
+            repeat: 0,
+            worker: 0,
+            index: sec,
+            t_start_ns: sec * 1_000_000_000,
+            duration_ns: 500_000_000,
+            ops: 100,
+            bytes: 0,
+            extra: temp
+                .map(|v| workload_api::Metric { name: "result.nvme_temp_c".into(), unit: "C".into(), value: v })
+                .into_iter()
+                .collect(),
+            lp: None,
+        })
+    }
+
+    #[test]
+    fn a_storage_run_reports_the_drive_temperature_from_the_iteration_extras() {
+        let mut l = LiveRun::new();
+        l.apply(&started_as("storage.throughput", &[]));
+        for (sec, t) in [(0, 40.0), (1, 45.0), (2, 43.0), (3, 42.5)] {
+            l.apply(&storage_iter(sec, Some(t)));
+        }
+        let c = analysis::units::fmt_value(42.5, "C");
+        assert_eq!(l.drive_temp().last(), Some(42.5));
+        let f = figure_values(&l);
+        assert_eq!(f.iter().map(|(k, _)| *k).collect::<Vec<_>>(), [FigureKind::Throughput, FigureKind::DriveTemp]);
+        assert!(f[0].1.is_some(), "{f:?}");
+        assert_eq!(f[1].1.as_deref(), Some(c.as_str()));
+        assert_eq!(captions(&l)[1], "Drive temperature (now)");
+        l.apply(&RunEvent::Finished(summary()));
+        assert_eq!(captions(&l)[1], "Drive temperature (peak)");
+        assert_eq!(figure_values(&l)[1].1, Some(analysis::units::fmt_value(45.0, "C")));
+        // The extra is the only source: another metric, or none, leaves the figure missing.
+        let mut l = LiveRun::new();
+        l.apply(&started_as("storage.sustained", &[]));
+        l.apply(&storage_iter(0, None));
+        l.apply(&iter_at(0, 1_000_000_000, 500_000_000, 1));
+        assert_eq!(figure_values(&l)[1], (FigureKind::DriveTemp, None));
+        l.apply(&RunEvent::Finished(summary()));
+        assert_eq!(figure_values(&l)[1], (FigureKind::DriveTemp, None));
+        assert_eq!(l.final_figure_value(FigureKind::DriveTemp), None);
+    }
+
+    #[test]
+    fn a_cpu_clock_run_has_no_throughput_and_averages_the_cores_per_tick() {
+        let mut l = LiveRun::new();
+        l.apply(&started_as("cpu.clock", &["synthetic.core0_clock", "synthetic.core1_clock", "synthetic.package_temp"]));
+        work_rows(&mut l, 1_000, 20);
+        for k in 0..9u64 {
+            let inside = (3..=6).contains(&k);
+            let (a, b) = if inside { (3000.0, 4000.0 + k as f64) } else { (500.0, 600.0) };
+            l.apply(&tele_vals(
+                k * 500_000_000,
+                &[("synthetic.core0_clock", a), ("synthetic.core1_clock", b), ("synthetic.package_temp", 50.0 + k as f64)],
+            ));
+        }
+        let f = figure_values(&l);
+        assert_eq!(f.iter().map(|(k, _)| *k).collect::<Vec<_>>(), [FigureKind::CpuClock, FigureKind::CpuTemp, FigureKind::CpuPower]);
+        // Now: the mean of the cores' latest readings; no CPU power channel: missing.
+        assert_eq!(f[0].1, Some(analysis::units::fmt_value(550.0, "MHz")));
+        assert_eq!(f[2].1, None);
+        l.apply(&RunEvent::Finished(summary()));
+        // Ticks 3 to 6 (1.5 s to 3.0 s) are inside the work: core 1 reads 4003 to 4006.
+        let avg = l.final_figure_value(FigureKind::CpuClock).unwrap();
+        let ticks: Vec<f64> = (3..=6).map(|k| (3000.0 + 4000.0 + k as f64) / 2.0).collect();
+        assert!((avg - ticks.iter().sum::<f64>() / 4.0).abs() < 1e-9, "{avg}");
+        assert_eq!(l.final_figure_value(FigureKind::CpuTemp), Some(58.0));
+        assert_eq!(captions(&l), ["CPU active clock (avg)", "CPU temperature (peak)", "CPU package power (avg)"]);
+    }
+
+    #[test]
+    fn a_plugin_run_has_exactly_one_throughput_figure_in_its_unit() {
+        let mut l = LiveRun::new();
+        l.apply(&started_as("cpu.acme.demo", &["synthetic.package_power"]));
+        assert_eq!(figure_values(&l), [(FigureKind::Throughput, None)]);
+        for (s, o) in [(0, 10), (0, 5), (1, 7)] {
+            l.apply(&iter_ev(s, o));
+        }
+        let current = l.current_ops_per_sec().expect("a throughput point");
+        assert_eq!(figure_values(&l), [(FigureKind::Throughput, Some(fmt_rate(current, "op")))]);
+        assert_eq!(captions(&l), ["Throughput (now)"]);
+        // Finished without a usable repeat rate: nothing to show.
+        l.apply(&RunEvent::Finished(summary()));
+        assert_eq!(captions(&l), ["Throughput (mean)"]);
+        assert_eq!(figure_values(&l), [(FigureKind::Throughput, None)]);
+        let mut done = summary();
+        done.repeats = vec![engine::RepeatSummary {
+            repeat: 0,
+            wall_ns: 1,
+            busy_ns: 1,
+            ops: 1,
+            bytes: 0,
+            ops_per_sec: 2.0e6,
+            iterations: 1,
+            errors: 0,
+            parts: Vec::new(),
+            skipped_parts: Vec::new(),
+        }];
+        l.apply(&RunEvent::Finished(done));
+        assert_eq!(figure_values(&l), [(FigureKind::Throughput, Some(fmt_rate(2.0e6, "op")))]);
+    }
+
+    #[test]
+    fn a_gpu_scene_run_adds_fps_to_the_throughput() {
+        let mut l = LiveRun::new();
+        let mut ev = started_as("gpu.mixed", &[]);
+        if let RunEvent::Started { resolved_params, .. } = &mut ev {
+            *resolved_params = serde_json::json!({"width": 10, "height": 10});
+        }
+        l.apply(&ev);
+        for (s, o) in [(0, 1000), (1, 1000), (2, 1)] {
+            l.apply(&iter_ev(s, o));
+        }
+        let current = l.current_ops_per_sec().expect("a point");
+        let f = figure_values(&l);
+        assert_eq!(f[0].0, FigureKind::Throughput);
+        assert_eq!(f[1], (FigureKind::Fps, Some(analysis::fps::fmt_fps_compact(current / 100.0))));
     }
 }

@@ -590,3 +590,118 @@ fn a_compared_run_missing_from_the_cache_reads_as_failed_when_attached_by_hand()
     assert_eq!(watts_of(&r, 1, 0), Err(store::POWER_READ_FAILED.to_string()));
     assert_eq!(r.groups[1].power[0].vs_baseline_pct, None);
 }
+
+// ---- i: the streaming work tracker, channel samples and iteration metrics (headline figures) ----
+
+fn row_of(repeat: u32, worker: u32, index: u64, start_ms: u64, dur_ms: u64, ops: u64, extra: &[(&str, f64)]) -> RunEvent {
+    RunEvent::Iteration(IterationRecord {
+        repeat,
+        worker,
+        index,
+        t_start_ns: start_ms * MS,
+        duration_ns: dur_ms * MS,
+        ops,
+        bytes: 0,
+        extra: extra
+            .iter()
+            .map(|(n, v)| workload_api::Metric { name: (*n).into(), unit: "x".into(), value: *v })
+            .collect(),
+        lp: None,
+    })
+}
+
+/// Rows of two workers (interleaved in time, in index order per worker): worker 0 works 1 000 to 1 300 ms and 3 000
+/// to 3 200 ms (a gap well over 250 ms), worker 1 works 1 100 to 1 600 ms and has an ops-0 row at 5 000 ms.
+fn two_worker_rows() -> Vec<RunEvent> {
+    vec![
+        row_of(0, 0, 0, 1_000, 100, 1, &[]),
+        row_of(0, 0, 1, 1_150, 100, 1, &[]),
+        row_of(0, 0, 2, 1_250, 50, 1, &[]),
+        row_of(0, 0, 3, 3_000, 100, 1, &[]),
+        row_of(0, 0, 4, 3_100, 100, 1, &[]),
+        row_of(0, 1, 0, 1_100, 200, 1, &[]),
+        row_of(0, 1, 1, 1_400, 200, 1, &[]),
+        row_of(0, 1, 2, 5_000, 1_000, 0, &[]),
+    ]
+}
+
+#[test]
+fn work_tracker_gives_the_intervals_of_work_intervals() {
+    let mut store = Store::open_in_memory().unwrap();
+    let id = record(&mut store, started("cpu.mock", "w", cpu_channels()), two_worker_rows());
+    let from_store = store.work_intervals(id).unwrap();
+    // Worker 0: [1000, 1300] and [3000, 3200]; worker 1: [1100, 1300] and [1400, 1600] (gap 100 ms merges); the
+    // ops-0 row adds nothing.
+    assert_eq!(from_store, [(1_000 * MS as i64, 1_600 * MS as i64), (3_000 * MS as i64, 3_200 * MS as i64)]);
+    // The same rows pushed one by one, streams interleaved in arrival order.
+    let mut t = store::WorkTracker::new();
+    let push = |t: &mut store::WorkTracker, repeat, worker, start: i64, dur: i64, ops| {
+        t.push(repeat, worker, start * MS as i64, dur * MS as i64, ops)
+    };
+    push(&mut t, 0, 0, 1_000, 100, 1);
+    push(&mut t, 0, 1, 1_100, 200, 1);
+    // work() does not consume: an intermediate read changes nothing.
+    assert_eq!(t.work(), [(1_000 * MS as i64, 1_300 * MS as i64)]);
+    push(&mut t, 0, 0, 1_150, 100, 1);
+    push(&mut t, 0, 0, 1_250, 50, 1);
+    push(&mut t, 0, 1, 1_400, 200, 1);
+    push(&mut t, 0, 0, 3_000, 100, 1);
+    push(&mut t, 0, 1, 5_000, 1_000, 0);
+    push(&mut t, 0, 0, 3_100, 100, 1);
+    assert_eq!(t.work(), from_store);
+    // A negative duration counts as zero.
+    let mut t = store::WorkTracker::new();
+    t.push(0, 0, 100, -50, 1);
+    assert_eq!(t.work(), [(100, 100)]);
+}
+
+#[test]
+fn channel_samples_are_in_time_order_per_channel() {
+    let mut store = Store::open_in_memory().unwrap();
+    let ev = vec![
+        RunEvent::Telemetry { t_ns: 2_000 * MS, readings: vec![Reading { channel: "c".into(), value: 2.0 }] },
+        RunEvent::Telemetry { t_ns: 500 * MS, readings: vec![Reading { channel: "c".into(), value: 0.5 }] },
+        RunEvent::Telemetry {
+            t_ns: 1_500 * MS,
+            readings: vec![Reading { channel: "c".into(), value: 1.5 }, Reading { channel: "other".into(), value: 9.0 }],
+        },
+    ];
+    let id = record(&mut store, started("cpu.mock", "s", vec![chan("c"), chan("other")]), ev);
+    assert_eq!(
+        store.channel_samples(id, "c").unwrap(),
+        [(500 * MS as i64, 0.5), (1_500 * MS as i64, 1.5), (2_000 * MS as i64, 2.0)]
+    );
+    assert_eq!(store.channel_samples(id, "other").unwrap(), [(1_500 * MS as i64, 9.0)]);
+    assert!(store.channel_samples(id, "absent").unwrap().is_empty());
+}
+
+#[test]
+fn work_average_without_work_is_no_measured_work() {
+    let samples = [(1_000, 5.0), (2_000, 5.0), (3_000, 5.0)];
+    assert_eq!(store::work_average(&samples, &[]), Err(store::POWER_NO_WORK.to_string()));
+    assert_eq!(store::work_average(&samples, &[(0, 10_000)]), Ok(5.0));
+    assert_eq!(store::work_average(&samples[..1], &[(0, 10_000)]), Err(POWER_TOO_FEW.to_string()));
+}
+
+#[test]
+fn iteration_metric_max_covers_all_repeats_and_workers() {
+    let mut store = Store::open_in_memory().unwrap();
+    let ev = vec![
+        row_of(0, 0, 0, 0, 100, 1, &[("result.nvme_temp_c", 41.0), ("nvme_temp_c", 99.0)]),
+        row_of(0, 1, 0, 0, 100, 1, &[("result.nvme_temp_c", 44.5)]),
+        row_of(0, 0, 1, 100, 100, 1, &[("result.nvme_temp_c", 43.0), ("result.other", 500.0)]),
+        row_of(1, 0, 0, 200, 100, 1, &[("result.nvme_temp_c", 47.0)]),
+        row_of(1, 1, 0, 200, 100, 1, &[("result.nvme_temp_c", f64::NAN)]),
+        row_of(1, 1, 1, 300, 100, 1, &[]),
+    ];
+    let id = record(&mut store, started("storage.mock", "m", Vec::new()), ev);
+    assert_eq!(store.iteration_metric_max(id, "result.nvme_temp_c").unwrap(), Some(47.0));
+    // The name is matched exactly: the unprefixed metric and a prefix of the name do not count.
+    assert_eq!(store.iteration_metric_max(id, "nvme_temp_c").unwrap(), Some(99.0));
+    assert_eq!(store.iteration_metric_max(id, "result.nvme").unwrap(), None);
+    assert_eq!(store.iteration_metric_max(id, "result.other").unwrap(), Some(500.0));
+    assert_eq!(store.iteration_metric_max(id, "result.absent").unwrap(), None);
+    // A run whose iterations carry no extras at all.
+    let plain = record(&mut store, started("storage.mock", "p", Vec::new()), rows(0, 3, 100, 100, 0));
+    assert_eq!(store.iteration_metric_max(plain, "result.nvme_temp_c").unwrap(), None);
+}

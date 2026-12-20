@@ -933,12 +933,8 @@ pub(crate) fn score_line(ui: &mut egui::Ui, score: &RunScore, size: f32) {
 /// None when no repeat has a usable rate.
 fn mean_throughput_text(live: &LiveRun, s: &engine::RunSummary) -> Option<String> {
     let rates: Vec<f64> = s.repeats.iter().map(|r| r.ops_per_sec).collect();
-    let st = analysis::sample_stats(&rates)?;
-    let mut t = fmt_rate(st.mean, &live.ops_unit);
-    if st.n >= 2 && st.mean != 0.0 {
-        t.push_str(&format!(" \u{b1} {:.1}%", st.ci95_half / st.mean.abs() * 100.0));
-    }
-    Some(analysis::fps::with_fps(t, live.fps(st.mean)))
+    let (mean, t) = crate::figures::mean_rate(&rates, &live.ops_unit)?;
+    Some(analysis::fps::with_fps(t, live.fps(mean)))
 }
 
 fn header(ui: &mut egui::Ui, live: &LiveRun, score: Option<&RunScore>) {

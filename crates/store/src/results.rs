@@ -143,6 +143,26 @@ impl Store {
         }
         Ok(results_from_latest(&latest))
     }
+
+    /// Largest finite value of the iteration extra metric `name` (full name, e.g. "result.nvme_temp_c") over the
+    /// whole run, all repeats and workers; `None` when no iteration carries it. Reads iteration rows: call it off the
+    /// UI thread.
+    pub fn iteration_metric_max(&self, id: RunId, name: &str) -> Result<Option<f64>, StoreError> {
+        self.ensure_run(id)?;
+        // The LIKE only narrows the rows (`_` and `%` in the name match loosely); the name is matched exactly below.
+        let mut st = self.conn.prepare(
+            "SELECT extra_json FROM iterations WHERE run_id = ?1 AND extra_json IS NOT NULL AND extra_json LIKE ?2",
+        )?;
+        let rows = st.query_map(params![id, format!("%\"{name}\"%")], |r| r.get::<_, String>(0))?;
+        let mut max: Option<f64> = None;
+        for row in rows {
+            let Some(metrics) = parse_extra(&row?) else { continue };
+            for m in metrics.iter().filter(|m| m.name == name && m.value.is_finite()) {
+                max = Some(max.map_or(m.value, |c| c.max(m.value)));
+            }
+        }
+        Ok(max)
+    }
 }
 
 #[cfg(test)]
