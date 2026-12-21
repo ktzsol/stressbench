@@ -3,7 +3,7 @@
 All notable changes to Stressbench are documented here. The format follows Keep a Changelog
 (https://keepachangelog.com/en/1.1.0/) and the project uses Semantic Versioning.
 
-## [Unreleased]
+## [0.4.1] - 2026-12-20
 
 ### Added
 
@@ -485,6 +485,7 @@ First public release.
 - Scores are not comparable with Cinebench, 3DMark or other tools. Compare only runs made with Stressbench on the
   same options.
 
+[0.4.1]: https://github.com/ktzsol/stressbench/releases/tag/v0.4.1
 [0.4.0]: https://github.com/ktzsol/stressbench/releases/tag/v0.4.0
 [0.3.0]: https://github.com/ktzsol/stressbench/releases/tag/v0.3.0
 [0.2.0]: https://github.com/ktzsol/stressbench/releases/tag/v0.2.0
